@@ -563,7 +563,7 @@ pub struct LimitHit {
 }
 
 /// One limit line of `/usage` (e.g. `Current week (all models): 66% used · resets Jul 1 at 5pm`).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UsageRow {
     pub label: String,
     pub pct: String,
@@ -881,6 +881,8 @@ pub mod fake {
         pub removed_worktrees: Mutex<Vec<String>>,
         /// What `last_activity_ms` answers for every session (when its record was last written).
         pub last_activity: Mutex<Option<u64>>,
+        /// What `usage_rows` answers (the rows `/usage` showed). Unset means unreadable.
+        pub usage: Mutex<Option<Vec<UsageRow>>>,
         windows: Mutex<Vec<WindowRow>>,
         next: AtomicU64,
     }
@@ -1115,7 +1117,7 @@ pub mod fake {
             None
         }
         fn usage_rows(&self, _r: &str) -> Option<Vec<UsageRow>> {
-            None
+            self.usage.lock().unwrap().clone()
         }
         fn login_begin(&self, _c: &str) -> Result<(), String> {
             Ok(())

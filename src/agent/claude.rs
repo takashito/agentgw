@@ -2032,7 +2032,9 @@ impl Transcript {
                 serde_json::Value::String(s) => s.clone(),
                 _ => String::new(),
             };
-            if !Self::says_limit_reached(&text) {
+            // Claude Code names the kind in `apiError` — that comes first, the wording changes
+            let kind_says = rec["apiError"].as_str() == Some("usage_limit_reached");
+            if !kind_says && !Self::says_limit_reached(&text) {
                 continue;
             }
             let at = rec["timestamp"]
@@ -2056,7 +2058,8 @@ impl Transcript {
         if t.contains("wait for limit to reset") || t.contains("wait for the limit to reset") {
             return true;
         }
-        ["session", "usage", "weekly"].iter().any(|w| {
+        // `5-hour` is the session window's name in Claude Code 2.1.x ("You've hit your 5-hour limit")
+        ["session", "usage", "weekly", "5-hour"].iter().any(|w| {
             t.contains(&format!("hit your {w} limit"))
                 || t.contains(&format!("{w} limit reached"))
                 || t.contains(&format!("you've reached your {w} limit"))
@@ -2488,7 +2491,7 @@ mod tests {
         let rec = serde_json::json!({
             "isApiErrorMessage": true,
             "timestamp": "2026-07-30T05:00:00.000Z",
-            "message": { "content": [{ "text": "Claude usage limit reached. resets at 11pm" }] },
+            "message": { "content": [{ "text": "Claude usage limit reached. resets at 11pm (Asia/Tokyo)" }] },
         });
         std::fs::write(&path, format!("{rec}\n")).unwrap();
         let t = Transcript::at_offset(path.to_string_lossy().into_owned(), 0);
@@ -3322,6 +3325,39 @@ mod tests {
             Some(at + 3_600_000)
         );
         assert!(Transcript::limit_hit(&no_time, at + 2 * 3_600_000).is_none());
+    }
+
+    /// The record Claude Code 2.1.x writes at the limit (seen 2026-11-28, host on UTC). Its wording
+    /// ("5-hour limit") matched none of the phrases, so the turn failure read as "no reply was
+    /// written" and then as congestion ("Claude is busy"). The record also names its kind in
+    /// `apiError`, which does not depend on the wording.
+    #[test]
+    fn the_five_hour_limit_record_is_a_limit() {
+        let rec = |api_error: Option<&str>, text: &str| {
+            let mut v = serde_json::json!({
+                "isApiErrorMessage": true,
+                "error": "rate_limit",
+                "timestamp": "2026-11-28T15:58:01.279Z",
+                "message": { "content": [{ "type": "text", "text": text }] },
+            });
+            if let Some(k) = api_error {
+                v["apiError"] = serde_json::json!(k);
+            }
+            format!("{v}\n")
+        };
+        let now = 1_795_881_481_000u64; // 2026-11-28T15:58:01Z
+        let at_1810_utc = 1_795_889_400_000u64; // 2026-11-28T18:10:00Z
+        let real = "You've hit your 5-hour limit · resets 6:10pm (UTC) · out of usage credits";
+
+        let hit = Transcript::limit_hit(&rec(Some("usage_limit_reached"), real), now)
+            .expect("limit hit");
+        assert_eq!(hit.reset_ms, at_1810_utc);
+        // The wording alone is enough too
+        assert!(Transcript::limit_hit(&rec(None, real), now).is_some());
+        // The kind alone is enough, whatever the text says
+        assert!(Transcript::limit_hit(&rec(Some("usage_limit_reached"), "Out of credits"), now).is_some());
+        // A rate limit that is congestion is not a limit
+        assert!(Transcript::limit_hit(&rec(None, "API Error: 429 rate_limit_error"), now).is_none());
     }
 
     /// **A moved conversation is told so before its first message.** Its own record is the other

@@ -5011,6 +5011,30 @@ mod tests {
         assert_eq!(slack.calls(), vec![format!("post C1 {ROOT} {notice}")]);
     }
 
+    /// **`/usage` showing no window at its limit lifts the gate**, whatever reset time was recorded.
+    /// The gate used to move only when a window was at its limit, so a reset time read wrong (a
+    /// year ahead) refused every request long after usage had dropped to 2% (seen 2026-11-28).
+    #[tokio::test]
+    async fn usage_below_the_limit_lifts_the_gate() {
+        let row = |pct: &str| crate::agent::UsageRow {
+            label: "Current session".into(),
+            pct: pct.into(),
+            reset: "Nov 28, 11:09pm (UTC)".into(),
+        };
+        let (d, _slack, agent, clock) = flow_deps("limit-lift");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let now = crate::clock::Clock::now_ms(clock.as_ref());
+        b.limited_until_ms = now + 365 * 24 * 3_600_000;
+
+        // Unreadable `/usage` proves nothing — the gate stays
+        b.on_usage_probe(Ok(String::new())).await;
+        assert!(b.limited_until_ms > now);
+
+        *agent.usage.lock().unwrap() = Some(vec![row("2")]);
+        b.on_usage_probe(Ok(String::new())).await;
+        assert_eq!(b.limited_until_ms, 0, "nothing at its limit — no gate");
+    }
+
     /// A new thread handed to a warm pool agent whose delivery fails is not lost: it waits in
     /// the queue for the retry, and the person is told (same as a failed delivery to a running
     /// thread).

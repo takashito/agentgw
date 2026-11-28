@@ -75,6 +75,7 @@ const LIMIT_PROMPTS: Prompts = &[
             "hit your session limit",
             "hit your usage limit",
             "hit your weekly limit",
+            "hit your 5-hour limit",
         ],
     ),
     (

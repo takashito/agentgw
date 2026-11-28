@@ -1191,6 +1191,21 @@ impl Bridge {
             );
             self.limited_until_ms = reset;
         }
+        // And lift it when no window is at its limit any more — whatever reset time was recorded.
+        // Waiting for the clock alone kept a reset read wrong (a year ahead) blocking for good
+        let at_limit = rows
+            .iter()
+            .any(|r| r.pct.parse::<f64>().unwrap_or(0.0) >= 100.0);
+        if !at_limit && self.limited_until_ms > now {
+            ctx.info(
+                "bridge",
+                &format!(
+                    "usage-monitor: no window at its limit — lifting the gate (was until epoch={})",
+                    self.limited_until_ms
+                ),
+            );
+            self.limited_until_ms = 0;
+        }
 
         let crossed =
             crate::bridge::command::UsageWatch::newly_crossed(pct as u32, self.usage_warned_pct);

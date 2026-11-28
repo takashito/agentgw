@@ -1096,16 +1096,16 @@ mod tests {
         };
         // No window at its limit means no gate
         assert_eq!(
-            UsageWatch::binding_limit_reset(&[row("Current session", "99", "at 11pm")], now, 100.0),
+            UsageWatch::binding_limit_reset(&[row("Current session", "99", "at 11pm (Asia/Tokyo)")], now, 100.0),
             None
         );
         // The weekly wall applies even when the session is low. Block until the **later** one
         let rows = [
-            row("Current session", "100", "at 4pm"),
-            row("Current week (all models)", "100", "at 11pm"),
+            row("Current session", "100", "at 4pm (Asia/Tokyo)"),
+            row("Current week (all models)", "100", "at 11pm (Asia/Tokyo)"),
         ];
         let reset = UsageWatch::binding_limit_reset(&rows, now, 100.0).unwrap();
-        assert_eq!(reset, WallClock::parse_reset_epoch("at 11pm", now).unwrap());
+        assert_eq!(reset, WallClock::parse_reset_epoch("at 11pm (Asia/Tokyo)", now).unwrap());
         // A reset already in the past is not taken (the empty reset of a 0% row drops out the same way)
         assert_eq!(
             UsageWatch::binding_limit_reset(&[row("Current session", "100", "")], now, 100.0),

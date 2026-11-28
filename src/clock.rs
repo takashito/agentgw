@@ -32,9 +32,9 @@ pub fn iso8601(ms: u64) -> String {
 pub struct WallClock(NaiveDateTime);
 
 impl WallClock {
-    /// The time zone is **fixed to Asia/Tokyo**. The display side ([`limited_notice`](crate::bridge::turn::limited_notice)) already is
-    /// (the text says "（Asia/Tokyo）"), and the Bridge and the TUI run on the same host in the same zone.
-    /// To move to another zone, change both places together.
+    /// Tokyo's offset. The display side ([`limited_notice`](crate::bridge::turn::limited_notice)) shows
+    /// times in Tokyo time. **Reading** a reset time does not assume it — hosts are not all on Tokyo
+    /// time (see [`Self::parse_reset_epoch`]).
     const TOKYO_OFFSET_MS: i64 = 9 * 3_600_000;
 
     /// One wall-clock time to the minute. Nonexistent dates (Feb 30 etc.) are None.
@@ -52,12 +52,7 @@ impl WallClock {
     /// Epoch ms → Tokyo wall clock. Shift, then read as a plain wall clock (= local time at +9:00).
     /// Unrepresentable values fall back to the epoch, which never happens with real epoch ms.
     pub fn tokyo(ms: u64) -> Self {
-        let shifted = ms as i64 + Self::TOKYO_OFFSET_MS;
-        Self::of(
-            DateTime::from_timestamp_millis(shifted)
-                .unwrap_or_default()
-                .naive_utc(),
-        )
+        Self::at_offset(ms, Self::TOKYO_OFFSET_MS)
     }
 
     /// Wraps it, dropping anything below a second.
@@ -67,11 +62,6 @@ impl WallClock {
                 .and_then(|t| t.with_nanosecond(0))
                 .unwrap_or(t),
         )
-    }
-
-    /// The epoch ms of this Tokyo wall-clock time.
-    fn epoch_ms(&self) -> Option<u64> {
-        u64::try_from(self.0.and_utc().timestamp_millis() - Self::TOKYO_OFFSET_MS).ok()
     }
 
     /// N minutes later.
@@ -95,12 +85,15 @@ impl WallClock {
     pub fn parse_reset(reset: &str, now: &WallClock) -> Option<WallClock> {
         let (hour, minute) = Self::clock_time(reset)?;
         if let Some((month, day)) = Self::month_day(reset) {
-            // With month and day: put it in this year, and if that is past, next year (the Dec→Jan window seen from the old year)
+            // With month and day: put it in this year. Only a date far behind (half a year) means next
+            // year — the Dec→Jan window seen from the old year. A date a little behind is a window that
+            // already closed; rolling it a year ahead blocked requests for a year (seen 2026-11-28)
             let cand = Self::new(now.year(), month, day, hour, minute)?;
-            return Some(if WallClock::minutes_to(now, &cand).is_some() {
-                cand
-            } else {
+            let far_behind = WallClock::minutes_to(&cand, now).is_some_and(|m| m > 183 * 24 * 60);
+            return Some(if far_behind {
                 Self::new(now.year() + 1, month, day, hour, minute)?
+            } else {
+                cand
             });
         }
         // Time only: that time today, or tomorrow if it has passed (including exactly now)
@@ -117,8 +110,41 @@ impl WallClock {
     /// Turns the reset time Claude Code announced into epoch ms. The parsing itself is left to the same
     /// [`Self::parse_reset`] as `/usage` — it is the same format from the same TUI, so with two copies
     /// one always gets fixed alone and they drift apart.
+    ///
+    /// The wall clock is read in the zone the text names (`(UTC)`, `(Asia/Tokyo)`) — Claude Code prints
+    /// the host's zone, and a host on UTC is not on Tokyo time. Without a note, the host's own zone.
     pub fn parse_reset_epoch(text: &str, now_ms: u64) -> Option<u64> {
-        Self::parse_reset(text, &Self::tokyo(now_ms))?.epoch_ms()
+        let host = i64::from(Local::now().offset().local_minus_utc()) * 1000;
+        Self::parse_reset_epoch_in(text, now_ms, host)
+    }
+
+    /// [`Self::parse_reset_epoch`] with the zone to use when the text names none (ms east of UTC).
+    pub(crate) fn parse_reset_epoch_in(text: &str, now_ms: u64, default_offset_ms: i64) -> Option<u64> {
+        let offset = Self::zone_note_offset_ms(text).unwrap_or(default_offset_ms);
+        let now = Self::at_offset(now_ms, offset);
+        let wall = Self::parse_reset(text, &now)?;
+        u64::try_from(wall.0.and_utc().timestamp_millis() - offset).ok()
+    }
+
+    /// The offset of the zone named in the text, for the names we know. `None` = no (known) note.
+    fn zone_note_offset_ms(text: &str) -> Option<i64> {
+        let t = text.to_ascii_lowercase();
+        if t.contains("(utc)") || t.contains("(gmt)") || t.contains("(etc/utc)") {
+            Some(0)
+        } else if t.contains("(asia/tokyo)") || t.contains("(jst)") {
+            Some(Self::TOKYO_OFFSET_MS)
+        } else {
+            None
+        }
+    }
+
+    /// Epoch ms → the wall clock at `offset_ms` east of UTC.
+    fn at_offset(ms: u64, offset_ms: i64) -> Self {
+        Self::of(
+            DateTime::from_timestamp_millis(ms as i64 + offset_ms)
+                .unwrap_or_default()
+                .naive_utc(),
+        )
     }
 
     /// The RFC3339 Claude Code writes to history (`2026-07-30T14:00:00.000Z`) to epoch ms.
@@ -294,34 +320,62 @@ mod tests {
         WallClock::new(year, month, day, hour, minute).expect("valid wall clock")
     }
 
+    const TOKYO: i64 = WallClock::TOKYO_OFFSET_MS;
+
     /// Time only means "that time today, or tomorrow if past".
-    /// With a month and day, that day. The time zone is fixed to Asia/Tokyo (same assumption as turn::limited_notice).
+    /// With a month and day, that day. Text without a zone note is read in the given default zone.
     #[test]
     fn reset_time_is_read_in_tokyo_time() {
         let now = 1_785_387_600_000u64; // 2026-07-30T05:00:00Z = the 30th 14:00 JST
+        let parse = |t| WallClock::parse_reset_epoch_in(t, now, TOKYO);
         // The 30th 23:00 JST = the 30th 14:00Z
-        assert_eq!(
-            WallClock::parse_reset_epoch("resets at 11pm", now),
-            Some(1_785_420_000_000)
-        );
+        assert_eq!(parse("resets at 11pm"), Some(1_785_420_000_000));
         // A time already past rolls to the next day (13:00 JST < 14:00 JST)
-        assert_eq!(
-            WallClock::parse_reset_epoch("resets at 1pm", now),
-            Some(1_785_470_400_000)
-        );
+        assert_eq!(parse("resets at 1pm"), Some(1_785_470_400_000));
         // With month and day: 2026-08-01 09:30 JST = 2026-08-01T00:30:00Z
-        assert_eq!(
-            WallClock::parse_reset_epoch("resets Aug 1 at 9:30am", now),
-            Some(1_785_544_200_000)
-        );
+        assert_eq!(parse("resets Aug 1 at 9:30am"), Some(1_785_544_200_000));
         // The 12-hour edge. 12am = 00:00 — today's midnight is past, so tomorrow's 00:00 JST
-        assert_eq!(
-            WallClock::parse_reset_epoch("resets at 12am", now),
-            Some(1_785_423_600_000)
-        );
+        assert_eq!(parse("resets at 12am"), Some(1_785_423_600_000));
         // `\b` — digits in the middle of a word are not a time
-        assert_eq!(WallClock::parse_reset_epoch("at11pm", now), None);
-        assert_eq!(WallClock::parse_reset_epoch("resets soon", now), None);
+        assert_eq!(parse("at11pm"), None);
+        assert_eq!(parse("resets soon"), None);
+    }
+
+    /// A host on UTC prints `(UTC)`. Reading that wall clock as Tokyo time put it 9 hours early =
+    /// already past, which rolled it a whole year ahead and kept new requests blocked (seen 2026-11-28).
+    #[test]
+    fn reset_time_honours_the_zone_note() {
+        let now = 1_795_881_900_000u64; // 2026-11-28T16:05:00Z
+        let at_1809_utc = 1_795_889_340_000u64; // 2026-11-28T18:09:00Z
+        // Whatever the default zone, the note wins
+        for default in [0, TOKYO] {
+            assert_eq!(
+                WallClock::parse_reset_epoch_in("Nov 28, 6:09pm (UTC)", now, default),
+                Some(at_1809_utc)
+            );
+            assert_eq!(
+                WallClock::parse_reset_epoch_in("resets 6:09pm (UTC) · out of usage credits", now, default),
+                Some(at_1809_utc)
+            );
+            // The same instant written in Tokyo time
+            assert_eq!(
+                WallClock::parse_reset_epoch_in("Nov 29, 3:09am (Asia/Tokyo)", now, default),
+                Some(at_1809_utc)
+            );
+        }
+        // No note: the default zone (the host's own, in production)
+        assert_eq!(
+            WallClock::parse_reset_epoch_in("Nov 28, 6:09pm", now, 0),
+            Some(at_1809_utc)
+        );
+    }
+
+    /// A dated reset a few hours in the past is the window that just closed, not next year's.
+    #[test]
+    fn a_dated_reset_just_past_is_not_next_year() {
+        let now = 1_795_881_900_000u64; // 2026-11-28T16:05:00Z
+        let got = WallClock::parse_reset_epoch_in("Nov 28, 9:09am (UTC)", now, 0).unwrap();
+        assert_eq!(got, 1_795_856_940_000); // 2026-11-28T09:09:00Z, not 2027
     }
 
     #[test]
@@ -381,14 +435,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_reset_clock_dated_rolls_to_next_year_if_past() {
+    fn parse_reset_clock_dated_rolls_to_next_year_only_across_new_year() {
+        // Seen from late December, an early-January date is next year's
+        let eoy = wc(2026, 12, 30, 12, 0);
+        let jan = WallClock::parse_reset("Jan 2 at 5:30pm", &eoy).unwrap();
+        assert_eq!(jan.year(), 2027);
+        // A month back stays this year (a window that already closed — the caller drops it as past).
+        // Resets are at most a week ahead, so "next year" is never meant here
         let now = wc(2026, 7, 29, 0, 0);
         let past = WallClock::parse_reset("Jun 28 at 5:30pm", &now).unwrap();
-        assert_eq!(
-            past.year(),
-            2027,
-            "Jun 28 already passed this year, so it means next year's Jun 28"
-        );
+        assert_eq!(past.year(), 2026);
         let future = WallClock::parse_reset("Dec 1 at 5:30pm", &now).unwrap();
         assert_eq!(future.year(), 2026);
     }
@@ -406,7 +462,7 @@ mod tests {
                 full.hour(),
                 full.minute()
             ),
-            (2027, 7, 1, 17, 0)
+            (2026, 7, 1, 17, 0)
         );
         assert_eq!(WallClock::parse_reset("12am", &now).unwrap().hour(), 0);
         assert_eq!(WallClock::parse_reset("12:15pm", &now).unwrap().hour(), 12);

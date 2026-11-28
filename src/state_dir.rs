@@ -536,7 +536,9 @@ SPACES = padded ";
             .unwrap()
             .format("%Y%m%d%H%M.%S")
             .to_string();
+        // `touch -t` reads the stamp as local time; the stamp above is UTC
         let _ = std::process::Command::new("touch")
+            .env("TZ", "UTC")
             .args(["-t", &stamp])
             .arg(path)
             .status();
