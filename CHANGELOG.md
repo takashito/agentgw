@@ -10,6 +10,8 @@ in [README.md](README.md#release-notes).
 
 ### Fixed
 - After a successful `login`, the log now notes the agents it retries starting.
+- On machines whose clock is not on Tokyo time, new requests are no longer refused after the usage limit has reset, and the "paused until" notice shows the right time.
+- When a request hits the usage limit, the thread now gets the usage-limit notice with the reset time, instead of "No reply was written" or "Claude is busy right now".
 
 ## [0.77.0] - 2026-11-28
 
