@@ -1316,7 +1316,7 @@ impl Bridge {
                 }
                 // Sign-in is a fresh start — retry slots that gave up under the previous auth state
                 // (without this, a temporary failure leaves the slot empty for the Bridge's whole lifetime)
-                if !self.workers.gave_up_count() == 0 {
+                if self.workers.gave_up_count() > 0 {
                     ctx.info(
                         "bridge",
                         &format!(

@@ -8,6 +8,9 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Fixed
+- After a successful `login`, the log now notes the agents it retries starting.
+
 ## [0.77.0] - 2026-11-28
 
 ### Added
