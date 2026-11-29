@@ -50,6 +50,10 @@ pub fn set_owner_zone(name: &str) -> bool {
     true
 }
 
+/// Tests that change the Owner's zone take this, so they do not see each other's.
+#[cfg(test)]
+pub(crate) static OWNER_ZONE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn owner_zone() -> Option<String> {
     OWNER_ZONE.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -615,6 +619,7 @@ mod tests {
 
     #[test]
     fn the_owners_zone_is_taken_only_when_known() {
+        let _one = OWNER_ZONE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!set_owner_zone("Mars/Olympus"));
         assert!(set_owner_zone("Asia/Tokyo") || owner_zone().as_deref() == Some("Asia/Tokyo"));
         assert!(!set_owner_zone("Asia/Tokyo"), "the same zone again is no change");

@@ -281,6 +281,9 @@ pub struct Bridge {
     /// The usage-limit watch: when `/usage` was last read, whether the limit is expected,
     /// and how far warnings have gone.
     usage_polled_at_ms: u64,
+    /// When to ask Slack for the Owner's zone next (epoch ms; 0 = at the first tick). Shared with
+    /// the asking task, which moves it closer when Slack did not answer.
+    owner_zone_due_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
     usage_at_risk: bool,
     usage_warned_pct: u32,
     /// The silence watch (`armWatchdog` / `showStall`). `thread_key` → [`Stall`].
@@ -509,6 +512,7 @@ impl Bridge {
             restarting: false,
             limited_until_ms: 0,
             usage_polled_at_ms: 0,
+            owner_zone_due_ms: Default::default(),
             usage_at_risk: false,
             usage_warned_pct: 0,
             stall: HashMap::new(),
@@ -1634,6 +1638,7 @@ impl Bridge {
                     timed!(slow, "sweep-pools", b.sweep_pools(&LogCtx::default()));
                     timed!(slow, "worker-cleanup", b.cleanup_workers().await);
                     timed!(slow, "usage", b.usage_kick());
+                    timed!(slow, "owner-zone", b.owner_zone_kick());
                     timed!(slow, "sign-in", b.sign_in_kick());
                     if !slow.is_empty() {
                         LogCtx::default().info(
