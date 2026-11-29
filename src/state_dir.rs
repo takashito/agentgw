@@ -445,7 +445,6 @@ SPACES = padded ";
             "AGENTGW_BRIDGE_ID",
             "AGENTGW_BRIDGE_ROLE",
             "AGENTGW_LINK_LISTEN",
-            "AGENTGW_TUNNELS",
             "AGENTGW_STATE_DIR",
             "AGENTGW_LANG",
         ] {

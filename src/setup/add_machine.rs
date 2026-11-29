@@ -253,9 +253,9 @@ pub fn dial_url(t: &Transport) -> String {
     }
 }
 
-/// The route this gateway settled on for a machine last time. **A tunnel is already written down**
-/// (`AGENTGW_TUNNELS`, the gateway keeps it open); a direct one is remembered here so the next
-/// `add-machine` starts where the last one ended instead of measuring everything again.
+/// The route this gateway settled on for a machine last time, read from its record in access.json
+/// (a tunnel by its ssh target, a direct one by its URL), so the next `add-machine` starts where the
+/// last one ended instead of measuring everything again.
 pub fn remembered_route(access: &crate::bridge::state::Access, child: &str) -> Option<Transport> {
     let link = access.machines.get(child)?;
     if link.ssh_target.as_ref().is_some_and(|t| !t.trim().is_empty()) {

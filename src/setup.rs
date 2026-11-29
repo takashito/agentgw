@@ -482,10 +482,8 @@ pub fn link_kind(url: &str) -> &'static str {
 /// Fold an older `.env` into the shape this version reads. **Runs once, before anything is read**,
 /// and does nothing when it has already run.
 ///
-/// How a machine connects used to live in three keys — `AGENTGW_TUNNELS`, `AGENTGW_ROUTES` and the
-/// addresses in `AGENTGW_LINK_LISTEN` — and one fact in three places is a fact that can disagree with
-/// itself. It is one record per machine in access.json now, and `.env` keeps only what has to be read
-/// before that file can be: the role, the name, the port and the secrets.
+/// How machines connect is one record per machine in access.json, and `.env` keeps only what has to
+/// be read before that file can be: the role, the name, the port and the secrets.
 pub fn migrate_env(dir: &StateDir) {
     use crate::bridge::state::{Access, Link};
     let env: std::collections::HashMap<String, String> =
@@ -516,33 +514,6 @@ pub fn migrate_env(dir: &StateDir) {
                 ..Default::default()
             });
         }
-    } else {
-        // A tunnel is named by its ssh target; the machine at its end dials its own loopback
-        for (id, target) in crate::bridge::machine::child_urls(v("AGENTGW_TUNNELS").unwrap_or("")) {
-            access.machines.insert(
-                id,
-                Link {
-                    kind: Link::TUNNEL.to_string(),
-                    link_url: format!("ws://127.0.0.1:{}", crate::bridge::gateway::TUNNEL_PORT),
-                    ssh_target: Some(target),
-                    ..Default::default()
-                },
-            );
-        }
-        for (id, url) in crate::bridge::machine::child_urls(v("AGENTGW_ROUTES").unwrap_or("")) {
-            let kind = match Some(url.as_str()) == v("AGENTGW_LINK_PUBLIC_URL") {
-                true => Link::PUBLIC,
-                false => link_kind(&url),
-            };
-            access.machines.insert(
-                id,
-                Link {
-                    kind: kind.to_string(),
-                    link_url: url,
-                    ..Default::default()
-                },
-            );
-        }
     }
     if let Err(e) = access.save(dir) {
         eprintln!("{}", crate::t!("Couldn't write access.json: {e}", "access.json が書けません: {e}"));
@@ -567,8 +538,6 @@ pub fn migrate_env(dir: &StateDir) {
             !matches!(
                 l.split_once('=').map(|(k, _)| k.trim()),
                 Some("AGENTGW_LINK_LISTEN")
-                    | Some("AGENTGW_TUNNELS")
-                    | Some("AGENTGW_ROUTES")
                     | Some("AGENTGW_RELAY_URL")
                     | Some("AGENTGW_RELAY_TOKEN")
             )
@@ -889,11 +858,9 @@ mod tests {
         assert!(!after.contains("relay.example"), "{after}");
     }
 
-    /// The fold from the three old keys. **The one thing that must not be wrong** — get it wrong and
-    /// the gateway opens different addresses than the machines dial.
+    /// A gateway's side: the listen addresses give way to the role and the port.
     #[test]
-    fn an_older_env_folds_into_one_record_per_machine() {
-        use crate::bridge::state::{Access, Link};
+    fn an_older_gateway_env_gets_a_role_and_a_port() {
         let dir = StateDir::at(std::env::temp_dir().join(format!(
             "agentgw-migrate-{}-{}",
             std::process::id(),
@@ -902,42 +869,25 @@ mod tests {
         std::fs::create_dir_all(dir.path()).unwrap();
         std::fs::write(
             dir.join(".env"),
-            "SLACK_APP_TOKEN=xapp-1\n             AGENTGW_BRIDGE_ID=hub\n             AGENTGW_LINK_TOKEN=k\n             AGENTGW_LINK_LISTEN=127.0.0.1:8787,192.0.2.10:8787\n             AGENTGW_TUNNELS=mac=me@mac\n             AGENTGW_ROUTES=pve=ws://hub.lan:8787,vps=wss://hub.example.ts.net\n             OTHER=keep me\n",
+            "SLACK_APP_TOKEN=xapp-1\n             AGENTGW_BRIDGE_ID=hub\n             AGENTGW_LINK_TOKEN=k\n             AGENTGW_LINK_LISTEN=127.0.0.1:8790,192.0.2.10:8790\n             OTHER=keep me\n",
         )
         .unwrap();
 
         migrate_env(&dir);
-        let access = Access::load(&dir);
-        assert_eq!(access.machines["pve"].kind, Link::LAN);
-        assert_eq!(access.machines["pve"].link_url, "ws://hub.lan:8787");
-        assert_eq!(access.machines["vps"].kind, Link::TAILSCALE);
-        assert_eq!(access.machines["mac"].kind, Link::TUNNEL);
-        assert_eq!(access.machines["mac"].ssh_target.as_deref(), Some("me@mac"));
-        // The machine at the far end of a tunnel dials its own loopback
-        assert_eq!(access.machines["mac"].link_url, "ws://127.0.0.1:8799");
-
         let env: std::collections::HashMap<String, String> =
             dir.load_env().unwrap().into_iter().collect();
         assert_eq!(env.get("AGENTGW_BRIDGE_ROLE").map(String::as_str), Some("gateway"));
-        // 8787 is the default, so it isn't written out
-        assert!(!env.contains_key("AGENTGW_BRIDGE_PORT"));
+        assert_eq!(env.get("AGENTGW_BRIDGE_PORT").map(String::as_str), Some("8790"));
         assert!(!env.contains_key("AGENTGW_LINK_LISTEN"));
-        assert!(!env.contains_key("AGENTGW_TUNNELS"));
-        assert!(!env.contains_key("AGENTGW_ROUTES"));
         // Secrets and anything else stay exactly where they were
         assert_eq!(env.get("AGENTGW_LINK_TOKEN").map(String::as_str), Some("k"));
         assert_eq!(env.get("SLACK_APP_TOKEN").map(String::as_str), Some("xapp-1"));
         assert_eq!(env.get("OTHER").map(String::as_str), Some("keep me"));
 
         // **Running again changes nothing** — it is the role being written that says it is done
+        let before = std::fs::read_to_string(dir.join(".env")).unwrap();
         migrate_env(&dir);
-        assert_eq!(Access::load(&dir).machines.len(), 3);
-
-        // The addresses this opens are the ones the machines dial
-        let addrs = crate::bridge::machine::listen_addrs("8787", &access, |n| {
-            (n == "hub.lan").then(|| "192.0.2.10".to_string())
-        });
-        assert_eq!(addrs, vec!["127.0.0.1:8787", "192.0.2.10:8787"]);
+        assert_eq!(std::fs::read_to_string(dir.join(".env")).unwrap(), before);
         std::fs::remove_dir_all(dir.path()).ok();
     }
 
