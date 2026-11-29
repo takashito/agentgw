@@ -287,7 +287,7 @@ impl WallClock {
     }
 
     /// Epoch ms → the wall clock at `offset_ms` east of UTC.
-    fn at_offset(ms: u64, offset_ms: i64) -> Self {
+    pub(crate) fn at_offset(ms: u64, offset_ms: i64) -> Self {
         Self::of(
             DateTime::from_timestamp_millis(ms as i64 + offset_ms)
                 .unwrap_or_default()

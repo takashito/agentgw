@@ -4155,6 +4155,16 @@ mod tests {
         }
     }
 
+    /// The same reset shown to an Owner whose zone is another (New York, -5:00 in November).
+    #[test]
+    fn limit_notice_in_another_shown_zone() {
+        let reset = WallClock::parse_reset_epoch_in("resets 6:09pm (UTC)", 1_795_881_900_000, 0).unwrap();
+        assert_eq!(
+            limited_notice_at(WallClock::at_offset(reset, -5 * 3_600_000), "America/New_York"),
+            "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 11/28 13:09 (America/New_York) — send yours again after that."
+        );
+    }
+
     /// Epoch ms → the wall clock in Tokyo (+9:00), for tests that pin the host's zone.
     fn tokyo_wall(ms: u64) -> WallClock {
         WallClock::tokyo(ms)
