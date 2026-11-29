@@ -32,16 +32,23 @@ fn host_offset_ms() -> i64 {
     i64::from(Local::now().offset().local_minus_utc()) * 1000
 }
 
-/// The name of the zone times are shown in: the `TZ` value (`Asia/Tokyo`), else the offset (`UTC`,
-/// `UTC+9`, `UTC+5:30`).
+/// The name of the zone times are shown in, the way Claude Code names it: the `TZ` value
+/// (`Asia/Tokyo`), else the system's zone (`Asia/Tokyo` — on Windows too, from `Tokyo Standard
+/// Time`), else the offset (`UTC`, `UTC+9`, `UTC+5:30`).
 pub fn zone_label() -> String {
-    zone_label_of(std::env::var("TZ").ok().as_deref(), host_offset_ms())
+    let system = iana_time_zone::get_timezone().ok();
+    zone_label_of(std::env::var("TZ").ok().as_deref(), system.as_deref(), host_offset_ms())
 }
 
-fn zone_label_of(tz: Option<&str>, offset_ms: i64) -> String {
+fn zone_label_of(tz: Option<&str>, system: Option<&str>, offset_ms: i64) -> String {
     // A leading `:` is POSIX for "a file name" (`:Asia/Tokyo`)
-    if let Some(tz) = tz.map(|t| t.trim().trim_start_matches(':')).filter(|t| !t.is_empty()) {
-        return tz.to_string();
+    let named = |z: Option<&str>| z.map(|t| t.trim().trim_start_matches(':').to_string()).filter(|t| !t.is_empty());
+    // chrono on Windows does not read `TZ` (only the system zone), so naming it there would put
+    // the wrong name on the right time
+    let tz = if cfg!(windows) { None } else { tz };
+    if let Some(name) = named(tz).or_else(|| named(system)) {
+        // Claude Code writes the zone of UTC as `UTC`
+        return if name == "Etc/UTC" || name == "UTC" { "UTC".to_string() } else { name };
     }
     let minutes = offset_ms / 60_000;
     let (sign, m) = if minutes < 0 { ('-', -minutes) } else { ('+', minutes) };
@@ -437,12 +444,22 @@ mod tests {
 
     #[test]
     fn zone_label_names_tz_else_the_offset() {
-        assert_eq!(zone_label_of(Some("Asia/Tokyo"), 0), "Asia/Tokyo");
-        assert_eq!(zone_label_of(Some(":Asia/Tokyo"), 0), "Asia/Tokyo");
-        assert_eq!(zone_label_of(Some(" "), TOKYO), "UTC+9");
-        assert_eq!(zone_label_of(None, 0), "UTC");
-        assert_eq!(zone_label_of(None, 19_800_000), "UTC+5:30");
-        assert_eq!(zone_label_of(None, -18_000_000), "UTC-5");
+        // `TZ` first (what `.env` sets), then the system's zone, then the offset
+        if !cfg!(windows) {
+            assert_eq!(zone_label_of(Some("Asia/Tokyo"), Some("Etc/UTC"), 0), "Asia/Tokyo");
+            assert_eq!(zone_label_of(Some(":Asia/Tokyo"), None, 0), "Asia/Tokyo");
+            assert_eq!(zone_label_of(Some("America/New_York"), Some("Asia/Tokyo"), -18_000_000), "America/New_York");
+        }
+        // No `TZ`: the system's zone by name — a Windows PC on Tokyo Standard Time reads Asia/Tokyo
+        assert_eq!(zone_label_of(None, Some("Asia/Tokyo"), TOKYO), "Asia/Tokyo");
+        assert_eq!(zone_label_of(Some(" "), Some("Asia/Tokyo"), TOKYO), "Asia/Tokyo");
+        // A host on UTC, named the way Claude Code writes it
+        assert_eq!(zone_label_of(None, Some("Etc/UTC"), 0), "UTC");
+        // Nothing named: the offset
+        assert_eq!(zone_label_of(None, None, TOKYO), "UTC+9");
+        assert_eq!(zone_label_of(None, None, 0), "UTC");
+        assert_eq!(zone_label_of(None, None, 19_800_000), "UTC+5:30");
+        assert_eq!(zone_label_of(None, None, -18_000_000), "UTC-5");
     }
 
     /// `/usage` text that names another zone is turned into this host's wall clock.

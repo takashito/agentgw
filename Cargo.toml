@@ -50,6 +50,9 @@ base64 = "0.22"
 # hand-written lines** — rmcp / schemars / slack-morphism already pull the same version, so
 # there is no new compile
 chrono = "0.4"
+# The name of the system's time zone (`Asia/Tokyo`, also on Windows), for the zone times are shown
+# in. chrono already pulls the same version, so there is no new compile
+iana-time-zone = "0.1"
 # To build the Slack app creation link (a URL carrying the manifest). url / reqwest already
 # pull the same version, so there is no new compile
 percent-encoding = "2"
