@@ -919,6 +919,15 @@ impl Bridge {
                 hit.detail, hit.reset_ms
             ),
         );
+        // Once per thread and reset time: Claude Code retries a turn at the limit about once a
+        // minute and every retry fails here again (seen: 45 notices in one thread in 45 minutes)
+        let now = self.deps.clock.now_ms();
+        self.limit_told.retain(|_, reset| *reset > now);
+        if self.limit_told.get(key).is_some_and(|told| same_reset(*told, hit.reset_ms)) {
+            ctx.info("bridge", &format!("usage-limit notice for {key} already given for this reset — not posting it again"));
+            return true;
+        }
+        self.limit_told.insert(key.clone(), hit.reset_ms);
         let (channel, thread_ts) = key.split();
         if let Some(ts) = thread_ts {
             let text = limited_notice(hit.reset_ms);
@@ -3370,6 +3379,12 @@ impl std::fmt::Display for TurnFailureClass {
             Self::TellUser => "tell-user",
         })
     }
+}
+
+/// Two reset times that name the same window. Records of one window can differ by a minute
+/// (`9:39am` in one, `9:40am` in another); the next window is hours away.
+fn same_reset(a: u64, b: u64) -> bool {
+    a.abs_diff(b) < 10 * 60_000
 }
 
 /// The file that keeps the Owner's zone from Slack, for a start-up when Slack does not answer.

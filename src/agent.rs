@@ -554,7 +554,7 @@ pub struct RecordedFailure {
 }
 
 /// A record in which Claude Code itself wrote "hit the limit".
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LimitHit {
     /// The record's text (logged as is — keeps what the decision was based on).
     pub detail: String,
@@ -855,6 +855,8 @@ pub mod fake {
         pub histories: Mutex<Vec<String>>,
         /// What `failure_type` answers (what the agent's own record says a failed turn died of).
         pub failure_type: Mutex<Option<RecordedFailure>>,
+        /// What `session_limit_error` answers: the agent's record says it hit the usage limit.
+        pub limit_hit: Mutex<Option<LimitHit>>,
         /// What `signed_in` answers once set; unset means `Some(true)` (the usual case).
         pub signed_in: Mutex<Option<Option<bool>>>,
         /// Sign-in codes handed to `login_submit_code`.
@@ -1074,7 +1076,7 @@ pub mod fake {
             _s: &str,
             _now: u64,
         ) -> Option<std::io::Result<Option<LimitHit>>> {
-            None
+            self.limit_hit.lock().unwrap().clone().map(|h| Ok(Some(h)))
         }
         fn failure_type(&self, _r: Option<&str>, _s: &str) -> Option<RecordedFailure> {
             self.failure_type.lock().unwrap().clone()

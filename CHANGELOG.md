@@ -8,6 +8,9 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Fixed
+- When a request hits the usage limit, its thread gets the notice once, instead of once a minute until the limit resets.
+
 ## [0.78.0] - 2026-11-29
 
 ### Added

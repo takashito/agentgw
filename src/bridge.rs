@@ -281,6 +281,10 @@ pub struct Bridge {
     /// The usage-limit watch: when `/usage` was last read, whether the limit is expected,
     /// and how far warnings have gone.
     usage_polled_at_ms: u64,
+    /// The usage-limit notice each thread was given when its turn hit the limit: the reset time it
+    /// named. Claude Code retries a turn at the limit about once a minute, and each retry fails
+    /// again; the thread is told once per reset time, not once per retry.
+    limit_told: HashMap<ThreadKey, u64>,
     /// When to ask Slack for the Owner's zone next (epoch ms; 0 = at the first tick). Shared with
     /// the asking task, which moves it closer when Slack did not answer.
     owner_zone_due_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -512,6 +516,7 @@ impl Bridge {
             restarting: false,
             limited_until_ms: 0,
             usage_polled_at_ms: 0,
+            limit_told: HashMap::new(),
             owner_zone_due_ms: Default::default(),
             usage_at_risk: false,
             usage_warned_pct: 0,
@@ -6134,6 +6139,66 @@ mod tests {
         assert_eq!(spawned.len(), 1);
         assert_eq!(spawned[0].resume_from.as_ref().map(|s| s.as_str()), Some("kept-sid"));
         assert_eq!(b.pools.session_of(&home), Some("kept-sid"));
+    }
+
+    /// At the usage limit Claude Code retries the turn about once a minute, and every retry fails
+    /// again. The thread hears about the limit once per reset time (seen 2026-11-29: 45 notices in
+    /// one thread in 45 minutes). A person who writes while the limit holds still gets the notice
+    /// as the answer to that message.
+    #[tokio::test]
+    async fn the_limit_notice_is_given_once_per_reset_not_per_retry() {
+        let (d, slack, agent, clock) = flow_deps("limit-once");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let sid = running_thread(&mut b, &agent).await;
+        let now = crate::clock::Clock::now_ms(clock.as_ref());
+        let reset = now + 45 * 60_000;
+        let hit = |reset_ms: u64| crate::agent::LimitHit {
+            detail: "You've hit your 5-hour limit · resets 9:40am (UTC) · out of usage credits".into(),
+            reset_ms,
+        };
+        *agent.limit_hit.lock().unwrap() = Some(hit(reset));
+        let notices = |slack: &crate::chat::fake::FakeChat| {
+            slack.calls().iter().filter(|c| c.contains("reached your Claude Code usage limit")).count()
+        };
+        async fn fail(b: &mut Bridge, sid: &str) {
+            b.on_hook(HookEvent {
+                kind: "error".into(),
+                session_id: sid.to_string(),
+                payload: serde_json::json!({ "hook_event_name": "StopFailure", "error_type": null }),
+                respond: None,
+            })
+            .await
+        }
+        // The turn hits the limit, then Claude Code's retry fails every minute until just before the reset
+        for _ in 0..40 {
+            fail(&mut b, &sid).await;
+            settle().await;
+            clock.advance(60_000);
+        }
+        assert_eq!(notices(&slack), 1, "{:?}", slack.calls());
+        assert_eq!(b.limited_until_ms, reset, "the gate is up all the same");
+
+        // A record of the same window a minute apart is the same reset
+        *agent.limit_hit.lock().unwrap() = Some(hit(reset - 60_000));
+        fail(&mut b, &sid).await;
+        settle().await;
+        assert_eq!(notices(&slack), 1, "{:?}", slack.calls());
+
+        // A person writes while the limit holds: that message is answered with the notice
+        let mut reply = channel_msg("1782000000.000500", "U_OWNER", "are you there?");
+        reply.thread_ts = Some(ROOT.to_string());
+        b.on_inbound(&reply).await;
+        settle().await;
+        assert_eq!(notices(&slack), 2, "{:?}", slack.calls());
+
+        // The next window (a new reset time): told once more
+        clock.advance(5 * 3_600_000);
+        *agent.limit_hit.lock().unwrap() = Some(hit(crate::clock::Clock::now_ms(clock.as_ref()) + 3_600_000));
+        fail(&mut b, &sid).await;
+        settle().await;
+        fail(&mut b, &sid).await;
+        settle().await;
+        assert_eq!(notices(&slack), 3, "{:?}", slack.calls());
     }
 
     /// Claude Code sometimes reports a failed turn with no `error_type`. When its own record
