@@ -1456,7 +1456,12 @@ impl Claude {
         let Some((bin, args)) = argv.split_first() else {
             return Err(ProbeErr::Errored("empty probe argv".to_string()));
         };
-        let run = tokio::process::Command::new(bin)
+        let mut cmd = tokio::process::Command::new(bin);
+        // `/usage` writes its reset times in the zone they are shown in (the Owner's — see `clock`)
+        if let Some(tz) = crate::clock::tz_env() {
+            cmd.env("TZ", tz);
+        }
+        let run = cmd
             .args(args)
             .current_dir(&cwd)
             .env_remove("AGENTGW_SESSION_ID")

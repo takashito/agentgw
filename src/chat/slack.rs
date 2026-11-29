@@ -1097,6 +1097,7 @@ fn user_brief_of(u: &serde_json::Value) -> crate::chat::UserBrief {
         name: s(&u["profile"]["display_name"]).or_else(|| s(&u["real_name"])).or_else(|| s(&u["name"])).unwrap_or_default(),
         is_bot: u["is_bot"].as_bool() == Some(true),
         deleted: u["deleted"].as_bool() == Some(true),
+        tz: s(&u["tz"]),
     }
 }
 

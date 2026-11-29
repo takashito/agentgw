@@ -1078,7 +1078,10 @@ impl Bridge {
         }
         self.usage_polled_at_ms = now;
         let (agent, tx) = (self.deps.agent.clone(), self.probe_tx.clone());
+        let (slack, owner, dir) = (self.deps.slack.clone(), self.access.owner.clone(), self.deps.dir.clone());
         tokio::spawn(async move {
+            // The Owner's zone first, so this probe already writes its times in it
+            refresh_owner_zone(slack.as_ref(), &owner, &dir).await;
             let argv = agent.usage_argv();
             let out = agent.probe(argv, Host::home()).await;
             let _ = tx.send(ProbeDone::Usage(out)).await;
@@ -1158,7 +1161,7 @@ impl Bridge {
             self.usage_warned_pct = 0;
         }
         // Projection (how soon the limit will be hit). It also sets the interval
-        let w = crate::clock::WallClock::now();
+        let w = crate::clock::WallClock::now_here();
         let projection = crate::clock::WallClock::parse_reset_here(&reset_text, &w)
             .map(|reset| UsageProjection::of(pct, &reset, &w, 300));
         self.usage_at_risk = projection
@@ -3353,6 +3356,41 @@ impl std::fmt::Display for TurnFailureClass {
     }
 }
 
+/// The file that keeps the Owner's zone from Slack, for a start-up when Slack does not answer.
+pub(crate) const OWNER_ZONE_FILE: &str = "owner-tz";
+
+/// Ask Slack which zone the Owner is in, and show times in it from now on (see `clock`). Asked with
+/// the usage watch (an hour apart, 15 minutes near the limit), so the shown zone follows the Owner
+/// when they travel. A failure keeps the zone already known.
+pub(crate) async fn refresh_owner_zone(slack: &dyn crate::chat::Chat, owner: &str, dir: &crate::state_dir::StateDir) {
+    if owner.is_empty() {
+        return;
+    }
+    let ctx = LogCtx::default();
+    match slack.user_brief(owner).await {
+        Ok(u) => {
+            let Some(tz) = u.tz else { return };
+            if crate::clock::set_owner_zone(&tz) {
+                ctx.info("bridge", &format!("owner zone: {tz} (from Slack) — times are shown in {}", crate::clock::zone_label()));
+            }
+            let kept = std::fs::read_to_string(dir.join(OWNER_ZONE_FILE)).unwrap_or_default();
+            if kept.trim() != tz
+                && let Err(e) = dir.write_atomic(OWNER_ZONE_FILE, &format!("{tz}\n"))
+            {
+                ctx.error("bridge", &format!("owner zone: could not keep it in {OWNER_ZONE_FILE}: {e}"));
+            }
+        }
+        Err(e) => ctx.info("bridge", &format!("owner zone: Slack did not say ({e}) — keeping {}", crate::clock::zone_label())),
+    }
+}
+
+/// At start-up: the Owner's zone kept from the last time Slack said it.
+pub(crate) fn load_owner_zone(dir: &crate::state_dir::StateDir) {
+    if let Ok(text) = std::fs::read_to_string(dir.join(OWNER_ZONE_FILE)) {
+        crate::clock::set_owner_zone(text.trim());
+    }
+}
+
 /// The one reply to a request that arrives while the usage limit is hit, in the zone times are shown
 /// in (`TZ` — see [`crate::clock::zone_label`]).
 pub fn limited_notice(limited_until_ms: u64) -> String {
@@ -4059,6 +4097,32 @@ mod tests {
         let (k, t) = TurnFailureClass::of("");
         assert_eq!(k, Retry);
         assert_eq!(t, "No reply was written. Send it again.");
+    }
+
+    /// The Owner's zone comes from their Slack profile and is kept for the next start-up; a Slack that
+    /// does not answer changes nothing.
+    #[tokio::test]
+    async fn the_owners_zone_is_asked_of_slack_and_kept() {
+        use crate::chat::{UserBrief, fake::FakeChat};
+        let tmp = std::env::temp_dir().join(format!("agentgw-owner-tz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dir = crate::state_dir::StateDir::at(&tmp);
+        let mut chat = FakeChat::in_channels(&[]);
+        chat.users = vec![UserBrief {
+            id: "U_OWNER".into(),
+            name: "owner".into(),
+            is_bot: false,
+            deleted: false,
+            tz: Some("Asia/Tokyo".into()),
+        }];
+        // Unknown user: nothing is kept
+        refresh_owner_zone(&chat, "U_NOBODY", &dir).await;
+        assert!(!tmp.join(OWNER_ZONE_FILE).exists());
+        refresh_owner_zone(&chat, "U_OWNER", &dir).await;
+        assert_eq!(std::fs::read_to_string(tmp.join(OWNER_ZONE_FILE)).unwrap(), "Asia/Tokyo\n");
+        load_owner_zone(&dir);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

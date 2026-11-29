@@ -279,6 +279,8 @@ pub struct UserBrief {
     pub name: String,
     pub is_bot: bool,
     pub deleted: bool,
+    /// The zone set in their Slack profile (`Asia/Tokyo`). `None` when Slack did not say.
+    pub tz: Option<String>,
 }
 
 /// Only what **the event doesn't tell us** about an existing message.

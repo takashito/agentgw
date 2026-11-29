@@ -10951,7 +10951,7 @@ mod ask_tests {
     #[tokio::test]
     async fn the_gateway_invites_apps_and_the_owner_but_not_other_people() {
         use crate::chat::UserBrief;
-        let u = |id: &str, name: &str, is_bot: bool| UserBrief { id: id.into(), name: name.into(), is_bot, deleted: false };
+        let u = |id: &str, name: &str, is_bot: bool| UserBrief { id: id.into(), name: name.into(), is_bot, deleted: false, tz: None };
         let mut chat = FakeChat::in_channels(&[("C1", "agentgw")]);
         chat.users = vec![
             u("U0LINEAR1", "Linear", true),

@@ -428,7 +428,7 @@ impl Bridge {
                         // is swapped in inside format_usage_report_with_projection
                         Some(rows) => UsageReport {
                             rows: &rows,
-                            projection: Some((crate::clock::WallClock::now(), 300)),
+                            projection: Some((crate::clock::WallClock::now_here(), 300)),
                         }
                         .render(),
                         None => {

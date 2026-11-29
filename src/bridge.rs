@@ -1108,6 +1108,8 @@ impl Bridge {
         forget.sort_unstable();
         forget.dedup();
         crate::agent::tmux::Tmux::real().forget_env(&forget);
+        // The Owner's zone as Slack last said it, until it is asked again (with the usage watch)
+        crate::bridge::turn::load_owner_zone(&dir);
         // Upstream (direct or via the gateway) and downstream (accepting machines). **A config with both doesn't start**
         // (silently connecting both makes Slack start load-balancing, bringing split-brain straight back)
         let wiring = machine::Wiring::resolve(

@@ -23,33 +23,90 @@ pub fn iso8601(ms: u64) -> String {
 }
 
 // ── the zone times are shown in ─────────────────────────────────────────────────
-// Times shown to people are in this host's zone: `TZ` when it is set (agentgw puts the `.env` values
-// in its environment at start-up, and hands `TZ` to its agents), else the system zone. Claude Code
-// follows the same `TZ`, so `/usage` and our own times agree and name the same zone.
+// Times shown to people are in **the Owner's zone**, wherever the machine is. In order:
+// 1. `TZ` in `.env` (or the service's environment) — set by hand, it always wins
+// 2. the Owner's zone in Slack (`users.info` → `tz`), asked by each Bridge at start-up and every hour
+//    ([`set_owner_zone`]), and kept in `<state>/owner-tz` for a start-up when Slack does not answer
+// 3. the system's zone
+// The zone is handed to the Claude Code that agentgw starts (its `TZ`), so `/usage` names the same one.
+// Offsets come from jiff's zone database: the system's on Linux and macOS, one built in on Windows,
+// which has none — so any zone works on every machine.
 
-/// This host's offset from UTC now, in ms east of UTC.
-fn host_offset_ms() -> i64 {
-    i64::from(Local::now().offset().local_minus_utc()) * 1000
-}
+/// The Owner's zone from Slack (step 2 above). `None` = not known yet.
+static OWNER_ZONE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
-/// The name of the zone times are shown in, the way Claude Code names it: the `TZ` value
-/// (`Asia/Tokyo`), else the system's zone (`Asia/Tokyo` — on Windows too, from `Tokyo Standard
-/// Time`), else the offset (`UTC`, `UTC+9`, `UTC+5:30`).
-pub fn zone_label() -> String {
-    let system = iana_time_zone::get_timezone().ok();
-    zone_label_of(std::env::var("TZ").ok().as_deref(), system.as_deref(), host_offset_ms())
-}
-
-fn zone_label_of(tz: Option<&str>, system: Option<&str>, offset_ms: i64) -> String {
-    // A leading `:` is POSIX for "a file name" (`:Asia/Tokyo`)
-    let named = |z: Option<&str>| z.map(|t| t.trim().trim_start_matches(':').to_string()).filter(|t| !t.is_empty());
-    // chrono on Windows does not read `TZ` (only the system zone), so naming it there would put
-    // the wrong name on the right time
-    let tz = if cfg!(windows) { None } else { tz };
-    if let Some(name) = named(tz).or_else(|| named(system)) {
-        // Claude Code writes the zone of UTC as `UTC`
-        return if name == "Etc/UTC" || name == "UTC" { "UTC".to_string() } else { name };
+/// Take the Owner's zone from Slack. Returns whether it changed. A name the zone database does not
+/// know is not taken (it could not be shown).
+pub fn set_owner_zone(name: &str) -> bool {
+    let name = name.trim();
+    if jiff::tz::TimeZone::get(name).is_err() {
+        return false;
     }
+    let mut z = OWNER_ZONE.write().unwrap_or_else(|e| e.into_inner());
+    if z.as_deref() == Some(name) {
+        return false;
+    }
+    *z = Some(name.to_string());
+    true
+}
+
+fn owner_zone() -> Option<String> {
+    OWNER_ZONE.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The name of the zone times are shown in, the way Claude Code names it (`Asia/Tokyo`, `UTC`).
+pub fn zone_label() -> String {
+    shown_zone().0
+}
+
+/// The zone to hand to the Claude Code agentgw starts, as its `TZ`. `None` = leave its own.
+pub fn tz_env() -> Option<String> {
+    if cfg!(test) {
+        return None; // tests never depend on the shell they run in
+    }
+    let (name, _) = shown_zone();
+    jiff::tz::TimeZone::get(&name).is_ok().then_some(name)
+}
+
+/// The shown zone: its name and the zone itself.
+fn shown_zone() -> (String, jiff::tz::TimeZone) {
+    let system = jiff::tz::TimeZone::try_system().ok();
+    let system_name = system.as_ref().and_then(|z| z.iana_name().map(str::to_string));
+    let name = pick_zone(
+        std::env::var("TZ").ok().as_deref(),
+        owner_zone().as_deref(),
+        system_name.as_deref(),
+    );
+    match name.as_deref().map(jiff::tz::TimeZone::get) {
+        Some(Ok(tz)) => (label_of(name.as_deref().unwrap_or_default()), tz),
+        _ => {
+            let tz = system.unwrap_or(jiff::tz::TimeZone::UTC);
+            (offset_label(offset_ms_in(&tz, now_ms())), tz)
+        }
+    }
+}
+
+/// Which zone name wins: `TZ`, then the Owner's, then the system's. A name the database does not
+/// know is passed over.
+fn pick_zone(tz: Option<&str>, owner: Option<&str>, system: Option<&str>) -> Option<String> {
+    // A leading `:` is POSIX for "a file name" (`:Asia/Tokyo`)
+    let named = |z: Option<&str>| {
+        z.map(|t| t.trim().trim_start_matches(':').to_string())
+            .filter(|t| !t.is_empty() && jiff::tz::TimeZone::get(t).is_ok())
+    };
+    named(tz).or_else(|| named(owner)).or_else(|| named(system))
+}
+
+/// Claude Code writes the zone of UTC as `UTC`.
+fn label_of(name: &str) -> String {
+    match name {
+        "Etc/UTC" | "UTC" | "Etc/Universal" | "Universal" | "Zulu" | "Etc/Zulu" => "UTC".to_string(),
+        n => n.to_string(),
+    }
+}
+
+/// `UTC`, `UTC+9`, `UTC+5:30` — for a zone without a name.
+fn offset_label(offset_ms: i64) -> String {
     let minutes = offset_ms / 60_000;
     let (sign, m) = if minutes < 0 { ('-', -minutes) } else { ('+', minutes) };
     match (m / 60, m % 60) {
@@ -59,12 +116,21 @@ fn zone_label_of(tz: Option<&str>, system: Option<&str>, offset_ms: i64) -> Stri
     }
 }
 
-/// The `TZ` this host shows times in, to hand to the agents it starts. `None` when it is not set.
-pub fn tz_env() -> Option<String> {
-    if cfg!(test) {
-        return None; // tests never depend on the shell they run in
-    }
-    std::env::var("TZ").ok().filter(|t| !t.trim().is_empty())
+/// The offset of `tz` at epoch ms `at`, in ms east of UTC.
+fn offset_ms_in(tz: &jiff::tz::TimeZone, at: u64) -> i64 {
+    let ts = jiff::Timestamp::from_millisecond(at as i64).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    i64::from(tz.to_offset(ts).seconds()) * 1000
+}
+
+/// The shown zone's offset at epoch ms `at`.
+fn shown_offset_ms(at: u64) -> i64 {
+    offset_ms_in(&shown_zone().1, at)
+}
+
+/// This host's own offset now (its `TZ`, else its system zone) — the zone Claude Code writes in when
+/// its text names none.
+fn host_offset_ms() -> i64 {
+    i64::from(Local::now().offset().local_minus_utc()) * 1000
 }
 
 // ── wall clock ─────────────────────────────────────────────────────────────
@@ -87,11 +153,6 @@ impl WallClock {
         NaiveDate::from_ymd_opt(year, month, day)?
             .and_hms_opt(hour, minute, 0)
             .map(Self)
-    }
-
-    /// Now on this host, **truncated to the minute** (everything below compares at minute granularity).
-    pub fn now() -> Self {
-        Self::of(Local::now().naive_local())
     }
 
     /// Epoch ms → Tokyo wall clock. Shift, then read as a plain wall clock (= local time at +9:00).
@@ -170,16 +231,25 @@ impl WallClock {
         u64::try_from(wall.0.and_utc().timestamp_millis() - offset).ok()
     }
 
-    /// The offset of the zone named in the text, for the names we know. `None` = no (known) note.
+    /// The offset of the zone named in the text (`(UTC)`, `(Asia/Tokyo)`, any name in the zone
+    /// database), now. `None` = no (known) note.
     fn zone_note_offset_ms(text: &str) -> Option<i64> {
-        let t = text.to_ascii_lowercase();
-        if t.contains("(utc)") || t.contains("(gmt)") || t.contains("(etc/utc)") {
-            Some(0)
-        } else if t.contains("(asia/tokyo)") || t.contains("(jst)") {
-            Some(Self::TOKYO_OFFSET_MS)
-        } else {
-            None
+        let mut rest = text;
+        while let Some(open) = rest.find('(') {
+            let after = &rest[open + 1..];
+            let close = after.find(')')?;
+            let name = after[..close].trim();
+            let name = match name.to_ascii_lowercase().as_str() {
+                "utc" | "gmt" => "UTC",
+                "jst" => "Asia/Tokyo",
+                _ => name,
+            };
+            if let Ok(tz) = jiff::tz::TimeZone::get(name) {
+                return Some(offset_ms_in(&tz, now_ms()));
+            }
+            rest = &after[close + 1..];
         }
+        None
     }
 
     /// Epoch ms → the wall clock at `offset_ms` east of UTC.
@@ -202,21 +272,26 @@ impl WallClock {
     }
 
     /// [`Self::reset_like`] with the zone it is in, as `/usage` writes it: `Jul 1 at 5:00 pm (Asia/Tokyo)`.
-    /// For a wall clock on this host (see [`zone_label`]).
+    /// For a wall clock in the shown zone (see [`zone_label`]).
     pub fn reset_like_here(&self) -> String {
         format!("{} ({})", self.reset_like(), zone_label())
     }
 
-    /// Epoch ms → the wall clock on this host (its `TZ`, else its system zone).
+    /// Epoch ms → the wall clock in the shown zone.
     pub fn here(ms: u64) -> Self {
-        Self::at_offset(ms, host_offset_ms())
+        Self::at_offset(ms, shown_offset_ms(ms))
     }
 
-    /// [`Self::parse_reset`] for text that may name its zone, as a wall clock on this host. `now` is on
-    /// this host. Claude Code writes the zone of the process that printed it, which is not always ours
-    /// (an agent started before `TZ` was set prints `(UTC)`), so a known note is turned into ours.
+    /// Now in the shown zone, to the minute.
+    pub fn now_here() -> Self {
+        Self::here(now_ms())
+    }
+
+    /// [`Self::parse_reset`] for text that may name its zone, as a wall clock in the shown zone. `now`
+    /// is in the shown zone. Claude Code writes the zone of the process that printed it, which is not
+    /// always the shown one (an agent started before the zone changed), so a note is turned into it.
     pub fn parse_reset_here(reset: &str, now: &WallClock) -> Option<WallClock> {
-        Self::parse_reset_at(reset, now, host_offset_ms())
+        Self::parse_reset_at(reset, now, shown_offset_ms(now_ms()))
     }
 
     /// [`Self::parse_reset_here`] with this host's offset given (ms east of UTC).
@@ -443,23 +518,51 @@ mod tests {
     }
 
     #[test]
-    fn zone_label_names_tz_else_the_offset() {
-        // `TZ` first (what `.env` sets), then the system's zone, then the offset
-        if !cfg!(windows) {
-            assert_eq!(zone_label_of(Some("Asia/Tokyo"), Some("Etc/UTC"), 0), "Asia/Tokyo");
-            assert_eq!(zone_label_of(Some(":Asia/Tokyo"), None, 0), "Asia/Tokyo");
-            assert_eq!(zone_label_of(Some("America/New_York"), Some("Asia/Tokyo"), -18_000_000), "America/New_York");
-        }
-        // No `TZ`: the system's zone by name — a Windows PC on Tokyo Standard Time reads Asia/Tokyo
-        assert_eq!(zone_label_of(None, Some("Asia/Tokyo"), TOKYO), "Asia/Tokyo");
-        assert_eq!(zone_label_of(Some(" "), Some("Asia/Tokyo"), TOKYO), "Asia/Tokyo");
-        // A host on UTC, named the way Claude Code writes it
-        assert_eq!(zone_label_of(None, Some("Etc/UTC"), 0), "UTC");
-        // Nothing named: the offset
-        assert_eq!(zone_label_of(None, None, TOKYO), "UTC+9");
-        assert_eq!(zone_label_of(None, None, 0), "UTC");
-        assert_eq!(zone_label_of(None, None, 19_800_000), "UTC+5:30");
-        assert_eq!(zone_label_of(None, None, -18_000_000), "UTC-5");
+    fn the_shown_zone_is_tz_then_the_owners_then_the_systems() {
+        let pick = |tz, owner, system| pick_zone(tz, owner, system);
+        // `TZ` (set by hand in `.env`) wins over the Owner's zone in Slack, which wins over the system's
+        assert_eq!(pick(Some("Europe/Paris"), Some("Asia/Tokyo"), Some("Etc/UTC")).as_deref(), Some("Europe/Paris"));
+        assert_eq!(pick(Some(":Europe/Paris"), None, None).as_deref(), Some("Europe/Paris"));
+        assert_eq!(pick(None, Some("Asia/Tokyo"), Some("Etc/UTC")).as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(pick(Some(" "), Some("America/New_York"), Some("Etc/UTC")).as_deref(), Some("America/New_York"));
+        assert_eq!(pick(None, None, Some("Asia/Tokyo")).as_deref(), Some("Asia/Tokyo"));
+        // A name the zone database does not know is passed over
+        assert_eq!(pick(Some("Mars/Olympus"), Some("Asia/Tokyo"), None).as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(pick(None, None, None), None);
+    }
+
+    #[test]
+    fn zone_labels_read_like_claude_codes() {
+        assert_eq!(label_of("Asia/Tokyo"), "Asia/Tokyo");
+        assert_eq!(label_of("Etc/UTC"), "UTC");
+        assert_eq!(offset_label(TOKYO), "UTC+9");
+        assert_eq!(offset_label(0), "UTC");
+        assert_eq!(offset_label(19_800_000), "UTC+5:30");
+        assert_eq!(offset_label(-18_000_000), "UTC-5");
+    }
+
+    /// The offsets come from the zone database on every machine, summer time included.
+    #[test]
+    fn offsets_come_from_the_zone_database() {
+        let at = |name: &str, ms: u64| offset_ms_in(&jiff::tz::TimeZone::get(name).unwrap(), ms);
+        let nov = 1_795_881_900_000u64; // 2026-11-28T16:05:00Z
+        let jul = 1_785_283_500_000u64; // 2026-07-29
+        assert_eq!(at("Asia/Tokyo", nov), TOKYO);
+        assert_eq!(at("America/New_York", nov), -5 * 3_600_000);
+        assert_eq!(at("America/New_York", jul), -4 * 3_600_000);
+        assert_eq!(at("Europe/London", jul), 3_600_000);
+        // A note naming any zone is read
+        assert_eq!(WallClock::zone_note_offset_ms("resets 5pm (Asia/Tokyo)"), Some(TOKYO));
+        assert_eq!(WallClock::zone_note_offset_ms("resets 5pm (UTC)"), Some(0));
+        assert!(WallClock::zone_note_offset_ms("resets 5pm (America/New_York)").is_some());
+        assert_eq!(WallClock::zone_note_offset_ms("5-hour limit (resets 5pm)"), None);
+    }
+
+    #[test]
+    fn the_owners_zone_is_taken_only_when_known() {
+        assert!(!set_owner_zone("Mars/Olympus"));
+        assert!(set_owner_zone("Asia/Tokyo") || owner_zone().as_deref() == Some("Asia/Tokyo"));
+        assert!(!set_owner_zone("Asia/Tokyo"), "the same zone again is no change");
     }
 
     /// `/usage` text that names another zone is turned into this host's wall clock.
