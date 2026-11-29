@@ -1681,7 +1681,8 @@ impl UsageReport<'_> {
             lines.push(format!("*{}*", r.label));
             lines.push(format!("`{}` {}% used", Self::bar(pct, 24), r.pct));
             if !r.reset.is_empty() {
-                lines.push(format!("Resets {}", r.reset)); // a 0% row prints no reset
+                // In the shown zone even when Claude Code wrote another (Windows ignores `TZ`)
+                lines.push(format!("Resets {}", crate::clock::reset_text_here(&r.reset))); // a 0% row prints no reset
             }
             if let Some(hit) = now.and_then(|now| {
                 UsageRow::window_minutes(&r.label, window_minutes)

@@ -3414,6 +3414,7 @@ fn usage_warning_notice(pct: u32, reset: &str, projected_hit: Option<WallClock>)
         "⚠️ 利用上限が近づいています — 今のセッションで *{pct}%* 使用"
     )];
     if !reset.is_empty() {
+        let reset = crate::clock::reset_text_here(reset);
         lines.push(crate::t!("Resets {reset}", "リセット: {reset}"));
     }
     if let Some(hit) = projected_hit {

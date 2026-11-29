@@ -127,6 +127,27 @@ fn shown_offset_ms(at: u64) -> i64 {
     offset_ms_in(&shown_zone().1, at)
 }
 
+/// A reset clause as Claude Code wrote it (`Nov 29, 9:40am (UTC)`), in the shown zone
+/// (`Nov 29, 6:40pm (Asia/Tokyo)`). Claude Code writes the zone of the machine it runs on: on Windows
+/// it does not follow `TZ`, and an agent started before the zone changed keeps the old one. Left as
+/// is when it already names the shown zone, names none, or cannot be read.
+pub fn reset_text_here(text: &str) -> String {
+    reset_text_in(text, now_ms(), &zone_label(), shown_offset_ms)
+}
+
+fn reset_text_in(text: &str, now: u64, label: &str, offset_at: impl Fn(u64) -> i64) -> String {
+    let Some(note) = WallClock::zone_note(text) else {
+        return text.to_string();
+    };
+    if label_of(&note) == label {
+        return text.to_string();
+    }
+    let Some(ms) = WallClock::parse_reset_epoch(text, now) else {
+        return text.to_string();
+    };
+    format!("{} ({label})", WallClock::at_offset(ms, offset_at(ms)).claude_like())
+}
+
 /// This host's own offset now (its `TZ`, else its system zone) — the zone Claude Code writes in when
 /// its text names none.
 fn host_offset_ms() -> i64 {
@@ -234,6 +255,13 @@ impl WallClock {
     /// The offset of the zone named in the text (`(UTC)`, `(Asia/Tokyo)`, any name in the zone
     /// database), now. `None` = no (known) note.
     fn zone_note_offset_ms(text: &str) -> Option<i64> {
+        let name = Self::zone_note(text)?;
+        let tz = jiff::tz::TimeZone::get(&name).ok()?;
+        Some(offset_ms_in(&tz, now_ms()))
+    }
+
+    /// The zone named in the text, as a zone database name. `None` = no (known) note.
+    fn zone_note(text: &str) -> Option<String> {
         let mut rest = text;
         while let Some(open) = rest.find('(') {
             let after = &rest[open + 1..];
@@ -244,12 +272,18 @@ impl WallClock {
                 "jst" => "Asia/Tokyo",
                 _ => name,
             };
-            if let Ok(tz) = jiff::tz::TimeZone::get(name) {
-                return Some(offset_ms_in(&tz, now_ms()));
+            if jiff::tz::TimeZone::get(name).is_ok() {
+                return Some(name.to_string());
             }
             rest = &after[close + 1..];
         }
         None
+    }
+
+    /// The way Claude Code writes a reset: `Nov 29, 6:40pm`, `Dec 2, 5pm`.
+    fn claude_like(&self) -> String {
+        let fmt = if self.0.minute() == 0 { "%b %-d, %-I%P" } else { "%b %-d, %-I:%M%P" };
+        self.format(fmt).to_string()
     }
 
     /// Epoch ms → the wall clock at `offset_ms` east of UTC.
@@ -556,6 +590,27 @@ mod tests {
         assert_eq!(WallClock::zone_note_offset_ms("resets 5pm (UTC)"), Some(0));
         assert!(WallClock::zone_note_offset_ms("resets 5pm (America/New_York)").is_some());
         assert_eq!(WallClock::zone_note_offset_ms("5-hour limit (resets 5pm)"), None);
+    }
+
+    /// Claude Code on a machine in another zone (or on Windows, which ignores `TZ`) wrote the reset in
+    /// its own zone; it is shown in the Owner's, the way Claude Code writes it.
+    #[test]
+    fn a_reset_in_another_zone_is_shown_in_ours() {
+        let now = 1_795_939_000_000u64; // 2026-11-29T07:56:40Z
+        let tokyo = |_: u64| TOKYO;
+        assert_eq!(reset_text_in("Nov 29, 9:40am (UTC)", now, "Asia/Tokyo", tokyo), "Nov 29, 6:40pm (Asia/Tokyo)");
+        assert_eq!(reset_text_in("Dec 2, 8am (UTC)", now, "Asia/Tokyo", tokyo), "Dec 2, 5pm (Asia/Tokyo)");
+        // From Tokyo to an Owner in New York (summer time is read from the database)
+        let ny = |ms: u64| offset_ms_in(&jiff::tz::TimeZone::get("America/New_York").unwrap(), ms);
+        assert_eq!(
+            reset_text_in("Nov 29, 6:40pm (Asia/Tokyo)", now, "America/New_York", ny),
+            "Nov 29, 4:40am (America/New_York)"
+        );
+        // Already in the shown zone, no zone, or unreadable: as is
+        assert_eq!(reset_text_in("Nov 29, 6:40pm (Asia/Tokyo)", now, "Asia/Tokyo", tokyo), "Nov 29, 6:40pm (Asia/Tokyo)");
+        assert_eq!(reset_text_in("Nov 29, 9:40am (Etc/UTC)", now, "UTC", |_| 0), "Nov 29, 9:40am (Etc/UTC)");
+        assert_eq!(reset_text_in("5:30pm", now, "Asia/Tokyo", tokyo), "5:30pm");
+        assert_eq!(reset_text_in("soon (UTC)", now, "Asia/Tokyo", tokyo), "soon (UTC)");
     }
 
     #[test]
