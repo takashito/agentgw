@@ -8,11 +8,16 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+## [0.78.0] - 2026-11-29
+
 ### Added
 - Times shown in Slack follow the Owner's time zone from their Slack profile, and follow it when they travel. Setting `TZ` in a machine's `.env` (for example `TZ=Europe/Paris`) overrides it.
 
 ### Fixed
 - `usage`, the usage-limit notices and the time the limit is expected to be reached are no longer shown in UTC on machines whose clock is on UTC, and every time names its time zone.
+
+### Removed
+- The old `AGENTGW_TUNNELS` and `AGENTGW_ROUTES` settings in `.env` are no longer read. The way to each machine is kept by `add-machine`.
 
 ## [0.77.1] - 2026-11-28
 
