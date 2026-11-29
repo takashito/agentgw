@@ -22,6 +22,44 @@ pub fn iso8601(ms: u64) -> String {
         .to_string()
 }
 
+// ── the zone times are shown in ─────────────────────────────────────────────────
+// Times shown to people are in this host's zone: `TZ` when it is set (agentgw puts the `.env` values
+// in its environment at start-up, and hands `TZ` to its agents), else the system zone. Claude Code
+// follows the same `TZ`, so `/usage` and our own times agree and name the same zone.
+
+/// This host's offset from UTC now, in ms east of UTC.
+fn host_offset_ms() -> i64 {
+    i64::from(Local::now().offset().local_minus_utc()) * 1000
+}
+
+/// The name of the zone times are shown in: the `TZ` value (`Asia/Tokyo`), else the offset (`UTC`,
+/// `UTC+9`, `UTC+5:30`).
+pub fn zone_label() -> String {
+    zone_label_of(std::env::var("TZ").ok().as_deref(), host_offset_ms())
+}
+
+fn zone_label_of(tz: Option<&str>, offset_ms: i64) -> String {
+    // A leading `:` is POSIX for "a file name" (`:Asia/Tokyo`)
+    if let Some(tz) = tz.map(|t| t.trim().trim_start_matches(':')).filter(|t| !t.is_empty()) {
+        return tz.to_string();
+    }
+    let minutes = offset_ms / 60_000;
+    let (sign, m) = if minutes < 0 { ('-', -minutes) } else { ('+', minutes) };
+    match (m / 60, m % 60) {
+        (0, 0) => "UTC".to_string(),
+        (h, 0) => format!("UTC{sign}{h}"),
+        (h, mm) => format!("UTC{sign}{h}:{mm:02}"),
+    }
+}
+
+/// The `TZ` this host shows times in, to hand to the agents it starts. `None` when it is not set.
+pub fn tz_env() -> Option<String> {
+    if cfg!(test) {
+        return None; // tests never depend on the shell they run in
+    }
+    std::env::var("TZ").ok().filter(|t| !t.trim().is_empty())
+}
+
 // ── wall clock ─────────────────────────────────────────────────────────────
 // The Bridge and the TUI run on the same host in the same zone, so no zone conversion is needed:
 // "subtracting wall clock from wall clock" is enough. The calendar itself is left to `chrono`; all
@@ -114,8 +152,7 @@ impl WallClock {
     /// The wall clock is read in the zone the text names (`(UTC)`, `(Asia/Tokyo)`) — Claude Code prints
     /// the host's zone, and a host on UTC is not on Tokyo time. Without a note, the host's own zone.
     pub fn parse_reset_epoch(text: &str, now_ms: u64) -> Option<u64> {
-        let host = i64::from(Local::now().offset().local_minus_utc()) * 1000;
-        Self::parse_reset_epoch_in(text, now_ms, host)
+        Self::parse_reset_epoch_in(text, now_ms, host_offset_ms())
     }
 
     /// [`Self::parse_reset_epoch`] with the zone to use when the text names none (ms east of UTC).
@@ -155,6 +192,34 @@ impl WallClock {
     /// Same style as `/usage`'s `resets …` (`Jul 1 at 5:00 pm`).
     pub(super) fn reset_like(&self) -> String {
         self.format("%b %-d at %-I:%M %P").to_string()
+    }
+
+    /// [`Self::reset_like`] with the zone it is in, as `/usage` writes it: `Jul 1 at 5:00 pm (Asia/Tokyo)`.
+    /// For a wall clock on this host (see [`zone_label`]).
+    pub fn reset_like_here(&self) -> String {
+        format!("{} ({})", self.reset_like(), zone_label())
+    }
+
+    /// Epoch ms → the wall clock on this host (its `TZ`, else its system zone).
+    pub fn here(ms: u64) -> Self {
+        Self::at_offset(ms, host_offset_ms())
+    }
+
+    /// [`Self::parse_reset`] for text that may name its zone, as a wall clock on this host. `now` is on
+    /// this host. Claude Code writes the zone of the process that printed it, which is not always ours
+    /// (an agent started before `TZ` was set prints `(UTC)`), so a known note is turned into ours.
+    pub fn parse_reset_here(reset: &str, now: &WallClock) -> Option<WallClock> {
+        Self::parse_reset_at(reset, now, host_offset_ms())
+    }
+
+    /// [`Self::parse_reset_here`] with this host's offset given (ms east of UTC).
+    pub(crate) fn parse_reset_at(reset: &str, now: &WallClock, host_offset_ms: i64) -> Option<WallClock> {
+        let Some(note) = Self::zone_note_offset_ms(reset) else {
+            return Self::parse_reset(reset, now);
+        };
+        let shift = (note - host_offset_ms) / 60_000;
+        let wall = Self::parse_reset(reset, &now.plus_minutes(shift))?;
+        Some(wall.plus_minutes(-shift))
     }
 
     /// Hand-written `\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b` → 24-hour `(hour, minute)`.
@@ -368,6 +433,37 @@ mod tests {
             WallClock::parse_reset_epoch_in("Nov 28, 6:09pm", now, 0),
             Some(at_1809_utc)
         );
+    }
+
+    #[test]
+    fn zone_label_names_tz_else_the_offset() {
+        assert_eq!(zone_label_of(Some("Asia/Tokyo"), 0), "Asia/Tokyo");
+        assert_eq!(zone_label_of(Some(":Asia/Tokyo"), 0), "Asia/Tokyo");
+        assert_eq!(zone_label_of(Some(" "), TOKYO), "UTC+9");
+        assert_eq!(zone_label_of(None, 0), "UTC");
+        assert_eq!(zone_label_of(None, 19_800_000), "UTC+5:30");
+        assert_eq!(zone_label_of(None, -18_000_000), "UTC-5");
+    }
+
+    /// `/usage` text that names another zone is turned into this host's wall clock.
+    #[test]
+    fn parse_reset_at_turns_a_noted_zone_into_ours() {
+        // This host on Tokyo time, 2026-11-29 01:05 JST; the text written on a host on UTC
+        let now = WallClock::new(2026, 11, 29, 1, 5).unwrap();
+        assert_eq!(
+            WallClock::parse_reset_at("Nov 28, 6:09pm (UTC)", &now, TOKYO),
+            WallClock::new(2026, 11, 29, 3, 9)
+        );
+        assert_eq!(
+            WallClock::parse_reset_at("6:09pm (UTC)", &now, TOKYO),
+            WallClock::new(2026, 11, 29, 3, 9)
+        );
+        // Our own zone, or no note: read as is
+        assert_eq!(
+            WallClock::parse_reset_at("Nov 29, 3:09am (Asia/Tokyo)", &now, TOKYO),
+            WallClock::new(2026, 11, 29, 3, 9)
+        );
+        assert_eq!(WallClock::parse_reset_at("3:09am", &now, TOKYO), WallClock::new(2026, 11, 29, 3, 9));
     }
 
     /// A dated reset a few hours in the past is the window that just closed, not next year's.

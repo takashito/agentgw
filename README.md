@@ -385,6 +385,8 @@ agentgw --version
 
 agentgw speaks English. Messages in Slack are always in English, so that machines set up differently do not post in different languages. For Japanese in the CLI and the installer, add `AGENTGW_LANG=ja` to `~/.local/state/agentgw/.env`.
 
+Times shown in Slack — `usage`, the usage-limit notices and the time the limit is expected to be reached — are in the machine's time zone, and name it. To show them in another zone, add `TZ` with a zone name to `.env` on each machine, for example `TZ=Asia/Tokyo`, and run `agentgw restart`. agentgw passes it to the agents it starts, so Claude Code writes its own times in the same zone. Agents already running keep their zone until they are started again. Without `TZ`, the system's zone is used.
+
 <details>
 <summary><b>Files on disk</b></summary>
 

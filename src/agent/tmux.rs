@@ -284,8 +284,12 @@ impl Tmux {
         let window_env: Vec<String> = agents_path()
             .map(|p| vec!["-e".to_string(), format!("PATH={}", p.to_string_lossy())])
             .unwrap_or_default();
+        // Elsewhere: the zone times are shown in (`TZ`), so the agent's Claude Code writes reset
+        // times in it too. The tmux server keeps the environment it started with, so each window gets it
         #[cfg(not(windows))]
-        let window_env: Vec<String> = Vec::new();
+        let window_env: Vec<String> = crate::clock::tz_env()
+            .map(|tz| vec!["-e".to_string(), format!("TZ={tz}")])
+            .unwrap_or_default();
         let missing = (self.run)(&["has-session", "-t", TMUX_SESSION]).is_err();
         let id = if cfg!(windows) && missing {
             // Windows: the session starts with a spare window that runs nothing, so the psmux server

@@ -1159,7 +1159,7 @@ impl Bridge {
         }
         // Projection (how soon the limit will be hit). It also sets the interval
         let w = crate::clock::WallClock::now();
-        let projection = crate::clock::WallClock::parse_reset(&reset_text, &w)
+        let projection = crate::clock::WallClock::parse_reset_here(&reset_text, &w)
             .map(|reset| UsageProjection::of(pct, &reset, &w, 300));
         self.usage_at_risk = projection
             .as_ref()
@@ -3353,13 +3353,17 @@ impl std::fmt::Display for TurnFailureClass {
     }
 }
 
-/// The one reply to a request that arrives while the usage limit is hit. Host = Asia/Tokyo is an assumption of
-/// this repo's whole usage feature — it just adds a fixed +9:00.
+/// The one reply to a request that arrives while the usage limit is hit, in the zone times are shown
+/// in (`TZ` — see [`crate::clock::zone_label`]).
 pub fn limited_notice(limited_until_ms: u64) -> String {
-    let at = WallClock::tokyo(limited_until_ms).format("%-m/%-d %H:%M");
+    limited_notice_at(WallClock::here(limited_until_ms), &crate::clock::zone_label())
+}
+
+fn limited_notice_at(reset: WallClock, zone: &str) -> String {
+    let at = reset.format("%-m/%-d %H:%M");
     crate::t!(
-        "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around {at} (Asia/Tokyo) — send yours again after that.",
-        "⏸️ Claude Code の利用上限に達しました。{at}(Asia/Tokyo)ごろのリセットまで新しい依頼は受け付けません。リセット後にもう一度送ってください。"
+        "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around {at} ({zone}) — send yours again after that.",
+        "⏸️ Claude Code の利用上限に達しました。{at}({zone})ごろのリセットまで新しい依頼は受け付けません。リセット後にもう一度送ってください。"
     )
 }
 
@@ -3375,7 +3379,7 @@ fn usage_warning_notice(pct: u32, reset: &str, projected_hit: Option<WallClock>)
         lines.push(crate::t!("Resets {reset}", "リセット: {reset}"));
     }
     if let Some(hit) = projected_hit {
-        let at = hit.reset_like();
+        let at = hit.reset_like_here();
         lines.push(crate::t!(
             "At this pace you'll hit the limit around {at}.",
             "このペースだと {at} ごろに上限に達します。"
@@ -4059,16 +4063,36 @@ mod tests {
 
     #[test]
     fn format_limit_reply_names_the_reset_time() {
+        let tokyo = tokyo_wall;
         // Measured values (checked with Python zoneinfo): epoch ms → Asia/Tokyo wall clock
-        let out = limited_notice(1_782_635_400_000); // 2026-06-28 17:30 JST
-        assert!(out.contains("6/28 17:30"), "{out}");
+        let out = limited_notice_at(tokyo(1_782_635_400_000), "Asia/Tokyo"); // 2026-06-28 17:30 JST
         assert_eq!(
             out,
             "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 6/28 17:30 (Asia/Tokyo) — send yours again after that."
         );
         // An example where minutes are zero-padded
-        let out = limited_notice(1_785_283_500_000); // 2026-07-29 09:05 JST
-        assert!(out.contains("7/29 09:05"), "{out}");
+        let out = limited_notice_at(tokyo(1_785_283_500_000), "Asia/Tokyo"); // 2026-07-29 09:05 JST
+        assert!(out.contains("7/29 09:05 (Asia/Tokyo)"), "{out}");
+    }
+
+    /// WORK-311: the notice of 2026-11-29 said `11/28 18:09 (Asia/Tokyo)` for a reset at 18:09 UTC.
+    /// From the record a host on UTC writes to the notice, the time is Tokyo's and says so.
+    #[test]
+    fn limit_notice_from_a_utc_record_is_in_the_shown_zone() {
+        let now = 1_795_881_900_000u64; // 2026-11-28T16:05:00Z (01:05 JST)
+        for text in ["You've hit your 5-hour limit · resets 6:09pm (UTC)", "resets Nov 28, 6:09pm (UTC)"] {
+            let reset = WallClock::parse_reset_epoch_in(text, now, 0).unwrap();
+            assert_eq!(
+                limited_notice_at(tokyo_wall(reset), "Asia/Tokyo"),
+                "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 11/29 03:09 (Asia/Tokyo) — send yours again after that.",
+                "{text}"
+            );
+        }
+    }
+
+    /// Epoch ms → the wall clock in Tokyo (+9:00), for tests that pin the host's zone.
+    fn tokyo_wall(ms: u64) -> WallClock {
+        WallClock::tokyo(ms)
     }
 
     fn sample_now() -> WallClock {

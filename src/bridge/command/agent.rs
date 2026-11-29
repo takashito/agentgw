@@ -1685,14 +1685,14 @@ impl UsageReport<'_> {
             }
             if let Some(hit) = now.and_then(|now| {
                 UsageRow::window_minutes(&r.label, window_minutes)
-                    .zip(WallClock::parse_reset(&r.reset, &now))
+                    .zip(WallClock::parse_reset_here(&r.reset, &now))
                     .map(|(window, reset)| UsageProjection::of(pct, &reset, &now, window))
                     .filter(|p| p.enough_data && p.at_risk)
                     .and_then(|p| p.projected_hit)
             }) {
                 lines.push(format!(
                     "- Expected to reach limit at : {}",
-                    hit.reset_like()
+                    hit.reset_like_here()
                 ));
             }
             lines.push(String::new());
@@ -1877,7 +1877,9 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
         .render();
         assert!(out.contains("Expected to reach limit at"));
         // Verbatim `at :` (space + colon + space) + the fmtResetLike form
-        assert!(out.contains("- Expected to reach limit at : Jul 29 at 1:45 pm"));
+        // With the zone it is in, like the `Resets` line above it
+        assert!(out.contains("- Expected to reach limit at : Jul 29 at 1:45 pm ("), "{out}");
+        assert!(out.ends_with(')'), "{out}");
 
         // Nothing is added to rows that can't be projected or aren't at risk
         let calm = vec![UsageRow {

@@ -8,6 +8,12 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Added
+- Set `TZ` in `.env` (for example `TZ=Asia/Tokyo`) to choose the time zone of the times shown in Slack. It applies to `usage`, the usage-limit notices and the agents' own Claude Code.
+
+### Fixed
+- The time the usage limit is expected to be reached now names its time zone, and every usage time agrees with the reset times Claude Code shows.
+
 ## [0.77.1] - 2026-11-28
 
 ### Fixed
