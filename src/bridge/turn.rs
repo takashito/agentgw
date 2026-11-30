@@ -722,14 +722,25 @@ impl Bridge {
                 if asks.is_empty() && !owed_now && !asked_live {
                     return;
                 }
-                let (outcome, text, ts, needs_human) = match (d.kind, &d.body) {
-                    ("reply" | "edit", Some(b)) => ("reply", b.text.clone(), b.ts.clone(), b.needs_human),
+                let (outcome, text, ts, needs_human, kind) = match (d.kind, &d.body) {
+                    ("reply" | "edit", Some(b)) => ("reply", b.text.clone(), b.ts.clone(), b.needs_human, b.kind.clone()),
                     // A reply that was not posted because the thread's root is gone
-                    ("reply", None) => ("deleted", String::new(), String::new(), false),
-                    ("no_reply", b) => ("no_reply", b.as_ref().map(|b| b.text.clone()).unwrap_or_default(), String::new(), false),
+                    ("reply", None) => ("deleted", String::new(), String::new(), false, String::new()),
+                    ("no_reply", b) => ("no_reply", b.as_ref().map(|b| b.text.clone()).unwrap_or_default(), String::new(), false, String::new()),
                     _ => return,
                 };
-                self.send_agent_reply(key, root, outcome, text, ts, needs_human, posted_in_asker);
+                self.send_agent_reply_as(key, root, outcome, text, ts, needs_human, posted_in_asker, &kind);
+                // A progress report goes back but answers nothing: what was asked stays owed (as after
+                // an acknowledgement), so a reboot still wakes the thread for it and the gateway still
+                // counts the request as owed (a stop after it is a stop)
+                if outcome == "reply" && kind == "progress" {
+                    let mut still = owed.clone();
+                    still.extend(asks.into_iter().filter(|id| !owed.contains(id)));
+                    if still != owed {
+                        self.set_owed(root, still);
+                    }
+                    return;
+                }
                 // Only a real answer pays what is owed: a word to a person on the way does not
                 if !owed.is_empty() && (!asks.is_empty() || owed_now) {
                     self.set_owed(root, Vec::new());
@@ -876,6 +887,12 @@ impl Bridge {
 
     #[allow(clippy::too_many_arguments)]
     fn send_agent_reply(&self, key: &ThreadKey, root: &str, outcome: &str, text: String, ts: String, needs_human: bool, posted_in_asker: bool) {
+        self.send_agent_reply_as(key, root, outcome, text, ts, needs_human, posted_in_asker, "");
+    }
+
+    /// [`Self::send_agent_reply`] for a reply the agent gave a `kind` (`progress` / `question` / `done`).
+    #[allow(clippy::too_many_arguments)]
+    fn send_agent_reply_as(&self, key: &ThreadKey, root: &str, outcome: &str, text: String, ts: String, needs_human: bool, posted_in_asker: bool, kind: &str) {
         let Some(up) = &self.ask_gateway else { return };
         let (channel, _) = key.split();
         let frame = crate::bridge::gateway::link::LinkFrame::AgentReply {
@@ -886,6 +903,7 @@ impl Bridge {
             needs_human,
             outcome: outcome.to_string(),
             posted_in_asker,
+            kind: kind.to_string(),
         };
         if up.send(frame).is_err() {
             LogCtx::default().error("bridge", &format!("could not send the answer for {key} to the gateway"));
@@ -3514,6 +3532,15 @@ fn usage_warning_notice(pct: u32, reset: &str, projected_hit: Option<WallClock>)
 // main loop, which clears the ledger in `on_disposition` above.
 
 /// Send a disposition to main's ledger. Waits if full (dropping it would leave the ledger entry behind).
+/// The `kind` a `reply` / `edit_message` call gave: `progress`, `question` or `done`, or empty when it gave
+/// none or one of no meaning (read as `done`, so a reply is never kept from the asker by a typo).
+fn reply_kind(args: &serde_json::Value) -> String {
+    match args["kind"].as_str().map(|k| k.trim().to_ascii_lowercase()).as_deref() {
+        Some(k @ ("progress" | "question" | "done")) => k.to_string(),
+        _ => String::new(),
+    }
+}
+
 async fn notify(
     dispo: &tokio::sync::mpsc::Sender<Disposition>,
     d: Disposition,
@@ -3906,6 +3933,7 @@ pub async fn execute_tool(
                         text: s("text"),
                         ts: ts.clone(),
                         needs_human: args["needs_human"].as_bool().unwrap_or(false),
+                        kind: reply_kind(&args),
                     }),
                 };
                 notify(dispo, d, &c).await;
@@ -4005,6 +4033,7 @@ pub async fn execute_tool(
                                 text: s("text"),
                                 ts: s("message_ts"),
                                 needs_human: args["needs_human"].as_bool().unwrap_or(false),
+                                kind: reply_kind(&args),
                             }),
                         };
                         notify(dispo, d, &c).await;
@@ -4049,7 +4078,7 @@ pub async fn execute_tool(
                 body: Some(DispoBody {
                     text: opt("reason").unwrap_or_default(),
                     ts: String::new(),
-                    needs_human: false,
+                    ..Default::default()
                 }),
             };
             notify(dispo, d, &c).await;
@@ -4118,6 +4147,16 @@ pub async fn execute_tool(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_reply_kind_is_one_of_three_or_none() {
+        let k = |v: serde_json::Value| super::reply_kind(&serde_json::json!({ "kind": v }));
+        assert_eq!(k("progress".into()), "progress");
+        assert_eq!(k(" Question ".into()), "question");
+        assert_eq!(k("done".into()), "done");
+        assert_eq!(k("interim".into()), "", "unknown is read as done");
+        assert_eq!(super::reply_kind(&serde_json::json!({})), "");
+    }
 
     fn q(multi: bool) -> crate::agent::Question {
         crate::agent::Question {

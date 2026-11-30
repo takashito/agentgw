@@ -371,6 +371,12 @@ Windows のマシンの PowerShell の確認は、`AGENTGW_ASKER_PERMISSIONS_POW
 
 Agent には、頼んだスレッドからの返事ではなく、agentgw からの知らせとして届きます。既定は off です。gateway の `.env` の `AGENTGW_STALL_NOTICES` で切り替えます。`off`、`observe`(何も投稿せず、知らせるはずだった内容を `~/.local/state/agentgw/stall-notices.jsonl` に残す)、`on` のどれかです。時間は `AGENTGW_STALL_NOTICE_MINUTES`(既定 15 分)。どちらも見るたびに読み直すので、再起動は要りません。
 
+### 依頼されたスレッドからの途中経過
+
+ほかのチャンネルからの依頼に答える Agent は、返事ごとに `reply` の `kind` で種類を付けます。`progress`(途中経過)、`question`(依頼元の Agent が答える必要がある)、`done`(結果。`kind` を省いたときもこれ)のどれかです。これを on にすると、途中経過の返事は依頼元のスレッドにリンクが残りますが、そこの Agent を起こしません。依頼は答えられていない扱いのままなので、途中経過の後に止まれば止まりの知らせが出ます。質問・結果・`needs_human` 付きの返事は、これまでどおり起こします。
+
+既定は off です。gateway の `.env` の `AGENTGW_REPLY_KINDS` で切り替えます。`off`、`observe`(これまでどおり全部届け、止めるはずだった途中経過をログに残す)、`on` のどれかです。返事のたびに読み直すので、再起動は要りません。
+
 ## CLI
 
 ```bash
