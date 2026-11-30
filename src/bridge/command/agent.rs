@@ -1311,6 +1311,19 @@ impl Bridge {
                         ),
                     );
                 }
+                // The usage-limit gate belonged to the account signed in before — usually the reason
+                // for signing in with another one. A new account at its limit raises it again on its
+                // first refused turn or `/usage` check
+                if self.limited_until_ms > 0 {
+                    ctx.info(
+                        "bridge",
+                        &format!(
+                            "login: lifting the usage-limit gate (was until epoch={})",
+                            self.limited_until_ms
+                        ),
+                    );
+                    self.limited_until_ms = 0;
+                }
                 // Sign-in is a fresh start — retry slots that gave up under the previous auth state
                 // (without this, a temporary failure leaves the slot empty for the Bridge's whole lifetime)
                 if self.workers.gave_up_count() > 0 {
