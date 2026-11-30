@@ -12,6 +12,7 @@ in [README.md](README.md#release-notes).
 - An optional gateway setting keeps one thread per issue between two channels: a new request for an issue that already has an open thread there is either flagged with that thread or turned back to it, unless a new thread is asked for on purpose.
 - A closed request can carry on in the same thread: with `AGENTGW_REOPEN_ASKS=on`, a follow-up from the channel that asked opens it again however it was closed, and its agent continues the same conversation.
 - With `AGENTGW_RESUME_AFTER_EXIT=on`, writing again in a thread that was ended with `exit` resumes the requests that `exit` had closed, from the top of the chain down, and lists them once in the thread.
+- `agentgw notify` lets a program on the gateway post one line to the thread at the top of a chain of requests, without waking any agent on the way (switched with `AGENTGW_DIRECT_NOTIFY`).
 
 ### Fixed
 - A thread given to `ask_channel`, `end_ask` or `thread_activity` as the number from its Slack link is now understood instead of refused.

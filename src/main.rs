@@ -100,6 +100,12 @@ async fn main() {
             let dir = agentgw::state_dir::StateDir::resolve();
             std::process::exit(agentgw::bridge::gateway::admin::cli(&dir, &cmd, &rest).await);
         }
+        // Post one line to the top of a chain of asks, without an agent (run on the gateway)
+        "notify" => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            let dir = agentgw::state_dir::StateDir::resolve();
+            std::process::exit(agentgw::bridge::gateway::notify::cli(&dir, &rest).await);
+        }
         "install" | "uninstall" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             std::process::exit(agentgw::setup::run(&cmd, &rest));
@@ -147,7 +153,8 @@ async fn main() {
                      route <channel> <machine>[:<folder>]   hand a channel to a machine\n  \
                      unroute <channel>       take a channel's assignment away\n  \
                      remove-machine <name>   forget a machine that is gone\n  \
-                     (these three show what would change; add --yes to do it)\n\
+                     (these three show what would change; add --yes to do it)\n  \
+                     notify --from <channel>:<thread> --text <line>   post one line to the top of a chain of asks\n\
                      \n\
                      `serve` is what the service runs; you don't need to type it.\n\
                      \n\
@@ -163,7 +170,8 @@ async fn main() {
                      route <チャンネル> <マシン>[:<フォルダ>]   チャンネルをマシンに任せる\n  \
                      unroute <チャンネル>    チャンネルの割り当てを外す\n  \
                      remove-machine <名前>   もう無いマシンを外す\n  \
-                     (この3つは何が変わるかを出すだけ。--yes で実行)\n\
+                     (この3つは何が変わるかを出すだけ。--yes で実行)\n  \
+                     notify --from <チャンネル>:<スレッド> --text <1行>   依頼の木のいちばん上へ1行を出す\n\
                      \n\
                      serve はサービスが呼ぶ本体です(手で打つ必要はありません)。\n\
                      \n\

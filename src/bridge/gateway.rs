@@ -20,6 +20,7 @@
 // ── Section 1: protocol ─────────────────────────────────────
 pub mod admin;
 pub mod board;
+pub mod notify;
 pub mod perms;
 pub mod reply_kinds;
 pub mod stalls;
@@ -7169,6 +7170,7 @@ async fn serve_children_on(fleet: Arc<Fleet>, listener: tokio::net::TcpListener)
         .route("/update", axum::routing::post(on_start_update))
         .route("/update/local", axum::routing::post(on_start_update_local))
         .route("/admin", axum::routing::post(admin::on_admin))
+        .route("/notify", axum::routing::post(notify::on_notify))
         // **No size limit**: the body streams to disk, so axum's 2MB guard for bodies read into memory
         // has nothing to guard here
         .route(
@@ -13191,6 +13193,41 @@ mod ask_tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    /// `agentgw notify`: off refuses, observe posts nothing, on posts one line to the top of a three-level
+    /// chain only (not the threads in between), and the same line again is not posted twice.
+    #[tokio::test]
+    async fn a_notice_goes_straight_to_the_top_of_the_chain_only_when_switched_on() {
+        use crate::bridge::gateway::notify::NotifyRequest;
+        use crate::bridge::state::AskedFrom;
+        let r = rig("notify", FakeChat::in_channels(&[("C0", "cos"), ("C1", "agentops"), ("C2", "ms365")]));
+        let row = |ch: &str, th: &str| -> AskedFrom {
+            serde_json::from_value(serde_json::json!({"channel": ch, "thread_ts": th, "state": "approved"})).unwrap()
+        };
+        // Owner's thread (C0/0.1) → #agentops (C1/1.1) → #ms365 (C2/2.1)
+        r.fleet.put_ask("C1", "1.1", row("C0", "0.1")).await;
+        r.fleet.put_ask("C2", "2.1", row("C1", "1.1")).await;
+        let req = || NotifyRequest { from_channel: "C2".into(), from_thread: "2.1".into(), text: "サインインを受け取りました".into() };
+        let posts = |r: &Rig| r.api.calls().into_iter().filter(|c| c.starts_with("post ")).collect::<Vec<_>>();
+        // Off (the default)
+        assert!(r.fleet.notify_top(req()).await.is_err());
+        assert!(posts(&r).is_empty());
+        // Observe: says where, posts nothing
+        stall_env(&r, "AGENTGW_DIRECT_NOTIFY=observe\n");
+        let said = r.fleet.notify_top(req()).await.unwrap();
+        assert!(said.contains("0.1"), "{said}");
+        assert!(posts(&r).is_empty());
+        // On: one line, at the top only
+        stall_env(&r, "AGENTGW_DIRECT_NOTIFY=on\n");
+        r.fleet.notify_top(req()).await.unwrap();
+        let got = posts(&r);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].starts_with("post C0 0.1 ") && got[0].contains("サインインを受け取りました"), "{got:?}");
+        // The same line again: not posted twice
+        let said = r.fleet.notify_top(req()).await.unwrap();
+        assert!(said.contains("10"), "{said}");
+        assert_eq!(posts(&r).len(), 1);
     }
 
     /// Off does nothing; observe writes down what would close and closes nothing; on closes the old,
