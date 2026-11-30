@@ -275,6 +275,10 @@ pub fn dead_end_line(outcome: &str, detail: &str) -> String {
         "no_reply" => format!("The other agent chose not to reply ({detail})."),
         "failed" => format!("The other agent's turn failed ({detail})."),
         "stopped" => "A person stopped the other agent. You can still ask again in the same thread.".into(),
+        // `detail` is what ended it, as the machine says (empty from an older one: a person's `exit`)
+        "exited" if detail == "end_session" => {
+            "The other thread's Claude ended its session, which ended this exchange. Ask in a new thread if you need more.".into()
+        }
         "exited" => "A person ended this exchange. Ask in a new thread if you need more.".into(),
         "refused" => format!("The other agent could not take the request ({detail})."),
         "deleted" => "The other thread was deleted.".into(),

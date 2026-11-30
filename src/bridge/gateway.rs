@@ -1992,30 +1992,45 @@ struct ClosedLine {
 /// it was cut off mid-work or had already answered. A bare list of channel links said none of this.
 fn closed_notice(how: &str, lines: &[ClosedLine]) -> String {
     let n = lines.len();
+    // "and the ones they made" only when some were made further down: said always, it read as more
+    // closing than there was
+    let nested = lines.iter().any(|l| l.depth > 0);
     let what = match (how, n) {
         ("end_session", 1) => crate::t!(
             "Claude ended this thread's session, so the request it had made was closed too.",
             "Claude がこのスレッドのセッションを終了したので、このスレッドが出していた依頼も閉じました。"
         ),
-        ("end_session", _) => crate::t!(
+        ("end_session", _) if nested => crate::t!(
             "Claude ended this thread's session, so the {n} requests it had made (and the ones they made) were closed too.",
             "Claude がこのスレッドのセッションを終了したので、このスレッドが出していた依頼 {n} 件(その先の依頼も含む)も閉じました。"
+        ),
+        ("end_session", _) => crate::t!(
+            "Claude ended this thread's session, so the {n} requests it had made were closed too.",
+            "Claude がこのスレッドのセッションを終了したので、このスレッドが出していた依頼 {n} 件も閉じました。"
         ),
         ("done", 1) => crate::t!(
             "`done` ended this thread's session, so the request it had made was closed too.",
             "`done` でこのスレッドのセッションを終了したので、このスレッドが出していた依頼も閉じました。"
         ),
-        ("done", _) => crate::t!(
+        ("done", _) if nested => crate::t!(
             "`done` ended this thread's session, so the {n} requests it had made (and the ones they made) were closed too.",
             "`done` でこのスレッドのセッションを終了したので、このスレッドが出していた依頼 {n} 件(その先の依頼も含む)も閉じました。"
+        ),
+        ("done", _) => crate::t!(
+            "`done` ended this thread's session, so the {n} requests it had made were closed too.",
+            "`done` でこのスレッドのセッションを終了したので、このスレッドが出していた依頼 {n} 件も閉じました。"
         ),
         (_, 1) => crate::t!(
             "`exit` ended this thread's session, so the request it had made was closed too.",
             "`exit` でこのスレッドのセッションを終了したので、このスレッドが出していた依頼も閉じました。"
         ),
-        _ => crate::t!(
+        _ if nested => crate::t!(
             "`exit` ended this thread's session, so the {n} requests it had made (and the ones they made) were closed too.",
             "`exit` でこのスレッドのセッションを終了したので、このスレッドが出していた依頼 {n} 件(その先の依頼も含む)も閉じました。"
+        ),
+        _ => crate::t!(
+            "`exit` ended this thread's session, so the {n} requests it had made were closed too.",
+            "`exit` でこのスレッドのセッションを終了したので、このスレッドが出していた依頼 {n} 件も閉じました。"
         ),
     };
     let after = crate::t!(
@@ -7538,6 +7553,17 @@ mod tests {
         assert_eq!(closed_notice("", &lines), text);
         assert!(closed_notice("done", &lines[..1]).starts_with(":lock: `done` ended this thread's session, so the request it had made was closed too."));
         assert!(closed_notice("end_session", &lines[..1]).starts_with(":lock: Claude ended this thread's session"));
+        // Two requests made by this thread alone: no "the ones they made"
+        let flat = vec![lines[0].clone(), ClosedLine { depth: 0, ..lines[1].clone() }];
+        assert!(closed_notice("exit", &flat).starts_with(":lock: `exit` ended this thread's session, so the 2 requests it had made were closed too.\n"));
+    }
+
+    /// The asker is told who ended the exchange: its Claude (`end_session`) is not "a person".
+    #[test]
+    fn the_asker_hears_who_ended_the_exchange() {
+        use crate::bridge::asks::dead_end_line;
+        assert!(dead_end_line("exited", "end_session").starts_with("The other thread's Claude ended its session"));
+        assert!(dead_end_line("exited", "").starts_with("A person ended this exchange"));
     }
 
     /// No mention, nothing that wakes the Owner: the notice is for whoever reads the thread.

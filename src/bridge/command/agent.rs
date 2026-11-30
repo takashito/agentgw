@@ -205,7 +205,7 @@ impl Bridge {
         });
         // An exchange between agents through this thread ends here, whichever end it is
         if let Some(how) = tell {
-            self.tell_asker(key, "exited", String::new());
+            self.tell_asker(key, "exited", if how == "end_session" { how.to_string() } else { String::new() });
             if let Some(up) = &self.ask_gateway {
                 let _ = up.send(crate::bridge::gateway::link::LinkFrame::AskEnded {
                     channel: channel.to_string(),
