@@ -3127,6 +3127,7 @@ mod tests {
             kind,
             needs_human: false,
             quotes: Default::default(),
+            auto_title: None,
         }
         .into()
     }
@@ -3147,6 +3148,7 @@ mod tests {
                 kind: crate::chat::DeliveryKind::Ask,
                 needs_human: false,
                 quotes: Default::default(),
+                auto_title: None,
             },
         };
         pump_relay(machine::FromRelay::AgentMessage(d), &sinks).await;
@@ -3211,6 +3213,78 @@ mod tests {
         b.on_inbound(&echo).await;
         b.on_inbound(&agent_msg(ROOT, ROOT, "check", crate::chat::DeliveryKind::Ask)).await;
         assert_eq!(agent.spawned.lock().unwrap().len(), 1, "the request still reaches an agent");
+    }
+
+    fn titled_ask(thread: &str, ts: &str, name: &str, apply: bool) -> InboundMsg {
+        let mut m = agent_msg(thread, ts, "check", crate::chat::DeliveryKind::Ask);
+        if let Some(o) = m.from_agent.as_mut() {
+            o.auto_title = Some(crate::chat::AutoTitle { name: name.into(), apply });
+        }
+        m
+    }
+
+    #[tokio::test]
+    async fn a_request_names_its_new_thread_without_the_agent() {
+        // The agent used to be told to call set_thread_title and often did not: the request's
+        // title names the thread as it arrives, and the agent is told that name already
+        let (d, slack, agent, _clock) = flow_deps("auto-title");
+        let ((mut b, mut fx), mut deliv) = Bridge::for_test_with_deliveries(d);
+        b.on_inbound(&titled_ask(ROOT, ROOT, "OPS-29 Auto titles", true)).await;
+        settle().await;
+        assert!(slack.calls().contains(&format!("rename C_ADMIN {ROOT} OPS-29 Auto titles")), "{:?}", slack.calls());
+        let prompt = agent.spawned.lock().unwrap()[0].prompt.clone().unwrap_or_default();
+        assert!(prompt.contains(r#"thread_title="OPS-29 Auto titles""#), "{prompt}");
+        b.on_cmd_fx(fx.recv().await.expect("the rename reports back")).await;
+        assert_eq!(b.threads.get(ROOT).and_then(|e| e.title.clone()).as_deref(), Some("OPS-29 Auto titles"));
+
+        // A follow-up with its own title leaves the name alone (the thread has one)
+        settle_deliveries(&mut b, &mut deliv).await;
+        let before = slack.calls().len();
+        b.on_inbound(&titled_ask(ROOT, "1782000000.000500", "something else", true)).await;
+        settle().await;
+        assert!(!slack.calls()[before..].iter().any(|c| c.starts_with("rename ")), "{:?}", slack.calls());
+    }
+
+    #[tokio::test]
+    async fn a_request_leaves_a_name_a_person_gave_alone() {
+        let (d, slack, _agent, _clock) = flow_deps("auto-title-hand");
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.on_inbound(&titled_ask(ROOT, ROOT, "first", false)).await;
+        settle().await;
+        // Observing: nothing renamed, the name only logged
+        assert!(!slack.calls().iter().any(|c| c.starts_with("rename ")), "{:?}", slack.calls());
+        let mut by_hand = renamed_by_hand(ROOT, "mine");
+        by_hand.channel = "C_ADMIN".into();
+        b.on_inbound(&by_hand).await;
+        b.threads.entries.get_mut(ROOT).unwrap().title = None; // even with the name itself lost
+        b.on_inbound(&titled_ask(ROOT, "1782000000.000600", "theirs", true)).await;
+        settle().await;
+        assert!(!slack.calls().iter().any(|c| c.starts_with("rename ")), "{:?}", slack.calls());
+    }
+
+    #[tokio::test]
+    async fn the_asking_thread_is_named_only_while_it_has_no_name() {
+        let (d, slack, agent, _clock) = flow_deps("auto-title-asker");
+        let (mut b, mut fx) = Bridge::for_test(d);
+        let sid = running_thread(&mut b, &agent).await;
+        let auto = |name: &str| bridge::Disposition {
+            kind: "title",
+            channel_id: "C1".into(),
+            thread_ts: Some(ROOT.to_string()),
+            message_ids: Vec::new(),
+            session_id: sid.clone(),
+            title: Some(bridge::TitleAsk::auto(&crate::chat::AutoTitle { name: name.into(), apply: true })),
+            body: None,
+        };
+        b.on_disposition(auto("OPS-29 first")).await;
+        settle().await;
+        assert!(slack.calls().contains(&format!("rename C1 {ROOT} OPS-29 first")), "{:?}", slack.calls());
+        b.on_cmd_fx(fx.recv().await.expect("the rename reports back")).await;
+        // Its second request does not rename it again
+        let before = slack.calls().len();
+        b.on_disposition(auto("OPS-30 second")).await;
+        settle().await;
+        assert!(!slack.calls()[before..].iter().any(|c| c.starts_with("rename ")), "{:?}", slack.calls());
     }
 
     #[tokio::test]
@@ -4974,7 +5048,7 @@ mod tests {
                 thread_ts: None,
                 message_ids: Vec::new(),
                 session_id: sid.clone(),
-                title: Some(bridge::TitleAsk { name: title.to_string(), answer }),
+                title: Some(bridge::TitleAsk { name: title.to_string(), answer, auto: None }),
                 body: None,
             };
             (d, rx)
@@ -5017,7 +5091,7 @@ mod tests {
             thread_ts: Some(ROOT.to_string()),
             message_ids: Vec::new(),
             session_id: sid,
-            title: Some(bridge::TitleAsk { name: "x".into(), answer }),
+            title: Some(bridge::TitleAsk { name: "x".into(), answer, auto: None }),
             body: None,
         })
         .await;
