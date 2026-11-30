@@ -5468,7 +5468,7 @@ impl Fleet {
         );
         if mode == Switch::On {
             return Err(format!(
-                "not asked: this channel already has a thread in that channel for {issue}: thread_ts {ts} ({permalink}). {carry_on}"
+                "not asked: this channel already has a thread in that channel for {issue}: thread_ts {ts} ({permalink}). So {carry_on}"
             ));
         }
         Ok(Some(serde_json::json!({
