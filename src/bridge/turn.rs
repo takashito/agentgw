@@ -1420,6 +1420,7 @@ impl Bridge {
     /// every tick like compact does
     pub(super) fn stall_tick(&mut self) {
         self.save_ledger();
+        self.save_books();
         let now = self.deps.clock.now_ms();
         let acts: Vec<(ThreadKey, bridge::StallAction)> = self
             .stall
@@ -1817,6 +1818,29 @@ impl Bridge {
     pub(super) fn save_ledger(&mut self) {
         if let Some(Err(e)) = self.ledger.flush(&mut self.threads) {
             LogCtx::default().error("bridge", &format!("pending.json save failed: {e}"));
+        }
+    }
+
+    /// Writes `activity.json` and `plans.json` when either changed. Called from the tick and right
+    /// before going down, like [`Self::save_ledger`].
+    pub(super) fn save_books(&mut self) {
+        let now = self.deps.clock.now_ms();
+        let activity = match self.activity.lock() {
+            Ok(b) => b.saved_form(now),
+            Err(_) => return,
+        };
+        let plans = self.plans.saved_form();
+        if activity != self.books_saved.0 {
+            match self.deps.dir.write_atomic(crate::bridge::activity::FILE, &activity) {
+                Ok(()) => self.books_saved.0 = activity,
+                Err(e) => LogCtx::default().error("bridge", &format!("{} save failed: {e}", crate::bridge::activity::FILE)),
+            }
+        }
+        if plans != self.books_saved.1 {
+            match self.deps.dir.write_atomic(crate::bridge::plan::FILE, &plans) {
+                Ok(()) => self.books_saved.1 = plans,
+                Err(e) => LogCtx::default().error("bridge", &format!("{} save failed: {e}", crate::bridge::plan::FILE)),
+            }
         }
     }
 

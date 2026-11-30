@@ -21,7 +21,7 @@ const RESULT_MAX: usize = 300;
 /// How much output is looked at before cutting — a secret cut in half is not caught by [`redact`].
 const SCAN_MAX: usize = 4096;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct ToolRun {
     id: String,
     name: String,
@@ -29,16 +29,17 @@ struct ToolRun {
     started_ms: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct ToolDone {
     name: String,
     detail: String,
-    outcome: &'static str,
+    outcome: String,
     result: Option<String>,
     ended_ms: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct ThreadActivity {
     running: Vec<ToolRun>,
     last: Option<ToolDone>,
@@ -73,13 +74,34 @@ struct ThreadActivity {
     permission: Option<serde_json::Value>,
 }
 
-/// One row per thread this Bridge has seen work in since it started (memory only).
+/// The file the book is kept in across restarts, in the state directory.
+pub const FILE: &str = "activity.json";
+
+/// How long a thread with no activity keeps its row in the file.
+const KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
+
+/// One row per thread this Bridge has seen work in. **Kept in [`FILE`] across restarts**: held in
+/// memory only, a restart (every deploy) left an agent that had already stopped reading `idle`
+/// ("no activity seen since start") until its next turn, and the asker could not tell it stopped.
 #[derive(Debug, Default)]
 pub struct ActivityBook {
     threads: HashMap<ThreadKey, ThreadActivity>,
 }
 
 impl ActivityBook {
+    /// The book saved in `dir`, or an empty one.
+    pub fn load(dir: &crate::state_dir::StateDir) -> ActivityBook {
+        let threads = std::fs::read_to_string(dir.join(FILE)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        ActivityBook { threads }
+    }
+
+    /// The book as it is saved, without the threads idle for longer than a week.
+    pub fn saved_form(&self, now: u64) -> String {
+        let kept: std::collections::BTreeMap<&ThreadKey, &ThreadActivity> =
+            self.threads.iter().filter(|(_, r)| now.saturating_sub(r.last_activity_ms) < KEEP_MS).collect();
+        serde_json::to_string(&kept).unwrap_or_default()
+    }
+
     fn row(&mut self, key: &ThreadKey, now: u64) -> &mut ThreadActivity {
         let row = self.threads.entry(key.clone()).or_default();
         row.last_activity_ms = now;
@@ -227,9 +249,8 @@ impl ActivityBook {
         Some(if detail.is_empty() { d.name.clone() } else { format!("{}: {detail}", d.name) })
     }
 
-    /// Whether this thread's agent is known to be done for now: a turn was seen ending since this
-    /// Bridge started, and nothing is running or waiting on a person. `None` = nothing seen since
-    /// start (an agent inherited across a restart), so its state is unknown.
+    /// Whether this thread's agent is known to be done for now: a turn was seen ending, and nothing
+    /// is running or waiting on a person. `None` = no turn on record, so its state is unknown.
     pub fn settled(&self, key: &ThreadKey) -> Option<bool> {
         let r = self.threads.get(key)?;
         if r.in_turn || !r.running.is_empty() || r.waiting_for_person {
@@ -274,7 +295,7 @@ impl ActivityBook {
         row.last = Some(ToolDone {
             name: name.to_string(),
             detail: detail.to_string(),
-            outcome,
+            outcome: outcome.to_string(),
             result,
             ended_ms: now,
         });
@@ -287,7 +308,7 @@ impl ActivityBook {
         let secs = |ms: u64| now.saturating_sub(ms) / 1000;
         let Some(row) = self.threads.get(key) else {
             let (state, summary) = if has_agent {
-                ("idle", "No activity seen since this machine's agentgw started; the agent is waiting for a message.".to_string())
+                ("idle", "No activity on record for this thread; the agent is waiting for a message.".to_string())
             } else {
                 ("no_agent", "This thread has no agent running (it ended, or was never started).".to_string())
             };
@@ -883,5 +904,29 @@ mod tests {
         let s = b.snapshot(&key(), true, 2_000);
         assert_eq!(s["state"], "turn_failed");
         assert!(s["summary"].as_str().unwrap().contains("rate_limit"));
+    }
+
+    /// The book survives a restart through its file; a thread idle for over a week is dropped.
+    #[test]
+    fn the_book_is_read_back_from_its_saved_form() {
+        let dir = std::env::temp_dir().join(format!("agentgw-activity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::state_dir::StateDir::at(dir);
+        let old = ThreadKey::new("C1", "0.1");
+        let week = 7 * 24 * 3600 * 1000;
+        let mut b = ActivityBook::default();
+        b.turn_start(&old, 1_000);
+        b.turn_end(&old, 1_000);
+        b.turn_start(&key(), week);
+        b.tool_done(&key(), "t1", "Bash", "cargo test", "error", None, week);
+        b.turn_end(&key(), week);
+        dir.write_atomic(FILE, &b.saved_form(week + 2_000)).unwrap();
+        let b = ActivityBook::load(&dir);
+        let s = b.snapshot(&key(), true, week + 5_000);
+        assert_eq!(s["state"], "turn_ended");
+        assert_eq!((s["last_tool"]["tool"].as_str(), s["last_tool"]["outcome"].as_str()), (Some("Bash"), Some("error")));
+        assert_eq!(b.snapshot(&old, true, week + 5_000)["state"], "idle", "idle for over a week: not kept");
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 }

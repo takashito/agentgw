@@ -321,6 +321,8 @@ pub struct Bridge {
     /// How many agents were live when the cleanup last said it is over the cap with all of them at
     /// work (0 = not over). Said again only when the count changes.
     over_cap_logged: usize,
+    /// What `activity.json` and `plans.json` were last written with, so a tick writes only a change.
+    books_saved: (String, String),
 }
 
 /// The outside world. Only `Bridge::run()` wires the real ones; tests fill it with fakes
@@ -473,6 +475,14 @@ impl Bridge {
     fn new(deps: Deps, config: Config) -> Bridge {
         // The ledger lives inside threads.json (the entry's `inflight`), so build it after reading
         let threads = bridge::Threads::load(&deps.dir);
+        // What each thread's agent was doing and the asked agents' plans, as the last run left them:
+        // a restart must not make an agent that already stopped read as never seen
+        let plans = crate::bridge::plan::PlanBook::load(&deps.dir);
+        let books_saved = {
+            let mut book = config.activity.lock().unwrap();
+            *book = crate::bridge::activity::ActivityBook::load(&deps.dir);
+            (book.saved_form(deps.clock.now_ms()), plans.saved_form())
+        };
         // One queue for every status call, started before `deps` moves into the struct.
         let presence_tx = {
             let (tx, mut rx) = mpsc::unbounded_channel::<(ThreadKey, crate::chat::Presence)>();
@@ -508,7 +518,7 @@ impl Bridge {
             lifecycle: bridge::Lifecycle::new(),
             sticky: slack::StickyBoard::default(),
             mirror: Default::default(),
-            plans: Default::default(),
+            plans,
             perm_pending: HashMap::new(),
             lost_suspects: Default::default(),
             dialog_watch_at_ms: 0,
@@ -540,6 +550,7 @@ impl Bridge {
             machine_name: config.machine_name,
             activity: config.activity,
             over_cap_logged: 0,
+            books_saved,
         }
     }
 
@@ -744,6 +755,7 @@ impl Bridge {
         // Save changes since the last tick before going down — agents survive, so if the successor
         // can't pick up the unanswered messages, those threads fall outside the watch
         self.save_ledger();
+        self.save_books();
         self.flush_pending_to_disk(ctx);
         std::process::exit(0);
     }
@@ -797,6 +809,7 @@ impl Bridge {
         // It used to run after a `hostname` fork and a Slack round trip, both inside the 5-second budget
         self.flush_pending_to_disk(&ctx);
         self.save_ledger();
+        self.save_books();
         // Always go down (5 seconds), even if something below gets stuck.
         // Teardown waits out tmux's SIGTERM grace, so this is the only upper bound
         tokio::spawn(async {
@@ -2888,6 +2901,43 @@ mod tests {
             dir: crate::state_dir::StateDir::at(path),
         };
         (deps, slack, agent, clock)
+    }
+
+    /// A restart keeps what each thread's agent was doing and its plan: an agent that stopped
+    /// before it read `idle` ("never seen") afterwards, and finishing the last item of a plan
+    /// (Claude Code deletes its own saved list then) reported a plan of that one item.
+    #[tokio::test]
+    async fn a_restart_keeps_the_activity_record_and_the_plans() {
+        let (d, _slack, _agent, _clock) = flow_deps("books-restart");
+        let path = d.dir.path().to_path_buf();
+        let (mut b, _fx) = Bridge::for_test(d);
+        let key = ThreadKey::new("C1", "1.1");
+        b.on_turn_start(Some(&key), &LogCtx::default());
+        b.note_activity(|a, now| a.report(&key, now));
+        b.note_activity(|a, now| a.turn_end(&key, now));
+        let none = serde_json::json!({});
+        for (id, subject) in [(1, "A"), (2, "B"), (3, "C"), (4, "D")] {
+            b.plans.apply(&key, "TaskCreate", &serde_json::json!({"subject": subject}), &serde_json::json!({"task": {"id": id.to_string()}}));
+        }
+        for id in ["1", "2", "3"] {
+            b.plans.apply(&key, "TaskUpdate", &serde_json::json!({"taskId": id, "status": "completed"}), &none);
+        }
+        b.plans.take_report(&key);
+        b.save_books();
+        drop(b);
+
+        let (d, _slack, _agent, _clock) = flow_deps("books-restart-unused");
+        let d = Deps { dir: crate::state_dir::StateDir::at(path), ..d };
+        let (mut b, _fx) = Bridge::for_test(d);
+        let s = b.activity.lock().unwrap().snapshot(&key, true, b.deps.clock.now_ms());
+        assert_eq!(s["state"], "turn_ended", "{s}");
+        assert_eq!(s["replied_in_last_turn"], true);
+        // The last item finished after the restart, with no saved list to read back
+        b.plans.apply(&key, "TaskUpdate", &serde_json::json!({"taskId": "4", "status": "completed"}), &none);
+        let r = b.plans.take_report(&key).unwrap();
+        assert_eq!((r.done, r.total), (4, 4));
+        assert_eq!(r.finished, vec!["D".to_string()]);
+        assert_eq!(r.plan, "✓ 1. A\n✓ 2. B\n✓ 3. C\n✓ 4. D");
     }
 
     /// Tool hooks feed what `thread_activity` reads: the running tool, then the last one with the end

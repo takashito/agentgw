@@ -95,7 +95,7 @@ pub fn is_task_tool(name: &str) -> bool {
     matches!(name, "TaskCreate" | "TaskUpdate" | "TodoWrite")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Status {
     Pending,
     InProgress,
@@ -121,14 +121,15 @@ impl Status {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub id: String,
     pub subject: String,
     pub status: Status,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct Plan {
     items: Vec<Item>,
     /// Items finished since the last report, by subject.
@@ -150,12 +151,30 @@ pub struct Report {
     pub changed: bool,
 }
 
+/// The file the plans are kept in across restarts, in the state directory.
+pub const FILE: &str = "plans.json";
+
+/// Each asked thread's plan. **Kept in [`FILE`] across restarts**: reading Claude Code's saved
+/// list back is not enough, since Claude Code deletes it once every item is finished — the last
+/// item finished right after a restart then made the whole plan `1/1 — ✓ 1. #4`.
 #[derive(Debug, Default)]
 pub struct PlanBook {
     plans: HashMap<ThreadKey, Plan>,
 }
 
 impl PlanBook {
+    /// The plans saved in `dir`, or none.
+    pub fn load(dir: &crate::state_dir::StateDir) -> PlanBook {
+        let plans = std::fs::read_to_string(dir.join(FILE)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        PlanBook { plans }
+    }
+
+    /// The plans as they are saved.
+    pub fn saved_form(&self) -> String {
+        let kept: std::collections::BTreeMap<&ThreadKey, &Plan> = self.plans.iter().collect();
+        serde_json::to_string(&kept).unwrap_or_default()
+    }
+
     /// A task-list tool went through in `key`'s thread (`PostToolUse`). False when nothing in the
     /// plan changed (another tool, or a call that changed nothing).
     pub fn apply(&mut self, key: &ThreadKey, tool: &str, input: &Value, response: &Value) -> bool {
