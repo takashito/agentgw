@@ -2721,6 +2721,15 @@ impl JoinBook {
     }
 }
 
+/// `ask_channel`'s answer, with the name the asking thread is to get (`auto_title`) when the setting
+/// is on or observing. The asking machine takes it out before the agent sees the answer.
+fn with_auto_title(mut out: serde_json::Value, auto: Option<crate::chat::AutoTitle>) -> serde_json::Value {
+    if let (Some(t), Some(o)) = (auto, out.as_object_mut()) {
+        o.insert("auto_title".into(), serde_json::to_value(t).unwrap_or_default());
+    }
+    out
+}
+
 /// The line on top of an ask: what is asked, who asks, and a link to **where** it was asked.
 ///
 /// The title shows only when the asking agent gave one: one made from the first line would only
@@ -4986,6 +4995,8 @@ impl Fleet {
         use crate::bridge::state::{AskState, AskedFrom};
         let note = "The reply arrives as a message in your thread. Do not poll or wait.";
         let given = title.map(str::trim).filter(|t| !t.is_empty());
+        let auto = crate::bridge::asks::TitleMode::of(self.setting(&[crate::bridge::asks::AUTO_TITLES_KEY]).as_deref())
+            .title(&crate::bridge::asks::auto_title(title, text));
         let title = crate::bridge::asks::request_title(title, text);
         // The Owner's posts the request links to, checked here against Slack — the only way the
         // Owner's own words reach the asked agent as theirs
@@ -5022,10 +5033,11 @@ impl Fleet {
                 kind: DeliveryKind::Ask,
                 needs_human: false,
                 quotes: quotes.clone(),
+                auto_title: auto.clone(),
             })
             .await?;
             self.edit_ask(to_channel, thread, |r| r.outstanding = true).await;
-            return Ok(serde_json::json!({"thread_ts": thread, "permalink": permalink, "status": "delivered", "note": note}));
+            return Ok(with_auto_title(serde_json::json!({"thread_ts": thread, "permalink": permalink, "status": "delivered", "note": note}), auto));
         }
         check_new(to_channel)?;
         if !self.api.is_member(to_channel).await? {
@@ -5072,6 +5084,7 @@ impl Fleet {
                 kind: DeliveryKind::Ask,
                 needs_human: false,
                 quotes: quotes.clone(),
+                auto_title: auto.clone(),
             })
             .await;
         if let Err(why) = delivered {
@@ -5085,7 +5098,7 @@ impl Fleet {
                  send a follow-up to thread_ts {root} in that channel."
             ));
         }
-        Ok(serde_json::json!({"thread_ts": root, "permalink": permalink, "status": "delivered", "note": note}))
+        Ok(with_auto_title(serde_json::json!({"thread_ts": root, "permalink": permalink, "status": "delivered", "note": note}), auto))
     }
 
     /// `end_ask`: the agent in `from_thread` is done with `to_thread`, a thread it asked. The exchange
@@ -5230,6 +5243,7 @@ impl Fleet {
                 kind: DeliveryKind::End,
                 needs_human: false,
                 quotes: Default::default(),
+                auto_title: None,
             })
             .await;
         if delivered.is_ok() {
@@ -5406,6 +5420,7 @@ impl Fleet {
             kind: crate::chat::DeliveryKind::Notice,
             needs_human: false,
             quotes: Default::default(),
+            auto_title: None,
         };
         match self.deliver_agent(d).await {
             Ok(()) => true,
@@ -5650,6 +5665,7 @@ impl Fleet {
             kind,
             needs_human,
             quotes: Default::default(),
+            auto_title: None,
         };
         if let Err(e) = self.deliver_agent(d).await {
             rlog("info", &format!("ask: the asker {}:{} is away ({e}); counted for later", row.channel, row.thread_ts));
@@ -10218,6 +10234,26 @@ mod ask_tests {
     }
 
     #[tokio::test]
+    async fn the_request_title_goes_to_both_threads_only_when_the_setting_is_on() {
+        let mut r = rig("autotitle", FakeChat::in_channels(&[("C2", "pve")]));
+        let text = "[OPS-29](https://linear.app/x/issue/OPS-29) A7: name both threads";
+        // Off (unset): neither side hears of a name, and the agent's answer is as before
+        let out = r.fleet.ask("C1", "1.1", "C2", None, text, Some("Auto titles"), &[]).await.unwrap();
+        assert!(out.get("auto_title").is_none(), "{out}");
+        assert_eq!(r.msgs.try_recv().unwrap().from_agent.unwrap().auto_title, None);
+        // On: the asked machine and the asking one are both handed the name, led by the issue
+        std::fs::write(r.fleet.dir.path().join(".env"), "AGENTGW_AUTO_TITLES=on\n").unwrap();
+        let out = r.fleet.ask("C1", "1.2", "C2", None, text, Some("Auto titles"), &[]).await.unwrap();
+        let want = crate::chat::AutoTitle { name: "OPS-29 Auto titles".into(), apply: true };
+        assert_eq!(serde_json::from_value::<crate::chat::AutoTitle>(out["auto_title"].clone()).unwrap(), want);
+        assert_eq!(r.msgs.try_recv().unwrap().from_agent.unwrap().auto_title, Some(want));
+        // Observe: handed over, marked not to apply
+        std::fs::write(r.fleet.dir.path().join(".env"), "AGENTGW_AUTO_TITLES=observe\n").unwrap();
+        let out = r.fleet.ask("C1", "1.3", "C2", None, text, None, &[]).await.unwrap();
+        assert_eq!(out["auto_title"]["apply"], false, "{out}");
+    }
+
+    #[tokio::test]
     async fn a_follow_up_is_one_message_without_repeating_its_first_line() {
         let mut r = rig("followfmt", FakeChat::in_channels(&[("C2", "lead")]));
         let out = r.fleet.ask("C1", "1.1", "C2", None, "first", None, &[]).await.unwrap();
@@ -11084,6 +11120,7 @@ mod ask_tests {
             kind: DeliveryKind::Ask,
             needs_human: false,
             quotes: Default::default(),
+            auto_title: None,
         };
         r.fleet.thread_routes.lock().await.insert("2.1".into(), "pve".into());
         assert!(r.fleet.deliver_agent(d("2.1")).await.unwrap_err().contains("update"));

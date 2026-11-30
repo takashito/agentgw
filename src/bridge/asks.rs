@@ -27,6 +27,9 @@ pub struct AgentDelivery {
     /// The Owner's posts the request linked to, fetched and author-checked by the gateway ([`owner_links`]).
     #[serde(default, skip_serializing_if = "crate::chat::OwnerQuotes::is_empty")]
     pub quotes: crate::chat::OwnerQuotes,
+    /// The name for the thread, from the request's title. Unknown to an older machine, which skips it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_title: Option<crate::chat::AutoTitle>,
 }
 
 impl From<AgentDelivery> for crate::chat::InboundMsg {
@@ -53,6 +56,7 @@ impl From<AgentDelivery> for crate::chat::InboundMsg {
                 kind: d.kind,
                 needs_human: d.needs_human,
                 quotes: d.quotes,
+                auto_title: d.auto_title,
             }),
         }
     }
@@ -319,6 +323,59 @@ pub fn request_title(title: Option<&str>, text: &str) -> String {
         return raw;
     }
     raw.chars().take(59).chain(['…']).collect()
+}
+
+/// The setting that names both threads of a new request from its title (`AGENTGW_AUTO_TITLES` in
+/// the gateway's `.env`): `off`, `observe` (only log the name), `on`. Unset or anything else is off.
+pub const AUTO_TITLES_KEY: &str = "AGENTGW_AUTO_TITLES";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleMode {
+    Off,
+    Observe,
+    On,
+}
+
+impl TitleMode {
+    pub fn of(v: Option<&str>) -> Self {
+        match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("on") => Self::On,
+            Some("observe") => Self::Observe,
+            _ => Self::Off,
+        }
+    }
+
+    /// What the machines are handed for a request named `name`: nothing when off.
+    pub fn title(self, name: &str) -> Option<crate::chat::AutoTitle> {
+        (self != Self::Off && !name.is_empty())
+            .then(|| crate::chat::AutoTitle { name: name.to_string(), apply: self == Self::On })
+    }
+}
+
+/// The name both threads of a request get: [`request_title`] without the cut's `…`, and led by the
+/// issue the request starts with (`OPS-29 …`, `[OPS-29](https://…) …`) when the title leaves it out —
+/// so the two threads can be found by the issue. What Slack refuses is dropped later, at the rename.
+pub fn auto_title(title: Option<&str>, text: &str) -> String {
+    let name = request_title(title, text);
+    let name = name.trim_end_matches('…').trim().to_string();
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    match leading_issue(&link_text(first)) {
+        Some(id) if !name.contains(&id) => format!("{id} {name}").trim().to_string(),
+        _ => name,
+    }
+}
+
+/// An issue identifier (`OPS-29`, `WORK-322`: capital letters, a dash, digits) at the start of
+/// `line`, after any Markdown marks.
+fn leading_issue(line: &str) -> Option<String> {
+    let line = line.trim_start_matches(['#', '>', '-', '*', '_', '`', ' ']);
+    let word: String = line.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let (team, num) = word.split_once('-')?;
+    let ok = team.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && team.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        && !num.is_empty()
+        && num.chars().all(|c| c.is_ascii_digit());
+    ok.then_some(word)
 }
 
 /// `text` made safe as link text: Markdown links `[words](url)` and Slack links `<url|words>` become
@@ -639,6 +696,7 @@ mod frame_tests {
             kind: super::DeliveryKind::Ask,
             needs_human: false,
             quotes: Default::default(),
+            auto_title: None,
         };
         let f = LinkFrame::AgentMessage { msg: serde_json::to_value(&d).unwrap() };
         match crate::bridge::machine::FromRelay::of(f) {
@@ -892,7 +950,41 @@ mod project_tests {
 
 #[cfg(test)]
 mod title_tests {
-    use super::request_title;
+    use super::{TitleMode, auto_title, request_title};
+
+    #[test]
+    fn the_auto_title_is_led_by_the_issue_the_request_starts_with() {
+        // The request as #agentops writes it: a linked issue, then what to do
+        let text = "[OPS-29](https://linear.app/x/issue/OPS-29) A7: name both threads\nmore";
+        assert_eq!(auto_title(Some("Auto titles"), text), "OPS-29 Auto titles");
+        // The title already carries it: not twice
+        assert_eq!(auto_title(Some("OPS-29 Auto titles"), text), "OPS-29 Auto titles");
+        // No title: the first line, whose words start with the issue already
+        assert_eq!(auto_title(None, text), "OPS-29 A7: name both threads");
+        // A bare id leading the text counts too; a word with a dash that is not an issue does not
+        assert_eq!(auto_title(Some("x"), "WORK-322 plan"), "WORK-322 x");
+        assert_eq!(auto_title(Some("x"), "re-run the tests"), "x");
+        assert_eq!(auto_title(Some("x"), "Ops-1 lower case"), "x");
+    }
+
+    #[test]
+    fn the_auto_title_drops_the_cut_mark() {
+        let t = auto_title(None, &"あ".repeat(100));
+        assert_eq!(t.chars().count(), 59);
+        assert!(!t.ends_with('…'));
+    }
+
+    #[test]
+    fn the_setting_reads_off_observe_on() {
+        assert_eq!(TitleMode::of(None), TitleMode::Off);
+        assert_eq!(TitleMode::of(Some("bogus")), TitleMode::Off);
+        assert_eq!(TitleMode::of(Some(" ON ")), TitleMode::On);
+        assert_eq!(TitleMode::of(Some("observe")), TitleMode::Observe);
+        assert_eq!(TitleMode::Off.title("x"), None);
+        assert_eq!(TitleMode::Observe.title("x").map(|t| t.apply), Some(false));
+        assert_eq!(TitleMode::On.title("x").map(|t| t.apply), Some(true));
+        assert_eq!(TitleMode::On.title(""), None);
+    }
 
     #[test]
     fn a_given_title_is_used_trimmed() {
@@ -1065,6 +1157,7 @@ mod owner_link_tests {
             kind: DeliveryKind::Ask,
             needs_human: false,
             quotes: crate::chat::OwnerQuotes { verified: Vec::new(), unverified: vec!["https://x".into()] },
+            auto_title: None,
         };
         let back: AgentDelivery = serde_json::from_value(serde_json::to_value(&d).unwrap()).unwrap();
         assert_eq!(back, d);

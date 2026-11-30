@@ -115,7 +115,7 @@ fn first_set(env: &[(String, String)], keys: &[&str]) -> Option<String> {
 
 impl Fleet {
     /// The first of `keys` that is set: the `.env` first, then the environment.
-    fn setting(&self, keys: &[&str]) -> Option<String> {
+    pub(super) fn setting(&self, keys: &[&str]) -> Option<String> {
         let file = self.dir.load_env().ok().unwrap_or_default();
         first_set(&file, keys).or_else(|| keys.iter().find_map(|key| std::env::var(key).ok()))
     }

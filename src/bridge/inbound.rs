@@ -747,6 +747,10 @@ impl Bridge {
             Some(crate::chat::DeliveryKind::Ask) => {
                 self.ledger.track_from_agent(&key, &msg.ts);
                 self.note_asked_from(&root_ts, &msg.channel, from_agent.as_ref());
+                // The request's title names this thread, if nothing has named it yet
+                if let Some(t) = from_agent.as_ref().and_then(|o| o.auto_title.as_ref()) {
+                    self.rename_thread(&key, crate::bridge::state::TitleAsk::auto(t), &ctx(None)).await;
+                }
             }
             Some(_) => self.ledger.track_agent_return(&key, &msg.ts),
             None => self.ledger.track(&key, &msg.ts),
@@ -781,7 +785,12 @@ impl Bridge {
         let envelope = envelope_guarded(
             msg,
             &root_ts,
-            self.thread_title(&root_ts),
+            // The name a request's title is giving the thread right now (the rename is on its way)
+            self.thread_title(&root_ts).or(from_agent
+                .as_ref()
+                .and_then(|o| o.auto_title.as_ref())
+                .filter(|t| t.apply)
+                .map(|t| t.name.as_str())),
             loop_guard,
             self.deps.clock.now_ms(),
         );
@@ -1634,7 +1643,7 @@ impl Bridge {
     }
 
     /// The name the thread's session carries now, as far as this Bridge knows.
-    fn thread_title(&self, root_ts: &str) -> Option<&str> {
+    pub(super) fn thread_title(&self, root_ts: &str) -> Option<&str> {
         self.threads.get(root_ts).and_then(|e| e.title.as_deref())
     }
 
