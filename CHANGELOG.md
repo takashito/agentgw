@@ -8,6 +8,9 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Changed
+- When ending a thread also closes the requests it had made, the notice now says why they closed, that their agents stop even if unfinished, and lists each request by its title with whether it was cut short; `exit` says how to pick the conversation up again, and replies from other channels name the request they answer.
+
 ## [0.78.1] - 2026-11-29
 
 ### Fixed

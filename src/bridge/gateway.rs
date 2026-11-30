@@ -477,7 +477,14 @@ pub mod link {
             outcome: String,
         },
         /// machine → gateway: a person typed `exit` in this thread (asked or asking — the gateway works out which).
-        AskEnded { channel: String, thread_ts: String },
+        AskEnded {
+            channel: String,
+            thread_ts: String,
+            /// What ended it — `exit`, `done` (a person) or `end_session` (its agent) — so the notice
+            /// can say why. Empty from an older machine: read as `exit`.
+            #[serde(default, skip_serializing_if = "String::is_empty")]
+            how: String,
+        },
         /// gateway → machine: read the project notes of this channel's folder. Answered with [`LinkFrame::ProjectRead`].
         ReadProject { req_id: String, channel: String },
         /// machine → gateway: the notes (empty when there are none).
@@ -1923,6 +1930,10 @@ struct Stop {
     canceled: bool,
     /// It closes because the thread that asked was closed.
     cascaded: bool,
+    /// The few words naming the request (empty when it has none).
+    title: String,
+    /// It still owed an answer when it closed: its agent is cut off mid-work, not just let go.
+    owed: bool,
 }
 
 /// A message ts for a stop whose line could not be posted: the delivery needs one of its own, and
@@ -1930,6 +1941,102 @@ struct Stop {
 fn stop_ts() -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     format!("{}.{:06}", now.as_secs(), now.subsec_micros())
+}
+
+/// The requests closed with the thread `channel`/`thread`, in the order a person reads them: each
+/// request right under the thread that made it, oldest first, with its depth (0 = made by the
+/// thread that was ended). A request whose asker is not in the list sits at the top.
+fn closed_tree<'a>(channel: &str, thread: &str, stops: &'a [Stop]) -> Vec<(usize, &'a Stop)> {
+    fn walk<'a>(ch: &str, th: &str, depth: usize, stops: &'a [Stop], used: &mut Vec<bool>, out: &mut Vec<(usize, &'a Stop)>) {
+        let mut below: Vec<usize> = (0..stops.len()).filter(|&i| !used[i] && stops[i].from_channel == ch && stops[i].from_thread == th).collect();
+        below.sort_by(|&a, &b| stops[a].thread.cmp(&stops[b].thread).then(stops[a].channel.cmp(&stops[b].channel)));
+        for i in below {
+            if used[i] {
+                continue;
+            }
+            used[i] = true;
+            out.push((depth, &stops[i]));
+            walk(&stops[i].channel, &stops[i].thread, depth + 1, stops, used, out);
+        }
+    }
+    let mut used = vec![false; stops.len()];
+    let mut out = Vec::new();
+    walk(channel, thread, 0, stops, &mut used, &mut out);
+    // Anything not reached from the ended thread (a broken chain) is still listed, not dropped
+    let mut rest: Vec<usize> = (0..stops.len()).filter(|&i| !used[i]).collect();
+    rest.sort_by(|&a, &b| stops[a].thread.cmp(&stops[b].thread));
+    for i in rest {
+        if !used[i] {
+            used[i] = true;
+            out.push((0, &stops[i]));
+            walk(&stops[i].channel, &stops[i].thread, 1, stops, &mut used, &mut out);
+        }
+    }
+    out
+}
+
+/// One request in [`closed_notice`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClosedLine {
+    depth: usize,
+    name: String,
+    link: String,
+    title: String,
+    /// It still owed an answer: its agent was stopped mid-work.
+    owed: bool,
+}
+
+/// What the thread that was ended is told about the requests that closed with it: what ended it
+/// (`how`: `exit` / `done` / `end_session`, empty = `exit` from an older machine), what that did to
+/// them (their agents stop, finished or not), how to carry on, and each request by name with whether
+/// it was cut off mid-work or had already answered. A bare list of channel links said none of this.
+fn closed_notice(how: &str, lines: &[ClosedLine]) -> String {
+    let n = lines.len();
+    let what = match (how, n) {
+        ("end_session", 1) => crate::t!(
+            "Claude ended this thread's session, so the request it had made was closed too.",
+            "Claude がこのスレッドのセッションを終了したので、このスレッドが出していた依頼も閉じました。"
+        ),
+        ("end_session", _) => crate::t!(
+            "Claude ended this thread's session, so the {n} requests it had made (and the ones they made) were closed too.",
+            "Claude がこのスレッドのセッションを終了したので、このスレッドが出していた依頼 {n} 件(その先の依頼も含む)も閉じました。"
+        ),
+        ("done", 1) => crate::t!(
+            "`done` ended this thread's session, so the request it had made was closed too.",
+            "`done` でこのスレッドのセッションを終了したので、このスレッドが出していた依頼も閉じました。"
+        ),
+        ("done", _) => crate::t!(
+            "`done` ended this thread's session, so the {n} requests it had made (and the ones they made) were closed too.",
+            "`done` でこのスレッドのセッションを終了したので、このスレッドが出していた依頼 {n} 件(その先の依頼も含む)も閉じました。"
+        ),
+        (_, 1) => crate::t!(
+            "`exit` ended this thread's session, so the request it had made was closed too.",
+            "`exit` でこのスレッドのセッションを終了したので、このスレッドが出していた依頼も閉じました。"
+        ),
+        _ => crate::t!(
+            "`exit` ended this thread's session, so the {n} requests it had made (and the ones they made) were closed too.",
+            "`exit` でこのスレッドのセッションを終了したので、このスレッドが出していた依頼 {n} 件(その先の依頼も含む)も閉じました。"
+        ),
+    };
+    let after = crate::t!(
+        "A closed request's agent stops, even if its work is not finished. Writing here again resumes this thread, not these requests: ask again for any that is still needed.",
+        "閉じた依頼のエージェントは、作業の途中でも止まります。このスレッドにまた書けばこのスレッドは再開しますが、閉じた依頼は戻りません。まだ要る物は、もう一度頼んでください。"
+    );
+    let list = lines
+        .iter()
+        .map(|l| {
+            let indent = "    ".repeat(l.depth);
+            let place = if l.link.is_empty() { l.name.clone() } else { format!("[{}]({})", l.name, l.link) };
+            let title = if l.title.is_empty() { String::new() } else { format!(" {}", l.title) };
+            let state = match l.owed {
+                true => crate::t!(":octagonal_sign: stopped before it finished", ":octagonal_sign: 途中で止めた"),
+                false => crate::t!(":white_check_mark: had already answered", ":white_check_mark: 返事は済んでいた"),
+            };
+            format!("{indent}• {place}{title} — {state}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(":lock: {what}\n{after}\n{list}")
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -3974,7 +4081,7 @@ impl Fleet {
                 posted_in_asker,
                 kind,
             } => self.on_agent_reply(&channel, &thread_ts, &ts, text, needs_human, &outcome, posted_in_asker, &kind).await,
-            link::LinkFrame::AskEnded { channel, thread_ts } => self.on_ask_ended(&channel, &thread_ts).await,
+            link::LinkFrame::AskEnded { channel, thread_ts, how } => self.on_ask_ended(&channel, &thread_ts, &how).await,
             link::LinkFrame::NeedsHuman { channel, thread_ts, ts, closed_too, what, todo } => {
                 self.on_needs_human(&channel, &thread_ts, &ts, closed_too, &what, &todo).await
             }
@@ -5373,11 +5480,11 @@ impl Fleet {
         if let Some(canceled) = top
             && let Some((_, r)) = asks.get(thread).filter(|(ch, _)| ch == channel)
         {
-            stops.push(Stop { channel: channel.into(), thread: thread.into(), from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled, cascaded: false });
+            stops.push(Stop { channel: channel.into(), thread: thread.into(), from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled, cascaded: false, title: r.title.clone().unwrap_or_default(), owed: r.outstanding });
         }
         for (ch, ts) in crate::bridge::asks::open_asks_below(&asks, channel, thread) {
             if let Some((_, r)) = asks.get(&ts).filter(|(c, _)| *c == ch) {
-                stops.push(Stop { channel: ch, thread: ts, from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled: true, cascaded: true });
+                stops.push(Stop { channel: ch, thread: ts, from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled: true, cascaded: true, title: r.title.clone().unwrap_or_default(), owed: r.outstanding });
             }
         }
         let mut notes = Vec::new();
@@ -5420,8 +5527,8 @@ impl Fleet {
             let from_channel = &s.from_channel;
             let said = match s.canceled {
                 _ if s.cascaded => crate::t!(
-                    "The thread in <#{from_channel}> that asked for this was closed, so this thread is closed too, without completing it.",
-                    "このスレッドに依頼した <#{from_channel}> のスレッドが閉じられたので、このスレッドも完了にせずに閉じました。"
+                    "The thread in <#{from_channel}> that asked for this was closed, so this thread is closed too, without completing it. Its agent stops here, finished or not, and nothing more goes back to <#{from_channel}>.",
+                    "このスレッドに依頼した <#{from_channel}> のスレッドが閉じられたので、このスレッドも完了にせずに閉じました。このスレッドのエージェントは、作業の途中でもここで止まり、<#{from_channel}> へは何も返りません。"
                 ),
                 false => crate::t!("<#{from_channel}> marked this thread done.", "<#{from_channel}> がこのスレッドを完了にしました。"),
                 true => crate::t!(
@@ -5493,7 +5600,7 @@ impl Fleet {
             .iter()
             .filter_map(|(ts, (ch, r))| {
                 let how = r.stop_owed.as_deref()?;
-                Some((r.reopenable, Stop { channel: ch.clone(), thread: ts.clone(), from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled: how != "done", cascaded: false }))
+                Some((r.reopenable, Stop { channel: ch.clone(), thread: ts.clone(), from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled: how != "done", cascaded: false, title: r.title.clone().unwrap_or_default(), owed: r.outstanding }))
             })
             .collect();
         for (quiet, s) in owed {
@@ -5936,10 +6043,13 @@ impl Fleet {
         };
         let (shown, for_agent, kind) = if outcome == "reply" {
             let name = self.channel_label(channel).await;
+            // Which request it answers: a bare "Reply from #x" link left the reader guessing when a
+            // thread had several asks out to the same channel
+            let about = row.title.as_deref().filter(|t| !t.is_empty()).map(|t| format!(" — {t}")).unwrap_or_default();
             let shown = if held {
-                crate::t!(":hourglass_flowing_sand: [Progress from {name}]({link})", ":hourglass_flowing_sand: [{name} の途中経過]({link})")
+                crate::t!(":hourglass_flowing_sand: [Progress from {name}]({link}){about}", ":hourglass_flowing_sand: [{name} の途中経過]({link}){about}")
             } else {
-                crate::t!(":leftwards_arrow_with_hook: [Reply from {name}]({link})", ":leftwards_arrow_with_hook: [{name} からの返事]({link})")
+                crate::t!(":leftwards_arrow_with_hook: [Reply from {name}]({link}){about}", ":leftwards_arrow_with_hook: [{name} からの返事]({link}){about}")
             };
             (shown, text, crate::chat::DeliveryKind::Reply)
         } else {
@@ -6251,33 +6361,28 @@ impl Fleet {
         }
     }
 
-    /// One line in the thread that was ended, linking each request that closed with it (top first).
-    async fn tell_what_closed_with(&self, channel: &str, thread: &str, stops: &[Stop]) {
-        let mut links = Vec::new();
-        for s in stops.iter().rev() {
+    /// The notice in the thread that was ended, listing each request that closed with it.
+    async fn tell_what_closed_with(&self, channel: &str, thread: &str, stops: &[Stop], how: &str) {
+        let mut shown = Vec::new();
+        for (depth, s) in closed_tree(channel, thread, stops) {
             let name = self.channel_label(&s.channel).await;
             let link = self.api.get_permalink(&s.channel, &s.thread).await.unwrap_or_default();
-            links.push(if link.is_empty() { name } else { format!("[{name}]({link})") });
+            shown.push(ClosedLine { depth, name, link, title: s.title.clone(), owed: s.owed });
         }
-        let list = links.join(", ");
-        let said = crate::t!(
-            "The requests this thread had sent were closed with it: {list}",
-            "このスレッドが出していた依頼も閉じました: {list}"
-        );
-        self.post(channel, Some(thread), &said).await;
+        self.post(channel, Some(thread), &closed_notice(how, &shown)).await;
     }
 
     /// `exit` (or `end_session`) in `channel`/`thread`: an exchange asked into it ends, and every
     /// exchange still open below it is closed the way `end_ask` closes one, down the whole chain.
     /// (They used to keep running and only stop passing replies back; the agents below worked on
     /// for nobody.) A person writing in the thread again resumes its agent, not the closed asks.
-    async fn on_ask_ended(&self, channel: &str, thread: &str) {
+    async fn on_ask_ended(&self, channel: &str, thread: &str, how: &str) {
         let stops = self.close_tree(channel, thread, None, false).await;
         self.send_stops(&stops, false).await;
         // Said where the person ended it too: `exit` reads as "resume later", and the work it had
         // asked for is gone for good — nobody would know without this line
         if !stops.is_empty() {
-            self.tell_what_closed_with(channel, thread, &stops).await;
+            self.tell_what_closed_with(channel, thread, &stops, how).await;
         }
         let touched: Vec<(String, String)> = self
             .asks
@@ -7383,6 +7488,75 @@ fn needs_human_text(mention: &str, name: &str, link: &str, what: &str, todo: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn closed(ch: &str, th: &str, from: (&str, &str), title: &str, owed: bool) -> Stop {
+        Stop {
+            channel: ch.into(),
+            thread: th.into(),
+            from_channel: from.0.into(),
+            from_thread: from.1.into(),
+            canceled: true,
+            cascaded: from != ("C0", "1.0"),
+            title: title.into(),
+            owed,
+        }
+    }
+
+    /// The requests closed with a thread read as a tree: each one right under the thread that made it,
+    /// oldest first, whatever order the close went in (bottom first). One whose asker is missing is
+    /// still listed.
+    #[test]
+    fn closed_requests_are_listed_under_the_thread_that_made_them() {
+        let stops = vec![
+            closed("C3", "3.0", ("C1", "1.0"), "grandchild", true),
+            closed("C2", "2.0", ("C0", "1.0"), "second", false),
+            closed("C1", "1.0", ("C0", "1.0"), "first", true),
+            closed("C9", "9.0", ("C8", "8.0"), "stray", true),
+        ];
+        let got: Vec<(usize, &str)> = closed_tree("C0", "1.0", &stops).into_iter().map(|(d, s)| (d, s.title.as_str())).collect();
+        assert_eq!(got, vec![(0, "first"), (1, "grandchild"), (0, "second"), (0, "stray")]);
+    }
+
+    /// The notice says what ended the thread, that the closed requests' agents stop even mid-work, how
+    /// to carry on, and names each request with whether it was cut off or had already answered — a
+    /// bare row of channel links said none of it.
+    #[test]
+    fn the_closed_notice_says_why_what_it_did_and_which_requests() {
+        let lines = vec![
+            ClosedLine { depth: 0, name: "#agentops".into(), link: "https://slack/a".into(), title: "OPS-38 fix the errors".into(), owed: true },
+            ClosedLine { depth: 1, name: "#agentgw".into(), link: String::new(), title: String::new(), owed: false },
+        ];
+        let text = closed_notice("exit", &lines);
+        assert_eq!(
+            text,
+            ":lock: `exit` ended this thread's session, so the 2 requests it had made (and the ones they made) were closed too.\n\
+             A closed request's agent stops, even if its work is not finished. Writing here again resumes this thread, not these requests: ask again for any that is still needed.\n\
+             • [#agentops](https://slack/a) OPS-38 fix the errors — :octagonal_sign: stopped before it finished\n    \
+             • #agentgw — :white_check_mark: had already answered"
+        );
+        // An older machine does not say what ended it: read as `exit`
+        assert_eq!(closed_notice("", &lines), text);
+        assert!(closed_notice("done", &lines[..1]).starts_with(":lock: `done` ended this thread's session, so the request it had made was closed too."));
+        assert!(closed_notice("end_session", &lines[..1]).starts_with(":lock: Claude ended this thread's session"));
+    }
+
+    /// No mention, nothing that wakes the Owner: the notice is for whoever reads the thread.
+    #[test]
+    fn the_closed_notice_mentions_nobody() {
+        let lines = vec![ClosedLine { depth: 0, name: "#a".into(), link: "https://slack/a".into(), title: "t".into(), owed: true }];
+        let text = closed_notice("exit", &lines);
+        assert!(!text.contains("<@") && !text.contains("<!"), "{text}");
+    }
+
+    /// Japanese reads naturally too (the CLI language; Slack posts are English).
+    #[test]
+    fn the_closed_notice_in_japanese() {
+        let _ja = crate::i18n::pin(crate::i18n::Lang::Ja);
+        let lines = vec![ClosedLine { depth: 0, name: "#a".into(), link: String::new(), title: "WORK-1 題".into(), owed: true }];
+        let text = closed_notice("exit", &lines);
+        assert!(text.starts_with(":lock: `exit` でこのスレッドのセッションを終了したので、このスレッドが出していた依頼も閉じました。"), "{text}");
+        assert!(text.contains("• #a WORK-1 題 — :octagonal_sign: 途中で止めた"), "{text}");
+    }
 
     const TOKEN: &str = "the-shared-secret";
 
@@ -11012,6 +11186,19 @@ mod ask_tests {
         assert!(!r.fleet.asks.lock().await[&thread].1.outstanding);
     }
 
+    /// The line in the asking thread names the request it answers, not just the channel: a thread with
+    /// several asks out to one channel could not tell which "Reply from #lead" was which.
+    #[tokio::test]
+    async fn the_reply_line_names_the_request() {
+        let mut r = rig("reply-title", FakeChat::in_channels(&[("C2", "lead")]));
+        let out = r.fleet.ask("C1", "1.1", "C2", None, "plan", Some("OPS-1 make a plan"), &[]).await.unwrap();
+        let _ = r.msgs.try_recv();
+        let thread = out["thread_ts"].as_str().unwrap().to_string();
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "reply", "done")).await;
+        let line = calls(&r.api).into_iter().find(|c| c.contains(" C1 1.1 ") && c.contains("Reply from"));
+        assert!(line.as_deref().is_some_and(|l| l.ends_with("— OPS-1 make a plan")), "{line:?}");
+    }
+
     /// A request left hanging in C1/1.1 is picked up from C1/9.9: the follow-up goes in, the exchange
     /// moves to 9.9 (replies, `end_ask`), and 1.1 is told in one line.
     #[tokio::test]
@@ -11123,7 +11310,7 @@ mod ask_tests {
     #[tokio::test]
     async fn after_exit_another_thread_asks_anew_instead_of_taking_over() {
         let (mut r, thread) = approved("takeoverclosed").await;
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new() }).await;
         while r.msgs.try_recv().is_ok() {}
         assert!(r.fleet.ask("C1", "9.9", "C2", Some(&thread), "go on", None, &[]).await.unwrap_err().contains("new thread"));
         assert!(r.fleet.ask("C1", "9.9", "C2", None, "go on", None, &[]).await.is_ok());
@@ -11247,7 +11434,7 @@ mod ask_tests {
     async fn exit_in_the_asking_thread_closes_what_it_asked() {
         let (mut r, thread) = approved("closed").await;
         let before = calls(&r.api).len();
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new() }).await;
         assert_eq!(r.fleet.asks.lock().await[&thread].1.state, AskState::Ended);
         let m = r.msgs.try_recv().expect("the asked thread is told to end");
         assert_eq!((m.channel.as_str(), m.thread_ts.as_deref(), m.text.as_str()), ("C2", Some(thread.as_str()), crate::chat::END_CANCELED));
@@ -11257,9 +11444,9 @@ mod ask_tests {
             "{:?}",
             &calls(&r.api)[before..]
         );
-        // The thread that was ended says so too, with a link to each request closed with it
-        let line = calls(&r.api)[before..].iter().find(|c| c.contains(" C1 1.1 ") && c.contains("were closed with it")).cloned();
-        assert!(line.as_deref().is_some_and(|l| l.contains(&format!("(https://slack/C2/{thread})"))), "{line:?}");
+        // The thread that was ended says so too: why, what it did, and each request by name and link
+        let line = calls(&r.api)[before..].iter().find(|c| c.contains(" C1 1.1 ") && c.contains("`exit` ended this thread's session")).cloned();
+        assert!(line.as_deref().is_some_and(|l| l.contains(&format!("(https://slack/C2/{thread})")) && l.contains("agent stops")), "{line:?}");
         // The last turn's answer still comes: the closed thread is not woken
         r.fleet.on_machine_frame("parent", reply_frame(&thread, "reply", "one")).await;
         r.fleet.on_machine_frame("parent", reply_frame(&thread, "stopped", "")).await;
@@ -11272,7 +11459,7 @@ mod ask_tests {
     #[tokio::test]
     async fn a_person_back_after_exit_does_not_reopen_the_asks_it_closed() {
         let (mut r, thread) = approved("reopen").await;
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new() }).await;
         let post = serde_json::json!({"channel": "C1", "user": "U_OWNER", "text": "go on", "ts": "1.9", "thread_ts": "1.1"});
         r.fleet.on_event("message", &post).await;
         while r.msgs.try_recv().is_ok() {}
@@ -11428,7 +11615,7 @@ mod ask_tests {
     #[tokio::test]
     async fn exit_without_asks_adds_no_line() {
         let r = rig("exitplain", FakeChat::in_channels(&[]));
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new() }).await;
         assert!(calls(&r.api).iter().all(|c| !c.starts_with("post")), "{:?}", calls(&r.api));
     }
 
@@ -11473,7 +11660,7 @@ mod ask_tests {
     #[tokio::test]
     async fn exit_in_the_asked_thread_ends_the_exchange() {
         let (r, thread) = approved("target-exit").await;
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C2".into(), thread_ts: thread.clone() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C2".into(), thread_ts: thread.clone(), how: String::new() }).await;
         assert_eq!(r.fleet.asks.lock().await[&thread].1.state, AskState::Ended);
         assert!(r.fleet.ask("C1", "1.1", "C2", Some(&thread), "more", None, &[]).await.unwrap_err().contains("new thread"));
     }
@@ -11522,7 +11709,7 @@ mod ask_tests {
     #[tokio::test]
     async fn no_person_needed_notice_once_the_exchange_ended() {
         let (r, thread) = approved("humanended").await;
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C2".into(), thread_ts: thread.clone() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C2".into(), thread_ts: thread.clone(), how: String::new() }).await;
         let before = calls(&r.api).len();
         r.fleet.on_machine_frame("parent", link::LinkFrame::NeedsHuman { channel: "C2".into(), thread_ts: thread, ts: "2.9".into(), closed_too: false, what: String::new(), todo: String::new() }).await;
         assert!(calls(&r.api)[before..].iter().all(|c| !c.contains("person is needed")), "{:?}", &calls(&r.api)[before..]);

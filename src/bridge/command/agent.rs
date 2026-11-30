@@ -150,14 +150,9 @@ impl Bridge {
     /// continues the same session with `--resume`. A running turn is waited for, not cut (unlike stop):
     /// so the farewell lands **below** the agent's last reply. Only `done` marks the thread finished.
     pub(super) async fn user_exit(&mut self, msg: &InboundMsg, key: &ThreadKey, root_ts: &str, done: bool, ctx: &LogCtx) {
-        let line = match done {
-            true => crate::t!(
-                "Marked this thread done and ended the Claude Code session.",
-                "このスレッドを完了にして、Claude Code のセッションを終了しました。"
-            ),
-            false => crate::t!("Ended the Claude Code session.", "Claude Code のセッションを終了しました。"),
-        };
-        self.end_agent(&msg.channel, key, root_ts, ctx, true, Some(line.to_string()), done).await;
+        let line = exit_line(done);
+        let how = if done { "done" } else { "exit" };
+        self.end_agent(&msg.channel, key, root_ts, ctx, Some(how), Some(line), done).await;
     }
 
     /// Whether this thread has an agent process alive right now.
@@ -183,12 +178,13 @@ impl Bridge {
                 "Claude がセッションを終了しました(完了にはしていません)。"
             ),
         };
-        self.end_agent(channel, key, root_ts, ctx, true, Some(line.to_string()), done).await;
+        self.end_agent(channel, key, root_ts, ctx, Some("end_session"), Some(line.to_string()), done).await;
     }
 
     /// What `exit` does, also used when the agent that asked this thread ends it (`end_ask`). Then
-    /// `tell` is false: the gateway has ended the exchange already, and the asker is the one who
-    /// ended it, so nothing goes back. `line` is what the thread is told (None: said already);
+    /// `tell` is None: the gateway has ended the exchange already, and the asker is the one who
+    /// ended it, so nothing goes back. Otherwise it names what ended it (`exit` / `done` /
+    /// `end_session`), which the gateway quotes when it lists the requests closed with the thread. `line` is what the thread is told (None: said already);
     /// `done` puts ✅ on the thread's first post.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::bridge) async fn end_agent(
@@ -197,7 +193,7 @@ impl Bridge {
         key: &ThreadKey,
         root_ts: &str,
         ctx: &LogCtx,
-        tell: bool,
+        tell: Option<&str>,
         line: Option<String>,
         done: bool,
     ) {
@@ -208,12 +204,13 @@ impl Bridge {
             done,
         });
         // An exchange between agents through this thread ends here, whichever end it is
-        if tell {
+        if let Some(how) = tell {
             self.tell_asker(key, "exited", String::new());
             if let Some(up) = &self.ask_gateway {
                 let _ = up.send(crate::bridge::gateway::link::LinkFrame::AskEnded {
                     channel: channel.to_string(),
                     thread_ts: root_ts.to_string(),
+                    how: how.to_string(),
                 });
             }
         } else {
@@ -1766,6 +1763,21 @@ pub(super) fn help_sections(agent: &dyn Agent) -> Vec<(String, Vec<(String, Stri
     ]
 }
 
+/// What a person's `exit` (or `done`) posts in the thread: what ended, and that it is not gone —
+/// "Ended the session" alone read as final, and nobody could tell that writing again picks it up.
+pub(in crate::bridge) fn exit_line(done: bool) -> String {
+    match done {
+        true => crate::t!(
+            "Marked this thread done and ended the Claude Code session. Write in this thread again to pick the conversation up where it left off.",
+            "このスレッドを完了にして、Claude Code のセッションを終了しました。このスレッドにまた書けば、続きから再開します。"
+        ),
+        false => crate::t!(
+            "Ended the Claude Code session. Write in this thread again to pick the conversation up where it left off.",
+            "Claude Code のセッションを終了しました。このスレッドにまた書けば、続きから再開します。"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1964,3 +1976,4 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
         );
     }
 }
+

@@ -3553,9 +3553,9 @@ mod tests {
     #[tokio::test]
     async fn only_done_marks_the_thread_with_a_check() {
         for (n, (word, check, line)) in [
-            ("exit", false, "Ended the Claude Code session."),
-            ("bye", false, "Ended the Claude Code session."),
-            ("done", true, "Marked this thread done and ended the Claude Code session."),
+            ("exit", false, "Ended the Claude Code session. Write in this thread again to pick the conversation up where it left off."),
+            ("bye", false, "Ended the Claude Code session. Write in this thread again to pick the conversation up where it left off."),
+            ("done", true, "Marked this thread done and ended the Claude Code session. Write in this thread again to pick the conversation up where it left off."),
         ]
         .into_iter()
         .enumerate()
@@ -3773,8 +3773,9 @@ mod tests {
         b.on_inbound(&bye).await;
         let mut ended = false;
         while let Ok(f) = up.try_recv() {
-            if let crate::bridge::gateway::link::LinkFrame::AskEnded { channel, thread_ts } = f {
-                ended = channel == "C_ADMIN" && thread_ts == ROOT;
+            if let crate::bridge::gateway::link::LinkFrame::AskEnded { channel, thread_ts, how } = f {
+                // It says what ended it, for the gateway's notice of what closed with the thread
+                ended = channel == "C_ADMIN" && thread_ts == ROOT && how == "exit";
             }
         }
         assert!(ended, "the gateway hears the exit");

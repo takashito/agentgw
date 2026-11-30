@@ -565,7 +565,7 @@ impl Bridge {
                 "bridge",
                 &format!("slack-events: ended by the asking agent ({}) msg={} channel={}", if done { "done" } else { "canceled" }, msg.ts, msg.channel),
             );
-            self.end_agent(&msg.channel, &key, &root_ts, &ctx(None), false, None, done).await;
+            self.end_agent(&msg.channel, &key, &root_ts, &ctx(None), None, None, done).await;
             return;
         }
 
