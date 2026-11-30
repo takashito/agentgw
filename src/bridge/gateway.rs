@@ -2001,8 +2001,8 @@ struct ClosedLine {
 fn closed_notice(lines: &[ClosedLine], reopen: bool) -> String {
     let n = lines.len();
     let head = match n {
-        1 => crate::t!("Also closed the request this thread had made:", "このスレッドから出した依頼も閉じました:"),
-        _ => crate::t!("Also closed the {n} requests made from this thread:", "このスレッドから出した依頼 {n} 件も閉じました:"),
+        1 => crate::t!("Closed the request this thread had made:", "このスレッドから出した依頼を閉じました:"),
+        _ => crate::t!("Closed the {n} requests made from this thread:", "このスレッドから出した依頼 {n} 件を閉じました:"),
     };
     let list = lines
         .iter()
@@ -7847,7 +7847,7 @@ mod tests {
         ];
         assert_eq!(
             closed_notice(&lines, false),
-            ":lock: Also closed the 2 requests made from this thread:\n\
+            ":lock: Closed the 2 requests made from this thread:\n\
              • [#agentops](https://slack/a) OPS-38 fix the errors — :octagonal_sign: stopped before answering\n    \
              • #agentgw — :white_check_mark: answered\n\
              A stopped one does not come back: ask again if it is still needed."
@@ -7857,7 +7857,7 @@ mod tests {
         let answered = vec![ClosedLine { depth: 0, name: "#cos-hq".into(), link: "https://slack/c".into(), title: "OPS-46 a title".into(), owed: false }];
         assert_eq!(
             closed_notice(&answered, true),
-            ":lock: Also closed the request this thread had made:\n• [#cos-hq](https://slack/c) OPS-46 a title — :white_check_mark: answered"
+            ":lock: Closed the request this thread had made:\n• [#cos-hq](https://slack/c) OPS-46 a title — :white_check_mark: answered"
         );
     }
 
@@ -7883,7 +7883,7 @@ mod tests {
         let _ja = crate::i18n::pin(crate::i18n::Lang::Ja);
         let lines = vec![ClosedLine { depth: 0, name: "#a".into(), link: String::new(), title: "WORK-1 題".into(), owed: true }];
         let text = closed_notice(&lines, false);
-        assert!(text.starts_with(":lock: このスレッドから出した依頼も閉じました:\n"), "{text}");
+        assert!(text.starts_with(":lock: このスレッドから出した依頼を閉じました:\n"), "{text}");
         assert!(text.contains("• #a WORK-1 題 — :octagonal_sign: 返事の前に止めた"), "{text}");
     }
 
@@ -11832,7 +11832,7 @@ mod ask_tests {
             &calls(&r.api)[before..]
         );
         // The thread that was ended says so too, as Markdown so the link renders: each request by name and link
-        let line = calls(&r.api)[before..].iter().find(|c| c.starts_with("post_md C1 1.1 ") && c.contains("Also closed the request")).cloned();
+        let line = calls(&r.api)[before..].iter().find(|c| c.starts_with("post_md C1 1.1 ") && c.contains("Closed the request")).cloned();
         assert!(line.as_deref().is_some_and(|l| l.contains(&format!("(https://slack/C2/{thread})"))), "{line:?}");
         // The last turn's answer still comes: the closed thread is not woken
         r.fleet.on_machine_frame("parent", reply_frame(&thread, "reply", "one")).await;
