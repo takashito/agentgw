@@ -6553,6 +6553,8 @@ impl Fleet {
             .await
             .get(thread)
             .is_some_and(|(ch, r)| ch == channel && r.state != crate::bridge::state::AskState::Ended);
+        // Its board stops here: the post that ends the thread lists what closed with it
+        self.let_board_go(channel, thread);
         let mut stops = self.close_tree(channel, thread, None, false).await;
         // What the threads closed with it are told: theirs was exited, or closed (done)
         for s in &mut stops {
@@ -13186,7 +13188,7 @@ mod ask_tests {
         while r.msgs.try_recv().is_ok() {}
         r.fleet.board_round(now + 180_000).await;
         let last = board_texts(&r, "C1").pop().unwrap();
-        assert!(last.starts_with(&format!("update_md C1 {post_ts} ")) && last.contains(":white_check_mark:") && !last.contains(":large_"), "{last}");
+        assert!(last.starts_with(&format!("update_md C1 {post_ts} ")) && last.contains(":lock: 2 closed") && !last.contains(":large_"), "{last}");
         let n = calls(&r.api).len();
         r.fleet.board_round(now + 240_000).await;
         assert!(!calls(&r.api)[n..].iter().any(|c| c.contains(":clipboard:")), "left alone");

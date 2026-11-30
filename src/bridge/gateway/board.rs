@@ -182,7 +182,8 @@ impl Status {
             Status::Failed => crate::t!(":red_circle: stopped (its last turn failed)", ":red_circle: 止まった(最後のターンが失敗)"),
             Status::Gone => crate::t!(":red_circle: stopped (its agent went away)", ":red_circle: 止まった(エージェントが落ちた)"),
             Status::Unreadable => crate::t!(":white_circle: cannot be read (machine offline?)", ":white_circle: 様子が読めない(マシンがオフライン?)"),
-            Status::Finished => crate::t!(":white_check_mark: finished", ":white_check_mark: 終わった"),
+            // Closed, however: whether its answer came first is not kept, so it is not called "finished"
+            Status::Finished => crate::t!(":lock: closed", ":lock: 閉じた"),
         }
     }
 }
@@ -210,7 +211,7 @@ pub fn render(lines: &[Line], budget: usize) -> String {
             parts.push(crate::t!("…and {more} more", "…ほか {more} 件"));
         }
         if finished > 0 {
-            parts.push(crate::t!(":white_check_mark: {finished} finished", ":white_check_mark: 終わった依頼 {finished} 件"));
+            parts.push(crate::t!(":lock: {finished} closed", ":lock: 閉じた依頼 {finished} 件"));
         }
         parts.join("\n")
     };
@@ -245,7 +246,7 @@ fn line(l: &Line) -> String {
 fn heading(now: u64, finished: bool) -> String {
     let t = hhmm(now);
     if finished {
-        crate::t!(":clipboard: *Asks from this thread* — all finished ({t})", ":clipboard: *このスレッドからの依頼* — すべて終わりました({t})")
+        crate::t!(":clipboard: *Asks from this thread* — all closed ({t})", ":clipboard: *このスレッドからの依頼* — すべて閉じました({t})")
     } else {
         crate::t!(":clipboard: *Asks from this thread* (updated {t})", ":clipboard: *このスレッドからの依頼*({t} 更新)")
     }
@@ -347,6 +348,18 @@ impl Fleet {
         }
         rlog("info", &format!("board: switched on; counting asks made from {}", crate::clock::iso8601(ms)));
         ms
+    }
+
+    /// The thread `channel`/`thread` was ended (exit / done / end_session): its board is let go as it
+    /// stands. The post that ends the thread lists what closed with it; a last board saying the same
+    /// below it was a repeat, and called asks cut off before answering "finished".
+    pub(crate) fn let_board_go(&self, channel: &str, thread: &str) {
+        let key = format!("{channel}:{thread}");
+        let had = self.board_book().boards.get_mut(&key).map(|b| b.done = true).is_some();
+        if had {
+            rlog("info", &format!("board: {key} ended with its thread; not rewritten"));
+            self.save_boards();
+        }
     }
 
     fn save_boards(&self) {
@@ -644,7 +657,7 @@ mod tests {
         );
         assert!(body.contains("[#a]") && body.contains("[#b]"), "{body}");
         assert!(!body.contains("[#c]") && !body.contains("[#d]"), "{body}");
-        assert!(body.ends_with("終わった依頼 2 件") || body.ends_with("2 finished"), "{body}");
+        assert!(body.ends_with("閉じた依頼 2 件") || body.ends_with("2 closed"), "{body}");
     }
 
     #[test]
