@@ -170,12 +170,12 @@ impl Bridge {
     pub(in crate::bridge) async fn agent_exit(&mut self, channel: &str, key: &ThreadKey, root_ts: &str, done: bool, ctx: &LogCtx) {
         let line = match done {
             true => crate::t!(
-                "Claude marked this thread done and ended its session.",
-                "Claude がこのスレッドを完了にして、セッションを終了しました。"
+                "Claude marked this thread done and ended the session. To continue, write here again.",
+                "Claude がこのスレッドを完了にして、セッションを終えました。続けるときは、ここにまた書いてください。"
             ),
             false => crate::t!(
-                "Claude ended its session without marking this thread done.",
-                "Claude がセッションを終了しました(完了にはしていません)。"
+                "Claude ended the session without marking this thread done. To continue, write here again.",
+                "Claude がセッションを終えました(完了にはしていません)。続けるときは、ここにまた書いてください。"
             ),
         };
         self.end_agent(channel, key, root_ts, ctx, Some("end_session"), Some(line.to_string()), done).await;
@@ -1768,12 +1768,12 @@ pub(super) fn help_sections(agent: &dyn Agent) -> Vec<(String, Vec<(String, Stri
 pub(in crate::bridge) fn exit_line(done: bool) -> String {
     match done {
         true => crate::t!(
-            "Marked this thread done and ended the Claude Code session. Write in this thread again to pick the conversation up where it left off.",
-            "このスレッドを完了にして、Claude Code のセッションを終了しました。このスレッドにまた書けば、続きから再開します。"
+            "Marked this thread done and ended the session. To continue, write here again.",
+            "このスレッドを完了にして、セッションを終えました。続けるときは、ここにまた書いてください。"
         ),
         false => crate::t!(
-            "Ended the Claude Code session. Write in this thread again to pick the conversation up where it left off.",
-            "Claude Code のセッションを終了しました。このスレッドにまた書けば、続きから再開します。"
+            "Ended the session. To continue, write here again.",
+            "セッションを終えました。続けるときは、ここにまた書いてください。"
         ),
     }
 }

@@ -3614,9 +3614,9 @@ mod tests {
     #[tokio::test]
     async fn only_done_marks_the_thread_with_a_check() {
         for (n, (word, check, line)) in [
-            ("exit", false, "Ended the Claude Code session. Write in this thread again to pick the conversation up where it left off."),
-            ("bye", false, "Ended the Claude Code session. Write in this thread again to pick the conversation up where it left off."),
-            ("done", true, "Marked this thread done and ended the Claude Code session. Write in this thread again to pick the conversation up where it left off."),
+            ("exit", false, "Ended the session. To continue, write here again."),
+            ("bye", false, "Ended the session. To continue, write here again."),
+            ("done", true, "Marked this thread done and ended the session. To continue, write here again."),
         ]
         .into_iter()
         .enumerate()
@@ -3683,8 +3683,8 @@ mod tests {
     #[tokio::test]
     async fn the_agent_ends_its_own_session() {
         for (kind, check, line) in [
-            ("end_done", true, "Claude marked this thread done and ended its session."),
-            ("end", false, "Claude ended its session without marking this thread done."),
+            ("end_done", true, "Claude marked this thread done and ended the session. To continue, write here again."),
+            ("end", false, "Claude ended the session without marking this thread done. To continue, write here again."),
         ] {
             let (d, slack, _agent, _clock) = flow_deps(&format!("self-{kind}"));
             let (mut b, _fx) = Bridge::for_test(d);
