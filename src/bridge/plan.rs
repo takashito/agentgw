@@ -13,13 +13,50 @@
 //! once: it is taken ([`PlanBook::take_report`]) when the agent turns to other work (another tool)
 //! or its turn ends, and carries the whole run.
 //!
-//! Pure state, like [`crate::bridge::mirror`]. Memory only: after a restart the plan is learned
-//! again from the next `TodoWrite`, or from the `TaskCreate` / `TaskUpdate` calls that follow (an
-//! update for an item never seen is taken as it comes).
+//! Pure state, like [`crate::bridge::mirror`], kept in memory. **After a restart** the plan is
+//! learned again: `TodoWrite` carries the whole list, and for `TaskCreate` / `TaskUpdate` the items
+//! are read back from the list Claude Code saves on disk ([`task_dir`] / [`read_saved`]), so the next
+//! report still counts every item rather than only those touched since the restart. Without that
+//! file an update for an item never seen is taken as it comes.
 
 use crate::chat::ThreadKey;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Where Claude Code saves `session_id`'s task list (`TaskCreate` / `TaskUpdate`): one
+/// `<id>.json` per item in `<config>/tasks/<session id>/`, the config folder being
+/// `CLAUDE_CONFIG_DIR` or `~/.claude`. None in tests (never the real user's files) or for an id
+/// that is not a plain name.
+pub fn task_dir(session_id: &str) -> Option<PathBuf> {
+    if cfg!(test) || session_id.is_empty() || !session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    let config = match std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(crate::state_dir::home_env()?).join(".claude"),
+    };
+    Some(config.join("tasks").join(session_id))
+}
+
+/// The task list saved in `dir` (`{"id", "subject", "status", …}` per file), in id order. None
+/// when there is no such folder or no item could be read.
+pub fn read_saved(dir: &Path) -> Option<Vec<Item>> {
+    let mut items: Vec<Item> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+            let id = v["id"].as_str().map(str::to_string).or_else(|| v["id"].as_u64().map(|n| n.to_string()))?;
+            let subject = v["subject"].as_str()?.trim().to_string();
+            let status = Status::of(v["status"].as_str().unwrap_or("pending"))?;
+            Some(Item { id, subject, status })
+        })
+        .collect();
+    items.sort_by(|a, b| (a.id.parse::<u64>().unwrap_or(u64::MAX), &a.id).cmp(&(b.id.parse::<u64>().unwrap_or(u64::MAX), &b.id)));
+    (!items.is_empty()).then_some(items)
+}
 
 /// Whether a tool is one of the task-list tools this reads.
 pub fn is_task_tool(name: &str) -> bool {
@@ -90,7 +127,23 @@ impl PlanBook {
     /// A task-list tool went through in `key`'s thread (`PostToolUse`). False when nothing in the
     /// plan changed (another tool, or a call that changed nothing).
     pub fn apply(&mut self, key: &ThreadKey, tool: &str, input: &Value, response: &Value) -> bool {
+        self.apply_saved(key, tool, input, response, None)
+    }
+
+    /// [`apply`](Self::apply), with the list Claude Code saved on disk (already holding this call).
+    /// When this thread's plan is not known — the Bridge restarted since it was made — the plan
+    /// starts from the saved list, minus the item this call touches (so finishing it is still news),
+    /// and keeps the saved order.
+    pub fn apply_saved(&mut self, key: &ThreadKey, tool: &str, input: &Value, response: &Value, saved: Option<&[Item]>) -> bool {
         let plan = self.plans.entry(key.clone()).or_default();
+        let saved = saved.filter(|_| matches!(tool, "TaskCreate" | "TaskUpdate"));
+        if let Some(saved) = saved.filter(|_| plan.items.is_empty()) {
+            let touched = match tool {
+                "TaskCreate" => created_id(response),
+                _ => input["taskId"].as_str().map(str::to_string).or_else(|| input["taskId"].as_u64().map(|n| n.to_string())),
+            };
+            plan.items = saved.iter().filter(|i| Some(&i.id) != touched.as_ref()).cloned().collect();
+        }
         let before = plan.items.clone();
         match tool {
             "TodoWrite" => {
@@ -137,8 +190,12 @@ impl PlanBook {
                     let pos = match plan.items.iter().position(|i| i.id == id) {
                         Some(p) => p,
                         None => {
-                            // An item from before a restart: taken as it comes
-                            let subject = input["subject"].as_str().map(str::to_string).unwrap_or_else(|| format!("#{id}"));
+                            // An item from before a restart: taken as it comes, named from the saved list
+                            let subject = input["subject"]
+                                .as_str()
+                                .map(str::to_string)
+                                .or_else(|| saved.and_then(|s| s.iter().find(|i| i.id == id)).map(|i| i.subject.clone()))
+                                .unwrap_or_else(|| format!("#{id}"));
                             plan.items.push(Item { id: id.clone(), subject, status: Status::Pending });
                             plan.items.len() - 1
                         }
@@ -156,6 +213,10 @@ impl PlanBook {
                 }
             }
             _ => return false,
+        }
+        if let Some(saved) = saved {
+            let at = |i: &Item| saved.iter().position(|s| s.id == i.id).unwrap_or(usize::MAX);
+            plan.items.sort_by_key(at);
         }
         plan.items != before
     }
@@ -326,6 +387,65 @@ mod tests {
         let r = b.take_report(&key()).unwrap();
         assert_eq!(r.finished, vec!["Ship".to_string()]);
         assert_eq!(r.plan, "✓ 1. Ship");
+    }
+
+    fn saved(list: &[(&str, &str, &str)]) -> Vec<Item> {
+        list.iter().map(|(id, s, st)| Item { id: id.to_string(), subject: s.to_string(), status: Status::of(st).unwrap() }).collect()
+    }
+
+    /// After a restart the plan was only the items touched since ("1/1 done" for a plan of 4)
+    #[test]
+    fn after_a_restart_the_plan_is_read_back_from_the_saved_list() {
+        let mut b = PlanBook::default();
+        // The saved list already holds this call: 2 is now completed
+        let list = saved(&[("1", "A", "completed"), ("2", "B", "completed"), ("3", "C", "pending"), ("4", "D", "pending")]);
+        assert!(b.apply_saved(&key(), "TaskUpdate", &json!({"taskId": "2", "status": "completed"}), &json!({}), Some(&list)));
+        let r = b.take_report(&key()).unwrap();
+        assert_eq!(r.finished, vec!["B".to_string()], "finishing it is still news");
+        assert!(!r.changed, "reading the list back is not a change of plan");
+        assert_eq!((r.done, r.total), (2, 4));
+        assert_eq!(r.plan, "✓ 1. A\n✓ 2. B\n○ 3. C\n○ 4. D");
+        // Once known, memory leads as before
+        update(&mut b, "3", "completed");
+        let r = b.take_report(&key()).unwrap();
+        assert_eq!((r.done, r.total), (3, 4));
+    }
+
+    #[test]
+    fn after_a_restart_a_new_item_joins_the_saved_list() {
+        let mut b = PlanBook::default();
+        let list = saved(&[("1", "A", "completed"), ("2", "B", "in_progress"), ("3", "New", "pending")]);
+        b.apply_saved(&key(), "TaskCreate", &json!({"subject": "New"}), &json!({"task": {"id": "3"}}), Some(&list));
+        let r = b.take_report(&key()).unwrap();
+        assert!(r.changed);
+        assert_eq!(r.plan, "✓ 1. A\n▶ 2. B\n○ 3. New");
+    }
+
+    #[test]
+    fn a_known_plan_is_not_replaced_by_the_saved_list() {
+        let mut b = PlanBook::default();
+        create(&mut b, 1, "A");
+        b.take_report(&key());
+        let list = saved(&[("1", "A", "completed"), ("9", "Stray", "pending")]);
+        b.apply_saved(&key(), "TaskUpdate", &json!({"taskId": "1", "status": "completed"}), &json!({}), Some(&list));
+        assert_eq!(b.shown(&key()).unwrap(), "✓ 1. A");
+    }
+
+    #[test]
+    fn the_saved_list_is_read_in_id_order() {
+        let dir = std::env::temp_dir().join(format!("agentgw-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (id, s, st) in [("10", "J", "pending"), ("2", "B", "completed"), ("1", "A", "in_progress")] {
+            std::fs::write(dir.join(format!("{id}.json")), json!({"id": id, "subject": s, "status": st, "blocks": []}).to_string()).unwrap();
+        }
+        std::fs::write(dir.join(".lock"), "").unwrap();
+        std::fs::write(dir.join("bad.json"), "{").unwrap();
+        let items = read_saved(&dir).unwrap();
+        assert_eq!(render(&items), "▶ 1. A\n✓ 2. B\n○ 3. J");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(read_saved(&dir).is_none());
+        assert!(task_dir("abc").is_none(), "never the real user's files in a test");
     }
 
     #[test]
