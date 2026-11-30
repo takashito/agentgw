@@ -14,8 +14,8 @@ Most of this release improves requests: the Claude in one Slack channel can hand
 
 ### Added
 - New settings for requests, in the `.env` file of the gateway (the machine that holds the Slack connection). Each one is `off` (the default), `observe` (only writes to the log what it would do) or `on`, and a change takes effect without a restart:
-  - `AGENTGW_STALL_NOTICES`: when work on a request stops (a turn ends without a reply, or nothing happens for `AGENTGW_STALL_NOTICE_MINUTES` minutes, 15 by default), the thread that made the request is told. If nothing happens there either, the notice goes on to the thread above it, and in the first thread of all the Owner (the Slack user agentgw works for) is mentioned.
-  - `AGENTGW_REPLY_KINDS`: a reply can be marked as a progress report. It shows in the thread that made the request without starting that thread's Claude. Questions and final answers start it as before.
+  - `AGENTGW_STALL_NOTICES`: when work on a request stops (a turn ends without a reply, or nothing happens for `AGENTGW_STALL_NOTICE_MINUTES` minutes, 15 by default), the thread that made the request is told. If nothing happens there either, the notice is passed on to the thread that made that thread's request, and so on. When it reaches the first thread, the Owner (the Slack user agentgw works for) is mentioned there.
+  - `AGENTGW_REPLY_KINDS`: a reply can be marked as a progress report. It shows in the thread that made the request without making that thread's Claude respond. Questions and final answers make it respond as before.
   - `AGENTGW_ASK_BOARD`: the thread that made requests keeps one message listing every thread working for it and what each is doing, edited in place.
   - `AGENTGW_AUTO_TITLES`: both threads of a new request are named after the request.
   - `AGENTGW_OWNER_QUOTES`: the Owner's messages in the thread that made a request are attached to the request word for word.
@@ -35,7 +35,7 @@ Most of this release improves requests: the Claude in one Slack channel can hand
 
 ### Fixed
 - `ask_channel`, `end_ask` and `thread_activity` now accept a thread given as the number in its Slack link, instead of refusing it.
-- The same conversation no longer runs twice at the same time. When that happened, every new message to it failed and was retried every 30 seconds without end; now the message is delivered to a fresh start of the conversation, or the thread is told it could not be.
+- The same conversation no longer runs twice at the same time. When that happened, every new message to it failed and was retried every 30 seconds without end; now the conversation is started again and the message is delivered, or the thread is told that it could not be delivered.
 - After you sign in with another Claude account, messages no longer get the usage-limit notice until the old account's limit resets.
 - The list of threads working for a request (`AGENTGW_ASK_BOARD`) no longer grows past Slack's message size limit.
 
