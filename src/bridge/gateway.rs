@@ -6553,8 +6553,8 @@ impl Fleet {
             .await
             .get(thread)
             .is_some_and(|(ch, r)| ch == channel && r.state != crate::bridge::state::AskState::Ended);
-        // Its board stops here: the post that ends the thread lists what closed with it
-        self.let_board_go(channel, thread);
+        // Its board comes down: the post that ends the thread lists what closed with it
+        self.take_board_down(channel, thread).await;
         let mut stops = self.close_tree(channel, thread, None, false).await;
         // What the threads closed with it are told: theirs was exited, or closed (done)
         for s in &mut stops {
@@ -13136,6 +13136,29 @@ mod ask_tests {
             .into_iter()
             .filter(|c| (c.starts_with(&format!("post_md {ch} ")) || c.starts_with(&format!("update_md {ch} "))) && c.contains(":clipboard:"))
             .collect()
+    }
+
+    /// The thread that asked is ended: its board comes down (the post that ends the thread lists what
+    /// closed), instead of saying "working" above it or repeating it as "finished".
+    #[tokio::test]
+    async fn ending_the_asking_thread_takes_its_board_down() {
+        let r = rig("board-end", FakeChat::in_channels(&[("C2", "lead")]));
+        stall_env(&r, "AGENTGW_ASK_BOARD=on\n");
+        std::fs::write(r.fleet.dir.path().join("ask-board-on"), "0").unwrap();
+        let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
+        let _got = stall_machine(&r, book.clone());
+        let lead = r.fleet.ask("C1", "1.1", "C2", None, "plan", Some("plan the work"), &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        r.fleet.thread_routes.lock().await.insert(lead.clone(), "pve".into());
+        book.lock().unwrap().insert(lead.clone(), serde_json::json!({"state": "thinking", "summary": "s", "last_activity_seconds_ago": 2}));
+        let now = now_ms();
+        r.fleet.board_round(now).await;
+        let post_ts = r.fleet.boards.lock().unwrap().ts_of("C1:1.1").expect("posted");
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: "done".into(), done: true }).await;
+        assert!(calls(&r.api).contains(&format!("delete C1 {post_ts}")), "{:?}", calls(&r.api));
+        assert!(r.fleet.boards.lock().unwrap().ts_of("C1:1.1").is_none(), "forgotten");
+        let n = calls(&r.api).len();
+        r.fleet.board_round(now + 60_000).await;
+        assert!(!calls(&r.api)[n..].iter().any(|c| c.contains(" C1 ") && c.contains(":clipboard:")), "not written again");
     }
 
     #[tokio::test]

@@ -350,15 +350,21 @@ impl Fleet {
         ms
     }
 
-    /// The thread `channel`/`thread` was ended (exit / done / end_session): its board is let go as it
-    /// stands. The post that ends the thread lists what closed with it; a last board saying the same
-    /// below it was a repeat, and called asks cut off before answering "finished".
-    pub(crate) fn let_board_go(&self, channel: &str, thread: &str) {
+    /// The thread `channel`/`thread` was ended (exit / done / end_session): its board is taken down.
+    /// The post that ends the thread lists what closed with it. Rewritten once more, the board repeated
+    /// that and called asks cut off before answering "finished"; left as it was, it still said
+    /// "working" above the post that says they were closed. A later ask from the thread starts a new one.
+    pub(crate) async fn take_board_down(&self, channel: &str, thread: &str) {
         let key = format!("{channel}:{thread}");
-        let had = self.board_book().boards.get_mut(&key).map(|b| b.done = true).is_some();
-        if had {
-            rlog("info", &format!("board: {key} ended with its thread; not rewritten"));
-            self.save_boards();
+        let Some(board) = self.board_book().boards.remove(&key) else {
+            return;
+        };
+        self.save_boards();
+        rlog("info", &format!("board: {key} ended with its thread; taken down"));
+        if let Some(ts) = board.ts
+            && let Err(e) = self.api.delete_message(channel, &ts).await
+        {
+            rlog("error", &format!("board: could not take down {key} ({ts}): {e}"));
         }
     }
 
