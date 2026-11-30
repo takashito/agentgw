@@ -7422,6 +7422,22 @@ mod tests {
         assert_eq!(b.access.owner, "U_OWNER");
     }
 
+    /// **Signing in lifts the usage-limit gate.** The gate belongs to the account that hit it; the
+    /// usual way out is `logout` + `login` with another account, and the gate stayed up until the old
+    /// account's reset, refusing every message with the limit notice (seen 2026-11-30). If the new
+    /// account is at its limit too, the next refused turn or `/usage` check raises it again.
+    #[tokio::test]
+    async fn signing_in_lifts_the_usage_limit_gate() {
+        let (d, _slack, _agent, clock) = flow_deps("login-lifts-limit");
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.limited_until_ms = crate::clock::Clock::now_ms(clock.as_ref()) + 3_600_000;
+        b.on_cmd_fx(CmdFx::LoginFinished { channel: "C1".into(), bound: None }).await;
+        assert_ne!(b.limited_until_ms, 0, "a failed sign-in changes nothing");
+        b.on_cmd_fx(CmdFx::LoginFinished { channel: "C1".into(), bound: Some("U_OWNER".into()) })
+            .await;
+        assert_eq!(b.limited_until_ms, 0);
+    }
+
     /// Each machine checks its own Claude Code sign-in at start and every 12 hours, and says so
     /// once in the notice channel when it finds it signed out. Seen: a machine signed out for
     /// days while its gateway (and so its owner) was fine.
