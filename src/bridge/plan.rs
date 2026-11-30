@@ -15,7 +15,7 @@
 //!
 //! Pure state, like [`crate::bridge::mirror`], kept in memory. **After a restart** the plan is
 //! learned again: `TodoWrite` carries the whole list, and for `TaskCreate` / `TaskUpdate` the items
-//! are read back from the list Claude Code saves on disk ([`task_dir`] / [`read_saved`]), so the next
+//! are read back from the list Claude Code saves on disk ([`saved_for`]), so the next
 //! report still counts every item rather than only those touched since the restart. Without that
 //! file an update for an item never seen is taken as it comes.
 
@@ -24,11 +24,43 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Where Claude Code saves `session_id`'s task list (`TaskCreate` / `TaskUpdate`): one
-/// `<id>.json` per item in `<config>/tasks/<session id>/`, the config folder being
-/// `CLAUDE_CONFIG_DIR` or `~/.claude`. None in tests (never the real user's files) or for an id
-/// that is not a plain name.
-pub fn task_dir(session_id: &str) -> Option<PathBuf> {
+/// The list Claude Code saved for `session_id`, already holding this `TaskCreate` / `TaskUpdate`
+/// call — or None. Tried in [`task_dirs`] order; a folder counts only when the item the call
+/// touched is in it as the call left it (the short folder name may be shared by two sessions
+/// started within the same minute).
+pub fn saved_for(session_id: &str, tool: &str, input: &Value, response: &Value) -> Option<Vec<Item>> {
+    task_dirs(session_id).iter().filter_map(|d| read_saved(d)).find(|items| holds_call(items, tool, input, response))
+}
+
+/// Whether `items` shows the item this task-list call touched as the call left it.
+fn holds_call(items: &[Item], tool: &str, input: &Value, response: &Value) -> bool {
+    match tool {
+        "TaskCreate" => {
+            let subject = input["subject"].as_str().map(str::trim).unwrap_or_default();
+            created_id(response).is_some_and(|id| items.iter().any(|i| i.id == id && i.subject == subject))
+        }
+        "TaskUpdate" => {
+            let Some(id) = input["taskId"].as_str().map(str::to_string).or_else(|| input["taskId"].as_u64().map(|n| n.to_string())) else {
+                return false;
+            };
+            let Some(it) = items.iter().find(|i| i.id == id) else { return false };
+            Status::of(input["status"].as_str().unwrap_or_default()).is_none_or(|s| s == it.status)
+        }
+        _ => false,
+    }
+}
+
+/// Where Claude Code may save `session_id`'s task list: one `<id>.json` per item in
+/// `<config>/tasks/<session id>/` (seen on Linux) or `<config>/tasks/session-<first 8 of the
+/// id>/` (seen on Windows), the config folder being `CLAUDE_CONFIG_DIR` or `~/.claude`. Empty in
+/// tests (never the real user's files) or for an id that is not a plain name.
+pub fn task_dirs(session_id: &str) -> Vec<PathBuf> {
+    let Some(tasks) = tasks_root(session_id) else { return Vec::new() };
+    let short: String = session_id.chars().take(8).collect();
+    vec![tasks.join(session_id), tasks.join(format!("session-{short}"))]
+}
+
+fn tasks_root(session_id: &str) -> Option<PathBuf> {
     if cfg!(test) || session_id.is_empty() || !session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return None;
     }
@@ -36,7 +68,7 @@ pub fn task_dir(session_id: &str) -> Option<PathBuf> {
         Some(d) => PathBuf::from(d),
         None => PathBuf::from(crate::state_dir::home_env()?).join(".claude"),
     };
-    Some(config.join("tasks").join(session_id))
+    Some(config.join("tasks"))
 }
 
 /// The task list saved in `dir` (`{"id", "subject", "status", …}` per file), in id order. None
@@ -445,7 +477,19 @@ mod tests {
         assert_eq!(render(&items), "▶ 1. A\n✓ 2. B\n○ 3. J");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(read_saved(&dir).is_none());
-        assert!(task_dir("abc").is_none(), "never the real user's files in a test");
+        assert!(task_dirs("abc").is_empty(), "never the real user's files in a test");
+    }
+
+    #[test]
+    fn a_saved_list_counts_only_when_it_holds_the_call() {
+        let list = saved(&[("1", "A", "completed"), ("2", "B", "pending")]);
+        let upd = |id: &str, st: &str| json!({"taskId": id, "status": st});
+        assert!(holds_call(&list, "TaskUpdate", &upd("1", "completed"), &json!({})));
+        assert!(!holds_call(&list, "TaskUpdate", &upd("2", "completed"), &json!({})), "another session's list");
+        assert!(!holds_call(&list, "TaskUpdate", &upd("3", "completed"), &json!({})));
+        assert!(holds_call(&list, "TaskUpdate", &json!({"taskId": "2", "subject": "B"}), &json!({})));
+        assert!(holds_call(&list, "TaskCreate", &json!({"subject": "B"}), &json!("Task #2 created successfully: B")));
+        assert!(!holds_call(&list, "TaskCreate", &json!({"subject": "X"}), &json!("Task #2 created successfully: X")));
     }
 
     #[test]
