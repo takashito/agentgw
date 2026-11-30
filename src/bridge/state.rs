@@ -408,9 +408,31 @@ impl Threads {
             }
         };
         Self {
-            entries: Self::drop_shared_agents(Self::drop_old_routes(entries)),
+            entries: Self::unlink_same_channel_asks(Self::drop_shared_agents(Self::drop_old_routes(entries))),
             path: Some(path),
         }
+    }
+
+    /// **The threads of one channel are not linked** (the Owner's call, 2026-12-01): a thread asked from
+    /// another thread of its own channel, recorded before that, loses the link — what it owed the asker,
+    /// and its progress copy there, go with it. The thread and its agent are left running, and what it
+    /// asked of other channels stays as it is. Done at load, so both the gateway (its asks) and the
+    /// machine (where it tells the asker) start without it; the file follows at the next save.
+    fn unlink_same_channel_asks(mut entries: BTreeMap<String, ThreadEntry>) -> BTreeMap<String, ThreadEntry> {
+        for (ts, e) in entries.iter_mut() {
+            let same = matches!((&e.channel_id, &e.asked_from), (Some(c), Some(a)) if *c == a.channel);
+            if same {
+                LogCtx::default().info(
+                    "bridge",
+                    &format!("threads.json: {ts} was asked from another thread of its own channel; unlinked"),
+                );
+                e.asked_from = None;
+                e.ask_owed.clear();
+                e.owed_resumed.clear();
+                e.ask_copy = None;
+            }
+        }
+        entries
     }
 
     /// **One agent belongs to one thread.** When two rows name the same session, the newest thread keeps
@@ -3452,5 +3474,25 @@ mod ask_record_tests {
         l.track(&k, "1.1");
         l.track_from_agent(&k, "1.2");
         assert_eq!(l.from_agent_ids(&k), vec!["1.2".to_string()]);
+    }
+
+    /// A link between two threads of one channel, recorded before they were made independent, is
+    /// dropped at load; one from another channel stays.
+    #[test]
+    fn a_link_inside_one_channel_is_dropped_at_load() {
+        let dir = crate::state_dir::StateDir::at(std::env::temp_dir().join(format!("agentgw-unlink-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let raw = r#"{
+            "2.2": {"channel_id": "C1", "askedFrom": {"channel": "C1", "thread_ts": "1.1", "state": "approved", "outstanding": true}, "askOwed": ["2.2"]},
+            "3.3": {"channel_id": "C2", "askedFrom": {"channel": "C1", "thread_ts": "2.2", "state": "approved"}}
+        }"#;
+        std::fs::write(dir.join("threads.json"), raw).unwrap();
+        let t = Threads::load(&dir);
+        let same = t.get("2.2").unwrap();
+        assert!(same.asked_from.is_none() && same.ask_owed.is_empty());
+        assert_eq!(t.get("3.3").unwrap().asked_from.as_ref().map(|a| a.channel.as_str()), Some("C1"));
+        assert_eq!(t.asked().len(), 1);
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 }

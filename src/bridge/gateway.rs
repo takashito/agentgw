@@ -5285,6 +5285,13 @@ impl Fleet {
         // Shown under the heading: people see what the gateway checked, and the next hop finds it
         // there when its agent passes this request on
         let named = owner_post_lines(&quotes);
+        // Into the asking agent's own channel: a split, not an ask. The threads stay unlinked
+        if to_channel == from_channel {
+            let shown_title = given.map(str::to_string).or_else(|| (!title.is_empty()).then(|| title.clone()));
+            return self
+                .hand_over_task(from_channel, from_thread, to_thread, text, shown_title.as_deref(), &named, quotes, auto)
+                .await;
+        }
         if let Some(thread) = to_thread {
             // The thread must be the one asked **in that channel** (a ts is only unique within a channel)
             let row = self
@@ -5442,6 +5449,97 @@ impl Fleet {
         Ok(with_auto_title(out, auto))
     }
 
+    /// `ask_channel` into the asking agent's **own channel** (a split): a new thread there, or a message
+    /// into one of its threads (`to_thread`), handed to its agent as a task of its own
+    /// ([`DeliveryKind::Task`](crate::chat::DeliveryKind::Task)).
+    ///
+    /// **No link is made** (the Owner's call: the threads of a channel are independent tasks). Nothing
+    /// is recorded as asked, so no reply, notice, progress copy or board goes back to the thread that
+    /// split it, and closing either thread does nothing to the other.
+    #[allow(clippy::too_many_arguments)]
+    async fn hand_over_task(
+        self: &Arc<Self>,
+        channel: &str,
+        from_thread: &str,
+        to_thread: Option<&str>,
+        text: &str,
+        title: Option<&str>,
+        named: &str,
+        quotes: crate::chat::OwnerQuotes,
+        auto: Option<crate::chat::AutoTitle>,
+    ) -> Result<serde_json::Value, String> {
+        use crate::bridge::asks::{AgentDelivery, DeliveryKind};
+        let from_link = self.api.get_permalink(channel, from_thread).await.unwrap_or_default();
+        let heading = match title {
+            Some(t) => crate::t!(
+                ":robot_face: **{t}** — handed over from [another thread]({from_link}) of this channel",
+                ":robot_face: **{t}** — このチャンネルの[別のスレッド]({from_link})から渡された仕事"
+            ),
+            None => crate::t!(
+                ":robot_face: handed over from [another thread]({from_link}) of this channel",
+                ":robot_face: このチャンネルの[別のスレッド]({from_link})から渡された仕事"
+            ),
+        };
+        let shown = format!("{heading}{named}\n\n{text}");
+        let (thread, ts) = match to_thread {
+            Some(thread) => {
+                if thread == from_thread {
+                    return Err("that is your own thread".into());
+                }
+                if !self.thread_online(channel, thread).await {
+                    return Err("the machine for that channel is offline".into());
+                }
+                let ts = crate::bridge::turn::post_chunked(self.api.as_ref(), self.dir.path(), channel, &shown, Some(thread), true).await?;
+                (thread.to_string(), ts)
+            }
+            None => {
+                crate::bridge::asks::check_new(channel)?;
+                // Refuse before posting when it cannot be handed over
+                self.agent_route(channel, "").await?;
+                let mut parts = self.chunks(&shown).into_iter();
+                let root = self.api.post_markdown(channel, &parts.next().unwrap_or_default(), None).await?;
+                for part in parts {
+                    self.api.post_markdown(channel, &part, Some(&root)).await?;
+                }
+                (root.clone(), root)
+            }
+        };
+        let permalink = self.api.get_permalink(channel, &ts).await.unwrap_or_default();
+        let delivered = self
+            .deliver_agent(AgentDelivery {
+                channel: channel.to_string(),
+                thread_ts: thread.clone(),
+                ts: ts.clone(),
+                text: text.to_string(),
+                origin_channel: None,
+                origin_thread: None,
+                kind: DeliveryKind::Task,
+                needs_human: false,
+                quotes,
+                auto_title: auto.clone(),
+            })
+            .await;
+        rlog("info", &format!("ask: {channel}:{from_thread} handed {channel}:{thread} a task of its own (not linked)"));
+        if let Err(why) = delivered {
+            return Err(format!(
+                "posted ({permalink}) but the machine for this channel went offline before it could take it. \
+                 Do not ask again; once it is back, send a follow-up to thread_ts {thread}. ({why})"
+            ));
+        }
+        Ok(with_auto_title(
+            serde_json::json!({
+                "thread_ts": thread,
+                "permalink": permalink,
+                "status": "delivered",
+                "linked": false,
+                "note": "A thread of your own channel is a task of its own: nothing links it to yours. Its \
+                         replies stay there and do not come back to you, and closing either thread does not \
+                         touch the other. Do not wait for it.",
+            }),
+            auto,
+        ))
+    }
+
     /// A new ask for `issue` from `from_channel` into `to_channel`, when that channel already asked
     /// there for the same issue (`AGENTGW_SAME_ISSUE_ASKS`): `observe` lets it through and returns what
     /// to tell the asker, `on` refuses it with the thread to carry on in. `new_thread` (the asker wants
@@ -5512,6 +5610,11 @@ impl Fleet {
             .get(to_thread)
             .filter(|(ch, _)| ch == to_channel)
             .map(|(_, r)| r.clone());
+        if to_channel == from_channel && row.as_ref().is_none_or(|r| r.channel == from_channel) {
+            return Err("threads of the same channel are not linked, so there is no ask to end. That thread \
+                        ends itself (end_session there)."
+                .into());
+        }
         let check = crate::bridge::asks::check_end(row.as_ref(), from_channel, from_thread)?;
         // Ended already: nothing of its own to do, but whatever was left open below it still closes
         let top = (!check.ended).then_some(canceled);
@@ -12259,6 +12362,41 @@ mod ask_tests {
         let again = calls(&r.api).len();
         assert_eq!(r.fleet.end_ask("C1", "1.1", "C2", &lead, true).await.unwrap()["status"], "already_ended");
         assert_eq!(calls(&r.api).len(), again);
+    }
+
+    /// A split into the asking agent's own channel is a task of its own: no link is recorded, the agent
+    /// there gets it like a person's message, nothing it says comes back, and closing the thread that
+    /// split it touches neither it nor what it asked of other channels. `end_ask` on it is refused.
+    #[tokio::test]
+    async fn a_split_into_the_own_channel_makes_no_link() {
+        let mut r = rig("split", FakeChat::in_channels(&[("C1", "hq"), ("C2", "lead")]));
+        let out = r.fleet.ask("C1", "1.1", "C1", None, "OPS-1 do this", None, &[]).await.unwrap();
+        assert_eq!((out["status"].as_str(), out["linked"].as_bool()), (Some("delivered"), Some(false)));
+        let split = out["thread_ts"].as_str().unwrap().to_string();
+        assert!(r.fleet.asks.lock().await.get(&split).is_none(), "no link is recorded");
+        let m = r.msgs.try_recv().unwrap();
+        let o = m.from_agent.expect("handed over by an agent");
+        assert_eq!((o.kind, o.channel, m.text.as_str()), (DeliveryKind::Task, None, "OPS-1 do this"));
+        // No 📤 line in the thread that split it
+        assert!(!calls(&r.api).iter().any(|c| c.contains(" C1 1.1 ")), "{:?}", calls(&r.api));
+        // The split thread asks another channel; then the thread that split it closes
+        let below = r.fleet.ask("C1", &split, "C2", None, "plan", None, &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        while r.msgs.try_recv().is_ok() {}
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new(), done: true }).await;
+        assert!(r.msgs.try_recv().is_err(), "nothing is stopped");
+        assert_eq!(r.fleet.asks.lock().await[&below].1.state, AskState::Approved, "the split thread's own ask stays open");
+        // Its answer goes nowhere
+        r.fleet.on_machine_frame("parent", reply_frame(&split, "reply", "done it")).await;
+        assert!(r.msgs.try_recv().is_err(), "nothing goes back to the thread that split it");
+        // end_ask on it is refused, with why
+        let err = r.fleet.end_ask("C1", "1.1", "C1", &split, false).await.unwrap_err();
+        assert!(err.contains("not linked"), "{err}");
+        // A follow-up into a thread of the own channel is handed over the same way, and links nothing
+        let again = r.fleet.ask("C1", "1.1", "C1", Some(&split), "one more thing", None, &[]).await.unwrap();
+        assert_eq!(again["linked"].as_bool(), Some(false));
+        let m = r.msgs.try_recv().unwrap();
+        assert_eq!((m.thread_ts.as_deref(), m.from_agent.unwrap().kind), (Some(split.as_str()), DeliveryKind::Task));
+        assert!(r.fleet.asks.lock().await.get(&split).is_none());
     }
 
     fn asked_row(ch: &str, th: &str, state: AskState) -> crate::bridge::state::AskedFrom {

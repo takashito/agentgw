@@ -11,6 +11,9 @@ in [README.md](README.md#release-notes).
 ### Added
 - `AGENTGW_PLAN_REPORTS` (in the gateway's `.env`; `off` by default, `observe` or `on`): when the Claude doing a request keeps a task list, the thread that made the request is told each time an item is finished or the list changes, with the whole list and what is done. Unlike a progress report, this makes the Claude in that thread respond, so it can check the work step by step. The same list also shows in the progress copy in that thread. Only channels whose topic includes `role=repo` send these. Agents started by agentgw now have Claude Code's task-list tools, which current models do not get by default.
 
+### Changed
+- A request a thread makes into its own channel now starts an independent task instead of a linked request. Its replies stay in its own thread, and closing either thread no longer stops the other. Links of this kind made by earlier versions are removed on restart.
+
 ## [0.79.0] - 2026-11-30
 
 Most of this release improves requests: the Claude in one Slack channel can hand a piece of work to the Claude in another channel with `ask_channel`. The work runs in a new thread in that channel, and its reply comes back to the thread that made the request. A thread doing a request can make requests of its own, so one piece of work can pass through several threads.

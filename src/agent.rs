@@ -438,6 +438,11 @@ pub const ASKED_NOTE: &str = "This message is a request from the Claude in anoth
     or act, pass needs_human: true to reply. Give each reply its kind: progress for a report along the \
     way (it does not wake that Claude, so do not wait for an answer to it), question when that Claude \
     must answer, done for the result.";
+/// The line on work handed over by the agent in another thread of this same channel
+/// ([`crate::chat::DeliveryKind::Task`]). Read by the agent, so English only.
+pub const TASK_NOTE: &str = "This thread was started by the Claude in another thread of this same channel, \
+    as a task of its own. Nothing links the two threads: your replies stay in this thread and do not go \
+    back to that Claude. Do the work here and report the result to the person in this thread.";
 /// The line added when the other agent marked its reply `needs_human`. No separate notice reaches
 /// the asking thread any more, so passing it on to a person is this agent's job.
 pub const NEEDS_HUMAN_NOTE: &str = "needs_human=\"true\": that Claude says a person must decide or act \

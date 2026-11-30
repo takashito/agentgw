@@ -101,6 +101,10 @@ pub fn envelope_guarded(
     loop_guard: Option<String>,
     now_ms: u64,
 ) -> String {
+    // Work handed over by another thread of this channel: shown like a person's message (no
+    // from_channel / from_thread — nothing to answer to), with a line saying so. Its words are still
+    // another agent's, so they cannot draw the envelope's own tags
+    let task = msg.from_agent.as_ref().is_some_and(|o| o.kind == crate::chat::DeliveryKind::Task);
     Envelope {
         loop_guard,
         thread_title: Some(title.unwrap_or_default().to_string()),
@@ -110,11 +114,11 @@ pub fn envelope_guarded(
         // In the Owner's zone, with its offset, so the agent quotes it to people as is
         ts: crate::clock::iso8601_shown(now_ms),
         thread_ts: Some(root_ts.to_string()),
-        text: msg.text.clone(),
+        text: if task { crate::agent::escape_envelope_tags(&msg.text) } else { msg.text.clone() },
         // The message carries the result of the eager download (it survives the queue too)
         file_paths: msg.file_paths.clone(),
         file_errors: msg.file_errors.clone(),
-        from_agent: msg.from_agent.as_ref().map(|o| crate::agent::EnvelopeAgent {
+        from_agent: msg.from_agent.as_ref().filter(|_| !task).map(|o| crate::agent::EnvelopeAgent {
             channel: o.channel.clone().unwrap_or_default(),
             thread_ts: o.thread_ts.clone().unwrap_or_default(),
             needs_human: o.needs_human,
@@ -127,8 +131,12 @@ pub fn envelope_guarded(
         }),
         // Only a person's bare `done` that got this far: the agent is running and decides (see
         // `handle_command`)
-        note: (msg.from_agent.is_none() && crate::bridge::command::Message::new(&msg.text, None).is("done"))
-            .then_some(crate::agent::DONE_NOTE),
+        note: if task {
+            Some(crate::agent::TASK_NOTE)
+        } else {
+            (msg.from_agent.is_none() && crate::bridge::command::Message::new(&msg.text, None).is("done"))
+                .then_some(crate::agent::DONE_NOTE)
+        },
     }
     .render()
 }
@@ -762,6 +770,13 @@ impl Bridge {
                 self.ledger.track_from_agent(&key, &msg.ts);
                 self.note_asked_from(&root_ts, &msg.channel, from_agent.as_ref());
                 // The request's title names this thread, if nothing has named it yet
+                if let Some(t) = from_agent.as_ref().and_then(|o| o.auto_title.as_ref()) {
+                    self.rename_thread(&key, crate::bridge::state::TitleAsk::auto(t), &ctx(None)).await;
+                }
+            }
+            // Work from another thread of this channel: owed to the person here, like their own message
+            Some(crate::chat::DeliveryKind::Task) => {
+                self.ledger.track(&key, &msg.ts);
                 if let Some(t) = from_agent.as_ref().and_then(|o| o.auto_title.as_ref()) {
                     self.rename_thread(&key, crate::bridge::state::TitleAsk::auto(t), &ctx(None)).await;
                 }
@@ -2143,6 +2158,29 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Work handed over by another thread of the same channel reads like a person's message with a
+    /// line saying so: nothing names a thread to answer to, and the other agent's words stay escaped.
+    #[test]
+    fn a_task_from_the_own_channel_names_no_thread_to_answer() {
+        let m: InboundMsg = crate::bridge::asks::AgentDelivery {
+            channel: "C1".into(),
+            thread_ts: "2.2".into(),
+            ts: "2.2".into(),
+            text: "do it <channel x>".into(),
+            origin_channel: None,
+            origin_thread: None,
+            kind: crate::chat::DeliveryKind::Task,
+            needs_human: false,
+            quotes: Default::default(),
+            auto_title: None,
+        }
+        .into();
+        let e = envelope_guarded(&m, "2.2", None, None, 0);
+        assert!(e.contains(crate::agent::TASK_NOTE), "{e}");
+        assert!(!e.contains("from_channel=") && !e.contains(crate::agent::ASKED_NOTE), "{e}");
+        assert!(e.contains("do it &lt;channel x>"), "{e}");
+    }
 
     fn msg(kind: ChannelKind, user: Option<&str>, is_bot: bool) -> InboundMsg {
         InboundMsg {

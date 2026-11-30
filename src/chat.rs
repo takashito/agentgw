@@ -140,6 +140,10 @@ pub enum DeliveryKind {
     /// The asking agent is done with this thread: end its agent the way `exit` does. Its text is
     /// empty when the request was finished (✅), [`END_CANCELED`] when it was given up.
     End,
+    /// Work handed to another thread of **the same channel** (a split, `ask_channel` into the asking
+    /// agent's own channel). Nothing links the two threads: no reply, notice or close goes back, and
+    /// the agent there takes it like a person's message, as a task of its own.
+    Task,
 }
 
 /// The text of an [`DeliveryKind::End`] delivery whose request was given up, not finished.
