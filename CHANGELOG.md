@@ -18,6 +18,7 @@ in [README.md](README.md#release-notes).
 
 ### Fixed
 - When the Claude doing a request posts a progress update ("building now") and then stops without having started anything that is still running, it is now told right away to carry on, or to reply with the result or a question. Before, the requester waited on work nobody was doing until the stall notice minutes later. A Claude waiting on a background task or on another channel's answer can still stop.
+- On Windows, messages are now pasted into the agent's input box in one piece, as on macOS and Linux, instead of being typed one key at a time. Typing was slow enough that a message could stay in the input box unsent.
 - A message that stays in the agent's input box after it was typed in is now submitted again (Enter is pressed up to three times, 20 seconds apart), instead of sitting there until the notice that it never arrived. Nothing is typed twice. The log now records what the agent's screen showed when this happens.
 
 ## [0.79.0] - 2026-11-30

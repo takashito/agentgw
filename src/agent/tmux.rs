@@ -109,15 +109,6 @@ fn by_name_on_windows(id: &str, name: Option<&str>) -> String {
     }
 }
 
-/// The key that puts a line break into Claude Code's input box without sending it (Ctrl+J, a line
-/// feed). Used between typed lines on Windows.
-const NEWLINE_KEY: &str = "C-j";
-
-/// The lines of a delivery as they are typed: split on `\n`, a `\r` before it dropped.
-fn typed_lines(text: &str) -> impl Iterator<Item = &str> {
-    text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l))
-}
-
 const SETTLE_BEFORE_ENTER: std::time::Duration = std::time::Duration::from_millis(200);
 /// Tells one delivery's paste buffer from another's. Only uniqueness matters, so it never resets.
 static DELIVERY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -181,32 +172,22 @@ impl Tmux {
     /// second then failed outright with `no buffer …` and the message was never handed over
     /// (seen on a real machine 2026-10-08).
     ///
-    /// **On Windows the text is typed (`send-keys -l`), not pasted**, one line at a time with
-    /// [`NEWLINE_KEY`] between them: psmux types a newline inside `-l` text as the two characters
-    /// `\n` (measured 2026-11-14 — the agent saw the two characters where the line break was).
+    /// **Windows pastes too.** From 2026-11-14 to 2026-12-01 the text was typed there instead
+    /// (`send-keys -l`, line by line), because psmux 3.4.0 then listed a named buffer and answered
+    /// `no buffer` when asked to paste it. On 2026-12-01 the same psmux version pasted named buffers
+    /// into the right window — five in a row, 4000 characters, names with `@` and `:` too — and a
+    /// 3-line body with Japanese reached Claude Code as one message. Typing, one key at a time, had
+    /// been slow enough that the Enter after it landed as a line break, and the body sat unsent.
     ///
-    /// Not pasted, because psmux 3.4.0 lists a named
-    /// buffer and then answers `no buffer` when asked to paste it, at any length; an unnamed one
-    /// pastes, but not reliably the one just set (measured 2026-11-14). Typed, 7KB over 82 lines
-    /// reached Claude and was answered, and a newline did not submit early.
+    /// The buffer is named by process id and count, letters, digits and `-` only — nothing in it
+    /// depends on how a window is named.
     pub fn deliver(&self, w: &Window, text: &str) -> Result<(), String> {
         let t = w.as_str();
-        if cfg!(windows) {
-            for (i, line) in typed_lines(text).enumerate() {
-                if i > 0 {
-                    (self.run)(&["send-keys", "-t", t, NEWLINE_KEY])?;
-                }
-                if !line.is_empty() {
-                    (self.run)(&["send-keys", "-t", t, "-l", "--", line])?;
-                }
-            }
-        } else {
-            let n = DELIVERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let buffer = format!("agentgw-deliver-{t}-{n}");
-            // `--` guards against text starting with `-`
-            (self.run)(&["set-buffer", "-b", &buffer, "--", text])?;
-            (self.run)(&["paste-buffer", "-p", "-d", "-b", &buffer, "-t", t])?;
-        }
+        let n = DELIVERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let buffer = format!("agentgw-deliver-{}-{n}", std::process::id());
+        // `--` guards against text starting with `-`
+        (self.run)(&["set-buffer", "-b", &buffer, "--", text])?;
+        (self.run)(&["paste-buffer", "-p", "-d", "-b", &buffer, "-t", t])?;
         std::thread::sleep(SETTLE_BEFORE_ENTER);
         (self.run)(&["send-keys", "-t", t, "Enter"])?;
         Ok(())
@@ -392,12 +373,6 @@ impl Tmux {
 mod tests {
     use super::*;
 
-    #[test]
-    fn typed_lines_split_on_line_feeds_and_drop_carriage_returns() {
-        assert_eq!(typed_lines("a\r\nb\n\nc").collect::<Vec<_>>(), ["a", "b", "", "c"]);
-        assert_eq!(typed_lines("one").collect::<Vec<_>>(), ["one"]);
-    }
-
     fn recording() -> (std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>, Tmux) {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
         let sink = calls.clone();
@@ -499,9 +474,10 @@ mod tests {
         tmux.deliver(&Window::of("1-1"), "-hello").unwrap();
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 3, "buffer, paste, Enter: {calls:?}");
-        let prefix = "agentgw-deliver-agentgw-workers:1-1-";
+        let prefix = format!("agentgw-deliver-{}-", std::process::id());
         let buffer = calls[0][2].clone();
-        assert!(buffer.starts_with(prefix), "buffer name {buffer}");
+        assert!(buffer.starts_with(&prefix), "buffer name {buffer}");
+        assert!(buffer.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "a plain name, not the window's: {buffer}");
         // `--` so text starting with `-` still passes as an argument
         assert_eq!(calls[0], ["set-buffer", "-b", &buffer, "--", "-hello"]);
         // `-p` bracketed, `-d` the buffer is gone once pasted
