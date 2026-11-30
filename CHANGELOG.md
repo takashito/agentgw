@@ -8,17 +8,36 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
-### Added
-- An optional gateway setting keeps one thread per issue between two channels: a new request for an issue that already has an open thread there is either flagged with that thread or turned back to it, unless a new thread is asked for on purpose.
-- A closed request can carry on in the same thread: with `AGENTGW_REOPEN_ASKS=on`, a follow-up from the channel that asked opens it again however it was closed, and its agent continues the same conversation.
-- With `AGENTGW_RESUME_AFTER_EXIT=on`, writing again in a thread that was ended with `exit` resumes the requests that `exit` had closed, from the top of the chain down, and lists them once in the thread.
-- `agentgw notify` lets a program on the gateway post one line to the thread at the top of a chain of requests, without waking any agent on the way (switched with `AGENTGW_DIRECT_NOTIFY`).
+## [0.79.0] - 2026-11-30
 
-### Fixed
-- A thread given to `ask_channel`, `end_ask` or `thread_activity` as the number from its Slack link is now understood instead of refused.
+Most of this release improves requests: the Claude in one Slack channel can hand a piece of work to the Claude in another channel with `ask_channel`. The work runs in a new thread in that channel, and its reply comes back to the thread that made the request. A thread doing a request can make requests of its own, so one piece of work can pass through several threads.
+
+### Added
+- New settings for requests, in the `.env` file of the gateway (the machine that holds the Slack connection). Each one is `off` (the default), `observe` (only writes to the log what it would do) or `on`, and a change takes effect without a restart:
+  - `AGENTGW_STALL_NOTICES`: when work on a request stops (a turn ends without a reply, or nothing happens for `AGENTGW_STALL_NOTICE_MINUTES` minutes, 15 by default), the thread that made the request is told. If nothing happens there either, the notice is passed on to the thread that made that thread's request, and so on. When it reaches the first thread, the Owner (the Slack user agentgw works for) is mentioned there.
+  - `AGENTGW_REPLY_KINDS`: a reply can be marked as a progress report. It shows in the thread that made the request without making that thread's Claude respond. Questions and final answers make it respond as before.
+  - `AGENTGW_ASK_BOARD`: the thread that made requests keeps one message listing every thread working for it and what each is doing, edited in place.
+  - `AGENTGW_AUTO_TITLES`: both threads of a new request are named after the request.
+  - `AGENTGW_OWNER_QUOTES`: the Owner's messages in the thread that made a request are attached to the request word for word.
+  - `AGENTGW_DIRECT_ASKS`: a follow-up can go straight to the thread that actually does the work, several requests down, without passing through the threads in between.
+  - `AGENTGW_AUTO_CLOSE_ASKS`: requests that nobody closed are closed after `AGENTGW_AUTO_CLOSE_ASK_DAYS` days without activity (3 by default).
+  - `AGENTGW_REOPEN_ASKS`: a follow-up to a closed request opens it again in the same thread, and its Claude continues the same conversation.
+  - `AGENTGW_RESUME_AFTER_EXIT`: when you write again in a thread that was ended with `exit`, the requests that `exit` closed are opened again, and the thread lists them once.
+  - `AGENTGW_SAME_ISSUE_ASKS`: a new request for an issue that already has an open thread in the same channel is pointed at that thread instead, unless a new thread is asked for on purpose.
+  - `AGENTGW_DIRECT_NOTIFY`: the new `agentgw notify` command lets a script on the gateway post one line to the first thread of a request, without starting any Claude on the way.
+- The latest progress report of a request is shown in the thread that made it, as one message edited in place.
+- Any thread of the channel that made a request can close it with `end_ask`. `end_ask` with `idle_days` closes all requests that have been quiet for that many days.
+- Times passed to Claude are in the Owner's time zone.
 
 ### Changed
-- When ending a thread also closes the requests it had made, the notice now says why they closed, that their agents stop even if unfinished, and lists each request by its title with whether it was cut short; `exit` says how to pick the conversation up again, and replies from other channels name the request they answer.
+- When a thread is ended with `done` or `exit`, it gets one short message: whether the thread was marked done or only its session ended, then the requests closed with it and whether each one had answered. After `exit`, it also says how to continue.
+- A reply from another channel names the request it answers.
+
+### Fixed
+- `ask_channel`, `end_ask` and `thread_activity` now accept a thread given as the number in its Slack link, instead of refusing it.
+- The same conversation no longer runs twice at the same time. When that happened, every new message to it failed and was retried every 30 seconds without end; now the conversation is started again and the message is delivered, or the thread is told that it could not be delivered.
+- After you sign in with another Claude account, messages no longer get the usage-limit notice until the old account's limit resets.
+- The list of threads working for a request (`AGENTGW_ASK_BOARD`) no longer grows past Slack's message size limit.
 
 ## [0.78.1] - 2026-11-29
 
