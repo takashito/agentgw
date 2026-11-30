@@ -25,6 +25,7 @@ pub mod perms;
 pub mod reply_kinds;
 pub mod stalls;
 pub mod nudges;
+pub mod plan_reports;
 pub mod sweep;
 
 pub mod link {
@@ -6177,6 +6178,11 @@ impl Fleet {
         // the stall notices' to decide
         if outcome == "quiet_end" {
             self.on_quiet_end(channel, thread, &row, &text).await;
+            return;
+        }
+        // A step of the asked agent's plan ends nothing either: the setting decides whether the asker hears
+        if outcome == "plan" {
+            self.on_plan_report(channel, thread, &row, &text).await;
             return;
         }
         // A progress report the setting keeps from the asker: posted in its thread, not delivered
@@ -13277,6 +13283,28 @@ mod ask_tests {
         book.lock().unwrap().insert(thread.clone(), still(200));
         r.fleet.stall_round(now + 7 * 60_000).await;
         assert!(next_delivery(&got).await.is_some(), "told again");
+    }
+
+    /// A step report from the asked thread (OPS-62) wakes the asker with the plan, and leaves the
+    /// request owed. Off by default, and only logged while observing.
+    #[tokio::test]
+    async fn a_step_report_wakes_the_asker_and_leaves_the_request_owed() {
+        let (mut r, thread) = approved("plan-report").await;
+        let report = r#"{"plan":"✓ 1. Read\n▶ 2. Change\n○ 3. Test","done":1,"total":3,"finished":["Read"],"changed":false}"#;
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", report)).await;
+        assert!(r.msgs.try_recv().is_err(), "off by default");
+        stall_env(&r, "AGENTGW_PLAN_REPORTS=observe\n");
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", report)).await;
+        assert!(r.msgs.try_recv().is_err(), "observing");
+        stall_env(&r, "AGENTGW_PLAN_REPORTS=on\n");
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", report)).await;
+        let m = r.msgs.try_recv().expect("woken");
+        assert_eq!((m.channel.as_str(), m.thread_ts.as_deref()), ("C1", Some("1.1")));
+        assert!(m.text.contains("Finished since the last report: Read") && m.text.contains("▶ 2. Change") && m.text.contains("(1/3 done"), "{}", m.text);
+        assert!(calls(&r.api).iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains("1/3 done — finished: Read")), "{:?}", calls(&r.api));
+        assert!(r.fleet.asks.lock().await[&thread].1.outstanding, "still owed");
+        let log = std::fs::read_to_string(r.fleet.dir.path().join("plan-reports.jsonl")).unwrap();
+        assert!(log.contains("\"would_tell\"") && log.contains("\"told\""), "{log}");
     }
 
     #[tokio::test]

@@ -8,6 +8,9 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Added
+- `AGENTGW_PLAN_REPORTS` (in the gateway's `.env`; `off` by default, `observe` or `on`): when the Claude doing a request keeps a task list, the thread that made the request is told each time an item is finished or the list changes, with the whole list and what is done. Unlike a progress report, this makes the Claude in that thread respond, so it can check the work step by step. The same list also shows in the progress copy in that thread.
+
 ## [0.79.0] - 2026-11-30
 
 Most of this release improves requests: the Claude in one Slack channel can hand a piece of work to the Claude in another channel with `ask_channel`. The work runs in a new thread in that channel, and its reply comes back to the thread that made the request. A thread doing a request can make requests of its own, so one piece of work can pass through several threads.

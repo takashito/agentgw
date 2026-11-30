@@ -18,6 +18,7 @@ pub mod worker;
 pub mod asks;
 pub mod activity;
 pub mod mirror;
+pub mod plan;
 pub mod perm_class;
 
 use crate::agent::claude::HookIntake;
@@ -231,6 +232,8 @@ pub struct Bridge {
     /// The sticky of an asked thread, copied into the thread that asked (see [`crate::bridge::mirror`]).
     /// Shared with the tasks that post it, which write the new post's ts back.
     mirror: Arc<std::sync::Mutex<crate::bridge::mirror::MirrorBook>>,
+    /// The task lists of asked agents, read off their task-list tools (see [`plan`]).
+    plans: crate::bridge::plan::PlanBook,
     /// Tool permissions waiting for a person's click. reqId → the waiting agent and the prompt to delete.
     perm_pending: HashMap<String, PermPending>,
     /// Permission prompts in asked threads the gateway was told about (thread_ts → the prompt), so the
@@ -501,6 +504,7 @@ impl Bridge {
             lifecycle: bridge::Lifecycle::new(),
             sticky: slack::StickyBoard::default(),
             mirror: Default::default(),
+            plans: Default::default(),
             perm_pending: HashMap::new(),
             lost_suspects: Default::default(),
             dialog_watch_at_ms: 0,
@@ -3443,6 +3447,55 @@ mod tests {
         b.on_disposition(d).await;
         assert_eq!(replies_up(&mut up), vec![("reply".to_string(), "done".to_string())]);
         assert!(b.threads.get(ROOT).unwrap().ask_owed.is_empty(), "the result pays it");
+    }
+
+    /// The asked agent's task list (OPS-62): a run of task-list calls goes up as one `plan` report
+    /// when the agent turns to other work, a finished item as another, starting an item as none;
+    /// the request stays owed. A thread nobody asked for sends nothing.
+    #[tokio::test]
+    async fn an_asked_agents_task_list_goes_up_as_step_reports() {
+        let (mut b, mut up, _sid) = asked_thread("ask-plan").await;
+        let key = ThreadKey::new("C_ADMIN", ROOT);
+        let hook = |event: &str, tool: &str, id: &str, input: serde_json::Value, response: serde_json::Value| {
+            serde_json::json!({"hook_event_name": event, "tool_name": tool, "tool_use_id": id, "tool_input": input, "tool_response": response})
+        };
+        let mut n = 0;
+        let mut call = |b: &mut Bridge, tool: &str, input: serde_json::Value, response: serde_json::Value| {
+            n += 1;
+            let id = format!("t{n}");
+            b.on_progress(Some(&key), &hook("PreToolUse", tool, &id, input.clone(), serde_json::Value::Null));
+            b.on_progress(Some(&key), &hook("PostToolUse", tool, &id, input, response));
+        };
+        for (i, s) in ["Read", "Change", "Test"].iter().enumerate() {
+            call(&mut b, "TaskCreate", serde_json::json!({"subject": s, "description": "d"}), serde_json::json!(format!("Task #{} created successfully: {s}", i + 1)));
+        }
+        call(&mut b, "TaskUpdate", serde_json::json!({"taskId": "1", "status": "in_progress"}), serde_json::json!("Updated task #1 status"));
+        assert!(replies_up(&mut up).is_empty(), "held while the run of task-list calls goes on");
+        call(&mut b, "Read", serde_json::json!({"file_path": "/x"}), serde_json::json!({}));
+        let got = replies_up(&mut up);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, "plan");
+        let r: serde_json::Value = serde_json::from_str(&got[0].1).unwrap();
+        assert_eq!(r["plan"], "▶ 1. Read\n○ 2. Change\n○ 3. Test");
+        assert_eq!((r["done"].as_u64(), r["total"].as_u64(), r["changed"].as_bool()), (Some(0), Some(3), Some(true)));
+        call(&mut b, "Bash", serde_json::json!({"command": "ls"}), serde_json::json!({}));
+        assert!(replies_up(&mut up).is_empty(), "nothing new");
+        call(&mut b, "TaskUpdate", serde_json::json!({"taskId": "1", "status": "completed"}), serde_json::json!("Updated task #1 status"));
+        call(&mut b, "TaskUpdate", serde_json::json!({"taskId": "2", "status": "in_progress"}), serde_json::json!("Updated task #2 status"));
+        // The turn ends: the report owed goes too
+        b.report_plan(&key);
+        let got = replies_up(&mut up);
+        let r: serde_json::Value = serde_json::from_str(&got[0].1).unwrap();
+        assert_eq!(r["finished"], serde_json::json!(["Read"]));
+        assert_eq!(r["plan"], "✓ 1. Read\n▶ 2. Change\n○ 3. Test");
+        assert!(!b.ledger.from_agent_ids(&key).is_empty(), "the request is still unanswered");
+        // The plan shows in the copy in the asking thread
+        assert!(b.mirror.lock().unwrap().keys().contains(&key));
+        // A thread nobody asked for
+        let other = ThreadKey::new("C_ADMIN", "1782000000.000777");
+        b.on_progress(Some(&other), &hook("PostToolUse", "TaskCreate", "x1", serde_json::json!({"subject": "A"}), serde_json::json!({})));
+        b.on_progress(Some(&other), &hook("PreToolUse", "Bash", "x2", serde_json::json!({"command": "ls"}), serde_json::Value::Null));
+        assert!(replies_up(&mut up).is_empty());
     }
 
     /// A progress report in an asked thread is copied into the thread that asked, as one post

@@ -550,6 +550,7 @@ impl Bridge {
                         self.delete_sticky(key, ts);
                     }
                     self.note_activity(|b, now| b.turn_end(key, now));
+                    self.report_plan(key);
                     self.report_quiet_end(key);
                     if let (_, Some(thread)) = key.split() {
                         self.close_lead_conf_for_tool(&thread, None);
@@ -817,6 +818,61 @@ impl Bridge {
         LogCtx { session_id: None, thread_key: Some(key.clone()) }
             .info("bridge", "stall: the turn in this asked thread ended without a reply; the gateway is told");
         self.send_agent_reply(key, &root, "quiet_end", last.unwrap_or_default(), String::new(), false, false);
+    }
+
+    /// Whether `root` is a thread another channel's agent asked for, with the exchange still open.
+    fn asked_and_open(&self, root: &str) -> bool {
+        self.threads
+            .get(root)
+            .and_then(|e| e.asked_from.as_ref())
+            .is_some_and(|a| a.state == crate::bridge::state::AskState::Approved && !a.origin_closed)
+    }
+
+    /// Follows the asked agent's plan off its task-list tools (`bridge::plan`): a finished call of
+    /// one updates the plan and its copy in the asking thread; the agent turning to any other tool
+    /// sends the report owed (so a run of task-list calls is one report).
+    fn follow_plan(&mut self, key: &ThreadKey, name: &str, p: &serde_json::Value) {
+        let Some(root) = key.split().1 else { return };
+        if !self.asked_and_open(&root) {
+            return;
+        }
+        let event = p["hook_event_name"].as_str().unwrap_or_default();
+        if !crate::bridge::plan::is_task_tool(name) {
+            if event == "PreToolUse" {
+                self.report_plan(key);
+            }
+            return;
+        }
+        if event != "PostToolUse" || !self.plans.apply(key, name, &p["tool_input"], &p["tool_response"]) {
+            return;
+        }
+        if let Some(shown) = self.plans.shown(key) {
+            self.restore_mirrors();
+            if let Some(to) = self.mirror_target(&root) {
+                let now = self.deps.clock.now_ms();
+                if let Ok(mut m) = self.mirror.lock() {
+                    m.on_plan(key, to, &shown, now);
+                }
+            }
+        }
+    }
+
+    /// Sends the thread that asked the step report owed, if an item of the plan finished or the
+    /// plan changed since the last one. Sent up as a `plan`; **the gateway decides** whether the
+    /// asker is told (its plan-report setting), like `quiet_end`.
+    pub(super) fn report_plan(&mut self, key: &ThreadKey) {
+        let Some(root) = key.split().1 else { return };
+        if !self.asked_and_open(&root) {
+            self.plans.forget(key);
+            return;
+        }
+        let Some(r) = self.plans.take_report(key) else { return };
+        LogCtx { session_id: None, thread_key: Some(key.clone()) }.info(
+            "bridge",
+            &format!("plan: {}/{} done, finished {:?}, changed {}; the gateway is told", r.done, r.total, r.finished, r.changed),
+        );
+        let text = serde_json::json!({"plan": r.plan, "done": r.done, "total": r.total, "finished": r.finished, "changed": r.changed}).to_string();
+        self.send_agent_reply(key, &root, "plan", text, String::new(), false, false);
     }
 
     /// Tell the agent that asked for this thread that its request has **not got through yet** — without
@@ -2835,6 +2891,7 @@ impl Bridge {
         if name.is_empty() {
             return;
         }
+        self.follow_plan(key, name, p);
         // A failed call comes as `PostToolUseFailure`, which carries `error` / `is_error` at the
         // top level instead of `tool_response`
         // and a call the auto mode classifier refused comes as `PermissionDenied` with its `reason`

@@ -397,6 +397,12 @@ An agent answering a request from another channel says what each reply is with `
 
 This is off by default. Set `AGENTGW_REPLY_KINDS` in the gateway's `.env`: `off`, `observe` (every reply is delivered as before; each progress reply that would have been held is written to the log) or `on`. It is read for each reply, so no restart is needed.
 
+### Step reports from asked threads
+
+An agent working on a request often keeps a task list (Claude Code's `TaskCreate` / `TaskUpdate` or `TodoWrite` tools). agentgw reads that list as the agent changes it, and each time an item is finished, or items are added or removed, it tells the thread that made the request: the whole plan, which items are finished and which one is under way. This happens whether or not the agent remembers to report, and it wakes the agent in the asking thread (unlike a progress reply), so it can check the work step by step and steer it in time. The request stays open. Changes made together (for example, a new plan of three items) arrive as one report, sent when the agent moves on to other work or its turn ends. The same plan also appears in the progress copy in the asking thread. A request whose agent keeps no task list is not affected.
+
+This is off by default. Set `AGENTGW_PLAN_REPORTS` in the gateway's `.env`: `off`, `observe` (nothing is posted or delivered; each report is written to `~/.local/state/agentgw/plan-reports.jsonl`) or `on`. It is read for each report, so no restart is needed.
+
 ### Notices straight to the top of a chain of asks
 
 A program on the gateway's host — a sign-in callback that an agent started, say — can tell the person at the top of a chain of asks that something happened, without waking any agent on the way:

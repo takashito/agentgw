@@ -1,0 +1,339 @@
+//! The asked agent's plan: its task list, read off the task-list tools it calls, so the thread that
+//! asked hears at each step without the agent having to remember to write a report.
+//!
+//! Claude Code keeps the list with one of two sets of tools, depending on its version and mode:
+//! `TaskCreate` (one item per call; the result says `Task #<id> created successfully`) with
+//! `TaskUpdate` (`taskId`, and `status` = `pending` / `in_progress` / `completed` / `deleted`), or
+//! `TodoWrite` (the whole list each call: `todos` = `[{content, status, activeForm}]`). The Bridge
+//! sees both through the `PostToolUse` hook.
+//!
+//! **A report is owed when an item is finished or the plan changes** (an item added or taken away).
+//! Starting the next item alone is not news. Changes come in runs (three `TaskCreate` calls for a
+//! new plan; `completed` for one item and `in_progress` for the next), so the report is not sent at
+//! once: it is taken ([`PlanBook::take_report`]) when the agent turns to other work (another tool)
+//! or its turn ends, and carries the whole run.
+//!
+//! Pure state, like [`crate::bridge::mirror`]. Memory only: after a restart the plan is learned
+//! again from the next `TodoWrite`, or from the `TaskCreate` / `TaskUpdate` calls that follow (an
+//! update for an item never seen is taken as it comes).
+
+use crate::chat::ThreadKey;
+use serde_json::Value;
+use std::collections::HashMap;
+
+/// Whether a tool is one of the task-list tools this reads.
+pub fn is_task_tool(name: &str) -> bool {
+    matches!(name, "TaskCreate" | "TaskUpdate" | "TodoWrite")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+impl Status {
+    fn of(s: &str) -> Option<Status> {
+        match s {
+            "pending" => Some(Status::Pending),
+            "in_progress" => Some(Status::InProgress),
+            "completed" => Some(Status::Completed),
+            _ => None,
+        }
+    }
+
+    fn mark(self) -> &'static str {
+        match self {
+            Status::Completed => "✓",
+            Status::InProgress => "▶",
+            Status::Pending => "○",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub id: String,
+    pub subject: String,
+    pub status: Status,
+}
+
+#[derive(Debug, Default)]
+struct Plan {
+    items: Vec<Item>,
+    /// Items finished since the last report, by subject.
+    finished: Vec<String>,
+    /// Items added or taken away since the last report.
+    changed: bool,
+}
+
+/// A report to send: the plan as it stands and what is new in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// The whole plan, one item per line (see [`render`]).
+    pub plan: String,
+    pub done: usize,
+    pub total: usize,
+    /// Items finished since the last report.
+    pub finished: Vec<String>,
+    /// Items were added or taken away since the last report.
+    pub changed: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct PlanBook {
+    plans: HashMap<ThreadKey, Plan>,
+}
+
+impl PlanBook {
+    /// A task-list tool went through in `key`'s thread (`PostToolUse`). False when nothing in the
+    /// plan changed (another tool, or a call that changed nothing).
+    pub fn apply(&mut self, key: &ThreadKey, tool: &str, input: &Value, response: &Value) -> bool {
+        let plan = self.plans.entry(key.clone()).or_default();
+        let before = plan.items.clone();
+        match tool {
+            "TodoWrite" => {
+                let Some(todos) = input["todos"].as_array() else { return false };
+                plan.items = todos
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| {
+                        let subject = t["content"].as_str().or(t["subject"].as_str())?.trim().to_string();
+                        let status = Status::of(t["status"].as_str().unwrap_or("pending")).unwrap_or(Status::Pending);
+                        Some(Item { id: t["id"].as_str().map(str::to_string).unwrap_or_else(|| (i + 1).to_string()), subject, status })
+                    })
+                    .collect();
+                // An item is the same item by its words: TodoWrite has no ids
+                let old: Vec<&str> = before.iter().map(|i| i.subject.as_str()).collect();
+                let new: Vec<&str> = plan.items.iter().map(|i| i.subject.as_str()).collect();
+                if old.iter().any(|s| !new.contains(s)) || new.iter().any(|s| !old.contains(s)) {
+                    plan.changed = true;
+                }
+                for it in &plan.items {
+                    let was_done = before.iter().any(|b| b.subject == it.subject && b.status == Status::Completed);
+                    if it.status == Status::Completed && !was_done && old.contains(&it.subject.as_str()) {
+                        plan.finished.push(it.subject.clone());
+                    }
+                }
+            }
+            "TaskCreate" => {
+                let Some(subject) = input["subject"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { return false };
+                let id = created_id(response).unwrap_or_else(|| next_id(&plan.items));
+                plan.items.retain(|i| i.id != id);
+                plan.items.push(Item { id, subject: subject.to_string(), status: Status::Pending });
+                plan.changed = true;
+            }
+            "TaskUpdate" => {
+                let Some(id) = input["taskId"].as_str().map(str::to_string).or_else(|| input["taskId"].as_u64().map(|n| n.to_string())) else {
+                    return false;
+                };
+                let status = input["status"].as_str().unwrap_or_default();
+                if status == "deleted" {
+                    let n = plan.items.len();
+                    plan.items.retain(|i| i.id != id);
+                    plan.changed |= plan.items.len() != n;
+                } else {
+                    let pos = match plan.items.iter().position(|i| i.id == id) {
+                        Some(p) => p,
+                        None => {
+                            // An item from before a restart: taken as it comes
+                            let subject = input["subject"].as_str().map(str::to_string).unwrap_or_else(|| format!("#{id}"));
+                            plan.items.push(Item { id: id.clone(), subject, status: Status::Pending });
+                            plan.items.len() - 1
+                        }
+                    };
+                    let it = &mut plan.items[pos];
+                    if let Some(s) = input["subject"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        it.subject = s.to_string();
+                    }
+                    if let Some(s) = Status::of(status) {
+                        if s == Status::Completed && it.status != Status::Completed {
+                            plan.finished.push(it.subject.clone());
+                        }
+                        it.status = s;
+                    }
+                }
+            }
+            _ => return false,
+        }
+        plan.items != before
+    }
+
+    /// The report owed for `key`'s thread, if an item finished or the plan changed since the last one.
+    pub fn take_report(&mut self, key: &ThreadKey) -> Option<Report> {
+        let plan = self.plans.get_mut(key)?;
+        if plan.finished.is_empty() && !plan.changed {
+            return None;
+        }
+        let finished = std::mem::take(&mut plan.finished);
+        let changed = std::mem::replace(&mut plan.changed, false);
+        if plan.items.is_empty() && finished.is_empty() {
+            return None;
+        }
+        Some(Report {
+            plan: render(&plan.items),
+            done: plan.items.iter().filter(|i| i.status == Status::Completed).count(),
+            total: plan.items.len(),
+            finished,
+            changed,
+        })
+    }
+
+    /// The plan as it stands, for the copy in the asking thread. None without one.
+    pub fn shown(&self, key: &ThreadKey) -> Option<String> {
+        self.plans.get(key).filter(|p| !p.items.is_empty()).map(|p| render(&p.items))
+    }
+
+    pub fn forget(&mut self, key: &ThreadKey) {
+        self.plans.remove(key);
+    }
+}
+
+/// One line per item: `✓ 1. Read the code` (finished), `▶` (under way), `○` (not started).
+pub fn render(items: &[Item]) -> String {
+    items
+        .iter()
+        .enumerate()
+        .map(|(n, i)| format!("{} {}. {}", i.status.mark(), n + 1, i.subject))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The id `TaskCreate` gave the item: from its result (`Task #3 created successfully`, as text or
+/// inside the structured result), or a `task.id` / `taskId` / `id` field.
+fn created_id(response: &Value) -> Option<String> {
+    let field = |v: &Value| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string()));
+    if let Some(id) = field(&response["task"]["id"]).or_else(|| field(&response["taskId"])).or_else(|| field(&response["id"])) {
+        return Some(id);
+    }
+    fn find(v: &Value) -> Option<String> {
+        match v {
+            Value::String(s) => {
+                let rest = &s[s.find("Task #")? + "Task #".len()..];
+                let id: String = rest.chars().take_while(|c| !c.is_whitespace()).collect();
+                (!id.is_empty() && rest[id.len()..].trim_start().starts_with("created")).then_some(id)
+            }
+            Value::Array(a) => a.iter().find_map(find),
+            Value::Object(o) => o.values().find_map(find),
+            _ => None,
+        }
+    }
+    find(response)
+}
+
+/// Claude Code numbers items 1, 2, 3…: the next one after the highest seen.
+fn next_id(items: &[Item]) -> String {
+    (items.iter().filter_map(|i| i.id.parse::<u64>().ok()).max().unwrap_or(0) + 1).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn key() -> ThreadKey {
+        ThreadKey::new("C2", "2.0")
+    }
+
+    fn create(b: &mut PlanBook, id: u64, subject: &str) {
+        b.apply(&key(), "TaskCreate", &json!({"subject": subject, "description": "d"}), &json!({"task": {"id": id.to_string(), "subject": subject}}));
+    }
+
+    fn update(b: &mut PlanBook, id: &str, status: &str) -> bool {
+        b.apply(&key(), "TaskUpdate", &json!({"taskId": id, "status": status}), &json!({}))
+    }
+
+    #[test]
+    fn a_new_plan_is_one_report() {
+        let mut b = PlanBook::default();
+        for (n, s) in ["Read the code", "Write the test", "Deploy"].iter().enumerate() {
+            create(&mut b, n as u64 + 1, s);
+        }
+        update(&mut b, "1", "in_progress");
+        let r = b.take_report(&key()).expect("the plan is new");
+        assert_eq!(r.plan, "▶ 1. Read the code\n○ 2. Write the test\n○ 3. Deploy");
+        assert!(r.changed && r.finished.is_empty());
+        assert_eq!((r.done, r.total), (0, 3));
+        assert!(b.take_report(&key()).is_none(), "once");
+    }
+
+    #[test]
+    fn finishing_an_item_is_a_report_and_starting_one_is_not() {
+        let mut b = PlanBook::default();
+        create(&mut b, 1, "A");
+        create(&mut b, 2, "B");
+        b.take_report(&key());
+        assert!(update(&mut b, "1", "in_progress"));
+        assert!(b.take_report(&key()).is_none(), "starting is not news");
+        update(&mut b, "1", "completed");
+        update(&mut b, "2", "in_progress");
+        let r = b.take_report(&key()).unwrap();
+        assert_eq!(r.finished, vec!["A".to_string()]);
+        assert!(!r.changed);
+        assert_eq!(r.plan, "✓ 1. A\n▶ 2. B");
+        assert!(!update(&mut b, "1", "completed"), "already done: no change");
+        assert!(b.take_report(&key()).is_none());
+    }
+
+    #[test]
+    fn taking_an_item_away_changes_the_plan() {
+        let mut b = PlanBook::default();
+        create(&mut b, 1, "A");
+        create(&mut b, 2, "B");
+        b.take_report(&key());
+        update(&mut b, "2", "deleted");
+        let r = b.take_report(&key()).unwrap();
+        assert!(r.changed);
+        assert_eq!(r.plan, "○ 1. A");
+    }
+
+    #[test]
+    fn the_id_comes_from_the_result_text_or_is_counted() {
+        let mut b = PlanBook::default();
+        b.apply(&key(), "TaskCreate", &json!({"subject": "A"}), &json!("Task #7 created successfully: A"));
+        b.apply(&key(), "TaskCreate", &json!({"subject": "B"}), &json!({}));
+        update(&mut b, "8", "completed");
+        assert_eq!(b.shown(&key()).unwrap(), "○ 1. A\n✓ 2. B");
+    }
+
+    #[test]
+    fn todo_write_replaces_the_list_and_finishing_is_read_off_the_change() {
+        let mut b = PlanBook::default();
+        let todos = |s: [&str; 3]| {
+            json!({"todos": [
+                {"content": "A", "status": s[0], "activeForm": "Doing A"},
+                {"content": "B", "status": s[1], "activeForm": "Doing B"},
+                {"content": "C", "status": s[2], "activeForm": "Doing C"},
+            ]})
+        };
+        b.apply(&key(), "TodoWrite", &todos(["in_progress", "pending", "pending"]), &json!({}));
+        let r = b.take_report(&key()).unwrap();
+        assert!(r.changed && r.finished.is_empty());
+        b.apply(&key(), "TodoWrite", &todos(["completed", "in_progress", "pending"]), &json!({}));
+        let r = b.take_report(&key()).unwrap();
+        assert_eq!(r.finished, vec!["A".to_string()]);
+        assert!(!r.changed);
+        assert_eq!((r.done, r.total), (1, 3));
+        b.apply(&key(), "TodoWrite", &todos(["completed", "in_progress", "pending"]), &json!({}));
+        assert!(b.take_report(&key()).is_none(), "the same list again");
+    }
+
+    #[test]
+    fn an_update_for_an_item_never_seen_is_taken_as_it_comes() {
+        let mut b = PlanBook::default();
+        b.apply(&key(), "TaskUpdate", &json!({"taskId": "4", "status": "completed", "subject": "Ship"}), &json!({}));
+        let r = b.take_report(&key()).unwrap();
+        assert_eq!(r.finished, vec!["Ship".to_string()]);
+        assert_eq!(r.plan, "✓ 1. Ship");
+    }
+
+    #[test]
+    fn other_tools_change_nothing() {
+        let mut b = PlanBook::default();
+        assert!(!b.apply(&key(), "Bash", &json!({"command": "ls"}), &json!({})));
+        assert!(b.take_report(&key()).is_none());
+        assert!(b.shown(&key()).is_none());
+        assert!(is_task_tool("TaskUpdate") && is_task_tool("TodoWrite") && !is_task_tool("TaskList"));
+    }
+}

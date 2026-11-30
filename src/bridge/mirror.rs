@@ -41,6 +41,8 @@ pub const OPEN_AFTER_MS: u64 = 120_000;
 pub const PROGRESS_LINES: usize = 6;
 /// …and this many characters.
 pub const PROGRESS_CHARS: usize = 600;
+/// The plan is cut to this many characters.
+pub const PLAN_CHARS: usize = 1_500;
 /// The newest blocks of the sticky that are kept.
 pub const MAX_STICKY_BLOCKS: usize = 8;
 /// A running command's box is cut to this many characters.
@@ -66,6 +68,8 @@ struct Mirror {
     /// The link to the asked thread, fetched with the first post.
     link: Option<String>,
     progress: Option<String>,
+    /// The agent's plan (its task list), one item per line (`bridge::plan::render`).
+    plan: Option<String>,
     sticky: Vec<Value>,
     /// Open, or how it ended: an ended post is drawn once more in its last form and let go.
     end: End,
@@ -123,6 +127,7 @@ impl MirrorBook {
             posting: false,
             link: None,
             progress: None,
+            plan: None,
             sticky: Vec::new(),
             end: End::Open,
             dirty: false,
@@ -151,6 +156,19 @@ impl MirrorBook {
             m.moved = (true, true);
         }
         m.progress = Some(text.to_string());
+        m.open_now = true;
+        m.dirty = true;
+    }
+
+    /// The asked agent's plan changed (an item started, finished, added or taken away). Moves the
+    /// copy to the bottom like a progress report: the asking thread was told of the step just now.
+    pub fn on_plan(&mut self, key: &ThreadKey, to: Target, plan: &str, now_ms: u64) {
+        let m = self.entry(key, to, now_ms);
+        if m.plan.as_deref() == Some(plan) {
+            return;
+        }
+        m.plan = Some(plan.to_string());
+        m.moved = (true, true);
         m.open_now = true;
         m.dirty = true;
     }
@@ -399,6 +417,10 @@ fn render(m: &Mirror) -> Value {
     if let Some(p) = m.progress.as_deref().filter(|p| !p.trim().is_empty()) {
         body.push(json!({"type": "markdown", "text": clip_progress(p)}));
     }
+    if let Some(p) = m.plan.as_deref().filter(|p| !p.trim().is_empty()) {
+        let head = crate::t!("**Plan**", "**計画**");
+        body.push(json!({"type": "markdown", "text": format!("{head}\n{}", clip_chars(p, PLAN_CHARS))}));
+    }
     let mut rows = sticky_blocks(&m.sticky);
     let heading_block = json!({"type": "section", "text": {"type": "mrkdwn", "text": heading(m.link.as_deref(), m.to.title.as_deref(), m.end)}});
     let size = |body: &[Value], rows: &[Value]| -> usize {
@@ -461,6 +483,23 @@ mod tests {
         assert_eq!(f[0].ts.as_deref(), Some("1.5"));
         let s = f[0].blocks.to_string();
         assert!(s.contains("Second") && !s.contains("Half way") && s.contains("https://slack/C2/2.1"), "{s}");
+    }
+
+    #[test]
+    fn the_plan_shows_under_the_report_opens_the_post_and_moves_it_down() {
+        let mut b = MirrorBook::default();
+        b.on_progress(&key(), to(), "Half way", 0);
+        b.on_plan(&key(), to(), "✓ 1. Read\n▶ 2. Change", 0);
+        let f = b.take_dirty(0).remove(0);
+        let s = f.blocks.to_string();
+        assert!(s.contains("**Plan**\\n✓ 1. Read\\n▶ 2. Change"), "{s}");
+        assert!(s.find("Half way").unwrap() < s.find("**Plan**").unwrap());
+        b.set_posted(&key(), Some("1.5".into()), None);
+        b.on_plan(&key(), to(), "✓ 1. Read\n✓ 2. Change", 10);
+        let f = b.take_dirty(MIN_GAP_MS).remove(0);
+        assert!(f.relocate, "a step goes to the bottom at once");
+        b.on_plan(&key(), to(), "✓ 1. Read\n✓ 2. Change", 2 * MIN_GAP_MS);
+        assert!(b.take_dirty(3 * MIN_GAP_MS).is_empty(), "the same plan draws nothing");
     }
 
     #[test]
