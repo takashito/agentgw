@@ -382,6 +382,12 @@ The thread that asked for work can hear when that work stops, so it does not hav
 
 The agent receives these as notices from agentgw, not as answers from the asked thread. This is off by default. Set `AGENTGW_STALL_NOTICES` in the gateway's `.env`: `off`, `observe` (nothing is posted; what would have been told is written to `~/.local/state/agentgw/stall-notices.jsonl`) or `on`. `AGENTGW_STALL_NOTICE_MINUTES` sets the time (default 15). Both are read at each check, so no restart is needed.
 
+### Progress replies from asked threads
+
+An agent answering a request from another channel says what each reply is with `reply`'s `kind`: `progress` (work under way), `question` (the asking agent must answer) or `done` (the result; the default when `kind` is left out). With this on, a progress reply is still linked in the asking thread but does not wake the agent there, and the request stays open, so a stop after a progress reply is still reported as a stall. Questions, results and replies marked `needs_human` wake it as before.
+
+This is off by default. Set `AGENTGW_REPLY_KINDS` in the gateway's `.env`: `off`, `observe` (every reply is delivered as before; each progress reply that would have been held is written to the log) or `on`. It is read for each reply, so no restart is needed.
+
 ## CLI
 
 ```bash

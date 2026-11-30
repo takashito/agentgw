@@ -20,6 +20,7 @@
 // ── Section 1: protocol ─────────────────────────────────────
 pub mod admin;
 pub mod perms;
+pub mod reply_kinds;
 pub mod stalls;
 
 pub mod link {
@@ -370,6 +371,10 @@ pub mod link {
             /// its own: hand it over on that post instead of posting a line pointing at it.
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             posted_in_asker: bool,
+            /// What the agent said its reply is: `progress`, `question` or `done` (empty = said nothing,
+            /// read as `done`; a machine from before kinds never sends it).
+            #[serde(default, skip_serializing_if = "String::is_empty")]
+            kind: String,
         },
         /// machine → gateway: a person is needed in this asked thread (`ts` is the message to link to).
         NeedsHuman {
@@ -3950,7 +3955,8 @@ impl Fleet {
                 needs_human,
                 outcome,
                 posted_in_asker,
-            } => self.on_agent_reply(&channel, &thread_ts, &ts, text, needs_human, &outcome, posted_in_asker).await,
+                kind,
+            } => self.on_agent_reply(&channel, &thread_ts, &ts, text, needs_human, &outcome, posted_in_asker, &kind).await,
             link::LinkFrame::AskEnded { channel, thread_ts } => self.on_ask_ended(&channel, &thread_ts).await,
             link::LinkFrame::NeedsHuman { channel, thread_ts, ts, closed_too, what, todo } => {
                 self.on_needs_human(&channel, &thread_ts, &ts, closed_too, &what, &todo).await
@@ -5709,7 +5715,10 @@ impl Fleet {
     /// own post (a bot's) is never let in. That post carries the answer as it is: no line is posted
     /// under it, and the delivery rides on its ts (the dedup key of a delivery is apart from the echo's).
     #[allow(clippy::too_many_arguments)]
-    async fn on_agent_reply(&self, channel: &str, thread: &str, ts: &str, text: String, needs_human: bool, outcome: &str, posted_in_asker: bool) {
+    ///
+    /// `kind`: what the agent said the reply is. A progress report is posted but not delivered when the
+    /// reply-kinds setting is on ([`reply_kinds`]), and leaves the request owed.
+    async fn on_agent_reply(&self, channel: &str, thread: &str, ts: &str, text: String, needs_human: bool, outcome: &str, posted_in_asker: bool, kind: &str) {
         use crate::bridge::state::AskState;
         let found = self.asks.lock().await.get(thread).filter(|(ch, _)| ch == channel).map(|(_, r)| r.clone());
         let Some(row) = found else {
@@ -5722,8 +5731,11 @@ impl Fleet {
             self.on_quiet_end(channel, thread, &row, &text).await;
             return;
         }
-        // "Not through yet" ends nothing: the request is still owed, and its answer is passed on as usual
-        let interim = outcome == "delayed";
+        // A progress report the setting keeps from the asker: posted in its thread, not delivered
+        let held = self.hold_progress(channel, thread, outcome, kind, needs_human);
+        // "Not through yet" ends nothing: the request is still owed, and its answer is passed on as usual.
+        // Nor does a progress report that is held
+        let interim = outcome == "delayed" || held;
         if !interim {
             self.edit_ask(channel, thread, |r| {
                 r.outstanding = false;
@@ -5763,6 +5775,9 @@ impl Fleet {
         }
         if posted_in_asker && outcome == "reply" && !ts.is_empty() {
             rlog("info", &format!("ask: the answer from {channel}:{thread} was posted in {}:{} as {ts}", row.channel, row.thread_ts));
+            if held {
+                return;
+            }
             self.hand_back(channel, thread, &row, ts.to_string(), text, crate::chat::DeliveryKind::Reply, needs_human).await;
             return;
         }
@@ -5773,7 +5788,11 @@ impl Fleet {
         };
         let (shown, for_agent, kind) = if outcome == "reply" {
             let name = self.channel_label(channel).await;
-            let shown = crate::t!(":leftwards_arrow_with_hook: [Reply from {name}]({link})", ":leftwards_arrow_with_hook: [{name} からの返事]({link})");
+            let shown = if held {
+                crate::t!(":hourglass_flowing_sand: [Progress from {name}]({link})", ":hourglass_flowing_sand: [{name} の途中経過]({link})")
+            } else {
+                crate::t!(":leftwards_arrow_with_hook: [Reply from {name}]({link})", ":leftwards_arrow_with_hook: [{name} からの返事]({link})")
+            };
             (shown, text, crate::chat::DeliveryKind::Reply)
         } else {
             let line = crate::bridge::asks::dead_end_line(outcome, &text);
@@ -5789,6 +5808,9 @@ impl Fleet {
             rlog("error", &format!("ask: could not post to {}:{}", row.channel, row.thread_ts));
             return;
         };
+        if held {
+            return;
+        }
         self.hand_back(channel, thread, &row, posted, for_agent, kind, needs_human).await;
     }
 
@@ -10795,6 +10817,7 @@ mod ask_tests {
             needs_human: false,
             outcome: outcome.into(),
             posted_in_asker: false,
+            kind: String::new(),
         }
     }
 
@@ -10873,6 +10896,66 @@ mod ask_tests {
         let posted: Vec<String> = calls(&r.api)[before..].iter().filter(|c| c.starts_with("post")).cloned().collect();
         assert!(posted.is_empty(), "no second line under the answer: {posted:?}");
         assert!(!r.fleet.asks.lock().await[&thread].1.outstanding);
+    }
+
+    fn kind_frame(thread: &str, kind: &str) -> link::LinkFrame {
+        let mut f = reply_frame(thread, "reply", kind);
+        if let link::LinkFrame::AgentReply { kind: k, .. } = &mut f {
+            *k = kind.into();
+        }
+        f
+    }
+
+    /// Reply kinds on (OPS-27): a progress reply is linked in the asking thread but not delivered, and
+    /// the request stays owed; a question and a result are delivered as before.
+    #[tokio::test]
+    async fn with_reply_kinds_on_a_progress_reply_is_posted_but_wakes_nobody() {
+        let (mut r, thread) = approved("kinds").await;
+        stall_env(&r, "AGENTGW_REPLY_KINDS=on\n");
+        let before = calls(&r.api).len();
+        r.fleet.on_machine_frame("parent", kind_frame(&thread, "progress")).await;
+        assert!(r.msgs.try_recv().is_err(), "the asker is not woken");
+        let said = &calls(&r.api)[before..];
+        assert!(said.iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains("Progress from") && c.contains("https://slack/C2/2.9")), "{said:?}");
+        assert!(r.fleet.asks.lock().await[&thread].1.outstanding, "the request is still owed");
+        for kind in ["question", "done", ""] {
+            r.fleet.on_machine_frame("parent", kind_frame(&thread, kind)).await;
+            assert_eq!(r.msgs.try_recv().expect(kind).text, kind);
+        }
+        assert!(!r.fleet.asks.lock().await[&thread].1.outstanding);
+    }
+
+    /// `needs_human` always wakes the asker, progress or not; and a progress reply posted straight
+    /// into the asking thread is not delivered either.
+    #[tokio::test]
+    async fn with_reply_kinds_on_needs_human_still_wakes_and_a_direct_post_is_held() {
+        let (mut r, thread) = approved("kindsnh").await;
+        stall_env(&r, "AGENTGW_REPLY_KINDS=on\n");
+        let mut f = kind_frame(&thread, "progress");
+        if let link::LinkFrame::AgentReply { ts, posted_in_asker, .. } = &mut f {
+            *ts = "1.5".into();
+            *posted_in_asker = true;
+        }
+        r.fleet.on_machine_frame("parent", f).await;
+        assert!(r.msgs.try_recv().is_err(), "held");
+        let mut f = kind_frame(&thread, "progress");
+        if let link::LinkFrame::AgentReply { needs_human, .. } = &mut f {
+            *needs_human = true;
+        }
+        r.fleet.on_machine_frame("parent", f).await;
+        assert!(r.msgs.try_recv().expect("delivered").from_agent.unwrap().needs_human);
+    }
+
+    /// Off (the default) and observe pass every reply on, as before.
+    #[tokio::test]
+    async fn with_reply_kinds_off_or_observe_a_progress_reply_is_delivered() {
+        for (name, env) in [("kindsoff", ""), ("kindsobs", "AGENTGW_REPLY_KINDS=observe\n")] {
+            let (mut r, thread) = approved(name).await;
+            stall_env(&r, env);
+            r.fleet.on_machine_frame("parent", kind_frame(&thread, "progress")).await;
+            assert_eq!(r.msgs.try_recv().expect(name).text, "progress");
+            assert!(!r.fleet.asks.lock().await[&thread].1.outstanding, "{name}");
+        }
     }
 
     #[tokio::test]

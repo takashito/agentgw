@@ -56,6 +56,7 @@ impl Mcp {
                         "markdown": { "type": "boolean", "description": "Defaults to TRUE: `text` is read as standard Markdown, so headings (##), tables, task lists and fenced code blocks with language all render. Slack mentions (<@U…>), channel links (<#C…>) and :emoji: still work. Set FALSE only to fall back to Slack mrkdwn — the legacy dialect where bold is *single asterisks* and there is no table syntax." },
                         "thread_ts": { "type": "string", "description": "Thread timestamp for threaded replies" },
                         "needs_human": { "type": "boolean", "description": "Set true when a person must decide or act before the work can continue. The thread that asked you is notified." },
+                        "kind": { "type": "string", "enum": ["progress", "question", "done"], "description": "For a reply to a request from another channel's Claude: what this reply is. progress = work under way, nothing for that Claude to do (it is posted in its thread but may not wake it); question = that Claude must answer before you can go on; done = the result (the default when left out). needs_human always reaches it." },
                         "files": {
                             "type": "array",
                             "items": { "type": "string" },
@@ -109,6 +110,7 @@ impl Mcp {
                         "text": { "type": "string", "description": "The message's new full text (it REPLACES the old text, not appended). Standard Markdown by default — see `markdown`." },
                         "thread_ts": { "type": "string", "description": "Thread root timestamp. Pass it together with message_ids when this edit is your answer (marks the message(s) answered and clears the thinking indicator)." },
                         "needs_human": { "type": "boolean", "description": "Set true when a person must decide or act before the work can continue. The thread that asked you is notified." },
+                        "kind": { "type": "string", "enum": ["progress", "question", "done"], "description": "For a reply to a request from another channel's Claude: what this reply is. progress = work under way, nothing for that Claude to do (it is posted in its thread but may not wake it); question = that Claude must answer before you can go on; done = the result (the default when left out). needs_human always reaches it." },
                         "message_ids": { "type": "array", "items": { "type": "string" }, "description": "If this edit IS your answer to one or more inbound messages, pass their message_id(s) — marks them answered (correlation/audit, and so they are not re-delivered after a worker reconnect). OMIT for a mere progress-update edit (the turn is not done yet)." },
                     },
                     "required": ["channel_id", "message_ts", "text"],
