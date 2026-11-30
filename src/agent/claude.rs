@@ -184,6 +184,27 @@ impl Claude {
         )
     }
 
+    /// `AGENTGW_TZ` in front of the launch line: the zone times are shown in (the Owner's — see
+    /// `clock`), as a zone name (`Asia/Tokyo`). The agent's hooks and commands inherit it, so a hook
+    /// can put times in the same zone as the ones agentgw hands the agent. Set on every OS — `TZ` is
+    /// not set on Windows (see `agent::tmux`), and not everything reads `TZ` the same way
+    #[cfg_attr(windows, allow(dead_code))]
+    fn with_zone_sh(tz: Option<&str>, line: String) -> String {
+        match tz {
+            Some(tz) => format!("AGENTGW_TZ={} {line}", Self::single_quote(tz)),
+            None => line,
+        }
+    }
+
+    /// [`Self::with_zone_sh`] for the PowerShell launch line.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn with_zone_pwsh(tz: Option<&str>, line: String) -> String {
+        match tz {
+            Some(tz) => format!("$env:AGENTGW_TZ={}; {line}", Self::pwsh_quote(tz)),
+            None => line,
+        }
+    }
+
     /// PowerShell single-quoting. A `'` inside is doubled.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn pwsh_quote(s: &str) -> String {
@@ -297,15 +318,22 @@ impl Claude {
                 Self::moved_notice(m, &req.cwd)
             );
         }
+        let tz = crate::clock::tz_env();
         #[cfg(not(windows))]
-        let line = self.launch_line(&mode, &req.hooks_file, &req.mcp_config, &prompt);
+        let line = Self::with_zone_sh(
+            tz.as_deref(),
+            self.launch_line(&mode, &req.hooks_file, &req.mcp_config, &prompt),
+        );
         #[cfg(windows)]
-        let line = Self::launch_line_pwsh(
-            &Self::claude_bin(),
-            &mode,
-            &req.hooks_file,
-            &req.mcp_config,
-            &Self::write_prompt_file(&req.hooks_file, mode.session_id(), &prompt)?,
+        let line = Self::with_zone_pwsh(
+            tz.as_deref(),
+            Self::launch_line_pwsh(
+                &Self::claude_bin(),
+                &mode,
+                &req.hooks_file,
+                &req.mcp_config,
+                &Self::write_prompt_file(&req.hooks_file, mode.session_id(), &prompt)?,
+            ),
         );
         // Settle the trust confirmation without answering on screen (the official way). Failing to write does not stop startup —
         // if the confirmation appears, the startup-screen watcher answers it
@@ -2227,6 +2255,9 @@ impl HookIntake {
                 "PostToolUse": http_("progress", 3),
                 // A tool call that fails gets no PostToolUse — without this the row stays ◌ for good
                 "PostToolUseFailure": http_("progress", 3),
+                // A call the auto mode classifier refuses gets neither of the two above (only
+                // PreToolUse ran): without this it would read as running until the turn ends
+                "PermissionDenied": http_("progress", 3),
                 "MessageDisplay": http_("narration", 3),
                 // Why the turn failed (`error_type`). **Not a decision hook** — it only takes the report and
                 // tells the human, so it returns `{}` right away.
@@ -2397,6 +2428,22 @@ mod tests {
         );
         let resume = Claude::launch_line_pwsh("claude.exe", &SessionMode::Resume("old".into()), "h", "m", "p");
         assert!(resume.contains(" --resume old "), "{resume}");
+    }
+
+    /// The Owner's zone rides in front of the launch line as `AGENTGW_TZ`, for hooks to read; with no
+    /// zone known the line is left as it was.
+    #[test]
+    fn the_zone_rides_on_the_launch_line() {
+        assert_eq!(
+            Claude::with_zone_sh(Some("Asia/Tokyo"), "AGENTGW_SESSION_ID=s claude".into()),
+            "AGENTGW_TZ='Asia/Tokyo' AGENTGW_SESSION_ID=s claude"
+        );
+        assert_eq!(Claude::with_zone_sh(None, "x".into()), "x");
+        assert_eq!(
+            Claude::with_zone_pwsh(Some("Asia/Tokyo"), "$env:AGENTGW_SESSION_ID='s'; & 'c'".into()),
+            "$env:AGENTGW_TZ='Asia/Tokyo'; $env:AGENTGW_SESSION_ID='s'; & 'c'"
+        );
+        assert_eq!(Claude::with_zone_pwsh(None, "x".into()), "x");
     }
 
     /// spawn passed to tmux.

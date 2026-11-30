@@ -1325,6 +1325,7 @@ impl Bridge {
                 joins: Default::default(),
                 admin_waits: Default::default(),
                 perms: std::sync::Mutex::new(crate::bridge::gateway::perms::load_open(&dir)),
+                stalls: Default::default(),
             });
             // One listener per address: loopback for whatever terminates TLS in front, the LAN address
             // for machines on the same network
@@ -1335,6 +1336,7 @@ impl Bridge {
             tokio::spawn(fleet.clone().drive_updates());
             tokio::spawn(fleet.clone().sweep_gone_channels());
             tokio::spawn(fleet.clone().drive_lead_perms());
+            tokio::spawn(fleet.clone().drive_stalls());
             // Stops owed to the gateway's own threads from before a restart (a machine's go out when
             // it reports in)
             tokio::spawn({
@@ -2890,6 +2892,28 @@ mod tests {
         assert_eq!(s["state"], "thinking");
         assert_eq!((s["last_tool"]["tool"].as_str(), s["last_tool"]["outcome"].as_str()), (Some("Bash"), Some("ok")));
         assert_eq!(s["last_tool"]["result"], "test result: ok. 3 passed");
+    }
+
+    /// A call the auto mode classifier refuses gets no PostToolUse: its `PermissionDenied` ends it,
+    /// or it would read as running until the turn ends (two calls side by side, one refused).
+    #[tokio::test]
+    async fn a_call_refused_by_the_classifier_is_not_left_running() {
+        let (d, _slack, _agent, _clock) = flow_deps("activity-denied");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let key = ThreadKey::new("C1", "1.1");
+        let ask = serde_json::json!({"channel_id": "C2", "text": "go"});
+        for id in ["t1", "t2"] {
+            b.on_progress(Some(&key), &serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": "mcp__agentgw__ask_channel", "tool_use_id": id, "tool_input": ask}));
+        }
+        b.on_progress(Some(&key), &serde_json::json!({"hook_event_name": "PostToolUse", "tool_name": "mcp__agentgw__ask_channel", "tool_use_id": "t1", "tool_input": ask, "tool_response": {}}));
+        b.on_progress(
+            Some(&key),
+            &serde_json::json!({"hook_event_name": "PermissionDenied", "tool_name": "mcp__agentgw__ask_channel", "tool_use_id": "t2", "tool_input": ask, "reason": "[Undermining Oversight]"}),
+        );
+        let s = b.activity.lock().unwrap().snapshot(&key, true, b.deps.clock.now_ms());
+        assert_eq!(s["state"], "thinking", "{s}");
+        assert_eq!(s["running"].as_array().unwrap().len(), 0, "{s}");
+        assert_eq!(s["last_tool"]["outcome"], "denied");
     }
 
     /// An agent whose window goes away in the middle of its work (it crashed, or the tmux server
@@ -5601,6 +5625,25 @@ mod tests {
 
         assert!((0..12).all(|n| agent_alive(&agent, n)));
         assert_eq!(b.over_cap_logged, 12, "the over-cap line was not said");
+    }
+
+    /// **A turn the agent woke for on its own is not a quiet end.** After it answered, a background
+    /// task it left running finishes and starts a turn with nothing owed: ending that turn without a
+    /// word must not tell the asker. A turn started by a message still must answer it.
+    #[tokio::test]
+    async fn a_turn_with_nothing_owed_counts_as_answered() {
+        let (d, _slack, _agent, _clock) = flow_deps("woke-on-its-own");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let k = ThreadKey::new("C_ASKED", "7.1");
+        let ctx = LogCtx::default();
+
+        b.on_turn_start(Some(&k), &ctx);
+        assert!(b.activity.lock().unwrap().answered_in_turn(&k), "woke on its own, yet counted as owing an answer");
+        b.note_activity(|a, now| a.turn_end(&k, now));
+
+        b.ledger.track(&k, "m1");
+        b.on_turn_start(Some(&k), &ctx);
+        assert!(!b.activity.lock().unwrap().answered_in_turn(&k), "a message came in, yet counted as answered");
     }
 
     /// An agent not seen since start is unknown: kept while warm, taken once cold past the absolute

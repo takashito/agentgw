@@ -550,6 +550,7 @@ impl Bridge {
                         self.delete_sticky(key, ts);
                     }
                     self.note_activity(|b, now| b.turn_end(key, now));
+                    self.report_quiet_end(key);
                     if let (_, Some(thread)) = key.split() {
                         self.close_lead_conf_for_tool(&thread, None);
                     }
@@ -763,6 +764,33 @@ impl Bridge {
         if owed {
             self.set_owed(&root, Vec::new());
         }
+    }
+
+    /// A turn in a thread another channel's agent asked for (the exchange still open) ended without
+    /// a reply, `no_reply`, or an ask of its own. Sent up as a `quiet_end`, carrying the last tool
+    /// the agent ran; **the gateway decides** whether the asker hears of it (its stall-notice
+    /// setting), so the machine needs no setting of its own.
+    pub(super) fn report_quiet_end(&self, key: &ThreadKey) {
+        let Some(root) = key.split().1 else { return };
+        let open = self
+            .threads
+            .get(&root)
+            .and_then(|e| e.asked_from.as_ref())
+            .is_some_and(|a| a.state == crate::bridge::state::AskState::Approved && !a.origin_closed);
+        if !open {
+            return;
+        }
+        let (answered, last) = self
+            .activity
+            .lock()
+            .map(|b| (b.answered_in_turn(key), b.last_tool_line(key)))
+            .unwrap_or((true, None));
+        if answered {
+            return;
+        }
+        LogCtx { session_id: None, thread_key: Some(key.clone()) }
+            .info("bridge", "stall: the turn in this asked thread ended without a reply; the gateway is told");
+        self.send_agent_reply(key, &root, "quiet_end", last.unwrap_or_default(), String::new(), false, false);
     }
 
     /// Tell the agent that asked for this thread that its request has **not got through yet** — without
@@ -1700,12 +1728,21 @@ impl Bridge {
 
     /// The moment the agent took in the input. This is **proof of receipt** — switch delivered ones from 👀 to 🤖,
     /// fold the previous round's progress message and start a new one.
-    fn on_turn_start(&mut self, key: Option<&ThreadKey>, ctx: &LogCtx) {
+    pub(super) fn on_turn_start(&mut self, key: Option<&ThreadKey>, ctx: &LogCtx) {
         let Some(key) = key else { return };
+        // A turn with no message left to answer was not started by one: the agent woke on its own
+        // (a background task it left running finished). Whatever it had to answer is answered
+        // already, so ending this turn without a word is not news to the thread that asked.
+        let owed = !self.ledger.pending(key).is_empty();
         let ids = self.ledger.mark_received(key);
         self.received(key, ids, ctx);
         self.sticky.on_turn_start(key);
-        self.note_activity(|b, now| b.turn_start(key, now));
+        self.note_activity(|b, now| {
+            b.turn_start(key, now);
+            if !owed {
+                b.answered(key, now);
+            }
+        });
     }
 
     fn key_of_session(&self, session_id: &str) -> Option<ThreadKey> {
@@ -2767,9 +2804,13 @@ impl Bridge {
         }
         // A failed call comes as `PostToolUseFailure`, which carries `error` / `is_error` at the
         // top level instead of `tool_response`
-        let content = match p["error"].is_null() {
-            true => &p["tool_response"]["content"],
-            false => &p["error"],
+        // and a call the auto mode classifier refused comes as `PermissionDenied` with its `reason`
+        let content = if !p["error"].is_null() {
+            &p["error"]
+        } else if !p["reason"].is_null() {
+            &p["reason"]
+        } else {
+            &p["tool_response"]["content"]
         };
         let result_text = content
             .as_str()
@@ -3035,6 +3076,8 @@ impl Bridge {
         }
         if matches!(d.kind, "reply" | "edit") {
             self.note_activity(|b, now| b.report(&key, now));
+        } else if matches!(d.kind, "no_reply" | "ask") {
+            self.note_activity(|b, now| b.answered(&key, now));
         }
         // An answer came = the turn is over. The reason goes; anything else still holding the
         // thread (a command running beside it) keeps it busy on its own.

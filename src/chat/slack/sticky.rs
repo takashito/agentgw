@@ -25,6 +25,8 @@ impl ToolStatus {
     /// Among failures, permission denials go to 🚫 instead of × (judged by the result text).
     pub fn of(hook_event_name: &str, is_error: bool, result_text: &str) -> ToolStatus {
         let failed = match hook_event_name {
+            // Refused by the auto mode classifier before it ran (its own hook: no Post* comes)
+            "PermissionDenied" => return ToolStatus::Deny,
             "PostToolUseFailure" => true,
             "PostToolUse" => is_error,
             _ => return ToolStatus::Pending,
@@ -1786,6 +1788,8 @@ mod tests {
             // A failed call arrives as PostToolUseFailure — it ends the row even if is_error is missing
             ("PostToolUseFailure", false, "no such file", ToolStatus::Error),
             ("PostToolUseFailure", true, "permission denied", ToolStatus::Deny),
+            // Refused by the auto mode classifier: whatever its reason says
+            ("PermissionDenied", false, "[Undermining Oversight]", ToolStatus::Deny),
         ] {
             assert_eq!(ToolStatus::of(event, is_error, text), want);
         }

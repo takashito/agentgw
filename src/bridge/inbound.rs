@@ -98,7 +98,8 @@ pub fn envelope_guarded(
         channel_id: msg.channel.clone(),
         message_id: msg.ts.clone(),
         user: msg.user.clone().unwrap_or_else(|| "unknown".to_string()),
-        ts: crate::clock::iso8601(now_ms),
+        // In the Owner's zone, with its offset, so the agent quotes it to people as is
+        ts: crate::clock::iso8601_shown(now_ms),
         thread_ts: Some(root_ts.to_string()),
         text: msg.text.clone(),
         // The message carries the result of the eager download (it survives the queue too)
@@ -110,6 +111,7 @@ pub fn envelope_guarded(
             needs_human: o.needs_human,
             note: match o.kind {
                 crate::chat::DeliveryKind::Ask => crate::agent::ASKED_NOTE,
+                crate::chat::DeliveryKind::Notice => crate::agent::NOTICE_NOTE,
                 _ => crate::agent::ANSWER_NOTE,
             },
             quotes: o.quotes.clone(),

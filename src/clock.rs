@@ -22,6 +22,23 @@ pub fn iso8601(ms: u64) -> String {
         .to_string()
 }
 
+/// `2026-07-27T21:00:00.000+09:00` — [`iso8601`] in the zone times are shown in (the Owner's — see
+/// below), with its offset, so an agent can quote it to people without converting from UTC.
+pub fn iso8601_shown(ms: u64) -> String {
+    iso8601_at_offset(ms, shown_offset_ms(ms))
+}
+
+/// `ms` at a fixed offset (ms east of UTC), as RFC 3339 with milliseconds.
+pub(crate) fn iso8601_at_offset(ms: u64, offset_ms: i64) -> String {
+    let offset = chrono::FixedOffset::east_opt((offset_ms / 1000) as i32)
+        .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).expect("zero offset"));
+    chrono::DateTime::from_timestamp_millis(ms as i64)
+        .unwrap_or_default()
+        .with_timezone(&offset)
+        .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+        .to_string()
+}
+
 // ── the zone times are shown in ─────────────────────────────────────────────────
 // Times shown to people are in **the Owner's zone**, wherever the machine is. In order:
 // 1. `TZ` in `.env` (or the service's environment) — set by hand, it always wins
@@ -498,6 +515,16 @@ mod tests {
         // `date -u -j -f %Y-%m-%dT%H:%M:%S 2026-07-27T12:34:56 +%s` = 1785155696
         assert_eq!(iso8601(1_785_155_696_007), "2026-07-27T12:34:56.007Z");
         assert_eq!(iso8601(1_709_164_800_000), "2024-02-29T00:00:00.000Z"); // leap day
+    }
+
+    /// The same instants in a zone: the wall clock moves, the offset says by how much.
+    #[test]
+    fn iso8601_at_an_offset_names_the_offset() {
+        assert_eq!(iso8601_at_offset(1_785_155_696_007, TOKYO), "2026-07-27T21:34:56.007+09:00");
+        assert_eq!(iso8601_at_offset(1_709_164_800_000, 0), "2024-02-29T00:00:00.000+00:00");
+        // west of UTC and a half-hour zone, across the date line
+        assert_eq!(iso8601_at_offset(1_709_164_800_000, -5 * 3_600_000), "2024-02-28T19:00:00.000-05:00");
+        assert_eq!(iso8601_at_offset(1_709_164_800_000, 19_800_000), "2024-02-29T05:30:00.000+05:30");
     }
 
     /// One wall-clock time. Tests aren't about the date, so make it writable on one line.

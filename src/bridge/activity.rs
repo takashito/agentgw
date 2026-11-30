@@ -49,6 +49,9 @@ struct ThreadActivity {
     waiting_for_person: bool,
     last_report_ms: Option<u64>,
     replied_in_turn: bool,
+    /// The agent settled something in this turn: a reply, `no_reply`, or passing the work on with
+    /// an ask. A turn in an asked thread that ends without any of these is news to the asker.
+    answered_in_turn: bool,
     last_activity_ms: u64,
     session_ended: bool,
     /// The agent's window went away in the middle of its work (it crashed, or its tmux server did).
@@ -82,6 +85,7 @@ impl ActivityBook {
         if !row.in_turn {
             row.turn_started_ms = Some(now);
             row.replied_in_turn = false;
+            row.answered_in_turn = false;
         }
         row.in_turn = true;
         row.turn_ended_ms = None;
@@ -177,6 +181,25 @@ impl ActivityBook {
         let row = self.row(key, now);
         row.last_report_ms = Some(now);
         row.replied_in_turn = true;
+        row.answered_in_turn = true;
+    }
+
+    /// `no_reply`, or the work passed on with an ask: settled without a post here.
+    pub fn answered(&mut self, key: &ThreadKey, now: u64) {
+        self.row(key, now).answered_in_turn = true;
+    }
+
+    /// Whether the last turn (or the one under way) settled anything — see `answered_in_turn`.
+    /// `true` for a thread with no record: nothing known is not news.
+    pub fn answered_in_turn(&self, key: &ThreadKey) -> bool {
+        self.threads.get(key).is_none_or(|r| r.answered_in_turn)
+    }
+
+    /// The last tool the agent finished, in one line (`Bash: cargo test`), for a notice.
+    pub fn last_tool_line(&self, key: &ThreadKey) -> Option<String> {
+        let d = self.threads.get(key)?.last.as_ref()?;
+        let detail = first_line(&d.detail);
+        Some(if detail.is_empty() { d.name.clone() } else { format!("{}: {detail}", d.name) })
     }
 
     /// Whether this thread's agent is known to be done for now: a turn was seen ending since this
@@ -243,7 +266,7 @@ impl ActivityBook {
             } else {
                 ("no_agent", "This thread has no agent running (it ended, or was never started).".to_string())
             };
-            return serde_json::json!({"state": state, "summary": summary});
+            return with_clock(serde_json::json!({"state": state, "summary": summary}), now);
         };
         let running: Vec<serde_json::Value> = row
             .running
@@ -323,7 +346,7 @@ impl ActivityBook {
             "summary": summary,
             "running": running,
             "last_tool": last,
-            "last_report": row.last_report_ms.map(|t| serde_json::json!({"at": crate::clock::iso8601(t), "seconds_ago": secs(t)})),
+            "last_report": row.last_report_ms.map(|t| serde_json::json!({"at": crate::clock::iso8601_shown(t), "seconds_ago": secs(t)})),
             "last_activity_seconds_ago": secs(row.last_activity_ms),
         });
         if let Some(p) = row.permission.as_ref().filter(|_| row.waiting_for_person) {
@@ -335,8 +358,16 @@ impl ActivityBook {
             out["turn_ended_seconds_ago"] = secs(t).into();
             out["replied_in_last_turn"] = row.replied_in_turn.into();
         }
-        out
+        with_clock(out, now)
     }
+}
+
+/// Every snapshot says when it was read and in which zone, so the `…_seconds_ago` fields turn into
+/// times the agent can quote to people without converting from UTC.
+fn with_clock(mut out: serde_json::Value, now: u64) -> serde_json::Value {
+    out["now"] = crate::clock::iso8601_shown(now).into();
+    out["time_zone"] = crate::clock::zone_label().into();
+    out
 }
 
 fn first_line(s: &str) -> &str {
