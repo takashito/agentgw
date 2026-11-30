@@ -838,6 +838,28 @@ pub fn auto_owner_candidates(
     out
 }
 
+/// Why the posts [`auto_owner_candidates`] finds are **not** picked up for this ask, or `None` to pick
+/// them up. What started the asking thread is about the thread's own work, and a long thread asks for
+/// other work too:
+/// - the ask names the Owner's posts it is about (`named`: `message_ids` or links) — only those go;
+/// - the issue at the head of the request is not the one in the asking thread's title — other work.
+///
+/// When neither tells (nothing named, an issue missing on either side), they are picked up as before.
+pub fn skip_auto_owner(named: bool, request_issue: Option<&str>, thread_issue: Option<&str>) -> Option<String> {
+    if named {
+        return Some("the ask names its own posts".into());
+    }
+    match (request_issue, thread_issue) {
+        (Some(r), Some(t)) if r != t => Some(format!("the ask is for {r}, the thread for {t}")),
+        _ => None,
+    }
+}
+
+/// The issue in a thread's name ([`request_issue`]'s rule, on the name alone).
+pub fn title_issue(title: &str) -> Option<String> {
+    first_issue(title)
+}
+
 /// The Owner's posts the requests already posted in `thread` (an asked thread, as Slack returned it)
 /// carried, as (channel, ts): a follow-up does not attach the same post again unless it names it.
 pub fn carried_posts(thread: &[crate::chat::FetchedMsg]) -> Vec<(String, String)> {
@@ -908,12 +930,38 @@ pub fn pick_owner_post(
         ts: m.ts.clone(),
         permalink: link.url.clone(),
         text: cut(&m.text),
-        before: at.checked_sub(1).map(|i| crate::chat::QuotedPost {
-            user: rows[i].user.clone(),
-            ts: rows[i].ts.clone(),
-            text: cut(&rows[i].text),
+        // The nearest post before it that a person or an agent wrote: the gateway's own notices say
+        // nothing about what the Owner answered
+        before: rows[..at].iter().rev().find(|p| !is_gateway_notice(&p.text)).map(|p| crate::chat::QuotedPost {
+            user: p.user.clone(),
+            ts: p.ts.clone(),
+            text: cut(&p.text),
         }),
     })
+}
+
+/// One of the gateway's own notices in a thread (a progress copy, the ask board, the line saying an ask
+/// went out, the line saying a thread ended), in either language. Never taken as the post before an
+/// Owner's post ([`pick_owner_post`]).
+pub fn is_gateway_notice(text: &str) -> bool {
+    const STARTS: &[&str] = &[
+        ":outbox_tray:",
+        ":clipboard: *Asks from this thread*",
+        ":clipboard: *このスレッドからの依頼*",
+        ":white_check_mark: *Progress in ",
+        ":black_square_for_stop: *Progress in ",
+        ":hourglass_flowing_sand: *Progress in ",
+        "✅ Progress in the asked thread",
+        "⏹ Progress in the asked thread",
+        "⏳ Progress in the asked thread",
+        "✅ 依頼先のスレッドの途中経過",
+        "⏹ 依頼先のスレッドの途中経過",
+        "⏳ 依頼先のスレッドの途中経過",
+        "Thread done and session exited",
+    ];
+    const HAS: &[&str] = &["の途中経過*", "がこのスレッドを完了にして、セッションを終えました"];
+    let t = text.trim_start();
+    STARTS.iter().any(|p| t.starts_with(p)) || HAS.iter().any(|h| t.contains(h))
 }
 
 fn truncate_chars(t: &str, max: usize) -> String {
@@ -1018,6 +1066,7 @@ mod frame_tests {
                 title: Some("Check the sandbox".into()),
                 covers: vec!["1.2".into()],
                 new_thread: true,
+                from_title: Some("OPS-1 a job".into()),
             },
             LinkFrame::AskAnswer { req_id: "r1".into(), result: Err("no".into()) },
             LinkFrame::AgentReply {
@@ -1578,6 +1627,44 @@ mod owner_link_tests {
         // With no Owner set, an answered post is never taken as the Owner's
         let got = owner_candidates("", "C0LEAD", "1700000010.000100", &["1700000011.000100".into()], &thread, "");
         assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn what_started_the_thread_is_skipped_when_named_or_for_other_work() {
+        assert!(skip_auto_owner(true, Some("OPS-1"), Some("OPS-1")).is_some());
+        assert!(skip_auto_owner(false, Some("OPS-56"), Some("WORK-322")).is_some());
+        assert_eq!(skip_auto_owner(false, Some("OPS-1"), Some("OPS-1")), None);
+        assert_eq!(skip_auto_owner(false, None, Some("OPS-1")), None);
+        assert_eq!(skip_auto_owner(false, Some("OPS-1"), None), None);
+        assert_eq!(title_issue("WORK-322 agentops redesign").as_deref(), Some("WORK-322"));
+        assert_eq!(title_issue("no issue here"), None);
+    }
+
+    #[test]
+    fn the_post_before_an_owners_post_is_never_a_gateway_notice() {
+        let at = |ts: &str, user: &str, text: &str| FetchedMsg { ts: ts.into(), user: user.into(), text: text.into(), thread_ts: Some("1.0".into()) };
+        let thread = vec![
+            at("1.0", "U_OWNER", "fix the link"),
+            at("1.1", "U_BOT", "ready to deploy abc1234?"),
+            at("1.2", "U_BOT", "✅ Progress in the asked thread — Fix it — answered\ndone"),
+            at("1.3", "U_BOT", ":outbox_tray: **Asked #repo:** Fix it"),
+            at("1.4", "U_BOT", "Thread done and session exited. To continue, write here again."),
+            at("1.5", "U_OWNER", "deploy it"),
+        ];
+        let link = MessageLink { url: String::new(), channel: "C1".into(), ts: "1.5".into(), thread_ts: "1.0".into() };
+        let q = pick_owner_post(&thread, &link, "U_OWNER").unwrap();
+        assert_eq!(q.before.map(|b| b.ts), Some("1.1".to_string()));
+        for t in [
+            ":clipboard: *このスレッドからの依頼*(22:00 更新)",
+            ":hourglass_flowing_sand: *<https://x|依頼先のスレッド>の途中経過* — x",
+            "<#C1> がこのスレッドを完了にして、セッションを終えました。",
+        ] {
+            assert!(is_gateway_notice(t), "{t}");
+        }
+        assert!(!is_gateway_notice("shall I also bump the docs?"));
+        // Only notices before it: no post before
+        let only = vec![at("1.4", "U_BOT", "Thread done and session exited."), at("1.5", "U_OWNER", "deploy it")];
+        assert!(pick_owner_post(&only, &link, "U_OWNER").unwrap().before.is_none());
     }
 
     #[test]

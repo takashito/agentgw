@@ -3953,6 +3953,7 @@ pub async fn execute_ask_tool(
             title,
             covers: ids.clone(),
             new_thread: args["new_thread"].as_bool().unwrap_or(false),
+            from_title: entry.title.clone().filter(|t| !t.is_empty()),
         })
         .await?;
     let c = LogCtx {
