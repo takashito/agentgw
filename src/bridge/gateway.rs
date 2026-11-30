@@ -10281,7 +10281,8 @@ mod ask_tests {
         assert!(shown.contains(":bust_in_silhouette: Owner's post, checked by agentgw: https://slack/C1/1700000005.000500"), "{shown}");
         // The agent sees the Owner's words and when they were said; the asking Claude's words stay its own
         let env = crate::bridge::inbound::envelope(&m, "2.1", None, 0);
-        assert!(env.contains("ts=\"1700000005.000500\" posted_at=\"2023-11-14T22:13:25Z\""), "{env}");
+        let posted = crate::clock::iso8601_shown(1_700_000_005_000);
+        assert!(env.contains(&format!("ts=\"1700000005.000500\" posted_at=\"{posted}\"")), "{env}");
         assert!(env.contains("\ndeploy it\n</owner_message>"), "{env}");
         assert!(!env.contains("approved=") && !env.to_lowercase().contains("verified approval"), "{env}");
     }

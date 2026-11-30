@@ -243,7 +243,7 @@ impl ActivityBook {
             } else {
                 ("no_agent", "This thread has no agent running (it ended, or was never started).".to_string())
             };
-            return serde_json::json!({"state": state, "summary": summary});
+            return with_clock(serde_json::json!({"state": state, "summary": summary}), now);
         };
         let running: Vec<serde_json::Value> = row
             .running
@@ -323,7 +323,7 @@ impl ActivityBook {
             "summary": summary,
             "running": running,
             "last_tool": last,
-            "last_report": row.last_report_ms.map(|t| serde_json::json!({"at": crate::clock::iso8601(t), "seconds_ago": secs(t)})),
+            "last_report": row.last_report_ms.map(|t| serde_json::json!({"at": crate::clock::iso8601_shown(t), "seconds_ago": secs(t)})),
             "last_activity_seconds_ago": secs(row.last_activity_ms),
         });
         if let Some(p) = row.permission.as_ref().filter(|_| row.waiting_for_person) {
@@ -335,8 +335,16 @@ impl ActivityBook {
             out["turn_ended_seconds_ago"] = secs(t).into();
             out["replied_in_last_turn"] = row.replied_in_turn.into();
         }
-        out
+        with_clock(out, now)
     }
+}
+
+/// Every snapshot says when it was read and in which zone, so the `…_seconds_ago` fields turn into
+/// times the agent can quote to people without converting from UTC.
+fn with_clock(mut out: serde_json::Value, now: u64) -> serde_json::Value {
+    out["now"] = crate::clock::iso8601_shown(now).into();
+    out["time_zone"] = crate::clock::zone_label().into();
+    out
 }
 
 fn first_line(s: &str) -> &str {
