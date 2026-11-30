@@ -460,6 +460,7 @@ mod tests {
             title: None,
             stop_owed: None,
             reopenable: false,
+            exit_closed: None,
         }
     }
 

@@ -5613,6 +5613,7 @@ mod tests {
                 title: None,
                 stop_owed: None,
                 reopenable: false,
+                exit_closed: None,
             }
         };
         // keys[8] asked another channel and waits; keys[9]'s ask was answered, still open.

@@ -8,6 +8,13 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Added
+- A closed request can carry on in the same thread: with `AGENTGW_REOPEN_ASKS=on`, a follow-up from the channel that asked opens it again however it was closed, and its agent continues the same conversation.
+- With `AGENTGW_RESUME_AFTER_EXIT=on`, writing again in a thread that was ended with `exit` resumes the requests that `exit` had closed, from the top of the chain down, and lists them once in the thread.
+
+### Fixed
+- A thread given to `ask_channel`, `end_ask` or `thread_activity` as the number from its Slack link is now understood instead of refused.
+
 ### Changed
 - When ending a thread also closes the requests it had made, the notice now says why they closed, that their agents stop even if unfinished, and lists each request by its title with whether it was cut short; `exit` says how to pick the conversation up again, and replies from other channels name the request they answer.
 
