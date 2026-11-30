@@ -12032,7 +12032,7 @@ mod ask_tests {
             let row = r.fleet.asks.lock().await[t].1.clone();
             assert_eq!((row.state, row.outstanding, row.exit_closed.is_none()), (AskState::Approved, true, true), "{t}");
         }
-        let lists: Vec<String> = calls(&r.api)[before..].iter().filter(|c| c.starts_with("post C1 1.1 ")).cloned().collect();
+        let lists: Vec<String> = calls(&r.api)[before..].iter().filter(|c| c.starts_with("post_md C1 1.1 ")).cloned().collect();
         assert_eq!(lists.len(), 1, "{lists:?}");
         assert!(["OPS-40 test top", "OPS-40 test middle", "OPS-40 test bottom"].iter().all(|t| lists[0].contains(t)), "{}", lists[0]);
         // The answers flow up again, and writing once more resumes nothing twice
