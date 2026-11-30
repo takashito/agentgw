@@ -13583,7 +13583,7 @@ mod ask_tests {
         while r.msgs.try_recv().is_ok() {}
         r.fleet.board_round(now + 180_000).await;
         let last = board_texts(&r, "C1").pop().unwrap();
-        assert!(last.starts_with(&format!("update_md C1 {post_ts} ")) && last.contains(":lock: 2 more asks from this thread are closed") && !last.contains(":large_"), "{last}");
+        assert!(last.starts_with(&format!("update_md C1 {post_ts} ")) && last.contains(":lock: asks from this thread that are closed: 2") && !last.contains(":large_"), "{last}");
         let n = calls(&r.api).len();
         r.fleet.board_round(now + 240_000).await;
         assert!(!calls(&r.api)[n..].iter().any(|c| c.contains(":clipboard:")), "left alone");

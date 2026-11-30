@@ -250,8 +250,8 @@ pub fn render(lines: &[Line], budget: usize, lang: Lang) -> String {
         if finished > 0 {
             parts.push(say(
                 lang,
-                &format!(":lock: {finished} more asks from this thread are closed"),
-                &format!(":lock: ほかに、このスレッドから出して、もう閉じた依頼 {finished} 件"),
+                &format!(":lock: asks from this thread that are closed: {finished}"),
+                &format!(":lock: このスレッドから出して、もう閉じた依頼 {finished} 件"),
             ));
         }
         parts.join("\n")
@@ -279,9 +279,9 @@ pub fn render(lines: &[Line], budget: usize, lang: Lang) -> String {
 }
 
 /// What a board says that is worth moving it to the bottom for: which threads it lists and the state of
-/// each, whatever the budget cuts.
+/// each. Not its wording, so rewording the board does not move every board once more.
 pub fn gist(lines: &[Line]) -> String {
-    render(lines, usize::MAX, Lang::En)
+    lines.iter().map(|l| format!("{} {} {} {:?}", l.depth, l.name, l.title, l.status)).collect::<Vec<_>>().join("\n")
 }
 
 fn line(l: &Line, lang: Lang) -> String {
@@ -767,7 +767,7 @@ mod tests {
         );
         assert!(body.contains("[#a]") && body.contains("[#b]"), "{body}");
         assert!(!body.contains("[#c]") && !body.contains("[#d]"), "{body}");
-        assert!(body.ends_with(":lock: 2 more asks from this thread are closed"), "{body}");
+        assert!(body.ends_with(":lock: asks from this thread that are closed: 2"), "{body}");
     }
 
     #[test]
@@ -800,7 +800,7 @@ mod tests {
             body,
             "• [#a](https://x) OPS-1 題 — :large_green_circle: 作業中\n\
              • [#b](https://x) OPS-1 題 — :speech_balloon: 返事済み・まだ閉じていない(次の指示待ち)\n\
-             :lock: ほかに、このスレッドから出して、もう閉じた依頼 2 件"
+             :lock: このスレッドから出して、もう閉じた依頼 2 件"
         );
         assert!(heading(0, false, Lang::Ja).starts_with(":clipboard: *このスレッドから出した依頼と、いまの様子*("), "{}", heading(0, false, Lang::Ja));
         // The command a thread runs is not shown in either language
