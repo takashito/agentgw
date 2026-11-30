@@ -14,10 +14,11 @@
 //!   For a minute after the Owner's post the agent counts as answering too: the post takes a moment
 //!   to reach it and start the turn.
 //!
-//! The gateway sees every post, so the Owner's are noted as they arrive (memory only: after a
-//! restart a thread is followed again from the Owner's next post). The agent's last post is read
-//! from the machine running it (`thread_activity`'s `last_report`); a machine that restarted since
-//! does not know it, and the time counts from when the thread was first seen due instead.
+//! The gateway sees every post, so the Owner's are noted as they arrive. The agent's last post and
+//! the end of its last turn are read from the machine running it (`thread_activity`) and kept as the
+//! latest seen. **All these times are kept in `list-nudges-state.json`** and read back at start, so a
+//! restart (of the gateway, or of the machine that forgets what its agent did) does not move or drop
+//! the next nudge. Only a thread with nothing known of its agent counts from when it was first seen due.
 //!
 //! Switched by `AGENTGW_LIST_NUDGES` in the gateway's `.env`: `off` (the default), `observe` (the
 //! nudge goes to the log and `list-nudges.jsonl` only), `on`. All three are read at each round.
@@ -36,15 +37,32 @@ const LOG_FILE: &str = "list-nudges.jsonl";
 /// agent counts as answering already.
 const OWNER_GRACE_MS: u64 = 60_000;
 
-/// What the gateway remembers per thread (memory only).
+const STATE_FILE: &str = "list-nudges-state.json";
+
+/// What the gateway keeps per thread followed (ms since the epoch).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Times {
+    pub channel: String,
+    pub thread_ts: String,
+    /// When the Owner last posted there.
+    pub owner_ms: u64,
+    /// The latest the agent was seen to post or end a turn there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_ms: Option<u64>,
+    /// The last nudge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nudged_ms: Option<u64>,
+    /// When it was first seen due with nothing of the agent's known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_due_ms: Option<u64>,
+}
+
+/// The threads followed, kept in [`STATE_FILE`].
 #[derive(Default)]
 pub struct NudgeBook {
-    /// (channel, thread) → when the Owner last posted there.
-    owner_posts: HashMap<(String, String), u64>,
-    /// (channel, thread) → the last nudge.
-    nudged: HashMap<(String, String), u64>,
-    /// (channel, thread) → when it was first seen due with no post of the agent's known.
-    first_due: HashMap<(String, String), u64>,
+    rows: HashMap<(String, String), Times>,
+    /// Read back from the file (once per process).
+    loaded: bool,
 }
 
 /// What the agent was last seen doing, as of a read of its thread (ms since the epoch).
@@ -72,16 +90,43 @@ fn minutes_setting(v: Option<String>, default: u64) -> u64 {
 }
 
 impl Fleet {
+    /// The book, read back from [`STATE_FILE`] the first time.
     fn nudge_book(&self) -> std::sync::MutexGuard<'_, NudgeBook> {
-        self.nudges.lock().unwrap_or_else(|e| e.into_inner())
+        let mut book = self.nudges.lock().unwrap_or_else(|e| e.into_inner());
+        if !book.loaded {
+            book.loaded = true;
+            let rows: Vec<Times> = std::fs::read_to_string(self.dir.path().join(STATE_FILE))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+            for r in rows {
+                book.rows.insert((r.channel.clone(), r.thread_ts.clone()), r);
+            }
+        }
+        book
+    }
+
+    /// Writes the book to [`STATE_FILE`] (after every change to it).
+    fn save_nudges(&self, book: &NudgeBook) {
+        let mut rows: Vec<&Times> = book.rows.values().collect();
+        rows.sort_by(|a, b| (&a.channel, &a.thread_ts).cmp(&(&b.channel, &b.thread_ts)));
+        let text = serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into());
+        if let Err(e) = self.dir.write_atomic(STATE_FILE, &text) {
+            rlog("error", &format!("nudge: could not write {STATE_FILE}: {e}"));
+        }
     }
 
     /// The Owner posted in `channel`/`thread` (a new post, not an edit).
     pub(super) fn note_owner_post(&self, channel: &str, thread: &str, at_ms: u64) {
         let key = (channel.to_string(), thread.to_string());
         let mut book = self.nudge_book();
-        let e = book.owner_posts.entry(key).or_insert(at_ms);
-        *e = (*e).max(at_ms);
+        let row = book.rows.entry(key).or_insert_with(|| Times {
+            channel: channel.to_string(),
+            thread_ts: thread.to_string(),
+            ..Default::default()
+        });
+        row.owner_ms = row.owner_ms.max(at_ms);
+        self.save_nudges(&book);
     }
 
     fn nudge_log(&self, event: &str, line: serde_json::Value) {
@@ -113,11 +158,12 @@ impl Fleet {
         let recent = minutes_setting(self.setting(&OWNER_MINUTES_KEY), DEFAULT_OWNER_MINUTES);
         let followed: Vec<((String, String), u64)> = {
             let mut book = self.nudge_book();
-            book.owner_posts.retain(|_, at| now.saturating_sub(*at) <= recent);
-            let keep: Vec<_> = book.owner_posts.keys().cloned().collect();
-            book.nudged.retain(|k, _| keep.contains(k));
-            book.first_due.retain(|k, _| keep.contains(k));
-            book.owner_posts.iter().map(|(k, v)| (k.clone(), *v)).collect()
+            let before = book.rows.len();
+            book.rows.retain(|_, r| now.saturating_sub(r.owner_ms) <= recent);
+            if book.rows.len() != before {
+                self.save_nudges(&book);
+            }
+            book.rows.iter().map(|(k, r)| (k.clone(), r.owner_ms)).collect()
         };
         for ((ch, th), owner_ms) in followed {
             let open: usize = {
@@ -125,7 +171,12 @@ impl Fleet {
                 asks.values().filter(|(_, r)| r.channel == ch && r.thread_ts == th && r.state == AskState::Approved).count()
             };
             if open == 0 {
-                self.nudge_book().first_due.remove(&(ch.clone(), th.clone()));
+                let mut book = self.nudge_book();
+                if let Some(r) = book.rows.get_mut(&(ch.clone(), th.clone()))
+                    && r.first_due_ms.take().is_some()
+                {
+                    self.save_nudges(&book);
+                }
                 continue;
             }
             let Some(snap) = self.read_thread(&ch, &th).await else { continue };
@@ -133,24 +184,40 @@ impl Fleet {
                 continue;
             }
             let ago = |v: &serde_json::Value| v.as_u64().map(|s| now.saturating_sub(s * 1000));
-            let agent_post = ago(&snap["last_report"]["seconds_ago"]);
-            let seen = Seen {
-                post_ms: agent_post,
-                turn_ended_ms: ago(&snap["turn_ended_seconds_ago"]),
-                in_turn: !snap["turn_started_seconds_ago"].is_null(),
-            };
+            let read_post = ago(&snap["last_report"]["seconds_ago"]);
+            let read_turn = ago(&snap["turn_ended_seconds_ago"]);
+            let in_turn = !snap["turn_started_seconds_ago"].is_null();
             let key = (ch.clone(), th.clone());
-            let (nudged, first) = {
+            // What was read joins what is kept: a machine that restarted knows nothing of before
+            let (agent_ms, nudged, first) = {
                 let mut book = self.nudge_book();
-                let first = *book.first_due.entry(key.clone()).or_insert(now);
-                (book.nudged.get(&key).copied(), first)
+                let Some(r) = book.rows.get_mut(&key) else { continue };
+                let before = r.clone();
+                let read = [read_post, read_turn, if in_turn { Some(now) } else { None }].into_iter().flatten().max();
+                r.agent_ms = [r.agent_ms, read].into_iter().flatten().max();
+                if r.agent_ms.is_none() && r.first_due_ms.is_none() {
+                    r.first_due_ms = Some(now);
+                }
+                let out = (r.agent_ms, r.nudged_ms, r.first_due_ms.unwrap_or(now));
+                if *r != before {
+                    self.save_nudges(&book);
+                }
+                out
             };
+            let agent_post = agent_ms;
+            let seen = Seen { post_ms: agent_ms, turn_ended_ms: None, in_turn };
             if !due(now, Some(owner_ms), seen, nudged, first, every, recent) {
                 continue;
             }
-            self.nudge_book().nudged.insert(key, now);
+            {
+                let mut book = self.nudge_book();
+                if let Some(r) = book.rows.get_mut(&key) {
+                    r.nudged_ms = Some(now);
+                }
+                self.save_nudges(&book);
+            }
             let m = every / 60_000;
-            let quiet = agent_post.map(|p| format!("{} minutes ago", now.saturating_sub(p) / 60_000)).unwrap_or_else(|| "not since agentgw started".into());
+            let quiet = agent_post.map(|p| format!("{} minutes ago", now.saturating_sub(p) / 60_000)).unwrap_or_else(|| "not since agentgw began following this thread".into());
             let line = serde_json::json!({
                 "channel": ch, "thread_ts": th, "open_asks": open,
                 "owner_posted_minutes_ago": now.saturating_sub(owner_ms) / 60_000,
@@ -168,7 +235,7 @@ impl Fleet {
             );
             let for_agent = format!(
                 "agentgw: it is time for the list. The Owner is following this thread (last post {} minutes ago), \
-                 {open} ask(s) you made are open, and your last post here was {quiet}. Post the list now — what is \
+                 {open} ask(s) you made are open, and you last posted or worked here {quiet}. Post the list now — what is \
                  running, done, stopped, and waiting for an answer — reading each open ask with thread_activity. \
                  If nothing changed, say so in one line. This comes every {m} minutes while the Owner is following \
                  and asks are open.",

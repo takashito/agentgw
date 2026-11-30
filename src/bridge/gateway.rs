@@ -13370,20 +13370,52 @@ mod ask_tests {
         book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "thinking", "summary": "x", "last_activity_seconds_ago": 5, "last_report": {"seconds_ago": 1500}, "turn_started_seconds_ago": 20}));
         r.fleet.nudge_round(now).await;
         assert!(next_delivery(&got).await.is_none(), "mid-turn");
-        book.lock().unwrap().insert("1.1".into(), posted(180));
-        r.fleet.nudge_round(now).await;
+        // The turn ended (with no post) just after: counted from there
+        book.lock().unwrap().insert("1.1".into(), posted(300));
+        r.fleet.nudge_round(now + 60_000).await;
+        assert!(next_delivery(&got).await.is_none(), "a minute after the turn");
+        r.fleet.nudge_round(now + 2 * 60_000).await;
         let m = next_delivery(&got).await.expect("nudged");
         assert_eq!((m.channel.as_str(), m.thread_ts.as_str()), ("C1", "1.1"));
         assert!(m.text.contains("time for the list") && m.text.contains("1 ask(s)"), "{}", m.text);
-        r.fleet.nudge_round(now + 60_000).await;
+        r.fleet.nudge_round(now + 3 * 60_000).await;
         assert!(next_delivery(&got).await.is_none(), "not again within the time");
-        r.fleet.nudge_round(now + 2 * 60_000).await;
+        r.fleet.nudge_round(now + 4 * 60_000).await;
         assert!(next_delivery(&got).await.is_some(), "again once the time is up");
         // The ask is closed: nothing to report on
         r.fleet.end_ask("C1", "1.1", "C2", &thread, false).await.unwrap();
         while next_delivery(&got).await.is_some() {}
-        r.fleet.nudge_round(now + 5 * 60_000).await;
+        r.fleet.nudge_round(now + 7 * 60_000).await;
         assert!(next_delivery(&got).await.is_none(), "no open asks");
+    }
+
+    #[tokio::test]
+    async fn a_nudge_keeps_its_time_across_a_restart_of_the_gateway_and_the_machine() {
+        let (r, _thread) = approved("nudgekeep").await;
+        stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=15\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=30\n");
+        let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
+        let got = stall_machine(&r, book.clone());
+        r.fleet.thread_routes.lock().await.insert("1.1".into(), "pve".into());
+        let now = now_ms();
+        r.fleet.note_owner_post("C1", "1.1", now - 2 * 60_000);
+        book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "turn_ended", "summary": "x", "last_activity_seconds_ago": 600, "last_report": {"seconds_ago": 600}, "turn_ended_seconds_ago": 600}));
+        r.fleet.nudge_round(now).await;
+        assert!(next_delivery(&got).await.is_none(), "10 min since its last post");
+        // Both restart: the gateway's memory is gone, and the machine no longer knows the agent's post
+        *r.fleet.nudges.lock().unwrap() = Default::default();
+        book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "idle", "summary": "x", "last_activity_seconds_ago": 30}));
+        r.fleet.nudge_round(now + 4 * 60_000).await;
+        assert!(next_delivery(&got).await.is_none(), "14 min");
+        *r.fleet.nudges.lock().unwrap() = Default::default();
+        r.fleet.nudge_round(now + 5 * 60_000).await;
+        let m = next_delivery(&got).await.expect("due 15 min after its last post, restarts or not");
+        assert!(m.text.contains("time for the list"), "{}", m.text);
+        // The nudge itself is kept too: not again right after another restart
+        *r.fleet.nudges.lock().unwrap() = Default::default();
+        r.fleet.nudge_round(now + 6 * 60_000).await;
+        assert!(next_delivery(&got).await.is_none(), "nudged a minute ago");
+        let kept = std::fs::read_to_string(r.fleet.dir.path().join("list-nudges-state.json")).unwrap();
+        assert!(kept.contains("\"nudged_ms\"") && kept.contains("\"owner_ms\""), "{kept}");
     }
 
     #[tokio::test]
