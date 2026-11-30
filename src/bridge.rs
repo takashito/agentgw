@@ -1326,6 +1326,7 @@ impl Bridge {
                 admin_waits: Default::default(),
                 perms: std::sync::Mutex::new(crate::bridge::gateway::perms::load_open(&dir)),
                 stalls: Default::default(),
+                boards: std::sync::Mutex::new(crate::bridge::gateway::board::load(&dir)),
             });
             // One listener per address: loopback for whatever terminates TLS in front, the LAN address
             // for machines on the same network
@@ -1337,6 +1338,7 @@ impl Bridge {
             tokio::spawn(fleet.clone().sweep_gone_channels());
             tokio::spawn(fleet.clone().drive_lead_perms());
             tokio::spawn(fleet.clone().drive_stalls());
+            tokio::spawn(fleet.clone().drive_boards());
             // Stops owed to the gateway's own threads from before a restart (a machine's go out when
             // it reports in)
             tokio::spawn({

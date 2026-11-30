@@ -19,6 +19,7 @@
 
 // ── Section 1: protocol ─────────────────────────────────────
 pub mod admin;
+pub mod board;
 pub mod perms;
 pub mod reply_kinds;
 pub mod stalls;
@@ -2643,6 +2644,8 @@ pub struct Fleet {
     pub perms: std::sync::Mutex<HashMap<String, perms::GwPerm>>,
     /// Stops in asked threads already told to the threads that asked (see [`stalls`]). Memory only.
     pub stalls: std::sync::Mutex<stalls::StallBook>,
+    /// The ask boards in the threads that asked (see [`board`]).
+    pub boards: std::sync::Mutex<board::BoardBook>,
 }
 
 /// A machine that was away during an `update` comes back on the old version, and nothing brought it
@@ -5080,6 +5083,7 @@ impl Fleet {
             stop_owed: None,
         };
         self.put_ask(to_channel, &root, row).await;
+        self.poke_boards();
         let permalink = self.api.get_permalink(to_channel, &root).await.unwrap_or_default();
         self.finish_asked_line(from_channel, &line, to_channel, &title, &permalink, false).await;
         let delivered = self
@@ -5137,6 +5141,7 @@ impl Fleet {
         // Ended already: nothing of its own to do, but whatever was left open below it still closes
         let top = (!ended_before).then_some(canceled);
         let stops = self.close_tree(to_channel, to_thread, top).await;
+        self.poke_boards();
         let results = self.send_stops(&stops).await;
         if ended_before {
             return Ok(serde_json::json!({"status": "already_ended"}));
@@ -7934,6 +7939,7 @@ mod tests {
             admin_waits: Default::default(),
             perms: Default::default(),
             stalls: Default::default(),
+            boards: Default::default(),
         });
         (fleet, msg_rx)
     }
@@ -10253,6 +10259,7 @@ mod ask_tests {
             admin_waits: Default::default(),
             perms: Default::default(),
             stalls: Default::default(),
+            boards: Default::default(),
         });
         Rig { fleet, api, msgs, _notes: notes }
     }
@@ -11817,5 +11824,85 @@ mod ask_tests {
         r.fleet.stall_round(now + 2 * 60_000).await;
         assert!(next_delivery(&got).await.is_none());
         assert!(!calls(&r.api)[before..].iter().any(|c| c.contains("<@U_OWNER>")));
+    }
+
+    fn board_texts(r: &Rig, ch: &str) -> Vec<String> {
+        calls(&r.api)
+            .into_iter()
+            .filter(|c| (c.starts_with(&format!("post_md {ch} ")) || c.starts_with(&format!("update_md {ch} "))) && c.contains(":clipboard:"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_asking_thread_gets_one_board_rewritten_as_the_threads_below_change() {
+        let mut r = rig("board", FakeChat::in_channels(&[("C2", "lead"), ("C3", "repo")]));
+        stall_env(&r, "AGENTGW_ASK_BOARD=on\n");
+        let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
+        let _got = stall_machine(&r, book.clone());
+        let lead = r.fleet.ask("C1", "1.1", "C2", None, "plan", Some("plan the work"), &[]).await.unwrap()["thread_ts"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _ = r.msgs.try_recv();
+        let repo = r.fleet.ask("C2", &lead, "C3", None, "build it", Some("build it"), &[]).await.unwrap()["thread_ts"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _ = r.msgs.try_recv();
+        for t in [&lead, &repo] {
+            r.fleet.thread_routes.lock().await.insert(t.clone(), "pve".into());
+        }
+        let running = serde_json::json!({"state": "running_tool", "summary": "s", "last_activity_seconds_ago": 2,
+            "running": [{"tool": "Bash", "detail": "cargo test", "seconds": 2}]});
+        book.lock().unwrap().insert(lead.clone(), serde_json::json!({"state": "turn_ended", "summary": "s", "last_activity_seconds_ago": 30}));
+        book.lock().unwrap().insert(repo.clone(), running.clone());
+        let now = now_ms();
+        r.fleet.board_round(now).await;
+        let first = board_texts(&r, "C1");
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].starts_with("post_md C1 1.1 "), "{}", first[0]);
+        assert!(first[0].contains("plan the work") && first[0].contains("    • [#C3]") && first[0].contains("cargo test"), "{}", first[0]);
+        // The lead thread has a board of its own, for what it asked
+        assert_eq!(board_texts(&r, "C2").len(), 1);
+        // Nothing changed: nothing rewritten
+        r.fleet.board_round(now + 60_000).await;
+        assert_eq!(board_texts(&r, "C1").len(), 1);
+        // The thread below waits for a person: the same post is rewritten
+        book.lock().unwrap().insert(repo.clone(), serde_json::json!({"state": "waiting_for_person", "summary": "s", "last_activity_seconds_ago": 5}));
+        r.fleet.board_round(now + 120_000).await;
+        let texts = board_texts(&r, "C1");
+        assert_eq!(texts.len(), 2);
+        let post_ts = r.fleet.boards.lock().unwrap().ts_of("C1:1.1").expect("posted");
+        assert!(texts[1].starts_with(&format!("update_md C1 {post_ts} ")), "{}", texts[1]);
+        assert!(texts[1].contains("waiting for a person") || texts[1].contains("人の判断"), "{}", texts[1]);
+        // Both close: the board is written once more and let go
+        r.fleet.end_ask("C2", &lead, "C3", &repo, false).await.unwrap();
+        r.fleet.end_ask("C1", "1.1", "C2", &lead, false).await.unwrap();
+        while r.msgs.try_recv().is_ok() {}
+        r.fleet.board_round(now + 180_000).await;
+        let last = board_texts(&r, "C1").pop().unwrap();
+        assert!(last.starts_with(&format!("update_md C1 {post_ts} ")) && last.contains(":white_check_mark:") && !last.contains(":large_"), "{last}");
+        let n = calls(&r.api).len();
+        r.fleet.board_round(now + 240_000).await;
+        assert!(!calls(&r.api)[n..].iter().any(|c| c.contains(":clipboard:")), "let go");
+        assert!(r.fleet.boards.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn observing_the_board_writes_it_down_and_posts_nothing() {
+        let (r, _thread) = approved("boardobserve").await;
+        stall_env(&r, "AGENTGW_ASK_BOARD=observe\n");
+        r.fleet.board_round(now_ms()).await;
+        assert!(board_texts(&r, "C1").is_empty());
+        let log = std::fs::read_to_string(r.fleet.dir.path().join("ask-board.jsonl")).unwrap();
+        assert!(log.contains("C1:1.1") && log.contains("clipboard"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn without_the_setting_there_is_no_board() {
+        let (r, _thread) = approved("boardoff").await;
+        r.fleet.board_round(now_ms()).await;
+        assert!(board_texts(&r, "C1").is_empty());
+        assert!(!r.fleet.dir.path().join("ask-board.jsonl").exists());
     }
 }
