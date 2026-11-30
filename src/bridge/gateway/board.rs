@@ -1,0 +1,453 @@
+//! The ask board: **one post in the thread that asked**, listing every thread working under its asks
+//! (asks of asks included) and what each is doing now, rewritten in place as they change.
+//!
+//! A thread that asks gets a board once one of its asks is open. Every minute (and right after an
+//! ask is made or ended) the gateway reads the threads below it, the same reads `thread_activity`
+//! makes, and rewrites the post when what it shows changed. A thread stays on the board until the
+//! board is done; once every ask below has ended, the board is written one last time (all ended)
+//! and left alone. A later ask from the same thread starts a new board.
+//!
+//! What each thread shows, in words a person reads: working, waiting (on a person, on its own ask
+//! below, or for the next instruction after answering), stopped (still for the stall time, its turn
+//! failed, its agent gone), cannot be read (its machine offline), or finished.
+//!
+//! Switched by `AGENTGW_ASK_BOARD` in the gateway's `.env`: `off` (the default — no board),
+//! `observe` (nothing is posted; each new board text goes to the log and `ask-board.jsonl`), `on`.
+//! Read at each round, so changing it needs no restart. Where the posts are is kept in
+//! `ask-boards.json`, so a restart rewrites the same post instead of starting another.
+
+use super::*;
+use crate::bridge::gateway::perms::LeadMode as BoardMode;
+use crate::bridge::state::{AskState, AskedFrom};
+
+const MODE_KEY: [&str; 1] = ["AGENTGW_ASK_BOARD"];
+const LOG_FILE: &str = "ask-board.jsonl";
+const FILE: &str = "ask-boards.json";
+const ROUND: std::time::Duration = std::time::Duration::from_secs(60);
+/// After an ask is made or ended, wait this long before reading, so the asked thread has its agent.
+const SETTLE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(0)
+} else {
+    std::time::Duration::from_secs(3)
+};
+
+/// A board as kept on disk.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Board {
+    /// The post, once made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<String>,
+    /// The asked threads shown, (channel, thread): every one ever open below while this board lives.
+    #[serde(default)]
+    pub members: Vec<(String, String)>,
+    /// What the post says now, without its heading (memory only: a restart rewrites once).
+    #[serde(skip)]
+    pub body: String,
+}
+
+#[derive(Default)]
+pub struct BoardBook {
+    /// "channel:thread" of the asking thread → its board.
+    boards: HashMap<String, Board>,
+    /// Asked thread → its link (they do not change).
+    links: HashMap<(String, String), String>,
+    /// Wakes the round early (an ask was made or ended).
+    poke: Arc<tokio::sync::Notify>,
+}
+
+impl BoardBook {
+    pub fn is_empty(&self) -> bool {
+        self.boards.is_empty()
+    }
+
+    /// The post of the board in the asking thread `key` ("channel:thread"), once made.
+    pub fn ts_of(&self, key: &str) -> Option<String> {
+        self.boards.get(key).and_then(|b| b.ts.clone())
+    }
+}
+
+pub fn load(dir: &StateDir) -> BoardBook {
+    let boards = std::fs::read_to_string(dir.path().join(FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    BoardBook { boards, ..Default::default() }
+}
+
+/// One asked thread as the board shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub depth: usize,
+    pub name: String,
+    pub link: String,
+    pub title: String,
+    pub status: Status,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Working(String),
+    WaitingPerson,
+    WaitingBelow,
+    /// Answered and waiting for the next instruction (or for `end_ask`).
+    Answered,
+    /// Handed the request, not yet started on it.
+    Received,
+    /// Still since this time (ms).
+    Stopped(u64),
+    Failed,
+    Gone,
+    Unreadable,
+    Finished,
+}
+
+/// What `snap` (an asked thread's activity, `None` = it could not be read) says, for an exchange
+/// that is `open` (not ended), still owing an answer (`outstanding`), with asks of its own open below
+/// (`below`), read at `now`, a thread still for `limit_ms` mid-turn or owing being stopped.
+pub fn status(snap: Option<&serde_json::Value>, open: bool, outstanding: bool, below: bool, now: u64, limit_ms: u64) -> Status {
+    if !open {
+        return Status::Finished;
+    }
+    let Some(snap) = snap.filter(|s| s.get("state").is_some()) else {
+        return Status::Unreadable;
+    };
+    if let Some(still) = crate::bridge::gateway::stalls::judge(snap, outstanding && !below, limit_ms) {
+        return Status::Stopped(now.saturating_sub(still.quiet_ms));
+    }
+    match snap["state"].as_str().unwrap_or_default() {
+        "running_tool" => {
+            let r = &snap["running"][0];
+            let detail = r["detail"].as_str().unwrap_or_default().lines().next().unwrap_or_default().replace('`', "'");
+            let detail: String = detail.chars().take(60).collect();
+            let tool = r["tool"].as_str().unwrap_or_default();
+            Status::Working(if detail.is_empty() { tool.to_string() } else { format!("{tool}: {detail}") })
+        }
+        "thinking" => Status::Working(String::new()),
+        "waiting_for_permission" | "waiting_for_person" => Status::WaitingPerson,
+        "turn_failed" => Status::Failed,
+        "agent_gone" => Status::Gone,
+        "machine_offline" | "no_answer" => Status::Unreadable,
+        _ if below => Status::WaitingBelow,
+        _ if outstanding => Status::Received,
+        _ => Status::Answered,
+    }
+}
+
+fn hhmm(ms: u64) -> String {
+    crate::clock::iso8601_shown(ms).get(11..16).unwrap_or_default().to_string()
+}
+
+impl Status {
+    fn shown(&self) -> String {
+        match self {
+            Status::Working(w) if w.is_empty() => crate::t!(":large_green_circle: working", ":large_green_circle: 動いている"),
+            Status::Working(w) => crate::t!(":large_green_circle: working (`{w}`)", ":large_green_circle: 動いている(`{w}`)"),
+            Status::WaitingPerson => crate::t!(":large_yellow_circle: waiting for a person to decide", ":large_yellow_circle: 人の判断を待っている"),
+            Status::WaitingBelow => crate::t!(":large_yellow_circle: waiting on its own asks below", ":large_yellow_circle: 下の依頼の返事を待っている"),
+            Status::Answered => crate::t!(":large_yellow_circle: answered, waiting for the next instruction", ":large_yellow_circle: 返事をして、次の指示を待っている"),
+            Status::Received => crate::t!(":large_yellow_circle: just handed the request", ":large_yellow_circle: 依頼を受け取ったところ"),
+            Status::Stopped(at) => {
+                let t = hhmm(*at);
+                crate::t!(":red_circle: stopped (no movement since {t})", ":red_circle: 止まった({t} から動きなし)")
+            }
+            Status::Failed => crate::t!(":red_circle: stopped (its last turn failed)", ":red_circle: 止まった(最後のターンが失敗)"),
+            Status::Gone => crate::t!(":red_circle: stopped (its agent went away)", ":red_circle: 止まった(エージェントが落ちた)"),
+            Status::Unreadable => crate::t!(":white_circle: cannot be read (machine offline?)", ":white_circle: 様子が読めない(マシンがオフライン?)"),
+            Status::Finished => crate::t!(":white_check_mark: finished", ":white_check_mark: 終わった"),
+        }
+    }
+}
+
+/// The board's body: one line per asked thread, asks of asks indented under the thread that made them.
+pub fn render(lines: &[Line]) -> String {
+    lines
+        .iter()
+        .map(|l| {
+            let indent = "    ".repeat(l.depth);
+            let title = if l.title.is_empty() { String::new() } else { format!(" {}", l.title) };
+            format!("{indent}• [{}]({}){title} — {}", l.name, l.link, l.status.shown())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn heading(now: u64, finished: bool) -> String {
+    let t = hhmm(now);
+    if finished {
+        crate::t!(":clipboard: *Asks from this thread* — all finished ({t})", ":clipboard: *このスレッドからの依頼* — すべて終わりました({t})")
+    } else {
+        crate::t!(":clipboard: *Asks from this thread* (updated {t})", ":clipboard: *このスレッドからの依頼*({t} 更新)")
+    }
+}
+
+/// The asked threads under `channel`/`thread`, every state, in tree order (a thread's asks right under
+/// it, oldest first), with their depth (0 = asked by this thread). A broken record looping back is
+/// listed once.
+pub fn tree(rows: &HashMap<String, (String, AskedFrom)>, channel: &str, thread: &str) -> Vec<(usize, String, String)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::from([(channel.to_string(), thread.to_string())]);
+    walk(rows, channel, thread, 0, &mut seen, &mut out);
+    out
+}
+
+fn walk(
+    rows: &HashMap<String, (String, AskedFrom)>,
+    channel: &str,
+    thread: &str,
+    depth: usize,
+    seen: &mut std::collections::HashSet<(String, String)>,
+    out: &mut Vec<(usize, String, String)>,
+) {
+    let mut below: Vec<(String, String)> = rows
+        .iter()
+        .filter(|(_, (_, r))| r.channel == channel && r.thread_ts == thread)
+        .map(|(ts, (c, _))| (c.clone(), ts.clone()))
+        .collect();
+    below.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    for (c, ts) in below {
+        if seen.insert((c.clone(), ts.clone())) {
+            out.push((depth, c.clone(), ts.clone()));
+            walk(rows, &c, &ts, depth + 1, seen, out);
+        }
+    }
+}
+
+fn is_open(r: &AskedFrom) -> bool {
+    r.state == AskState::Approved && !r.origin_closed
+}
+
+impl Fleet {
+    fn board_mode(&self) -> BoardMode {
+        BoardMode::of(self.setting(&MODE_KEY).as_deref())
+    }
+
+    fn board_book(&self) -> std::sync::MutexGuard<'_, BoardBook> {
+        self.boards.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Read the boards again soon: an ask was made or ended.
+    pub(crate) fn poke_boards(&self) {
+        let poke = self.board_book().poke.clone();
+        poke.notify_one();
+    }
+
+    fn save_boards(&self) {
+        let text = serde_json::to_string_pretty(&self.board_book().boards).unwrap_or_default();
+        if let Err(e) = self.dir.write_atomic(FILE, &text) {
+            rlog("error", &format!("board: could not save {FILE}: {e}"));
+        }
+    }
+
+    fn board_log(&self, thread: &str, text: &str) {
+        let line = serde_json::json!({"at": crate::clock::iso8601(now_ms()), "thread": thread, "text": text});
+        let path = self.dir.path().join(LOG_FILE);
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()));
+        if let Err(e) = written {
+            rlog("error", &format!("board: could not write {LOG_FILE}: {e}"));
+        }
+    }
+
+    pub(crate) async fn drive_boards(self: Arc<Self>) {
+        let poke = self.board_book().poke.clone();
+        let mut tick = tokio::time::interval(ROUND);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = poke.notified() => tokio::time::sleep(SETTLE).await,
+            }
+            self.board_round(now_ms()).await;
+        }
+    }
+
+    async fn asked_link(&self, channel: &str, thread: &str) -> String {
+        let key = (channel.to_string(), thread.to_string());
+        if let Some(l) = self.board_book().links.get(&key) {
+            return l.clone();
+        }
+        let link = self.api.get_permalink(channel, thread).await.unwrap_or_default();
+        if !link.is_empty() {
+            self.board_book().links.insert(key, link.clone());
+        }
+        link
+    }
+
+    /// One round: start boards for threads with asks open, read what is below each, and rewrite the
+    /// posts whose text changed; a board with nothing open below is written once more and let go.
+    pub(crate) async fn board_round(&self, now: u64) {
+        let mode = self.board_mode();
+        if mode == BoardMode::Off {
+            let had = !self.board_book().boards.is_empty();
+            if had {
+                self.board_book().boards.clear();
+                self.save_boards();
+            }
+            return;
+        }
+        let limit = self.stall_limit_ms();
+        let rows = self.asks.lock().await.clone();
+        // The threads that asked something still open get a board
+        let mut keys: Vec<String> = self.board_book().boards.keys().cloned().collect();
+        for (_, r) in rows.values().filter(|(_, r)| is_open(r)) {
+            let key = format!("{}:{}", r.channel, r.thread_ts);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys.sort();
+        let mut reads: HashMap<(String, String), Option<serde_json::Value>> = HashMap::new();
+        let mut changed = false;
+        for key in keys {
+            let Some((channel, thread)) = key.split_once(':').map(|(c, t)| (c.to_string(), t.to_string())) else {
+                continue;
+            };
+            let mut board = self.board_book().boards.get(&key).cloned().unwrap_or_default();
+            let all = tree(&rows, &channel, &thread);
+            for (_, c, t) in &all {
+                let open = rows.get(t).is_some_and(|(rc, r)| rc == c && is_open(r));
+                let pair = (c.clone(), t.clone());
+                if open && !board.members.contains(&pair) {
+                    board.members.push(pair);
+                }
+            }
+            let shown: Vec<&(usize, String, String)> =
+                all.iter().filter(|(_, c, t)| board.members.contains(&(c.clone(), t.clone()))).collect();
+            let unreadable = Some(serde_json::Value::Null);
+            let mut lines = Vec::new();
+            let mut any_open = false;
+            for (depth, c, t) in shown {
+                let Some((_, r)) = rows.get(t).filter(|(rc, _)| rc == c) else { continue };
+                let open = is_open(r);
+                any_open |= open;
+                let snap = if open {
+                    let pair = (c.clone(), t.clone());
+                    if !reads.contains_key(&pair) {
+                        let got = self.read_thread(c, t).await;
+                        reads.insert(pair.clone(), got);
+                    }
+                    reads.get(&pair).cloned().unwrap_or(unreadable.clone())
+                } else {
+                    None
+                };
+                let below = rows.values().any(|(_, b)| b.channel == *c && b.thread_ts == *t && is_open(b));
+                lines.push(Line {
+                    depth: *depth,
+                    name: self.channel_label(c).await,
+                    link: self.asked_link(c, t).await,
+                    title: r.title.clone().unwrap_or_default(),
+                    status: status(snap.as_ref(), open, r.outstanding, below, now, limit),
+                });
+            }
+            if lines.is_empty() {
+                continue;
+            }
+            let body = render(&lines);
+            if body != board.body {
+                let text = format!("{}\n{body}", heading(now, !any_open));
+                if mode == BoardMode::On {
+                    match &board.ts {
+                        Some(ts) => self.rewrite(&channel, ts, &text).await,
+                        None => match self.api.post_markdown(&channel, &text, Some(&thread)).await {
+                            Ok(ts) => board.ts = Some(ts),
+                            Err(e) => rlog("error", &format!("board: could not post in {key}: {e}")),
+                        },
+                    }
+                } else {
+                    rlog("info", &format!("board: {key} would show {} threads; observing, not posted", lines.len()));
+                    self.board_log(&key, &text);
+                }
+                board.body = body;
+                changed = true;
+            }
+            let mut book = self.board_book();
+            if any_open {
+                book.boards.insert(key, board);
+            } else if book.boards.remove(&key).is_some() || changed {
+                rlog("info", &format!("board: {key} all finished; let go"));
+            }
+        }
+        if changed {
+            self.save_boards();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(ch: &str, th: &str, state: AskState) -> AskedFrom {
+        AskedFrom {
+            channel: ch.into(),
+            thread_ts: th.into(),
+            state,
+            outstanding: false,
+            missed: 0,
+            origin_closed: false,
+            line: None,
+            title: None,
+            stop_owed: None,
+        }
+    }
+
+    #[test]
+    fn the_tree_lists_asks_of_asks_under_the_thread_that_made_them() {
+        let mut rows = HashMap::new();
+        rows.insert("3.0".to_string(), ("CC".to_string(), row("CB", "2.0", AskState::Approved)));
+        rows.insert("2.0".to_string(), ("CB".to_string(), row("CA", "1.0", AskState::Approved)));
+        rows.insert("4.0".to_string(), ("CD".to_string(), row("CA", "1.0", AskState::Ended)));
+        rows.insert("9.0".to_string(), ("CZ".to_string(), row("CX", "8.0", AskState::Approved)));
+        let t = tree(&rows, "CA", "1.0");
+        assert_eq!(
+            t,
+            vec![(0, "CB".into(), "2.0".into()), (1, "CC".into(), "3.0".into()), (0, "CD".into(), "4.0".into())]
+        );
+        assert_eq!(tree(&rows, "CB", "2.0"), vec![(0, "CC".into(), "3.0".into())]);
+    }
+
+    #[test]
+    fn a_loop_in_the_records_is_listed_once() {
+        let mut rows = HashMap::new();
+        rows.insert("2.0".to_string(), ("CB".to_string(), row("CA", "1.0", AskState::Approved)));
+        rows.insert("1.0".to_string(), ("CA".to_string(), row("CB", "2.0", AskState::Approved)));
+        assert_eq!(tree(&rows, "CA", "1.0"), vec![(0, "CB".into(), "2.0".into())]);
+    }
+
+    const LIMIT: u64 = 15 * 60_000;
+
+    fn snap(state: &str, quiet_s: u64) -> serde_json::Value {
+        serde_json::json!({"state": state, "summary": "s", "last_activity_seconds_ago": quiet_s,
+            "running": [{"tool": "Bash", "detail": "cargo test\nmore", "seconds": 3}]})
+    }
+
+    #[test]
+    fn each_state_reads_as_a_person_would_say_it() {
+        let now: u64 = 100 * 60_000 + 9999 * 1000;
+        assert_eq!(status(Some(&snap("running_tool", 5)), true, true, false, now, LIMIT), Status::Working("Bash: cargo test".into()));
+        assert_eq!(status(Some(&snap("thinking", 5)), true, true, false, now, LIMIT), Status::Working(String::new()));
+        assert_eq!(status(Some(&snap("thinking", 20 * 60)), true, false, false, now, LIMIT), Status::Stopped(now - 20 * 60_000));
+        assert_eq!(status(Some(&snap("waiting_for_permission", 9999)), true, true, false, now, LIMIT), Status::WaitingPerson);
+        assert_eq!(status(Some(&snap("turn_ended", 9999)), true, false, false, now, LIMIT), Status::Answered);
+        assert_eq!(status(Some(&snap("idle", 30)), true, true, false, now, LIMIT), Status::Received);
+        assert_eq!(status(Some(&snap("idle", 9999)), true, true, false, now, LIMIT), Status::Stopped(now - 9999 * 1000));
+        // Owing an answer while its own ask below is open is waiting, however long
+        assert_eq!(status(Some(&snap("turn_ended", 9999)), true, true, true, now, LIMIT), Status::WaitingBelow);
+        assert_eq!(status(Some(&snap("turn_failed", 1)), true, false, false, now, LIMIT), Status::Failed);
+        assert_eq!(status(Some(&snap("agent_gone", 1)), true, false, false, now, LIMIT), Status::Gone);
+        assert_eq!(status(None, true, false, false, now, LIMIT), Status::Unreadable);
+        assert_eq!(status(Some(&serde_json::Value::Null), true, false, false, now, LIMIT), Status::Unreadable);
+        assert_eq!(status(None, false, false, false, now, LIMIT), Status::Finished);
+    }
+
+    #[test]
+    fn the_board_indents_asks_of_asks() {
+        let l = |depth, name: &str, status| Line { depth, name: name.into(), link: format!("https://x/{name}"), title: "do it".into(), status };
+        let body = render(&[l(0, "#a", Status::WaitingBelow), l(1, "#b", Status::Finished)]);
+        let mut lines = body.lines();
+        assert!(lines.next().unwrap().starts_with("• [#a](https://x/#a) do it — "));
+        assert!(lines.next().unwrap().starts_with("    • [#b](https://x/#b) do it — "));
+    }
+}
