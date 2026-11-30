@@ -705,8 +705,11 @@ impl Bridge {
                 // acknowledgement (the ledger no longer holds it, so `asks` is empty). Left owed, a later
                 // machine reboot would wake the thread for a request it had already answered
                 let names_owed = d.message_ids.iter().any(|id| owed.contains(id));
+                // A `no_reply` to what came back from an ask of its own only says that result needs no
+                // word: the request above is still owed, and its asker is not woken for it
+                let returns_answer = !returns.is_empty() && d.kind != "no_reply";
                 let owed_now = !owed.is_empty()
-                    && (d.message_ids.is_empty() || !returns.is_empty() || names_owed);
+                    && (d.message_ids.is_empty() || returns_answer || names_owed);
                 // In a thread another agent asked for, a posted reply to a person goes back too: the
                 // Owner often steers the work here directly after the first answer, and the asker
                 // would otherwise never hear how it ended. So does a reply to what came back from an ask
