@@ -7,6 +7,11 @@
 //! progress reply, this wakes the asking agent; like one, it leaves the request owed. An asked agent
 //! that keeps no task list sends none, so nothing changes for it.
 //!
+//! **Only from a channel whose topic says `role=repo`** (the tags `list_channels` shows). The
+//! chain is: a repo agent reports to the lead that asked it, and the lead checks the work before it
+//! tells the thread above. A lead keeping a task list of its own would otherwise wake that thread
+//! with plans nobody checked.
+//!
 //! Switched by `AGENTGW_PLAN_REPORTS` in the gateway's `.env`: `off` (the default — the report is
 //! dropped), `observe` (written to the log and `plan-reports.jsonl` only), `on`. Read for each report.
 
@@ -30,6 +35,11 @@ pub struct StepReport {
     pub finished: Vec<String>,
     #[serde(default)]
     pub changed: bool,
+}
+
+/// Whether a channel's topic carries the tag `role=repo`.
+pub fn is_repo(topic: &str) -> bool {
+    topic.split_whitespace().any(|w| w.eq_ignore_ascii_case("role=repo"))
 }
 
 /// What is new, in a few words for the line in the asking thread: the items finished, or that the
@@ -68,6 +78,12 @@ impl Fleet {
     pub(crate) async fn on_plan_report(&self, channel: &str, thread: &str, row: &AskedFrom, text: &str) {
         let mode = PlanMode::of(self.setting(&MODE_KEY).as_deref());
         if mode == PlanMode::Off || row.state != AskState::Approved || row.origin_closed {
+            return;
+        }
+        // Only a repo channel's work reports its steps: a lead's own list does not go over it
+        let topic = self.api.channel_info(channel).await.map(|(_, t, _)| t).unwrap_or_default();
+        if !is_repo(&topic) {
+            rlog("info", &format!("plan: a step in {channel}:{thread}, which is not a role=repo channel; not told"));
             return;
         }
         let Ok(r) = serde_json::from_str::<StepReport>(text) else {
@@ -121,6 +137,15 @@ mod tests {
         assert_eq!(news(&r), "1/3 done — finished: Read the code");
         let r = StepReport { done: 0, total: 3, changed: true, ..Default::default() };
         assert_eq!(news(&r), "plan set or changed (3 items, 0 done)");
+    }
+
+    #[test]
+    fn only_the_role_tag_makes_a_repo() {
+        assert!(is_repo("role=repo team=ops agentgw の開発"));
+        assert!(is_repo("team=home ROLE=repo"));
+        assert!(!is_repo("role=lead team=ops linear=OPS"));
+        assert!(!is_repo("role=repository"));
+        assert!(!is_repo(""));
     }
 
     #[test]

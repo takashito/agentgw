@@ -13291,6 +13291,8 @@ mod ask_tests {
     async fn a_step_report_wakes_the_asker_and_leaves_the_request_owed() {
         let (mut r, thread) = approved("plan-report").await;
         let report = r#"{"plan":"✓ 1. Read\n▶ 2. Change\n○ 3. Test","done":1,"total":3,"finished":["Read"],"changed":false}"#;
+        r.fleet.set_channel_info("C2", Some("role=repo team=ops"), None).await.unwrap();
+        let _ = calls(&r.api);
         r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", report)).await;
         assert!(r.msgs.try_recv().is_err(), "off by default");
         stall_env(&r, "AGENTGW_PLAN_REPORTS=observe\n");
@@ -13305,6 +13307,10 @@ mod ask_tests {
         assert!(r.fleet.asks.lock().await[&thread].1.outstanding, "still owed");
         let log = std::fs::read_to_string(r.fleet.dir.path().join("plan-reports.jsonl")).unwrap();
         assert!(log.contains("\"would_tell\"") && log.contains("\"told\""), "{log}");
+        // A channel that is not a repo (a lead keeping its own list): nothing goes over it
+        r.fleet.set_channel_info("C2", Some("role=lead team=ops"), None).await.unwrap();
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", report)).await;
+        assert!(r.msgs.try_recv().is_err(), "not a repo channel");
     }
 
     #[tokio::test]

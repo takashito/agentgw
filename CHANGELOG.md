@@ -9,7 +9,7 @@ in [README.md](README.md#release-notes).
 ## [Unreleased]
 
 ### Added
-- `AGENTGW_PLAN_REPORTS` (in the gateway's `.env`; `off` by default, `observe` or `on`): when the Claude doing a request keeps a task list, the thread that made the request is told each time an item is finished or the list changes, with the whole list and what is done. Unlike a progress report, this makes the Claude in that thread respond, so it can check the work step by step. The same list also shows in the progress copy in that thread.
+- `AGENTGW_PLAN_REPORTS` (in the gateway's `.env`; `off` by default, `observe` or `on`): when the Claude doing a request keeps a task list, the thread that made the request is told each time an item is finished or the list changes, with the whole list and what is done. Unlike a progress report, this makes the Claude in that thread respond, so it can check the work step by step. The same list also shows in the progress copy in that thread. Only channels whose topic includes `role=repo` send these. Agents started by agentgw now have Claude Code's task-list tools, which current models do not get by default.
 
 ## [0.79.0] - 2026-11-30
 

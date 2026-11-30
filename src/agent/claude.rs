@@ -2276,10 +2276,15 @@ impl HookIntake {
                 "Stop": http_("stop", 15),
             }
         });
+        // The task-list tools (TaskCreate / TaskUpdate). Claude Code leaves them out for current
+        // models unless this is set (read off 2.1.332). An asked agent's plan is read off them and
+        // reported to the thread that asked at each step (`bridge::plan`), and the rules for agents
+        // that take requests have them start with a plan
+        settings["env"] = serde_json::json!({ "CLAUDE_CODE_ENABLE_TODO_TOOLS": "1" });
         // The `pwsh` Claude Code would take does not start here: turn the PowerShell tool off
         // rather than leave the agent a tool that always fails
         if shells.is_some_and(|s| s.powershell_tool_off()) {
-            settings["env"] = serde_json::json!({ "CLAUDE_CODE_USE_POWERSHELL_TOOL": "0" });
+            settings["env"]["CLAUDE_CODE_USE_POWERSHELL_TOOL"] = "0".into();
         }
         settings
     }
@@ -2918,7 +2923,7 @@ mod tests {
         let shim = Shells { agents_pwsh: Probe::Works("pwsh-shim\\pwsh.exe".into()), ..store.clone() };
         let v_shim = HookIntake::settings_json(8791, "tok", Some(&shim));
         assert_eq!(v_shim["hooks"]["SessionStart"][0]["hooks"][0]["shell"], "powershell");
-        assert!(v_shim.get("env").is_none());
+        assert!(v_shim["env"].get("CLAUDE_CODE_USE_POWERSHELL_TOOL").is_none());
         let no_bash = Shells { git_bash: Probe::Absent, pwsh: Probe::Absent, ..store.clone() };
         let v = HookIntake::settings_json(8791, "tok", Some(&no_bash));
         let ss = &v["hooks"]["SessionStart"][0]["hooks"][0];
@@ -2927,9 +2932,9 @@ mod tests {
         assert!(cmd.contains("Invoke-RestMethod") && cmd.contains("http://127.0.0.1:8791/hook/session_start"), "{cmd}");
         assert!(cmd.contains("'x-agentgw-token' = 'tok'"), "{cmd}");
         let fine = Shells { pwsh: Probe::Absent, ..store };
-        assert!(HookIntake::settings_json(8791, "tok", Some(&fine)).get("env").is_none());
+        assert!(HookIntake::settings_json(8791, "tok", Some(&fine))["env"].get("CLAUDE_CODE_USE_POWERSHELL_TOOL").is_none());
         let plain = HookIntake::settings_json(8791, "tok", None);
-        assert!(plain.get("env").is_none() && plain["hooks"]["SessionStart"][0]["hooks"][0].get("shell").is_none());
+        assert!(plain["env"].get("CLAUDE_CODE_USE_POWERSHELL_TOOL").is_none() && plain["hooks"]["SessionStart"][0]["hooks"][0].get("shell").is_none());
     }
 
     #[test]
@@ -2940,6 +2945,8 @@ mod tests {
         // A folder's .mcp.json would otherwise stop the worker on an approval dialog
         assert_eq!(v["enableAllProjectMcpServers"], true);
         assert_eq!(v["promptSuggestionEnabled"], false);
+        // The task-list tools, which current models do not get without it
+        assert_eq!(v["env"]["CLAUDE_CODE_ENABLE_TODO_TOOLS"], "1");
         // The Owner's verified posts count for auto mode, and the built-in entries stay
         let env = v["autoMode"]["environment"].as_array().unwrap();
         assert_eq!(env[0], "$defaults", "without it the built-in entries are replaced");
