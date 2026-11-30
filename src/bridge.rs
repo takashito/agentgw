@@ -3632,6 +3632,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_reply_to_the_result_of_its_own_ask_does_not_wake_the_asker() {
+        let (mut b, mut up, sid) = asked_thread("ask-progress-own-noreply").await;
+        // Passing the request on leaves it owed; the agent then runs a check of its own elsewhere
+        b.on_disposition(dispo("ask", &[ROOT], None, &sid)).await;
+        b.on_disposition(dispo("ask", &[], None, &sid)).await;
+        assert!(replies_up(&mut up).is_empty());
+        // The check's result comes back and needs no word: the asker is not woken, the answer stays owed
+        b.on_inbound(&agent_msg(ROOT, "1782000000.000800", "check passed", crate::chat::DeliveryKind::Reply)).await;
+        b.on_disposition(dispo("no_reply", &["1782000000.000800"], Some("my own check; handled"), &sid)).await;
+        assert!(replies_up(&mut up).is_empty(), "a no_reply to its own result is not the answer");
+        assert_eq!(b.threads.get(ROOT).map(|e| e.ask_owed.clone()), Some(vec![ROOT.to_string()]));
+        // The real answer still goes back and pays the request
+        b.on_disposition(dispo("reply", &[ROOT], Some("done"), &sid)).await;
+        assert_eq!(replies_up(&mut up), vec![("reply".to_string(), "done".to_string())]);
+        assert!(b.threads.get(ROOT).is_some_and(|e| e.ask_owed.is_empty()));
+        // After the answer, a no_reply to anything later stays here
+        b.on_inbound(&agent_msg(ROOT, "1782000000.000810", "late", crate::chat::DeliveryKind::Reply)).await;
+        b.on_disposition(dispo("no_reply", &["1782000000.000810"], None, &sid)).await;
+        assert!(replies_up(&mut up).is_empty());
+    }
+
+    #[tokio::test]
     async fn while_an_answer_is_owed_a_reply_to_a_person_goes_back_and_the_answer_stays_owed() {
         let (mut b, mut up, sid) = asked_thread("ask-owed-person").await;
         b.on_disposition(dispo("ask", &[ROOT], None, &sid)).await;
