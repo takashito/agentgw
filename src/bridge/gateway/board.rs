@@ -15,6 +15,11 @@
 //! `observe` (nothing is posted; each new board text goes to the log and `ask-board.jsonl`), `on`.
 //! Read at each round, so changing it needs no restart. Where the posts are is kept in
 //! `ask-boards.json`, so a restart rewrites the same post instead of starting another.
+//!
+//! **Only asks made after the board was switched on, and moving within the last two hours, count.**
+//! Asks nobody closed with `end_ask` stay open in the records for weeks; counting them put a board in
+//! every old thread that ever asked something the moment the setting went on. When the board was
+//! switched on is kept in `ask-board-on` (removed when it goes off), so a restart does not move it.
 
 use super::*;
 use crate::bridge::gateway::perms::LeadMode as BoardMode;
@@ -24,6 +29,10 @@ const MODE_KEY: [&str; 1] = ["AGENTGW_ASK_BOARD"];
 const LOG_FILE: &str = "ask-board.jsonl";
 const FILE: &str = "ask-boards.json";
 const ROUND: std::time::Duration = std::time::Duration::from_secs(60);
+/// When the board was switched on (epoch ms): asks made before it are not counted.
+const ON_FILE: &str = "ask-board-on";
+/// An ask with no movement for this long is not counted.
+const FRESH_MS: u64 = 2 * 60 * 60_000;
 /// After an ask is made or ended, wait this long before reading, so the asked thread has its agent.
 const SETTLE: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(0)
@@ -216,6 +225,25 @@ fn is_open(r: &AskedFrom) -> bool {
     r.state == AskState::Approved && !r.origin_closed
 }
 
+/// A Slack ts (`"1794749149.290569"`) as epoch milliseconds (0 when it is not one).
+fn ts_ms(ts: &str) -> u64 {
+    ts.parse::<f64>().ok().filter(|s| *s > 0.0).map(|s| (s * 1000.0) as u64).unwrap_or(0)
+}
+
+/// Does the ask in thread `ts` count for a board: made at or after `on_since`, and moved (made, or its
+/// agent active per `snap`) within [`FRESH_MS`] of `now`.
+pub fn counts(ts: &str, snap: Option<&serde_json::Value>, on_since: u64, now: u64) -> bool {
+    let made = ts_ms(ts);
+    if made < on_since {
+        return false;
+    }
+    let active = snap
+        .and_then(|s| s["last_activity_seconds_ago"].as_u64())
+        .map(|s| now.saturating_sub(s * 1000))
+        .unwrap_or(0);
+    now.saturating_sub(made.max(active)) <= FRESH_MS
+}
+
 impl Fleet {
     fn board_mode(&self) -> BoardMode {
         BoardMode::of(self.setting(&MODE_KEY).as_deref())
@@ -229,6 +257,21 @@ impl Fleet {
     pub(crate) fn poke_boards(&self) {
         let poke = self.board_book().poke.clone();
         poke.notify_one();
+    }
+
+    /// When the board was switched on: the record, or (first round after it went on) about now, written
+    /// down. Taken one round back, so an ask made just before the first round still counts.
+    fn on_since(&self, now: u64) -> u64 {
+        let path = self.dir.path().join(ON_FILE);
+        if let Some(ms) = std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse().ok()) {
+            return ms;
+        }
+        let ms = now.saturating_sub(ROUND.as_millis() as u64);
+        if let Err(e) = self.dir.write_atomic(ON_FILE, &ms.to_string()) {
+            rlog("error", &format!("board: could not save {ON_FILE}: {e}"));
+        }
+        rlog("info", &format!("board: switched on; counting asks made from {}", crate::clock::iso8601(ms)));
+        ms
     }
 
     fn save_boards(&self) {
@@ -285,13 +328,15 @@ impl Fleet {
                 self.board_book().boards.clear();
                 self.save_boards();
             }
+            let _ = std::fs::remove_file(self.dir.path().join(ON_FILE));
             return;
         }
+        let on_since = self.on_since(now);
         let limit = self.stall_limit_ms();
         let rows = self.asks.lock().await.clone();
-        // The threads that asked something still open get a board
+        // The threads that asked something still open since the board went on may get a board
         let mut keys: Vec<String> = self.board_book().boards.keys().cloned().collect();
-        for (_, r) in rows.values().filter(|(_, r)| is_open(r)) {
+        for (_, r) in rows.iter().filter(|(ts, (_, r))| is_open(r) && ts_ms(ts) >= on_since).map(|(_, v)| v) {
             let key = format!("{}:{}", r.channel, r.thread_ts);
             if !keys.contains(&key) {
                 keys.push(key);
@@ -306,32 +351,39 @@ impl Fleet {
             };
             let mut board = self.board_book().boards.get(&key).cloned().unwrap_or_default();
             let all = tree(&rows, &channel, &thread);
+            // Reads each open thread made since the board went on, once a round
+            let mut snap_of = async |c: &String, t: &String| -> Option<serde_json::Value> {
+                let pair = (c.clone(), t.clone());
+                if !reads.contains_key(&pair) {
+                    let got = self.read_thread(c, t).await;
+                    reads.insert(pair.clone(), got);
+                }
+                Some(reads.get(&pair).cloned().flatten().unwrap_or(serde_json::Value::Null))
+            };
+            let mut live = Vec::new();
             for (_, c, t) in &all {
                 let open = rows.get(t).is_some_and(|(rc, r)| rc == c && is_open(r));
-                let pair = (c.clone(), t.clone());
-                if open && !board.members.contains(&pair) {
-                    board.members.push(pair);
+                if !open || ts_ms(t) < on_since {
+                    continue;
+                }
+                let snap = snap_of(c, t).await;
+                if counts(t, snap.as_ref(), on_since, now) {
+                    let pair = (c.clone(), t.clone());
+                    if !board.members.contains(&pair) {
+                        board.members.push(pair.clone());
+                    }
+                    live.push(pair);
                 }
             }
             let shown: Vec<&(usize, String, String)> =
                 all.iter().filter(|(_, c, t)| board.members.contains(&(c.clone(), t.clone()))).collect();
-            let unreadable = Some(serde_json::Value::Null);
             let mut lines = Vec::new();
             let mut any_open = false;
             for (depth, c, t) in shown {
                 let Some((_, r)) = rows.get(t).filter(|(rc, _)| rc == c) else { continue };
                 let open = is_open(r);
                 any_open |= open;
-                let snap = if open {
-                    let pair = (c.clone(), t.clone());
-                    if !reads.contains_key(&pair) {
-                        let got = self.read_thread(c, t).await;
-                        reads.insert(pair.clone(), got);
-                    }
-                    reads.get(&pair).cloned().unwrap_or(unreadable.clone())
-                } else {
-                    None
-                };
+                let snap = if open { snap_of(c, t).await } else { None };
                 let below = rows.values().any(|(_, b)| b.channel == *c && b.thread_ts == *t && is_open(b));
                 lines.push(Line {
                     depth: *depth,
@@ -346,7 +398,8 @@ impl Fleet {
             }
             let body = render(&lines);
             if body != board.body {
-                let text = format!("{}\n{body}", heading(now, !any_open));
+                // The time it is written, not when the round began (a round posting many boards is slow)
+                let text = format!("{}\n{body}", heading(now_ms(), !any_open));
                 if mode == BoardMode::On {
                     match &board.ts {
                         Some(ts) => self.rewrite(&channel, ts, &text).await,
@@ -363,7 +416,8 @@ impl Fleet {
                 changed = true;
             }
             let mut book = self.board_book();
-            if any_open {
+            // Kept while something below still counts; open asks gone quiet for hours do not hold it
+            if !live.is_empty() {
                 book.boards.insert(key, board);
             } else if book.boards.remove(&key).is_some() || changed {
                 rlog("info", &format!("board: {key} all finished; let go"));
@@ -440,6 +494,22 @@ mod tests {
         assert_eq!(status(None, true, false, false, now, LIMIT), Status::Unreadable);
         assert_eq!(status(Some(&serde_json::Value::Null), true, false, false, now, LIMIT), Status::Unreadable);
         assert_eq!(status(None, false, false, false, now, LIMIT), Status::Finished);
+    }
+
+    #[test]
+    fn only_asks_made_since_on_and_moving_lately_count() {
+        let on = 1_796_022_600_000;
+        let now = on + 3 * 60 * 60_000;
+        let made_after = "1796022700.000100"; // after on, but 3 hours ago minus a bit
+        // Made before the board went on: never, however busy
+        assert!(!counts("1794323583.536209", Some(&snap("thinking", 1)), on, now));
+        // Made after, its agent active a minute ago
+        assert!(counts(made_after, Some(&snap("thinking", 60)), on, now));
+        // Made after, quiet for three hours
+        assert!(!counts(made_after, Some(&snap("idle", 3 * 60 * 60)), on, now));
+        // Made after, nothing read: its making is its last movement
+        assert!(!counts(made_after, None, on, now));
+        assert!(counts(made_after, None, on, on + 60 * 60_000));
     }
 
     #[test]

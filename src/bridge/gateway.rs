@@ -11800,6 +11800,8 @@ mod ask_tests {
     async fn the_asking_thread_gets_one_board_rewritten_as_the_threads_below_change() {
         let mut r = rig("board", FakeChat::in_channels(&[("C2", "lead"), ("C3", "repo")]));
         stall_env(&r, "AGENTGW_ASK_BOARD=on\n");
+        // On since the start of time (the fake's thread ts are tiny)
+        std::fs::write(r.fleet.dir.path().join("ask-board-on"), "0").unwrap();
         let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
         let _got = stall_machine(&r, book.clone());
         let lead = r.fleet.ask("C1", "1.1", "C2", None, "plan", Some("plan the work"), &[]).await.unwrap()["thread_ts"]
@@ -11852,9 +11854,33 @@ mod ask_tests {
     }
 
     #[tokio::test]
+    async fn asks_open_from_before_the_board_went_on_get_no_board() {
+        let (r, thread) = approved("boardold").await;
+        r.fleet.thread_routes.lock().await.insert(thread.clone(), "pve".into());
+        let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
+        let _got = stall_machine(&r, book.clone());
+        book.lock().unwrap().insert(thread.clone(), serde_json::json!({"state": "thinking", "summary": "s", "last_activity_seconds_ago": 1}));
+        stall_env(&r, "AGENTGW_ASK_BOARD=on\n");
+        let now = now_ms();
+        r.fleet.board_round(now).await;
+        assert!(board_texts(&r, "C1").is_empty(), "an ask left open from before is not counted");
+        let on: u64 = std::fs::read_to_string(r.fleet.dir.path().join("ask-board-on")).unwrap().trim().parse().unwrap();
+        assert_eq!(on, now - 60_000);
+        // Off forgets when it went on
+        stall_env(&r, "AGENTGW_ASK_BOARD=off\n");
+        r.fleet.board_round(now + 60_000).await;
+        assert!(!r.fleet.dir.path().join("ask-board-on").exists());
+    }
+
+    #[tokio::test]
     async fn observing_the_board_writes_it_down_and_posts_nothing() {
-        let (r, _thread) = approved("boardobserve").await;
+        let (r, thread) = approved("boardobserve").await;
         stall_env(&r, "AGENTGW_ASK_BOARD=observe\n");
+        std::fs::write(r.fleet.dir.path().join("ask-board-on"), "0").unwrap();
+        r.fleet.thread_routes.lock().await.insert(thread.clone(), "pve".into());
+        let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
+        let _got = stall_machine(&r, book.clone());
+        book.lock().unwrap().insert(thread, serde_json::json!({"state": "thinking", "summary": "s", "last_activity_seconds_ago": 1}));
         r.fleet.board_round(now_ms()).await;
         assert!(board_texts(&r, "C1").is_empty());
         let log = std::fs::read_to_string(r.fleet.dir.path().join("ask-board.jsonl")).unwrap();
