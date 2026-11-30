@@ -60,8 +60,8 @@ struct Mirror {
     link: Option<String>,
     progress: Option<String>,
     sticky: Vec<Value>,
-    /// The ask was answered: the post is drawn once more, marked done, and let go.
-    done: bool,
+    /// Open, or how it ended: an ended post is drawn once more in its last form and let go.
+    end: End,
     dirty: bool,
     last_flush_ms: Option<u64>,
     since_ms: u64,
@@ -78,13 +78,28 @@ pub struct Flush {
     pub blocks: Value,
     /// The message's `text`: what a notification and a screen without blocks show. Masked like the blocks.
     pub text: String,
-    /// This draw marks the post done (the last one it gets).
-    pub done: bool,
+    /// How the post stands after this draw: an ended one gets no more.
+    pub end: End,
+}
+
+/// Whether a copy is still followed, and if not, why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum End {
+    #[default]
+    Open,
+    /// The ask was answered (the agent's final reply).
+    Done,
+    /// The exchange was closed (`end_ask`, `exit`, the asking thread closed) before an answer.
+    Closed,
 }
 
 #[derive(Debug, Default)]
 pub struct MirrorBook {
     mirrors: HashMap<ThreadKey, Mirror>,
+    /// Copies let go since the last [`MirrorBook::take_released`]: their records are cleared.
+    released: Vec<ThreadKey>,
+    /// The records kept across a restart were read back ([`MirrorBook::restore`]).
+    pub restored: bool,
 }
 
 impl MirrorBook {
@@ -96,7 +111,7 @@ impl MirrorBook {
             link: None,
             progress: None,
             sticky: Vec::new(),
-            done: false,
+            end: End::Open,
             dirty: false,
             last_flush_ms: None,
             since_ms: now_ms,
@@ -128,13 +143,63 @@ impl MirrorBook {
             self.mirrors.remove(key);
             return;
         }
-        m.done = true;
+        m.end = End::Done;
         m.dirty = true;
     }
 
-    /// The exchange was closed: the post is left as it last was.
+    /// The exchange was closed before an answer: a post that is up is drawn once more as stopped, so
+    /// it does not sit at ⏳ for ever; one never posted is dropped.
     pub fn close(&mut self, key: &ThreadKey) {
-        self.mirrors.remove(key);
+        let Some(m) = self.mirrors.get_mut(key) else { return };
+        if m.end != End::Open {
+            return;
+        }
+        if m.ts.is_none() && !m.posting {
+            self.mirrors.remove(key);
+            self.released.push(key.clone());
+            return;
+        }
+        m.end = End::Closed;
+        m.dirty = true;
+    }
+
+    /// A copy kept from before a restart: the same post goes on being rewritten. Nothing is drawn
+    /// until something changes (or it ends).
+    pub fn restore(&mut self, key: &ThreadKey, to: Target, ts: String, link: Option<String>, progress: Option<String>, now_ms: u64) {
+        if self.mirrors.contains_key(key) {
+            return;
+        }
+        let m = self.entry(key, to, now_ms);
+        m.ts = Some(ts);
+        m.link = link;
+        m.progress = progress;
+        m.open_now = true;
+    }
+
+    /// What to keep across a restart for each copy that is up: (asking channel, thread, post ts,
+    /// link, the progress report as shown — cut and masked).
+    pub fn records(&self) -> Vec<(ThreadKey, crate::bridge::state::AskCopy)> {
+        self.mirrors
+            .iter()
+            .filter_map(|(k, m)| {
+                let ts = m.ts.clone()?;
+                Some((
+                    k.clone(),
+                    crate::bridge::state::AskCopy {
+                        channel: m.to.channel.clone(),
+                        thread_ts: m.to.thread_ts.clone(),
+                        ts,
+                        link: m.link.clone(),
+                        progress: m.progress.as_deref().map(|p| crate::bridge::activity::redact(&clip_progress(p))),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Copies let go since the last call, whose records are to be cleared.
+    pub fn take_released(&mut self) -> Vec<ThreadKey> {
+        std::mem::take(&mut self.released)
     }
 
     /// The threads being copied right now.
@@ -180,29 +245,30 @@ impl MirrorBook {
             m.dirty = false;
             m.posting = m.ts.is_none();
             m.last_flush_ms = Some(now_ms);
-            out.push(Flush { key: key.clone(), to: m.to.clone(), ts: m.ts.clone(), blocks: render(m), text: fallback(m), done: m.done });
-            if m.done && m.ts.is_some() {
+            out.push(Flush { key: key.clone(), to: m.to.clone(), ts: m.ts.clone(), blocks: render(m), text: fallback(m), end: m.end });
+            if m.end != End::Open && m.ts.is_some() {
                 finished.push(key.clone());
             }
         }
         for k in finished {
             self.mirrors.remove(&k);
+            self.released.push(k);
         }
         out
     }
 }
 
 /// The heading: what this post is, the link to the asked thread and the ask's name.
-fn heading(link: Option<&str>, title: Option<&str>, done: bool) -> String {
+fn heading(link: Option<&str>, title: Option<&str>, end: End) -> String {
     let there = match link {
         Some(l) => format!("<{l}|{}>", crate::t!("the asked thread", "依頼先のスレッド")),
         None => crate::t!("the asked thread", "依頼先のスレッド"),
     };
     let about = title.filter(|t| !t.is_empty()).map(|t| format!(" — {t}")).unwrap_or_default();
-    if done {
-        crate::t!(":white_check_mark: *Progress in {there}*{about} — answered, the reply is below", ":white_check_mark: *{there}の途中経過*{about} — 完了。返事はこの下")
-    } else {
-        crate::t!(":hourglass_flowing_sand: *Progress in {there}*{about}", ":hourglass_flowing_sand: *{there}の途中経過*{about}")
+    match end {
+        End::Done => crate::t!(":white_check_mark: *Progress in {there}*{about} — answered, the reply is below", ":white_check_mark: *{there}の途中経過*{about} — 完了。返事はこの下"),
+        End::Closed => crate::t!(":black_square_for_stop: *Progress in {there}*{about} — closed; nothing more is copied here", ":black_square_for_stop: *{there}の途中経過*{about} — 閉じられました。これ以上は写しません"),
+        End::Open => crate::t!(":hourglass_flowing_sand: *Progress in {there}*{about}", ":hourglass_flowing_sand: *{there}の途中経過*{about}"),
     }
 }
 
@@ -210,10 +276,10 @@ fn heading(link: Option<&str>, title: Option<&str>, done: bool) -> String {
 /// blocks are not (a notification, a screen reader, `conversations.history` read as text).
 fn fallback(m: &Mirror) -> String {
     let about = m.to.title.as_deref().filter(|t| !t.is_empty()).map(|t| format!(" — {t}")).unwrap_or_default();
-    let head = if m.done {
-        crate::t!("✅ Progress in the asked thread{about} — answered", "✅ 依頼先のスレッドの途中経過{about} — 完了")
-    } else {
-        crate::t!("⏳ Progress in the asked thread{about}", "⏳ 依頼先のスレッドの途中経過{about}")
+    let head = match m.end {
+        End::Done => crate::t!("✅ Progress in the asked thread{about} — answered", "✅ 依頼先のスレッドの途中経過{about} — 完了"),
+        End::Closed => crate::t!("⏹ Progress in the asked thread{about} — closed", "⏹ 依頼先のスレッドの途中経過{about} — 閉じられました"),
+        End::Open => crate::t!("⏳ Progress in the asked thread{about}", "⏳ 依頼先のスレッドの途中経過{about}"),
     };
     let first = m.progress.as_deref().and_then(|p| p.trim().lines().next()).map(|l| clip_chars(l, 150));
     let text = match first {
@@ -298,7 +364,7 @@ fn render(m: &Mirror) -> Value {
         body.push(json!({"type": "markdown", "text": clip_progress(p)}));
     }
     let mut rows = sticky_blocks(&m.sticky);
-    let heading_block = json!({"type": "section", "text": {"type": "mrkdwn", "text": heading(m.link.as_deref(), m.to.title.as_deref(), m.done)}});
+    let heading_block = json!({"type": "section", "text": {"type": "mrkdwn", "text": heading(m.link.as_deref(), m.to.title.as_deref(), m.end)}});
     let size = |body: &[Value], rows: &[Value]| -> usize {
         heading_block.to_string().len() + body.iter().chain(rows).map(|b| b.to_string().len()).sum::<usize>()
     };
@@ -367,11 +433,53 @@ mod tests {
         b.on_progress(&key(), to(), "Half way\nmore", 0);
         let f = b.take_dirty(0).remove(0);
         assert!(f.text.contains("the ask") && f.text.contains("Half way") && !f.text.contains("more"), "{}", f.text);
-        assert!(!f.done);
+        assert_eq!(f.end, End::Open);
         b.set_posted(&key(), Some("1.5".into()), None);
         b.on_done(&key());
         let f = b.take_dirty(MIN_GAP_MS).remove(0);
-        assert!(f.done && f.text.contains("✅"), "{}", f.text);
+        assert!(f.end == End::Done && f.text.contains("✅"), "{}", f.text);
+    }
+
+    /// A copy kept across a restart goes on in the same post, and its answer marks that post done.
+    #[test]
+    fn a_restored_copy_is_rewritten_in_place_and_marked_done() {
+        let mut b = MirrorBook::default();
+        b.on_progress(&key(), to(), "first report", 0);
+        b.take_dirty(0);
+        b.set_posted(&key(), Some("1.5".into()), Some("https://slack/C2/2.1".into()));
+        let (_, rec) = b.records().remove(0);
+        assert_eq!((rec.ts.as_str(), rec.progress.as_deref()), ("1.5", Some("first report")));
+        // A restart: a new book, read back from the record
+        let mut b = MirrorBook::default();
+        b.restore(&key(), to(), rec.ts.clone(), rec.link.clone(), rec.progress.clone(), 10);
+        assert!(b.take_dirty(10).is_empty(), "nothing to draw until something changes");
+        b.on_done(&key());
+        let f = b.take_dirty(20).remove(0);
+        assert_eq!(f.ts.as_deref(), Some("1.5"), "the same post");
+        assert_eq!(f.end, End::Done);
+        let s = f.blocks.to_string();
+        assert!(s.contains("first report") && s.contains("https://slack/C2/2.1") && s.contains("white_check_mark"), "{s}");
+        assert_eq!(b.take_released(), vec![key()]);
+        assert!(b.records().is_empty());
+    }
+
+    /// Closed before an answer: drawn once as stopped (never left at ⏳), then let go.
+    #[test]
+    fn a_closed_exchange_leaves_its_copy_stopped() {
+        let mut b = MirrorBook::default();
+        b.on_progress(&key(), to(), "a", 0);
+        b.take_dirty(0);
+        b.set_posted(&key(), Some("1.5".into()), None);
+        b.close(&key());
+        let f = b.take_dirty(MIN_GAP_MS).remove(0);
+        assert_eq!(f.end, End::Closed);
+        assert!(f.blocks.to_string().contains("black_square_for_stop") && f.text.contains("⏹"), "{}", f.text);
+        assert!(b.keys().is_empty());
+        assert_eq!(b.take_released(), vec![key()]);
+        // A copy never posted is just dropped
+        b.on_sticky(&key(), to(), &json!([card(1)]), 0);
+        b.close(&key());
+        assert!(b.take_dirty(OPEN_AFTER_MS * 2).is_empty());
     }
 
     #[test]

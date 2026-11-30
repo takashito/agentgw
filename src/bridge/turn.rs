@@ -735,7 +735,10 @@ impl Bridge {
                     match kind.as_str() {
                         "progress" => self.mirror_progress(key, root, &text),
                         "question" => {}
-                        _ => self.mirror.lock().map(|mut m| m.on_done(key)).unwrap_or(()),
+                        _ => {
+                            self.restore_mirrors();
+                            self.mirror.lock().map(|mut m| m.on_done(key)).unwrap_or(())
+                        }
                     }
                 }
                 self.send_agent_reply_as(key, root, outcome, text, ts, needs_human, posted_in_asker, &kind);
@@ -3288,7 +3291,25 @@ impl Bridge {
         })
     }
 
+    /// Reads back, once per process, the copies kept in threads.json, so a restart rewrites the same
+    /// posts (and a closed exchange's copy is drawn as stopped). Called before anything touches the book.
+    fn restore_mirrors(&self) {
+        let Ok(mut m) = self.mirror.lock() else { return };
+        if m.restored {
+            return;
+        }
+        m.restored = true;
+        let now = self.deps.clock.now_ms();
+        for (root, e) in &self.threads.entries {
+            let (Some(c), Some(channel)) = (e.ask_copy.as_ref(), e.channel_id.as_deref()) else { continue };
+            let title = e.asked_from.as_ref().and_then(|a| a.title.clone());
+            let to = crate::bridge::mirror::Target { channel: c.channel.clone(), thread_ts: c.thread_ts.clone(), title };
+            m.restore(&ThreadKey::new(channel, root), to, c.ts.clone(), c.link.clone(), c.progress.clone(), now);
+        }
+    }
+
     fn mirror_sticky(&self, key: &ThreadKey, blocks: &serde_json::Value) {
+        self.restore_mirrors();
         let Some(root) = key.split().1 else { return };
         let Some(to) = self.mirror_target(&root) else { return };
         let now = self.deps.clock.now_ms();
@@ -3297,7 +3318,33 @@ impl Bridge {
         }
     }
 
+    /// Writes the copies' records into threads.json when they changed: the ones up, and the ones let go.
+    fn keep_mirror_records(&mut self, records: Vec<(ThreadKey, crate::bridge::state::AskCopy)>, released: Vec<ThreadKey>) {
+        let mut changed = false;
+        for key in released {
+            if let Some(root) = key.split().1
+                && let Some(e) = self.threads.entries.get_mut(&root)
+                && e.ask_copy.take().is_some()
+            {
+                changed = true;
+            }
+        }
+        for (key, rec) in records {
+            if let Some(root) = key.split().1
+                && let Some(e) = self.threads.entries.get_mut(&root)
+                && e.ask_copy.as_ref() != Some(&rec)
+            {
+                e.ask_copy = Some(rec);
+                changed = true;
+            }
+        }
+        if changed && let Err(err) = self.threads.save() {
+            LogCtx::default().error("bridge", &format!("threads.json save failed: {err}"));
+        }
+    }
+
     fn mirror_progress(&self, key: &ThreadKey, root: &str, text: &str) {
+        self.restore_mirrors();
         let Some(to) = self.mirror_target(root) else { return };
         let now = self.deps.clock.now_ms();
         if let Ok(mut m) = self.mirror.lock() {
@@ -3306,19 +3353,23 @@ impl Bridge {
     }
 
     /// Draws the copies that changed (paced by the book). A copy whose exchange was closed since is
-    /// let go as it last was. Off the loop, like the sticky: a new post's ts and the link to the
-    /// asked thread are written back into the book by the task that posted it.
-    pub(super) fn flush_mirrors(&self) {
+    /// drawn once as stopped and let go. Off the loop, like the sticky: a new post's ts and the link
+    /// to the asked thread are written back into the book by the task that posted it, and from the
+    /// book into threads.json here (only this loop writes that file).
+    pub(super) fn flush_mirrors(&mut self) {
+        self.restore_mirrors();
         let now = self.deps.clock.now_ms();
-        let flushes = {
+        let (flushes, records, released) = {
             let Ok(mut m) = self.mirror.lock() else { return };
             for key in m.keys() {
                 if key.split().1.is_none_or(|root| self.mirror_target(&root).is_none()) {
                     m.close(&key);
                 }
             }
-            m.take_dirty(now)
+            let flushes = m.take_dirty(now);
+            (flushes, m.records(), m.take_released())
         };
+        self.keep_mirror_records(records, released);
         for f in flushes {
             let (api, book, alt) = (self.deps.slack.clone(), self.mirror.clone(), f.text.clone());
             let ctx = LogCtx { session_id: None, thread_key: Some(f.key.clone()) };
@@ -3332,7 +3383,11 @@ impl Bridge {
                     f.to.channel,
                     f.to.thread_ts,
                     f.ts.as_deref().map(|t| format!(" {t}")).unwrap_or_default(),
-                    if f.done { " (marked done)" } else { "" },
+                    match f.end {
+                        crate::bridge::mirror::End::Done => " (marked done)",
+                        crate::bridge::mirror::End::Closed => " (marked closed)",
+                        crate::bridge::mirror::End::Open => "",
+                    },
                     f.text,
                     f.blocks
                 ),
