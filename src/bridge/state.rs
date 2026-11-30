@@ -282,6 +282,19 @@ pub struct AskedFrom {
     /// close made from afar can be undone by simply carrying on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reopenable: bool,
+    /// Closed because a person typed `exit` in a thread above it (or in this thread): which thread,
+    /// and when. When that thread is written in again, the exchange opens again
+    /// (`AGENTGW_RESUME_AFTER_EXIT`), the top of the tree first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_closed: Option<ExitMark>,
+}
+
+/// The `exit` that closed an exchange: the thread it was typed in, and when (ms).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExitMark {
+    pub channel: String,
+    pub thread_ts: String,
+    pub at_ms: u64,
 }
 
 fn no_missed(n: &u32) -> bool {

@@ -115,6 +115,40 @@ pub fn reopens(row: Option<&AskedFrom>, from_channel: &str, mode: Switch) -> boo
     })
 }
 
+/// When a thread a person typed `exit` in is written in again, open the exchanges that `exit` closed
+/// (`AGENTGW_RESUME_AFTER_EXIT` in the gateway's `.env`): `off` (they stay closed), `observe` (list
+/// them in that thread, still closed), `on` (open them, the top of the tree first).
+pub const RESUME_AFTER_EXIT_KEY: &str = "AGENTGW_RESUME_AFTER_EXIT";
+
+/// What an agent whose exchange is opened again after an `exit` above it is handed. Read by the agent,
+/// so English only.
+pub const RESUME_NOTE: &str = "agentgw: the thread that asked you was ended with `exit` (which stopped you and closed this \
+    request) and has now been resumed, so this request is open again. Carry on with it from where you stopped; your reply \
+    goes to that thread as before.";
+
+/// The exchanges an `exit` in `channel`/`thread` closed, in the order to open them again: the thread
+/// itself (when it was an asked one) at depth 0, then what it asked (depth 1), then what those asked,
+/// and so on — each after the one that asked it. `rows` is (channel, ts, record); a row whose asking
+/// thread is not in the tree (taken over meanwhile) comes last, at depth 1.
+pub fn top_down(channel: &str, thread: &str, rows: &[(String, String, AskedFrom)]) -> Vec<(usize, (String, String, AskedFrom))> {
+    let mut out: Vec<(usize, (String, String, AskedFrom))> = Vec::new();
+    let mut left: Vec<&(String, String, AskedFrom)> = rows.iter().collect();
+    if let Some(i) = left.iter().position(|(c, t, _)| c == channel && t == thread) {
+        out.push((0, left.remove(i).clone()));
+    }
+    let mut level: Vec<(String, String)> = vec![(channel.to_string(), thread.to_string())];
+    let mut depth = 1;
+    while !level.is_empty() && !left.is_empty() {
+        let (this, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, _, r)| level.iter().any(|(c, t)| *c == r.channel && *t == r.thread_ts));
+        left = rest;
+        level = this.iter().map(|(c, t, _)| (c.clone(), t.clone())).collect();
+        out.extend(this.into_iter().map(|x| (depth, x.clone())));
+        depth += 1;
+    }
+    out.extend(left.into_iter().map(|x| (1, x.clone())));
+    out
+}
+
 /// Whether `reopens` refuses `row` only because the setting is not on: what `observe` writes down.
 pub fn would_reopen(row: Option<&AskedFrom>, from_channel: &str, mode: Switch) -> bool {
     mode != Switch::On && !reopens(row, from_channel, mode) && reopens(row, from_channel, Switch::On)
@@ -958,6 +992,7 @@ mod decision_tests {
             title: None,
             stop_owed: None,
             reopenable: false,
+            exit_closed: None,
         }
     }
 
