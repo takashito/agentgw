@@ -3370,7 +3370,7 @@ mod tests {
             body: text.map(|t| bridge::DispoBody {
                 text: t.to_string(),
                 ts: "1782000000.000900".into(),
-                needs_human: false,
+                ..Default::default()
             }),
         }
     }
@@ -3409,6 +3409,29 @@ mod tests {
         b.on_disposition(dispo("edit", &["1782000000.000500"], Some("done (fixed typo)"), &sid)).await;
         b.on_disposition(dispo("no_reply", &["1782000000.000500"], None, &sid)).await;
         assert!(replies_up(&mut up).is_empty());
+    }
+
+    /// A progress reply (OPS-27) goes back marked as one, and answers nothing: the request stays owed
+    /// until the result, which pays it.
+    #[tokio::test]
+    async fn a_progress_reply_goes_back_marked_and_leaves_the_request_owed() {
+        let (mut b, mut up, sid) = asked_thread("ask-progress").await;
+        let mut d = dispo("reply", &[ROOT], Some("halfway"), &sid);
+        d.body.as_mut().unwrap().kind = "progress".into();
+        b.on_disposition(d).await;
+        let kinds: Vec<(String, String)> = std::iter::from_fn(|| up.try_recv().ok())
+            .filter_map(|f| match f {
+                crate::bridge::gateway::link::LinkFrame::AgentReply { text, kind, .. } => Some((text, kind)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, vec![("halfway".to_string(), "progress".to_string())]);
+        assert_eq!(b.threads.get(ROOT).unwrap().ask_owed, vec![ROOT.to_string()], "still owed");
+        let mut d = dispo("reply", &[], Some("done"), &sid);
+        d.body.as_mut().unwrap().kind = "done".into();
+        b.on_disposition(d).await;
+        assert_eq!(replies_up(&mut up), vec![("reply".to_string(), "done".to_string())]);
+        assert!(b.threads.get(ROOT).unwrap().ask_owed.is_empty(), "the result pays it");
     }
 
     fn origin_frames(rx: &mut mpsc::UnboundedReceiver<crate::bridge::gateway::link::LinkFrame>) -> Vec<(String, String, String, String, bool)> {

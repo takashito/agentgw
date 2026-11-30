@@ -662,6 +662,7 @@ mod frame_tests {
                 needs_human: true,
                 outcome: "reply".into(),
                 posted_in_asker: true,
+                kind: "progress".into(),
             },
         ] {
             assert_eq!(decode(&encode(&f)), Some(f));

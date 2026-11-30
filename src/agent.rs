@@ -435,7 +435,9 @@ pub const DONE_NOTE: &str = "The person wrote only \"done\". If you had asked th
 /// The line on a request from another channel's agent. Read by the agent, so English only.
 pub const ASKED_NOTE: &str = "This message is a request from the Claude in another channel \
     (from_channel/from_thread). Your reply to it goes back to that Claude. If a person must decide \
-    or act, pass needs_human: true to reply.";
+    or act, pass needs_human: true to reply. Give each reply its kind: progress for a report along the \
+    way (it does not wake that Claude, so do not wait for an answer to it), question when that Claude \
+    must answer, done for the result.";
 /// The line added when the other agent marked its reply `needs_human`. No separate notice reaches
 /// the asking thread any more, so passing it on to a person is this agent's job.
 pub const NEEDS_HUMAN_NOTE: &str = "needs_human=\"true\": that Claude says a person must decide or act \

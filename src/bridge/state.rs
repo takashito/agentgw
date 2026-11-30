@@ -2136,6 +2136,9 @@ pub struct DispoBody {
     /// The post that carries it (empty for `no_reply`).
     pub ts: String,
     pub needs_human: bool,
+    /// What the agent says this reply is (`reply`'s `kind`): `progress`, `question` or `done`. Empty when
+    /// it said nothing, which is taken as `done` (the way every reply was read before there were kinds).
+    pub kind: String,
 }
 
 /// Whether the agent may end its turn. true means block Stop and push for a disposition.
