@@ -111,6 +111,7 @@ pub fn envelope_guarded(
             needs_human: o.needs_human,
             note: match o.kind {
                 crate::chat::DeliveryKind::Ask => crate::agent::ASKED_NOTE,
+                crate::chat::DeliveryKind::Notice => crate::agent::NOTICE_NOTE,
                 _ => crate::agent::ANSWER_NOTE,
             },
             quotes: o.quotes.clone(),

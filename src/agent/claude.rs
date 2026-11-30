@@ -2255,6 +2255,9 @@ impl HookIntake {
                 "PostToolUse": http_("progress", 3),
                 // A tool call that fails gets no PostToolUse — without this the row stays ◌ for good
                 "PostToolUseFailure": http_("progress", 3),
+                // A call the auto mode classifier refuses gets neither of the two above (only
+                // PreToolUse ran): without this it would read as running until the turn ends
+                "PermissionDenied": http_("progress", 3),
                 "MessageDisplay": http_("narration", 3),
                 // Why the turn failed (`error_type`). **Not a decision hook** — it only takes the report and
                 // tells the human, so it returns `{}` right away.

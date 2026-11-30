@@ -2894,6 +2894,28 @@ mod tests {
         assert_eq!(s["last_tool"]["result"], "test result: ok. 3 passed");
     }
 
+    /// A call the auto mode classifier refuses gets no PostToolUse: its `PermissionDenied` ends it,
+    /// or it would read as running until the turn ends (two calls side by side, one refused).
+    #[tokio::test]
+    async fn a_call_refused_by_the_classifier_is_not_left_running() {
+        let (d, _slack, _agent, _clock) = flow_deps("activity-denied");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let key = ThreadKey::new("C1", "1.1");
+        let ask = serde_json::json!({"channel_id": "C2", "text": "go"});
+        for id in ["t1", "t2"] {
+            b.on_progress(Some(&key), &serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": "mcp__agentgw__ask_channel", "tool_use_id": id, "tool_input": ask}));
+        }
+        b.on_progress(Some(&key), &serde_json::json!({"hook_event_name": "PostToolUse", "tool_name": "mcp__agentgw__ask_channel", "tool_use_id": "t1", "tool_input": ask, "tool_response": {}}));
+        b.on_progress(
+            Some(&key),
+            &serde_json::json!({"hook_event_name": "PermissionDenied", "tool_name": "mcp__agentgw__ask_channel", "tool_use_id": "t2", "tool_input": ask, "reason": "[Undermining Oversight]"}),
+        );
+        let s = b.activity.lock().unwrap().snapshot(&key, true, b.deps.clock.now_ms());
+        assert_eq!(s["state"], "thinking", "{s}");
+        assert_eq!(s["running"].as_array().unwrap().len(), 0, "{s}");
+        assert_eq!(s["last_tool"]["outcome"], "denied");
+    }
+
     /// An agent whose window goes away in the middle of its work (it crashed, or the tmux server
     /// did) sends no more hooks. The cleanup round notices — on the **second** round missing, so one
     /// bad window listing is not a crash — tells the thread once, and `thread_activity` stops

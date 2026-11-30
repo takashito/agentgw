@@ -4,8 +4,9 @@
 //! Two kinds of stop, both about an exchange still open (`Approved`, its asking thread not closed):
 //!
 //! - **a quiet end**: the asked agent's turn ended without a reply, `no_reply`, or an ask of its own.
-//!   The machine reports it (`quiet_end`); not told when the agent is waiting on an ask of its own
-//!   below, which is the right way to wait.
+//!   The machine reports it (`quiet_end`) only when the reminder it already sends back once did not
+//!   help either. Not told while the agent has an ask of its own open below (until `end_ask`, a
+//!   progress reply from there does not end the wait): that is the right way to wait.
 //! - **no movement**: every minute the gateway reads each asked thread (what `thread_activity`
 //!   reads). Mid-turn with nothing new for the set time, or a request owed that no turn took up,
 //!   is a stop. Waiting on a person, a machine offline and an agent gone are told elsewhere already.
@@ -87,6 +88,14 @@ fn one_up(rows: &HashMap<String, (String, AskedFrom)>, channel: &str, thread: &s
     rows.get(thread)
         .filter(|(c, r)| c == channel && r.state == AskState::Approved && !r.origin_closed)
         .map(|(_, r)| (r.channel.clone(), r.thread_ts.clone()))
+}
+
+/// Whether the thread `channel`/`thread` has an ask of its own still open below it. **Open until
+/// `end_ask`**: an answer along the way (a progress reply) does not close it, so the asker is still
+/// waiting on it and its own rest is the right way to wait.
+fn asks_below(rows: &HashMap<String, (String, AskedFrom)>, channel: &str, thread: &str) -> bool {
+    rows.values()
+        .any(|(_, r)| r.channel == channel && r.thread_ts == thread && r.state == AskState::Approved)
 }
 
 fn minutes(ms: u64) -> u64 {
@@ -173,14 +182,15 @@ impl Fleet {
             return;
         }
         let limit = self.stall_limit_ms();
-        let open: Vec<(String, String, bool)> = self
-            .asks
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, (_, r))| r.state == AskState::Approved && !r.origin_closed)
-            .map(|(ts, (ch, r))| (ch.clone(), ts.clone(), r.outstanding))
-            .collect();
+        // A request owed while the thread waits on an ask of its own below is not a stop: the
+        // answer comes up from there (that thread is watched itself)
+        let open: Vec<(String, String, bool)> = {
+            let asks = self.asks.lock().await;
+            asks.iter()
+                .filter(|(_, (_, r))| r.state == AskState::Approved && !r.origin_closed)
+                .map(|(ts, (ch, r))| (ch.clone(), ts.clone(), r.outstanding && !asks_below(&asks, ch, ts)))
+                .collect()
+        };
         let reads = futures_util::future::join_all(open.iter().map(|(ch, th, _)| self.read_thread(ch, th))).await;
         for ((ch, th, outstanding), snap) in open.into_iter().zip(reads) {
             let Some(snap) = snap else { continue };
@@ -233,16 +243,7 @@ impl Fleet {
             return;
         }
         // Waiting on its own ask below is the right way to wait: that thread is watched itself
-        let waiting_below = {
-            let asks = self.asks.lock().await;
-            let book = self.stall_book();
-            asks.iter().any(|(ts, (c, r))| {
-                r.channel == channel
-                    && r.thread_ts == thread
-                    && r.state == AskState::Approved
-                    && (r.outstanding || book.told.contains_key(&(c.clone(), ts.clone())))
-            })
-        };
+        let waiting_below = asks_below(&*self.asks.lock().await, channel, thread);
         if waiting_below {
             rlog("info", &format!("stall: {channel}:{thread} ended its turn quietly, waiting on an ask of its own; not told"));
             return;
@@ -303,7 +304,7 @@ impl Fleet {
             return;
         }
         rlog("info", &format!("stall: {kind} in {channel}:{thread}; telling {asker_ch}:{asker_th}"));
-        let told = self.tell_origin(&asker_ch, &asker_th, shown, for_agent).await;
+        let told = self.tell_origin_about(&asker_ch, &asker_th, shown, for_agent, Some((channel, thread))).await;
         line["delivered"] = told.into();
         self.stall_log("told", line);
         self.stall_book().watching.push(Watch {
@@ -353,7 +354,7 @@ impl Fleet {
                 w.channel, w.thread_ts, w.stuck.0, w.stuck.1
             );
             rlog("info", &format!("stall: {}:{} did not move after being told; telling {to_ch}:{to_th}", w.channel, w.thread_ts));
-            let delivered = self.tell_origin(&to_ch, &to_th, &shown, &for_agent).await;
+            let delivered = self.tell_origin_about(&to_ch, &to_th, &shown, &for_agent, Some((&w.channel, &w.thread_ts))).await;
             self.stall_log(
                 "escalated",
                 serde_json::json!({

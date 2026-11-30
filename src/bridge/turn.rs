@@ -2795,9 +2795,13 @@ impl Bridge {
         }
         // A failed call comes as `PostToolUseFailure`, which carries `error` / `is_error` at the
         // top level instead of `tool_response`
-        let content = match p["error"].is_null() {
-            true => &p["tool_response"]["content"],
-            false => &p["error"],
+        // and a call the auto mode classifier refused comes as `PermissionDenied` with its `reason`
+        let content = if !p["error"].is_null() {
+            &p["error"]
+        } else if !p["reason"].is_null() {
+            &p["reason"]
+        } else {
+            &p["tool_response"]["content"]
         };
         let result_text = content
             .as_str()

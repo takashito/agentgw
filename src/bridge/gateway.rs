@@ -5395,6 +5395,19 @@ impl Fleet {
     /// Post a short line in the asking thread and hand the asking agent `for_agent` with it.
     /// Every delivery between agents rides on a real post, so the ledger and reactions have a message.
     async fn tell_origin(&self, channel: &str, thread: &str, shown: &str, for_agent: &str) -> bool {
+        self.tell_origin_about(channel, thread, shown, for_agent, None).await
+    }
+
+    /// [`Self::tell_origin`], naming the thread the notice is about (`about`, shown to the agent as
+    /// `from_channel` / `from_thread`).
+    pub(crate) async fn tell_origin_about(
+        &self,
+        channel: &str,
+        thread: &str,
+        shown: &str,
+        for_agent: &str,
+        about: Option<(&str, &str)>,
+    ) -> bool {
         let Ok(ts) = self.api.post_markdown(channel, shown, Some(thread)).await else {
             rlog("error", &format!("ask: could not post to {channel}:{thread}"));
             return false;
@@ -5404,8 +5417,8 @@ impl Fleet {
             thread_ts: thread.to_string(),
             ts,
             text: for_agent.to_string(),
-            origin_channel: None,
-            origin_thread: None,
+            origin_channel: about.map(|(c, _)| c.to_string()),
+            origin_thread: about.map(|(_, t)| t.to_string()),
             kind: crate::chat::DeliveryKind::Notice,
             needs_human: false,
             quotes: Default::default(),
@@ -11523,7 +11536,10 @@ mod ask_tests {
         r.fleet.on_machine_frame("parent", reply_frame(&thread, "quiet_end", "Bash: cargo build")).await;
         let m = r.msgs.try_recv().expect("the asker is told");
         assert_eq!((m.channel.as_str(), m.thread_ts.as_deref()), ("C1", Some("1.1")));
-        assert_eq!(m.from_agent.unwrap().kind, DeliveryKind::Notice);
+        let from = m.from_agent.clone().unwrap();
+        assert_eq!(from.kind, DeliveryKind::Notice);
+        // The agent is told which thread stopped, under a notice's heading (not an answer's)
+        assert_eq!((from.channel.as_deref(), from.thread_ts.as_deref()), (Some("C2"), Some(thread.as_str())));
         assert!(m.text.contains("ended its turn") && m.text.contains("cargo build"), "{}", m.text);
         assert!(calls(&r.api).iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains("without replying")), "{:?}", calls(&r.api));
         assert!(r.fleet.asks.lock().await[&thread].1.outstanding, "the request is still owed");
@@ -11566,6 +11582,25 @@ mod ask_tests {
         let _ = r.msgs.try_recv();
         r.fleet.on_machine_frame("parent", reply_frame(&thread, "quiet_end", "")).await;
         assert!(r.msgs.try_recv().is_err(), "nobody told");
+        // An answer along the way from below does not end the wait: only end_ask does
+        let below = r.fleet.asks.lock().await.iter().find(|(_, (c, _))| c == "C3").map(|(t, _)| t.clone()).unwrap();
+        r.fleet
+            .on_machine_frame("parent", {
+                let mut f = reply_frame(&below, "reply", "half way");
+                if let link::LinkFrame::AgentReply { channel, .. } = &mut f {
+                    *channel = "C3".into();
+                }
+                f
+            })
+            .await;
+        while r.msgs.try_recv().is_ok() {}
+        assert!(!r.fleet.asks.lock().await[&below].1.outstanding, "the answer was taken");
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "quiet_end", "")).await;
+        assert!(r.msgs.try_recv().is_err(), "still waiting on its ask below");
+        r.fleet.end_ask("C2", &thread, "C3", &below, false).await.unwrap();
+        while r.msgs.try_recv().is_ok() {}
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "quiet_end", "")).await;
+        assert!(r.msgs.try_recv().is_ok(), "told once its ask below is closed");
     }
 
     type Got = Arc<std::sync::Mutex<Vec<crate::bridge::asks::AgentDelivery>>>;

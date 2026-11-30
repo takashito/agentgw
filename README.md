@@ -371,6 +371,17 @@ PowerShell prompts on Windows machines stay the Owner's unless `AGENTGW_ASKER_PE
 
 Permission buttons answer only the Owner's presses.
 
+### Stall notices for asked threads
+
+The thread that asked for work can hear when that work stops, so it does not have to keep checking:
+
+- **A turn ends without an answer**: the agent in the asked thread ends its turn without `reply`, `no_reply` or an ask of its own. agentgw first sends it back to the agent once, as before; the asking thread is told only if that turn ends quietly too. It is not told while the asked thread is waiting on an ask of its own, until that ask is closed with `end_ask` (a progress reply from below does not end the wait).
+- **No movement**: the asked thread is mid-turn (thinking, or a tool running) with no new output for the set time, or a request is owed and no turn has started. Prompts waiting on a person, machines offline and agents that have gone are reported by their own notices, not this one. The gateway checks once a minute, so a notice comes between the set time and one minute later.
+- **Once per stop**: the same stop is told once; it is told again only after the thread has moved.
+- **Up the chain**: if the thread that was told does not move within the same time, the thread that asked it is told, and so on. At the top, the Owner is mentioned.
+
+The agent receives these as notices from agentgw, not as answers from the asked thread. This is off by default. Set `AGENTGW_STALL_NOTICES` in the gateway's `.env`: `off`, `observe` (nothing is posted; what would have been told is written to `~/.local/state/agentgw/stall-notices.jsonl`) or `on`. `AGENTGW_STALL_NOTICE_MINUTES` sets the time (default 15). Both are read at each check, so no restart is needed.
+
 ## CLI
 
 ```bash

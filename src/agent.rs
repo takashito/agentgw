@@ -445,6 +445,11 @@ pub const NEEDS_HUMAN_NOTE: &str = "needs_human=\"true\": that Claude says a per
 pub const ANSWER_NOTE: &str = "This is the result of your ask in from_channel/from_thread. To ask \
     again in the same exchange, call ask_channel with that channel and thread_ts; once you are done \
     with that thread, close it with end_ask.";
+/// The line on a notice agentgw itself sends about a thread this agent asked (it stopped, it was not
+/// delivered, a permission is waiting, ...): **not** an answer from that thread's Claude, which
+/// still owes one. Read by the agent, so English only.
+pub const NOTICE_NOTE: &str = "This is a notice from agentgw about a thread you asked (from_channel/from_thread \
+    when given, otherwise named in the text), not a reply from its Claude. Look with thread_activity, follow up with ask_channel and that thread_ts, or close it with end_ask.";
 
 /// The source Claude Code uses when drawing a push notification. Using the same value makes
 /// the injected first message byte-identical to a pushed one.
