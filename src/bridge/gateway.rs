@@ -6217,6 +6217,13 @@ impl Fleet {
             self.hand_back(channel, thread, &row, ts.to_string(), text, crate::chat::DeliveryKind::Reply, needs_human).await;
             return;
         }
+        // A held progress report is not announced here: the Bridge running the asked agent keeps a
+        // copy of that thread's progress in the asking thread (one post, rewritten — see
+        // `bridge::mirror`), and a link line per report only sent the reader away to read it
+        if held {
+            rlog("info", &format!("ask: progress from {channel}:{thread} held from {}:{}; its copy there shows it", row.channel, row.thread_ts));
+            return;
+        }
         let link = if ts.is_empty() {
             self.api.get_permalink(channel, thread).await.unwrap_or_default()
         } else {
@@ -6227,11 +6234,7 @@ impl Fleet {
             // Which request it answers: a bare "Reply from #x" link left the reader guessing when a
             // thread had several asks out to the same channel
             let about = row.title.as_deref().filter(|t| !t.is_empty()).map(|t| format!(" — {t}")).unwrap_or_default();
-            let shown = if held {
-                crate::t!(":hourglass_flowing_sand: [Progress from {name}]({link}){about}", ":hourglass_flowing_sand: [{name} の途中経過]({link}){about}")
-            } else {
-                crate::t!(":leftwards_arrow_with_hook: [Reply from {name}]({link}){about}", ":leftwards_arrow_with_hook: [{name} からの返事]({link}){about}")
-            };
+            let shown = crate::t!(":leftwards_arrow_with_hook: [Reply from {name}]({link}){about}", ":leftwards_arrow_with_hook: [{name} からの返事]({link}){about}");
             (shown, text, crate::chat::DeliveryKind::Reply)
         } else {
             let line = crate::bridge::asks::dead_end_line(outcome, &text);
@@ -6247,9 +6250,6 @@ impl Fleet {
             rlog("error", &format!("ask: could not post to {}:{}", row.channel, row.thread_ts));
             return;
         };
-        if held {
-            return;
-        }
         self.hand_back(channel, thread, &row, posted, for_agent, kind, needs_human).await;
     }
 
@@ -11754,8 +11754,9 @@ mod ask_tests {
         f
     }
 
-    /// Reply kinds on (OPS-27): a progress reply is linked in the asking thread but not delivered, and
-    /// the request stays owed; a question and a result are delivered as before.
+    /// Reply kinds on (OPS-27): a progress reply is not delivered, and the request stays owed; a
+    /// question and a result are delivered as before. Nor is a link line posted for it: the asked
+    /// thread's Bridge keeps a copy of its progress in the asking thread (`bridge::mirror`).
     #[tokio::test]
     async fn with_reply_kinds_on_a_progress_reply_is_posted_but_wakes_nobody() {
         let (mut r, thread) = approved("kinds").await;
@@ -11764,7 +11765,7 @@ mod ask_tests {
         r.fleet.on_machine_frame("parent", kind_frame(&thread, "progress")).await;
         assert!(r.msgs.try_recv().is_err(), "the asker is not woken");
         let said = &calls(&r.api)[before..];
-        assert!(said.iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains("Progress from") && c.contains("https://slack/C2/2.9")), "{said:?}");
+        assert!(!said.iter().any(|c| c.starts_with("post")), "no link line per progress report: {said:?}");
         assert!(r.fleet.asks.lock().await[&thread].1.outstanding, "the request is still owed");
         for kind in ["question", "done", ""] {
             r.fleet.on_machine_frame("parent", kind_frame(&thread, kind)).await;

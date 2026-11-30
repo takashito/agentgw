@@ -729,6 +729,15 @@ impl Bridge {
                     ("no_reply", b) => ("no_reply", b.as_ref().map(|b| b.text.clone()).unwrap_or_default(), String::new(), false, String::new()),
                     _ => return,
                 };
+                // The asking thread's copy of this thread's progress follows the reply: a progress
+                // report goes into it, an answer marks it done (a question leaves it as it is)
+                if outcome == "reply" {
+                    match kind.as_str() {
+                        "progress" => self.mirror_progress(key, root, &text),
+                        "question" => {}
+                        _ => self.mirror.lock().map(|mut m| m.on_done(key)).unwrap_or(()),
+                    }
+                }
                 self.send_agent_reply_as(key, root, outcome, text, ts, needs_human, posted_in_asker, &kind);
                 // A progress report goes back but answers nothing: what was asked stays owed (as after
                 // an acknowledgement), so a reboot still wakes the thread for it and the gateway still
@@ -3231,6 +3240,7 @@ impl Bridge {
         if blocks.as_array().is_none_or(|b| b.is_empty()) {
             return; // Slack rejects a message with no blocks and no text
         }
+        self.mirror_sticky(key, &blocks);
         let (channel, root) = key.split();
         let ctx = LogCtx {
             session_id: None,
@@ -3267,6 +3277,84 @@ impl Bridge {
 }
 
 impl Bridge {
+    /// Where this thread's progress is copied: the thread that asked for it, while that exchange is
+    /// open. None for a thread nobody asked for.
+    fn mirror_target(&self, root: &str) -> Option<crate::bridge::mirror::Target> {
+        let a = self.threads.get(root)?.asked_from.as_ref()?;
+        (a.state == crate::bridge::state::AskState::Approved && !a.origin_closed).then(|| crate::bridge::mirror::Target {
+            channel: a.channel.clone(),
+            thread_ts: a.thread_ts.clone(),
+            title: a.title.clone(),
+        })
+    }
+
+    fn mirror_sticky(&self, key: &ThreadKey, blocks: &serde_json::Value) {
+        let Some(root) = key.split().1 else { return };
+        let Some(to) = self.mirror_target(&root) else { return };
+        let now = self.deps.clock.now_ms();
+        if let Ok(mut m) = self.mirror.lock() {
+            m.on_sticky(key, to, blocks, now);
+        }
+    }
+
+    fn mirror_progress(&self, key: &ThreadKey, root: &str, text: &str) {
+        let Some(to) = self.mirror_target(root) else { return };
+        let now = self.deps.clock.now_ms();
+        if let Ok(mut m) = self.mirror.lock() {
+            m.on_progress(key, to, text, now);
+        }
+    }
+
+    /// Draws the copies that changed (paced by the book). A copy whose exchange was closed since is
+    /// let go as it last was. Off the loop, like the sticky: a new post's ts and the link to the
+    /// asked thread are written back into the book by the task that posted it.
+    pub(super) fn flush_mirrors(&self) {
+        let now = self.deps.clock.now_ms();
+        let flushes = {
+            let Ok(mut m) = self.mirror.lock() else { return };
+            for key in m.keys() {
+                if key.split().1.is_none_or(|root| self.mirror_target(&root).is_none()) {
+                    m.close(&key);
+                }
+            }
+            m.take_dirty(now)
+        };
+        let alt = crate::t!("Progress of an ask", "依頼の途中経過");
+        for f in flushes {
+            let (api, book, alt) = (self.deps.slack.clone(), self.mirror.clone(), alt.clone());
+            let ctx = LogCtx { session_id: None, thread_key: Some(f.key.clone()) };
+            tokio::spawn(async move {
+                match f.ts {
+                    Some(ts) => {
+                        if let Err(e) = api.update_blocks(&f.to.channel, &ts, &alt, f.blocks).await {
+                            ctx.error("bridge", &format!("ask progress copy update failed: {e}"));
+                        }
+                    }
+                    None => {
+                        let (channel, root) = f.key.split();
+                        let link = match root.as_deref() {
+                            Some(r) => api.get_permalink(&channel, r).await.ok(),
+                            None => None,
+                        };
+                        // The first draw went without the link (it was not known yet): drawn again with it
+                        let out = api.post_blocks(&f.to.channel, &alt, f.blocks, Some(&f.to.thread_ts)).await;
+                        match &out {
+                            Ok(ts) => ctx.info("bridge", &format!("ask progress copied into {}:{} as {ts}", f.to.channel, f.to.thread_ts)),
+                            Err(e) => ctx.error("bridge", &format!("ask progress copy post failed: {e}")),
+                        }
+                        if let Ok(mut m) = book.lock() {
+                            let again = out.is_ok() && link.is_some();
+                            m.set_posted(&f.key, out.ok(), link);
+                            if again {
+                                m.touch(&f.key);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     /// Where the first post's ts lands. Without it the board would keep refusing to touch that
     /// progress message (see [`StickyPosted`]).
     pub(super) async fn on_sticky_posted(&mut self, done: StickyPosted) {

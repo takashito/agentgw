@@ -17,6 +17,7 @@ pub mod state;
 pub mod worker;
 pub mod asks;
 pub mod activity;
+pub mod mirror;
 pub mod perm_class;
 
 use crate::agent::claude::HookIntake;
@@ -227,6 +228,9 @@ pub struct Bridge {
     lifecycle: bridge::Lifecycle,
     ledger: bridge::Ledger,
     sticky: slack::StickyBoard,
+    /// The sticky of an asked thread, copied into the thread that asked (see [`crate::bridge::mirror`]).
+    /// Shared with the tasks that post it, which write the new post's ts back.
+    mirror: Arc<std::sync::Mutex<crate::bridge::mirror::MirrorBook>>,
     /// Tool permissions waiting for a person's click. reqId → the waiting agent and the prompt to delete.
     perm_pending: HashMap<String, PermPending>,
     /// Permission prompts in asked threads the gateway was told about (thread_ts → the prompt), so the
@@ -496,6 +500,7 @@ impl Bridge {
             sticky_tx: config.sticky_tx,
             lifecycle: bridge::Lifecycle::new(),
             sticky: slack::StickyBoard::default(),
+            mirror: Default::default(),
             perm_pending: HashMap::new(),
             lost_suspects: Default::default(),
             dialog_watch_at_ms: 0,
@@ -1639,6 +1644,7 @@ impl Bridge {
                     timed!(slow, "stall", b.stall_tick());
                     timed!(slow, "drains", b.run_drains().await);
                     timed!(slow, "stickies", b.flush_stickies().await);
+                    timed!(slow, "mirrors", b.flush_mirrors());
                     timed!(slow, "perm-expiry", b.expire_perm_prompts().await);
                     timed!(slow, "dialogs", b.dialog_kick());
                     timed!(slow, "retries", b.retry_pending(&LogCtx::default()));
@@ -3435,6 +3441,60 @@ mod tests {
         b.on_disposition(d).await;
         assert_eq!(replies_up(&mut up), vec![("reply".to_string(), "done".to_string())]);
         assert!(b.threads.get(ROOT).unwrap().ask_owed.is_empty(), "the result pays it");
+    }
+
+    /// A progress report in an asked thread is copied into the thread that asked, as one post
+    /// that is rewritten, secrets masked; the answer marks it done. Nothing is copied for a thread
+    /// nobody asked for.
+    #[tokio::test]
+    async fn an_asked_threads_progress_is_copied_into_the_asking_thread_as_one_post() {
+        let (d, slack, _agent, clock) = flow_deps("ask-mirror");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, _up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        let settle = || async {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let mirrored = |c: &String| c.contains(" C_LAN ");
+        let mut d = dispo("reply", &[ROOT], Some("halfway: SLACK_BOT_TOKEN=xoxb-1234567890-abcdefghijkl set"), &sid);
+        d.body.as_mut().unwrap().kind = "progress".into();
+        b.on_disposition(d).await;
+        b.flush_mirrors();
+        settle().await;
+        let posts: Vec<String> = slack.calls().into_iter().filter(|c| c.starts_with("post_blocks C_LAN 1781000000.000100 ")).collect();
+        assert_eq!(posts.len(), 1, "{:?}", slack.calls());
+        assert!(posts[0].contains("halfway") && !posts[0].contains("1234567890-abcdefghijkl"), "{}", posts[0]);
+        // Drawn again with the link once it is known, then the next report rewrites the same post
+        clock.advance(crate::bridge::mirror::MIN_GAP_MS);
+        b.flush_mirrors();
+        settle().await;
+        let mut d = dispo("reply", &[], Some("nearly there"), &sid);
+        d.body.as_mut().unwrap().kind = "progress".into();
+        b.on_disposition(d).await;
+        clock.advance(crate::bridge::mirror::MIN_GAP_MS);
+        b.flush_mirrors();
+        settle().await;
+        let ups: Vec<String> = slack.calls().into_iter().filter(|c| c.starts_with("update_blocks C_LAN ")).collect();
+        assert!(ups.last().is_some_and(|u| u.contains("nearly there") && u.contains("https://slack/C_ADMIN/")), "{ups:?}");
+        assert_eq!(slack.calls().iter().filter(|c| mirrored(c) && c.starts_with("post_blocks")).count(), 1, "one post");
+        // The answer marks it done, and then the copy is let go
+        let mut d = dispo("reply", &[], Some("finished"), &sid);
+        d.body.as_mut().unwrap().kind = "done".into();
+        b.on_disposition(d).await;
+        clock.advance(crate::bridge::mirror::MIN_GAP_MS);
+        b.flush_mirrors();
+        settle().await;
+        let last = slack.calls().into_iter().rfind(|c| c.starts_with("update_blocks C_LAN ")).unwrap();
+        assert!(last.contains("white_check_mark"), "{last}");
+        let n = slack.calls().len();
+        clock.advance(crate::bridge::mirror::MIN_GAP_MS);
+        b.flush_mirrors();
+        settle().await;
+        assert!(!slack.calls()[n..].iter().any(mirrored), "{:?}", &slack.calls()[n..]);
     }
 
     fn origin_frames(rx: &mut mpsc::UnboundedReceiver<crate::bridge::gateway::link::LinkFrame>) -> Vec<(String, String, String, String, bool)> {
