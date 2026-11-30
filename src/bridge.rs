@@ -2963,6 +2963,38 @@ mod tests {
         assert_eq!(s["last_tool"]["result"], "test result: ok. 3 passed");
     }
 
+    /// A secret in a command or in what an edit wrote is masked on the thread's progress message:
+    /// the running command, the folded row once it is done, and the edit's diff.
+    #[tokio::test]
+    async fn secrets_are_masked_on_the_progress_message() {
+        let (d, _slack, _agent, clock) = flow_deps("sticky-redact");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let key = ThreadKey::new("C1", "1.1");
+        let shown = |b: &mut Bridge| -> String {
+            let now = b.deps.clock.now_ms();
+            b.sticky.take_dirty(now + 60_000).into_iter().map(|(_, _, body)| body.to_string()).collect()
+        };
+        let hook = |event: &str, tool: &str, id: &str, input: serde_json::Value| {
+            serde_json::json!({"hook_event_name": event, "tool_name": tool, "tool_use_id": id, "tool_input": input,
+                "tool_response": {"stdout": "", "stderr": ""}})
+        };
+        let cmd = serde_json::json!({"command": "SLACK_BOT_TOKEN=xoxb-fake-1234567890-abcdef curl -H 'Authorization: Bearer fakebearer123' x"});
+        b.on_progress(Some(&key), &hook("PreToolUse", "Bash", "t1", cmd.clone()));
+        let running = shown(&mut b);
+        assert!(running.contains("SLACK_BOT_TOKEN=***") && running.contains("Bearer ***"), "{running}");
+        assert!(!running.contains("1234567890-abcdef") && !running.contains("fakebearer123"), "{running}");
+        b.sticky.set_posted(&key, "1782000000.000900");
+        clock.advance(300_000);
+        b.on_progress(Some(&key), &hook("PostToolUse", "Bash", "t1", cmd));
+        let edit = serde_json::json!({"file_path": "/x/.env", "old_string": "A=1", "new_string": "A=1\nAPI_KEY=fakesecretvalue42"});
+        b.on_progress(Some(&key), &hook("PreToolUse", "Edit", "t2", edit.clone()));
+        b.on_progress(Some(&key), &hook("PostToolUse", "Edit", "t2", edit));
+        let done = shown(&mut b);
+        assert!(done.contains("SLACK_BOT_TOKEN=***"), "the folded row: {done}");
+        assert!(done.contains("API_KEY=***"), "the diff: {done}");
+        assert!(!done.contains("1234567890-abcdef") && !done.contains("fakesecretvalue42"), "{done}");
+    }
+
     /// A call the auto mode classifier refuses gets no PostToolUse: its `PermissionDenied` ends it,
     /// or it would read as running until the turn ends (two calls side by side, one refused).
     #[tokio::test]

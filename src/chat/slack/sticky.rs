@@ -53,7 +53,7 @@ const FOLD_READ: [&str; 1] = ["Read"];
 const FOLD_SEARCH: [&str; 2] = ["Grep", "Glob"];
 
 /// Editing tools (they get a diff, so they are never folded).
-const EDIT_TOOLS: [&str; 3] = ["Edit", "MultiEdit", "Write"];
+pub const EDIT_TOOLS: [&str; 3] = ["Edit", "MultiEdit", "Write"];
 
 /// Edit/MultiEdit/Write show **what changed** as a git-style unified diff under the row.
 /// No new plumbing is needed: PostToolUse's `tool_input` already carries

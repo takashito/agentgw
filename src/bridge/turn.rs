@@ -2950,6 +2950,8 @@ impl Bridge {
             let cwd = p["cwd"].as_str().unwrap_or_default();
             summary = slack::StickyBoard::strip_cd_cwd(&summary, cwd).to_string();
         }
+        // Masked once here, so the board's row (running and folded) and the activity record show the same
+        let summary = crate::bridge::activity::redact(&summary);
         // Without an id every tool overwrites the same line — use name + arguments instead
         let id = match p["tool_use_id"].as_str().unwrap_or_default() {
             "" => format!("{name}:{summary}"),
@@ -2991,8 +2993,9 @@ impl Bridge {
             // The launch name (`input.name`) for tying background/teammate by name
             launched_name: p["tool_input"]["name"].as_str().map(str::to_string),
         };
+        let input = redacted_edit_input(name, &p["tool_input"]);
         self.sticky
-            .upsert_tool(key, &id, name, &summary, status, &agent, &p["tool_input"]);
+            .upsert_tool(key, &id, name, &summary, status, &agent, &input);
     }
 
     /// Writes to the record `thread_activity` reads. The clock is read here so callers can't disagree.
@@ -4517,6 +4520,31 @@ pub async fn execute_tool(
             Err(e)
         }
     }
+}
+
+/// The text an edit wrote, masked: the board draws its diff from this input, and a value written
+/// to `.env` would otherwise show in the thread as it is. Only the strings the diff reads are touched.
+fn redacted_edit_input(name: &str, input: &serde_json::Value) -> serde_json::Value {
+    use crate::bridge::activity::redact;
+    let mut input = input.clone();
+    if !slack::sticky::EDIT_TOOLS.contains(&name) {
+        return input;
+    }
+    let mask = |v: &mut serde_json::Value, field: &str| {
+        if let Some(t) = v[field].as_str() {
+            v[field] = serde_json::Value::String(redact(t));
+        }
+    };
+    for field in ["old_string", "new_string", "content"] {
+        mask(&mut input, field);
+    }
+    if let Some(edits) = input["edits"].as_array_mut() {
+        for e in edits {
+            mask(e, "old_string");
+            mask(e, "new_string");
+        }
+    }
+    input
 }
 
 #[cfg(test)]
