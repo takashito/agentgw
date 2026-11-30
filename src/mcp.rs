@@ -164,6 +164,7 @@ impl Mcp {
                         "title": { "type": "string", "description": "A few words naming the request, shown on top of it in Slack so people can tell what each thread is about." },
                         "thread_ts": { "type": "string", "description": "Only for a follow-up: the thread_ts of a thread this channel asked before (from the earlier result, the reply's from_thread, or the 📤 line in the thread that asked; a permalink's p… number works too). A thread that was closed may open again on it (see end_ask). Where the gateway allows direct asks, it may also be a thread further down: one a thread you asked asked in turn (thread_activity lists them as `asked`). That goes straight there, without waking the threads in between; its answer still goes to the thread that asked it." },
                         "message_ids": { "type": "array", "items": { "type": "string" }, "description": "The inbound message_id(s) this call answers, as with reply — marks them answered once the ask is posted." },
+                        "new_thread": { "type": "boolean", "description": "Only for a new ask: start a new thread even though this channel already has one in that channel for the same issue (the issue ID at the head of text or in title). Without it the gateway may refuse the ask and give that thread's thread_ts to send a follow-up to instead. Use it only when a fresh session is really wanted." },
                     },
                     "required": ["channel_id", "text"],
                 },

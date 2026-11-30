@@ -289,6 +289,9 @@ pub mod link {
             /// them for the Owner's own words (absent from a machine too old to send them).
             #[serde(default, skip_serializing_if = "Vec::is_empty")]
             covers: Vec<String>,
+            /// A new thread even when this channel already asked there for the same issue.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            new_thread: bool,
         },
         /// machine → gateway: the agent in `from_thread` is done with a thread it asked (`end_ask`):
         /// end the exchange and the asked thread's agent. Answered with [`LinkFrame::AskAnswer`].
@@ -4208,13 +4211,14 @@ impl Fleet {
                 text,
                 title,
                 covers,
+                new_thread,
             } => {
                 // **Off the link loop**: an ask makes several Slack calls, and the loop that called
                 // us also carries this machine's pings and its other frames
                 let (fleet, machine) = (self.clone(), bridge_id.to_string());
                 tokio::spawn(async move {
                     let result = fleet
-                        .ask(&from_channel, &from_thread, &to_channel, to_thread.as_deref(), &text, title.as_deref(), &covers)
+                        .ask_with(&from_channel, &from_thread, &to_channel, to_thread.as_deref(), &text, title.as_deref(), &covers, new_thread)
                         .await;
                     if !fleet.send_frame(&machine, &link::LinkFrame::AskAnswer { req_id, result }).await {
                         rlog("info", &format!("{machine}: could not return an ask's answer (link dropped)"));
@@ -5225,6 +5229,7 @@ impl Fleet {
 
     /// An agent in `from_channel`/`from_thread` asks the agent in `to_channel` for something: a new
     /// thread there, or a follow-up in `to_thread`. Returns what the asking tool gets back.
+    #[cfg(test)]
     pub(crate) async fn ask(
         self: &Arc<Self>,
         from_channel: &str,
@@ -5235,6 +5240,23 @@ impl Fleet {
         title: Option<&str>,
         covers: &[String],
     ) -> Result<serde_json::Value, String> {
+        self.ask_with(from_channel, from_thread, to_channel, to_thread, text, title, covers, false).await
+    }
+
+    /// [`Fleet::ask`], with `new_thread`: the asker wants a new thread even when this channel already
+    /// asked there for the same issue (`AGENTGW_SAME_ISSUE_ASKS`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn ask_with(
+        self: &Arc<Self>,
+        from_channel: &str,
+        from_thread: &str,
+        to_channel: &str,
+        to_thread: Option<&str>,
+        text: &str,
+        title: Option<&str>,
+        covers: &[String],
+        new_thread: bool,
+    ) -> Result<serde_json::Value, String> {
         use crate::bridge::asks::{AgentDelivery, DIRECT_ASKS_KEY, DIRECT_NOTE, DeliveryKind, Switch, check_follow_up, check_new, owner_post_lines};
         use crate::bridge::state::{AskState, AskedFrom};
         let note = "The reply arrives as a message in your thread. Do not poll or wait.";
@@ -5244,6 +5266,7 @@ impl Fleet {
         let given = title.map(str::trim).filter(|t| !t.is_empty());
         let auto = crate::bridge::asks::TitleMode::of(self.setting(&[crate::bridge::asks::AUTO_TITLES_KEY]).as_deref())
             .title(&crate::bridge::asks::auto_title(title, text));
+        let issue = crate::bridge::asks::request_issue(title, text);
         let title = crate::bridge::asks::request_title(title, text);
         // The Owner's posts the request links to, checked here against Slack — the only way the
         // Owner's own words reach the asked agent as theirs
@@ -5340,6 +5363,8 @@ impl Fleet {
         if !self.api.is_member(to_channel).await? {
             return Err("the bot is not in that channel; invite it there first".into());
         }
+        // One thread per issue: this channel already asked there for the same issue
+        let same = self.same_issue(from_channel, to_channel, issue.as_deref(), new_thread).await?;
         // The request is handed over the moment it is posted: refuse **before** posting when that
         // cannot happen, or the asker is told "failed" about a request that sits there anyway
         self.agent_route(to_channel, "").await?;
@@ -5367,6 +5392,7 @@ impl Fleet {
             title: Some(title.clone()),
             stop_owed: None,
             reopenable: false,
+            issue: issue.clone(),
             exit_closed: None,
         };
         self.put_ask(to_channel, &root, row).await;
@@ -5398,7 +5424,58 @@ impl Fleet {
                  send a follow-up to thread_ts {root} in that channel."
             ));
         }
-        Ok(with_auto_title(serde_json::json!({"thread_ts": root, "permalink": permalink, "status": "delivered", "note": note}), auto))
+        let mut out = serde_json::json!({"thread_ts": root, "permalink": permalink, "status": "delivered", "note": note});
+        if let Some(same) = same {
+            out["same_issue_thread"] = same;
+        }
+        Ok(with_auto_title(out, auto))
+    }
+
+    /// A new ask for `issue` from `from_channel` into `to_channel`, when that channel already asked
+    /// there for the same issue (`AGENTGW_SAME_ISSUE_ASKS`): `observe` lets it through and returns what
+    /// to tell the asker, `on` refuses it with the thread to carry on in. `new_thread` (the asker wants
+    /// a fresh session on purpose) and off let it through untouched.
+    async fn same_issue(
+        &self,
+        from_channel: &str,
+        to_channel: &str,
+        issue: Option<&str>,
+        new_thread: bool,
+    ) -> Result<Option<serde_json::Value>, String> {
+        use crate::bridge::asks::{REOPEN_ASKS_KEY, SAME_ISSUE_ASKS_KEY, Switch, same_issue_thread};
+        let mode = Switch::of(self.setting(&[SAME_ISSUE_ASKS_KEY]).as_deref());
+        let reopen = Switch::of(self.setting(&[REOPEN_ASKS_KEY]).as_deref());
+        let Some(issue) = issue.filter(|_| mode != Switch::Off) else {
+            return Ok(None);
+        };
+        let Some(ts) = same_issue_thread(&*self.asks.lock().await, to_channel, from_channel, issue, reopen) else {
+            return Ok(None);
+        };
+        let permalink = self.api.get_permalink(to_channel, &ts).await.unwrap_or_default();
+        let how = match (mode, new_thread) {
+            (_, true) => "let through (new_thread)",
+            (Switch::On, false) => "refused",
+            _ => "let through (observe)",
+        };
+        rlog("info", &format!("ask: {from_channel} → {to_channel} for {issue}: already asked in {ts}, {how}"));
+        if new_thread {
+            return Ok(None);
+        }
+        let carry_on = format!(
+            "send it as a follow-up there instead (ask_channel with thread_ts {ts}). If you really want a new \
+             session for it, ask again with new_thread: true."
+        );
+        if mode == Switch::On {
+            return Err(format!(
+                "not asked: this channel already has a thread in that channel for {issue}: thread_ts {ts} ({permalink}). {carry_on}"
+            ));
+        }
+        Ok(Some(serde_json::json!({
+            "issue": issue,
+            "thread_ts": ts,
+            "permalink": permalink,
+            "note": format!("Asked anyway, but this channel already had a thread in that channel for {issue}. Next time, {carry_on}"),
+        })))
     }
 
     /// `end_ask`: the agent in `from_thread` is done with `to_thread`, a thread it asked. The exchange
@@ -11027,6 +11104,61 @@ mod ask_tests {
     }
 
     #[tokio::test]
+    async fn a_new_ask_for_an_issue_already_asked_is_pointed_at_that_thread() {
+        let r = rig("sameissue", FakeChat::in_channels(&[("C2", "pve"), ("C3", "win")]));
+        // Drain the deliveries: the rig's queue holds only 8
+        let Rig { fleet, api, mut msgs, _notes } = r;
+        tokio::spawn(async move { while msgs.recv().await.is_some() {} });
+        let r = Rig { fleet, api, msgs: tokio::sync::mpsc::channel(1).1, _notes };
+        let text = "[OPS-41](https://linear.app/x/issue/OPS-41) one thread per issue";
+        let env = |v: &str| std::fs::write(r.fleet.dir.path().join(".env"), format!("AGENTGW_SAME_ISSUE_ASKS={v}\n")).unwrap();
+        let first = r.fleet.ask("C1", "1.1", "C2", None, text, Some("Same issue"), &[]).await.unwrap();
+        let first = first["thread_ts"].as_str().unwrap().to_string();
+        assert_eq!(r.fleet.asks.lock().await[&first].1.issue.as_deref(), Some("OPS-41"));
+        // Off (unset): a second thread, as before, with nothing said
+        let out = r.fleet.ask("C1", "1.2", "C2", None, text, None, &[]).await.unwrap();
+        assert!(out.get("same_issue_thread").is_none(), "{out}");
+        let second = out["thread_ts"].as_str().unwrap().to_string();
+        // Observe: let through, the asker told where to carry on (the newest of the two)
+        env("observe");
+        let out = r.fleet.ask("C1", "1.3", "C2", None, "more on it", Some("OPS-41 again"), &[]).await.unwrap();
+        assert_eq!(out["status"], "delivered");
+        assert_eq!(out["same_issue_thread"]["thread_ts"], second.as_str(), "{out}");
+        assert!(out["same_issue_thread"]["note"].as_str().unwrap().contains("new_thread: true"), "{out}");
+        // On: refused before anything is posted, with the thread to carry on in
+        env("on");
+        let before = calls(&r.api).len();
+        let newest = out["thread_ts"].as_str().unwrap().to_string();
+        let e = r.fleet.ask("C1", "1.4", "C2", None, text, None, &[]).await.unwrap_err();
+        assert!(e.contains(&format!("thread_ts {newest}")) && e.contains("OPS-41") && e.contains("new_thread"), "{e}");
+        assert!(!calls(&r.api)[before..].iter().any(|c| c.starts_with("post_md")), "{:?}", &calls(&r.api)[before..]);
+        // …unless a new thread is wanted on purpose
+        let out = r.fleet.ask_with("C1", "1.4", "C2", None, text, None, &[], true).await.unwrap();
+        assert!(out.get("same_issue_thread").is_none(), "{out}");
+        // Another issue, another channel asked, or another asking channel: not the same
+        assert!(r.fleet.ask("C1", "1.5", "C2", None, "OPS-42 something else", None, &[]).await.is_ok());
+        assert!(r.fleet.ask("C1", "1.6", "C3", None, text, None, &[]).await.is_ok());
+        assert!(r.fleet.ask("C9", "9.1", "C2", None, text, None, &[]).await.is_ok());
+        // A follow-up is never checked
+        assert!(r.fleet.ask("C1", "1.7", "C2", Some(&first), text, None, &[]).await.is_ok());
+        // Closed for good: no longer a place to carry on, so a new thread goes through…
+        for (_, (ch, row)) in r.fleet.asks.lock().await.iter_mut() {
+            if ch == "C3" {
+                row.state = AskState::Ended;
+            }
+        }
+        assert!(r.fleet.ask("C1", "1.8", "C3", None, text, None, &[]).await.is_ok());
+        // …unless any closed thread opens again on a follow-up (AGENTGW_REOPEN_ASKS=on)
+        std::fs::write(r.fleet.dir.path().join(".env"), "AGENTGW_SAME_ISSUE_ASKS=on\nAGENTGW_REOPEN_ASKS=on\n").unwrap();
+        for (_, (ch, row)) in r.fleet.asks.lock().await.iter_mut() {
+            if ch == "C3" {
+                row.state = AskState::Ended;
+            }
+        }
+        assert!(r.fleet.ask("C1", "1.9", "C3", None, text, None, &[]).await.unwrap_err().contains("thread_ts"));
+    }
+
+    #[tokio::test]
     async fn a_follow_up_is_one_message_without_repeating_its_first_line() {
         let mut r = rig("followfmt", FakeChat::in_channels(&[("C2", "lead")]));
         let out = r.fleet.ask("C1", "1.1", "C2", None, "first", None, &[]).await.unwrap();
@@ -11543,6 +11675,7 @@ mod ask_tests {
             title: Some(format!("t-{th}")),
             stop_owed: None,
             reopenable: false,
+            issue: None,
             exit_closed: None,
         };
         r.fleet.put_ask("C2", "100.1", row("C1", "1.1", false, AskState::Approved)).await; // closes
@@ -11933,6 +12066,7 @@ mod ask_tests {
             title: None,
             stop_owed: None,
             reopenable: false,
+            issue: None,
             exit_closed: None,
         }
     }
@@ -12155,6 +12289,7 @@ mod ask_tests {
             title: None,
             stop_owed: None,
             reopenable: false,
+            issue: None,
             exit_closed: None,
         };
         {
@@ -13082,6 +13217,7 @@ mod ask_tests {
             stop_owed: None,
             reopenable: false,
             exit_closed: None,
+            issue: None,
         };
         r.fleet.put_ask("C2", &old_a, row("C1", "1.1", false)).await; // closes
         r.fleet.put_ask("C3", &old_b, row("C9", "9.9", false)).await; // closes: any channel that asks

@@ -380,6 +380,7 @@ impl Bridge {
             title: None,
             stop_owed: None,
             reopenable: false,
+            issue: None,
             exit_closed: None,
         };
         self.threads.set_asked(root_ts, channel, Some(row));

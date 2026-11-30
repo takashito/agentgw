@@ -282,6 +282,10 @@ pub struct AskedFrom {
     /// close made from afar can be undone by simply carrying on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reopenable: bool,
+    /// The issue the request is about (`OPS-41`), read from the head of the request or its title, so
+    /// a later new ask for the same issue can be pointed here. Absent on records from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
     /// Closed because a person typed `exit` in a thread above it (or in this thread): which thread,
     /// and when. When that thread is written in again, the exchange opens again
     /// (`AGENTGW_RESUME_AFTER_EXIT`), the top of the tree first.

@@ -3761,6 +3761,7 @@ pub async fn execute_ask_tool(
             text,
             title,
             covers: ids.clone(),
+            new_thread: args["new_thread"].as_bool().unwrap_or(false),
         })
         .await?;
     let c = LogCtx {

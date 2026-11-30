@@ -653,6 +653,72 @@ impl AutoKind {
 pub const OWNER_QUOTES_KEY: &str = "AGENTGW_OWNER_QUOTES";
 /// Let a follow-up go straight to a thread further down the chain of asks ([`direct_path`]).
 pub const DIRECT_ASKS_KEY: &str = "AGENTGW_DIRECT_ASKS";
+/// Point a new ask at the thread this channel already asked there for the same issue
+/// ([`same_issue_thread`]): `observe` tells the asker and lets the ask through, `on` refuses it.
+pub const SAME_ISSUE_ASKS_KEY: &str = "AGENTGW_SAME_ISSUE_ASKS";
+
+/// The issue a request is about: the first issue identifier (`OPS-41`, `WORK-322`) in the head of the
+/// request (its first line, at most 120 characters), else in its title.
+pub fn request_issue(title: Option<&str>, text: &str) -> Option<String> {
+    let first = text.trim().lines().next().unwrap_or_default();
+    let head: String = first.chars().take(120).collect();
+    first_issue(&head).or_else(|| title.and_then(first_issue))
+}
+
+/// The first issue identifier in `s`: capital letters (two or more, digits allowed after the first),
+/// a dash and 1–5 digits, not part of a longer word.
+fn first_issue(s: &str) -> Option<String> {
+    let c: Vec<char> = s.chars().collect();
+    let word = |x: char| x.is_ascii_alphanumeric();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i].is_ascii_uppercase() && (i == 0 || !word(c[i - 1])) {
+            let mut j = i;
+            while j < c.len() && (c[j].is_ascii_uppercase() || c[j].is_ascii_digit()) {
+                j += 1;
+            }
+            let mut k = j + 1;
+            while k < c.len() && c[k].is_ascii_digit() {
+                k += 1;
+            }
+            let digits = k - (j + 1);
+            if j - i >= 2 && j < c.len() && c[j] == '-' && (1..=5).contains(&digits) && (k == c.len() || !word(c[k])) {
+                return Some(c[i..k].iter().collect());
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// The thread `from_channel` already asked in `to_channel` for `issue`, the newest one when there are
+/// several. Only one a follow-up can still go to: open, or closed in a way a follow-up opens again
+/// ([`reopens`] — any close once `reopen` is on). A thread closed for good is left out. Records from
+/// before the issue was kept are matched by their title.
+///
+/// `rows` maps an asked thread's ts to (its channel, its record).
+pub fn same_issue_thread(
+    rows: &std::collections::HashMap<String, (String, AskedFrom)>,
+    to_channel: &str,
+    from_channel: &str,
+    issue: &str,
+    reopen: Switch,
+) -> Option<String> {
+    rows.iter()
+        .filter(|(_, (ch, r))| ch == to_channel && r.channel == from_channel)
+        .filter(|(_, (_, r))| r.state == AskState::Approved || reopens(Some(r), from_channel, reopen))
+        .filter(|(_, (_, r))| {
+            let kept = r.issue.clone().or_else(|| r.title.as_deref().and_then(first_issue));
+            kept.as_deref() == Some(issue)
+        })
+        .max_by(|a, b| {
+            let ts = |s: &str| s.parse::<f64>().unwrap_or(0.0);
+            ts(a.0).partial_cmp(&ts(b.0)).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(ts, _)| ts.clone())
+}
 
 /// A feature that is switched on in steps: `off` (as before), `observe` (do the safe half and write
 /// down the rest), `on`.
@@ -877,6 +943,65 @@ pub fn notify_targets_from(
 }
 
 #[cfg(test)]
+mod same_issue_tests {
+    use super::*;
+
+    #[test]
+    fn the_issue_is_read_from_the_head_of_the_request_then_the_title() {
+        assert_eq!(request_issue(None, "[OPS-41](https://l/OPS-41) do it").as_deref(), Some("OPS-41"));
+        assert_eq!(request_issue(None, "**WORK-322** plan\nmore").as_deref(), Some("WORK-322"));
+        assert_eq!(request_issue(None, "Please look at OPS-7 today").as_deref(), Some("OPS-7"));
+        assert_eq!(request_issue(Some("HOME-3 fix"), "no issue up here\nOPS-9 below").as_deref(), Some("HOME-3"));
+        assert_eq!(request_issue(None, "no issue up here\nOPS-9 below"), None, "only the first line");
+        assert_eq!(request_issue(None, "xOPS-1 OPS-123456 A-1 ops-2"), None);
+        let far = format!("{} OPS-5", "x".repeat(130));
+        assert_eq!(request_issue(None, &far), None, "past the head");
+    }
+
+    fn row(ch: &str, title: &str, issue: Option<&str>, state: AskState, reopenable: bool) -> AskedFrom {
+        AskedFrom {
+            channel: ch.into(),
+            thread_ts: "1.1".into(),
+            state,
+            outstanding: false,
+            missed: 0,
+            origin_closed: false,
+            line: None,
+            title: Some(title.into()),
+            stop_owed: None,
+            reopenable,
+            issue: issue.map(str::to_string),
+            exit_closed: None,
+        }
+    }
+
+    #[test]
+    fn the_newest_open_thread_for_the_issue_is_found() {
+        use AskState::*;
+        let rows: std::collections::HashMap<String, (String, AskedFrom)> = [
+            ("10.1", "C2", row("C1", "x", Some("OPS-41"), Approved, false)),
+            ("30.1", "C2", row("C1", "OPS-41 old record", None, Approved, false)),
+            ("20.1", "C2", row("C1", "x", Some("OPS-41"), Ended, true)),
+            ("40.1", "C2", row("C1", "x", Some("OPS-41"), Ended, false)),
+            ("50.1", "C3", row("C1", "x", Some("OPS-41"), Approved, false)),
+            ("60.1", "C2", row("C9", "x", Some("OPS-41"), Approved, false)),
+            ("70.1", "C2", row("C1", "x", Some("OPS-42"), Approved, false)),
+        ]
+        .into_iter()
+        .map(|(ts, ch, r)| (ts.to_string(), (ch.to_string(), r)))
+        .collect();
+        let off = Switch::Off;
+        assert_eq!(same_issue_thread(&rows, "C2", "C1", "OPS-41", off).as_deref(), Some("30.1"));
+        let mut rows = rows;
+        rows.remove("30.1");
+        assert_eq!(same_issue_thread(&rows, "C2", "C1", "OPS-41", off).as_deref(), Some("20.1"), "closed from afar still counts");
+        // Once any close opens again on a follow-up, a thread closed for good counts too
+        assert_eq!(same_issue_thread(&rows, "C2", "C1", "OPS-41", Switch::On).as_deref(), Some("40.1"));
+        assert_eq!(same_issue_thread(&rows, "C2", "C1", "OPS-99", off), None);
+    }
+}
+
+#[cfg(test)]
 mod frame_tests {
     use crate::bridge::gateway::link::{decode, encode, LinkFrame};
 
@@ -892,6 +1017,7 @@ mod frame_tests {
                 text: "exit".into(),
                 title: Some("Check the sandbox".into()),
                 covers: vec!["1.2".into()],
+                new_thread: true,
             },
             LinkFrame::AskAnswer { req_id: "r1".into(), result: Err("no".into()) },
             LinkFrame::AgentReply {
@@ -992,6 +1118,7 @@ mod decision_tests {
             title: None,
             stop_owed: None,
             reopenable: false,
+            issue: None,
             exit_closed: None,
         }
     }
