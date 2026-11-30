@@ -1323,6 +1323,7 @@ impl Bridge {
                 renaming: Default::default(),
                 asks: tokio::sync::Mutex::new(crate::bridge::state::Threads::load(&dir).asked()),
                 reads: Default::default(),
+                closed_with: Default::default(),
                 departed: Default::default(),
                 ask_capable: Default::default(),
                 catch_up: Default::default(),
@@ -3614,9 +3615,9 @@ mod tests {
     #[tokio::test]
     async fn only_done_marks_the_thread_with_a_check() {
         for (n, (word, check, line)) in [
-            ("exit", false, "Ended the session. To continue, write here again."),
-            ("bye", false, "Ended the session. To continue, write here again."),
-            ("done", true, "Marked this thread done and ended the session. To continue, write here again."),
+            ("exit", false, "Session exited. To continue, write here again."),
+            ("bye", false, "Session exited. To continue, write here again."),
+            ("done", true, "Thread done and session exited. To continue, write here again."),
         ]
         .into_iter()
         .enumerate()
@@ -3678,13 +3679,14 @@ mod tests {
         }
     }
 
-    /// `end_session`: the agent ends itself. The asker hears it ended, the thread says so, and
+    /// `end_session`: the agent ends itself. The asker hears it ended, the thread says so in the
+    /// words `done` / `exit` use (through the gateway, which posts it with what closed with it), and
     /// `done` marks it; `ended` does not.
     #[tokio::test]
     async fn the_agent_ends_its_own_session() {
         for (kind, check, line) in [
-            ("end_done", true, "Claude marked this thread done and ended the session. To continue, write here again."),
-            ("end", false, "Claude ended the session without marking this thread done. To continue, write here again."),
+            ("end_done", true, "Thread done and session exited. To continue, write here again."),
+            ("end", false, "Session exited. To continue, write here again."),
         ] {
             let (d, slack, _agent, _clock) = flow_deps(&format!("self-{kind}"));
             let (mut b, _fx) = Bridge::for_test(d);
@@ -3701,7 +3703,12 @@ mod tests {
             b.run_drains().await;
             settle().await;
             let calls = slack.calls();
-            assert!(calls.contains(&format!("post C_ADMIN {ROOT} {line}")), "{kind}: {calls:?}");
+            let farewell = std::iter::from_fn(|| up.try_recv().ok()).find_map(|f| match f {
+                crate::bridge::gateway::link::LinkFrame::Farewell { channel, thread_ts, line, done } => Some((channel, thread_ts, line, done)),
+                _ => None,
+            });
+            assert_eq!(farewell, Some(("C_ADMIN".to_string(), ROOT.to_string(), line.to_string(), check)), "{kind}");
+            assert!(!calls.iter().any(|c| c.starts_with(&format!("post C_ADMIN {ROOT} "))), "the gateway posts it: {calls:?}");
             assert_eq!(calls.contains(&format!("react C_ADMIN {ROOT} white_check_mark")), check, "{kind}: {calls:?}");
             assert!(calls.contains(&format!("status C_ADMIN {ROOT} closed")), "{kind}: {calls:?}");
             assert!(b.threads.get(ROOT).is_some(), "the thread stays, as after exit");
@@ -3834,7 +3841,7 @@ mod tests {
         b.on_inbound(&bye).await;
         let mut ended = false;
         while let Ok(f) = up.try_recv() {
-            if let crate::bridge::gateway::link::LinkFrame::AskEnded { channel, thread_ts, how } = f {
+            if let crate::bridge::gateway::link::LinkFrame::AskEnded { channel, thread_ts, how, .. } = f {
                 // It says what ended it, for the gateway's notice of what closed with the thread
                 ended = channel == "C_ADMIN" && thread_ts == ROOT && how == "exit";
             }
