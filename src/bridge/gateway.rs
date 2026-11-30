@@ -11609,7 +11609,7 @@ mod ask_tests {
 
     #[tokio::test]
     async fn a_thread_still_for_the_time_is_told_once_and_goes_up_when_nobody_moves() {
-        let (mut r, thread) = approved("nomove").await;
+        let (r, thread) = approved("nomove").await;
         stall_env(&r, "AGENTGW_STALL_NOTICES=on\nAGENTGW_STALL_NOTICE_MINUTES=2\n");
         let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
         let got = stall_machine(&r, book.clone());
@@ -11646,7 +11646,7 @@ mod ask_tests {
 
     #[tokio::test]
     async fn an_asker_that_takes_the_news_in_is_not_gone_over() {
-        let (mut r, thread) = approved("tookit").await;
+        let (r, thread) = approved("tookit").await;
         stall_env(&r, "AGENTGW_STALL_NOTICES=on\nAGENTGW_STALL_NOTICE_MINUTES=2\n");
         let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
         let got = stall_machine(&r, book.clone());
