@@ -133,13 +133,31 @@ pub(super) async fn on_notify(State(fleet): State<Arc<Fleet>>, headers: HeaderMa
 
 pub fn usage() -> String {
     crate::t!(
-        "Usage: agentgw notify --from <channel ID>:<thread ts> --text <line>\n  \
+        "Usage: agentgw notify --from <channel ID>:<thread ts> --text <line>\n       \
+         agentgw notify --json   (standard input: {{\"channel\": \"C…\", \"thread_ts\": \"…\", \"text\": \"…\"}})\n  \
          Post one line to the top of the chain of asks above that thread (the thread a person started),\n  \
          without waking any agent. Run it on the gateway. A thread nobody asked gets the line itself.",
-        "使い方: agentgw notify --from <チャンネルID>:<スレッドの ts> --text <1行>\n  \
+        "使い方: agentgw notify --from <チャンネルID>:<スレッドの ts> --text <1行>\n       \
+         agentgw notify --json   (標準入力に {{\"channel\": \"C…\", \"thread_ts\": \"…\", \"text\": \"…\"}})\n  \
          そのスレッドの上にある依頼の木のいちばん上(人が始めたスレッド)へ、Agent を起こさずに1行を出します。\n  \
          ゲートウェイで打ちます。誰にも頼まれていないスレッドなら、そのスレッドに出します。"
     )
+}
+
+/// `--json`: one JSON object on standard input, `{"channel", "thread_ts", "text"}` (or `from_channel` /
+/// `from_thread`). Other fields are ignored, so a caller can hand over what it already has.
+pub fn parse_json(input: &str) -> Result<NotifyRequest, String> {
+    let v: serde_json::Value = serde_json::from_str(input.trim()).map_err(|_| usage())?;
+    let get = |keys: &[&str]| keys.iter().find_map(|k| v.get(*k).and_then(|x| x.as_str())).unwrap_or("").to_string();
+    let req = NotifyRequest {
+        from_channel: get(&["channel", "from_channel"]),
+        from_thread: get(&["thread_ts", "from_thread"]),
+        text: get(&["text"]),
+    };
+    if req.from_channel.is_empty() || req.from_thread.is_empty() || req.text.trim().is_empty() {
+        return Err(usage());
+    }
+    Ok(req)
 }
 
 /// `--from C…:1234.5678 --text "…"` (or `--from=…`, `--text=…`; words after the options join the text).
@@ -178,7 +196,14 @@ pub fn parse_cli(args: &[String]) -> Result<NotifyRequest, String> {
 
 /// The CLI side: ask the gateway on this host.
 pub async fn cli(dir: &StateDir, args: &[String]) -> i32 {
-    let req = match parse_cli(args) {
+    let parsed = if args.iter().any(|a| a == "--json") {
+        let mut input = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+        parse_json(&input)
+    } else {
+        parse_cli(args)
+    };
+    let req = match parsed {
         Ok(r) => r,
         Err(u) => {
             eprintln!("{u}");
@@ -202,7 +227,7 @@ pub async fn cli(dir: &StateDir, args: &[String]) -> i32 {
     let url = format!("http://127.0.0.1:{port}/notify");
     let body = serde_json::to_string(&req).unwrap_or_default();
     let out = tokio::process::Command::new("curl")
-        .args(["-s", "--max-time", "20", "-w", "\n%{http_code}", "-H"])
+        .args(["-s", "--max-time", "7", "-w", "\n%{http_code}", "-H"])
         .arg(format!("x-api-token: {token}"))
         .args(["-H", "content-type: application/json", "--data-binary", "@-", &url])
         .stdin(std::process::Stdio::piped())
@@ -312,5 +337,14 @@ mod tests {
         assert!(parse_cli(&a(&["--from", "C1", "--text", "x"])).is_err(), "no thread");
         assert!(parse_cli(&a(&["--from", "C1:1.2"])).is_err(), "no text");
         assert!(parse_cli(&a(&["--text", "x"])).is_err(), "no from");
+    }
+
+    #[test]
+    fn json_on_standard_input_takes_what_the_caller_has() {
+        let got = parse_json(r#"{"channel":"C1","thread_ts":"1.2","text":"got it","tenant_id":"t","purpose":"p","next":"n"}"#).unwrap();
+        assert_eq!(got, NotifyRequest { from_channel: "C1".into(), from_thread: "1.2".into(), text: "got it".into() });
+        assert!(parse_json(r#"{"from_channel":"C1","from_thread":"1.2","text":"x"}"#).is_ok());
+        assert!(parse_json(r#"{"channel":"C1","text":"x"}"#).is_err(), "no thread");
+        assert!(parse_json("not json").is_err());
     }
 }

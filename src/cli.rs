@@ -37,7 +37,7 @@ fn spec(cmd: &str) -> Option<Spec> {
             &["--name", "--from", "-i", "--identity"],
         ),
         "route" | "unroute" | "remove-machine" => (&["--yes", "-y"], &[]),
-        "notify" => (&[], &["--from", "--text"]),
+        "notify" => (&["--json"], &["--from", "--text"]),
         _ => return None,
     };
     Some(Spec { flags, valued })
