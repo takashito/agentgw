@@ -20,6 +20,7 @@
 // ── Section 1: protocol ─────────────────────────────────────
 pub mod admin;
 pub mod perms;
+pub mod stalls;
 
 pub mod link {
     //! The Relay ⇄ Bridge link protocol — the frames carried over WebSocket and the connection
@@ -2635,6 +2636,8 @@ pub struct Fleet {
     /// Permission prompts in asked threads the machines reported (confirmation id → the prompt).
     /// **Memory only**: a prompt's way back to the agent does not outlive the machine's Bridge either.
     pub perms: std::sync::Mutex<HashMap<String, perms::GwPerm>>,
+    /// Stops in asked threads already told to the threads that asked (see [`stalls`]). Memory only.
+    pub stalls: std::sync::Mutex<stalls::StallBook>,
 }
 
 /// A machine that was away during an `update` comes back on the old version, and nothing brought it
@@ -5557,6 +5560,12 @@ impl Fleet {
             rlog("info", &format!("ask: an answer from {channel}:{thread}, which nobody asked"));
             return;
         };
+        // A turn that ended without an answer ends nothing either: whether the asker hears of it is
+        // the stall notices' to decide
+        if outcome == "quiet_end" {
+            self.on_quiet_end(channel, thread, &row, &text).await;
+            return;
+        }
         // "Not through yet" ends nothing: the request is still owed, and its answer is passed on as usual
         let interim = outcome == "delayed";
         if !interim {
@@ -7873,6 +7882,7 @@ mod tests {
             joins: JoinBook::settled_after(std::time::Duration::ZERO),
             admin_waits: Default::default(),
             perms: Default::default(),
+            stalls: Default::default(),
         });
         (fleet, msg_rx)
     }
@@ -10191,6 +10201,7 @@ mod ask_tests {
             joins: JoinBook::settled_after(std::time::Duration::ZERO),
             admin_waits: Default::default(),
             perms: Default::default(),
+            stalls: Default::default(),
         });
         Rig { fleet, api, msgs, _notes: notes }
     }
@@ -11488,5 +11499,167 @@ mod ask_tests {
         let late = r.fleet.answer_permission("parent", "C1", "1.1", "c5", true, "ok").await;
         assert!(late.unwrap_err().contains("already settled"));
         assert_eq!(records(&r).last().unwrap()["event"], "closed");
+    }
+
+    // ── Stall notices (OPS-1) ─────────────────────────────────────────────────────────
+
+    fn stall_env(r: &Rig, body: &str) {
+        std::fs::write(r.fleet.dir.path().join(".env"), body).unwrap();
+    }
+
+    fn stall_records(r: &Rig) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(r.fleet.dir.path().join("stall-notices.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_ending_without_an_answer_tells_the_asker_and_ends_nothing() {
+        let (mut r, thread) = approved("quietend").await;
+        stall_env(&r, "AGENTGW_STALL_NOTICES=on\n");
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "quiet_end", "Bash: cargo build")).await;
+        let m = r.msgs.try_recv().expect("the asker is told");
+        assert_eq!((m.channel.as_str(), m.thread_ts.as_deref()), ("C1", Some("1.1")));
+        assert_eq!(m.from_agent.unwrap().kind, DeliveryKind::Notice);
+        assert!(m.text.contains("ended its turn") && m.text.contains("cargo build"), "{}", m.text);
+        assert!(calls(&r.api).iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains("without replying")), "{:?}", calls(&r.api));
+        assert!(r.fleet.asks.lock().await[&thread].1.outstanding, "the request is still owed");
+        assert_eq!(stall_records(&r)[0]["event"], "told");
+        // The answer that follows goes back as usual
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "reply", "done")).await;
+        assert_eq!(r.msgs.try_recv().unwrap().text, "done");
+    }
+
+    #[tokio::test]
+    async fn stall_notices_off_keep_things_as_they_were() {
+        let (mut r, thread) = approved("quietoff").await;
+        let before = calls(&r.api).len();
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "quiet_end", "")).await;
+        assert!(r.msgs.try_recv().is_err());
+        assert_eq!(calls(&r.api).len(), before);
+        assert!(stall_records(&r).is_empty());
+    }
+
+    #[tokio::test]
+    async fn observing_stalls_writes_down_and_tells_nobody() {
+        let (mut r, thread) = approved("quietobserve").await;
+        stall_env(&r, "AGENTGW_STALL_NOTICES=observe\n");
+        let before = calls(&r.api).len();
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "quiet_end", "")).await;
+        assert!(r.msgs.try_recv().is_err());
+        assert!(!calls(&r.api)[before..].iter().any(|c| c.starts_with("post")), "{:?}", calls(&r.api));
+        let rec = stall_records(&r);
+        assert_eq!((rec[0]["event"].as_str(), rec[0]["told"].as_str()), (Some("would_tell"), Some("C1:1.1")));
+    }
+
+    #[tokio::test]
+    async fn waiting_on_an_ask_of_its_own_is_not_a_stall() {
+        let mut r = rig("quietbelow", FakeChat::in_channels(&[("C2", "lead"), ("C3", "repo")]));
+        let out = r.fleet.ask("C1", "1.1", "C2", None, "plan", None, &[]).await.unwrap();
+        let _ = r.msgs.try_recv();
+        let thread = out["thread_ts"].as_str().unwrap().to_string();
+        stall_env(&r, "AGENTGW_STALL_NOTICES=on\n");
+        r.fleet.ask("C2", &thread, "C3", None, "part of it", None, &[]).await.unwrap();
+        let _ = r.msgs.try_recv();
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "quiet_end", "")).await;
+        assert!(r.msgs.try_recv().is_err(), "nobody told");
+    }
+
+    type Got = Arc<std::sync::Mutex<Vec<crate::bridge::asks::AgentDelivery>>>;
+
+    /// A machine `pve` that answers every activity read from `book` (thread → activity), and keeps
+    /// what is delivered to it.
+    fn stall_machine(r: &Rig, book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>>) -> Got {
+        let (tx, mut wire) = tokio::sync::mpsc::unbounded_channel::<String>();
+        r.fleet.links.register("pve", Conn::new(tx));
+        r.fleet.ask_capable.lock().unwrap().insert("pve".into());
+        let fleet = r.fleet.clone();
+        let got: Got = Default::default();
+        let keep = got.clone();
+        tokio::spawn(async move {
+            while let Some(raw) = wire.recv().await {
+                match link::decode(&raw) {
+                    Some(link::LinkFrame::ReadActivity { req_id, thread_ts, .. }) => {
+                        let activity = book.lock().unwrap().get(&thread_ts).cloned().unwrap_or_default();
+                        fleet.on_machine_frame("pve", link::LinkFrame::ActivityRead { req_id, activity }).await;
+                    }
+                    Some(link::LinkFrame::AgentMessage { msg }) => keep.lock().unwrap().push(serde_json::from_value(msg).unwrap()),
+                    _ => {}
+                }
+            }
+        });
+        got
+    }
+
+    async fn next_delivery(got: &Got) -> Option<crate::bridge::asks::AgentDelivery> {
+        for _ in 0..50 {
+            {
+                let mut list = got.lock().unwrap();
+                if !list.is_empty() {
+                    return Some(list.remove(0));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn a_thread_still_for_the_time_is_told_once_and_goes_up_when_nobody_moves() {
+        let (mut r, thread) = approved("nomove").await;
+        stall_env(&r, "AGENTGW_STALL_NOTICES=on\nAGENTGW_STALL_NOTICE_MINUTES=2\n");
+        let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
+        let got = stall_machine(&r, book.clone());
+        r.fleet.thread_routes.lock().await.insert(thread.clone(), "pve".into());
+        r.fleet.thread_routes.lock().await.insert("1.1".into(), "pve".into());
+        let still = |s: u64| serde_json::json!({"state": "running_tool", "summary": "Running Bash for 3m: sleep 999", "last_activity_seconds_ago": s});
+        book.lock().unwrap().insert(thread.clone(), still(60));
+        book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "turn_ended", "summary": "x", "last_activity_seconds_ago": 600}));
+        let now = now_ms();
+        r.fleet.stall_round(now).await;
+        assert!(next_delivery(&got).await.is_none(), "a minute is not yet a stop");
+        book.lock().unwrap().insert(thread.clone(), still(180));
+        r.fleet.stall_round(now).await;
+        let m = next_delivery(&got).await.expect("told");
+        assert_eq!((m.channel.as_str(), m.thread_ts.as_str()), ("C1", "1.1"));
+        assert!(m.text.contains("no activity for 3 minutes") && m.text.contains("sleep 999"), "{}", m.text);
+        r.fleet.stall_round(now + 60_000).await;
+        assert!(next_delivery(&got).await.is_none(), "the same stop is told once");
+        // The asker did not move in the time: C1:1.1 is the top, so the Owner is mentioned there
+        book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "turn_ended", "summary": "x", "last_activity_seconds_ago": 900}));
+        r.fleet.stall_round(now + 2 * 60_000).await;
+        let up = next_delivery(&got).await.expect("escalated");
+        assert!(up.text.contains("has not moved for 2 minutes"), "{}", up.text);
+        assert!(calls(&r.api).iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains("<@U_OWNER>")), "{:?}", calls(&r.api));
+        assert_eq!(stall_records(&r).last().unwrap()["event"], "escalated");
+        // It moves again, and a new stop is a new notice
+        book.lock().unwrap().insert(thread.clone(), still(1));
+        r.fleet.stall_round(now + 3 * 60_000).await;
+        assert!(next_delivery(&got).await.is_none());
+        book.lock().unwrap().insert(thread.clone(), still(200));
+        r.fleet.stall_round(now + 7 * 60_000).await;
+        assert!(next_delivery(&got).await.is_some(), "told again");
+    }
+
+    #[tokio::test]
+    async fn an_asker_that_takes_the_news_in_is_not_gone_over() {
+        let (mut r, thread) = approved("tookit").await;
+        stall_env(&r, "AGENTGW_STALL_NOTICES=on\nAGENTGW_STALL_NOTICE_MINUTES=2\n");
+        let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
+        let got = stall_machine(&r, book.clone());
+        r.fleet.thread_routes.lock().await.insert(thread.clone(), "pve".into());
+        r.fleet.thread_routes.lock().await.insert("1.1".into(), "pve".into());
+        book.lock().unwrap().insert(thread.clone(), serde_json::json!({"state": "thinking", "summary": "t", "last_activity_seconds_ago": 300}));
+        let now = now_ms();
+        r.fleet.stall_round(now).await;
+        next_delivery(&got).await.expect("told");
+        // The asker had a turn 30 seconds after it was told
+        book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "turn_ended", "summary": "x", "last_activity_seconds_ago": 90}));
+        let before = calls(&r.api).len();
+        r.fleet.stall_round(now + 2 * 60_000).await;
+        assert!(next_delivery(&got).await.is_none());
+        assert!(!calls(&r.api)[before..].iter().any(|c| c.contains("<@U_OWNER>")));
     }
 }
