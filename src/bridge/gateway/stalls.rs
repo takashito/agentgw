@@ -440,6 +440,7 @@ mod tests {
             stop_owed: None,
             reopenable: false,
             issue: None,
+            exit_closed: None,
         }
     }
 

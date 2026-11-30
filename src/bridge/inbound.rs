@@ -381,6 +381,7 @@ impl Bridge {
             stop_owed: None,
             reopenable: false,
             issue: None,
+            exit_closed: None,
         };
         self.threads.set_asked(root_ts, channel, Some(row));
         if let Err(e) = self.threads.save() {

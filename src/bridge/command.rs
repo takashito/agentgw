@@ -113,6 +113,15 @@ impl<'a> Message<'a> {
             .is_some_and(|(_, words, _)| words.contains(&normalized.as_str()))
     }
 
+    /// The body is one of the bare command words (`exit`, `status`, `help` …) other than `resume`:
+    /// a post the thread's agent does not wake up for.
+    pub fn is_a_word_command(&self) -> bool {
+        let normalized = self.normalized();
+        Cmd::WORDS
+            .iter()
+            .any(|(n, words, _)| *n != "resume" && words.contains(&normalized.as_str()))
+    }
+
     /// When the body starts with `verb`, the words **after** it; otherwise None.
     /// Case is preserved (path arguments need it) — lowercase it when comparing.
     pub fn verb_args(&self, verb: &str) -> Option<Vec<String>> {
