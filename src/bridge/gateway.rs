@@ -301,6 +301,11 @@ pub mod link {
             /// Absent from an older machine, which only ever finished them.
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             canceled: bool,
+            /// A bulk close instead of one thread: every exchange the channel asked that owes no reply
+            /// and has not moved for this many days (`to_channel`, when not empty, narrows it to the
+            /// asks into that channel; `to_thread` is empty). Absent from an older machine.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            idle_days: Option<f64>,
         },
         /// machine → gateway: what the agent in a thread `from_thread` asked is doing right now
         /// (`thread_activity`). Read only. Answered with [`LinkFrame::AskAnswer`].
@@ -4064,10 +4069,16 @@ impl Fleet {
                     }
                 });
             }
-            link::LinkFrame::EndAsk { req_id, from_channel, from_thread, to_channel, to_thread, canceled } => {
+            link::LinkFrame::EndAsk { req_id, from_channel, from_thread, to_channel, to_thread, canceled, idle_days } => {
                 let (fleet, machine) = (self.clone(), bridge_id.to_string());
                 tokio::spawn(async move {
-                    let result = fleet.end_ask(&from_channel, &from_thread, &to_channel, &to_thread, canceled).await;
+                    let result = match idle_days {
+                        Some(days) => {
+                            let to = Some(to_channel.as_str()).filter(|c| !c.is_empty());
+                            fleet.end_idle_asks(&from_channel, to, (days * 86_400_000.0) as u64, canceled, now_ms()).await
+                        }
+                        None => fleet.end_ask(&from_channel, &from_thread, &to_channel, &to_thread, canceled).await,
+                    };
                     if !fleet.send_frame(&machine, &link::LinkFrame::AskAnswer { req_id, result }).await {
                         rlog("info", &format!("{machine}: could not return an end_ask's answer (link dropped)"));
                     }
@@ -5105,6 +5116,22 @@ impl Fleet {
                 }
                 _ => None,
             };
+            // Closed from afar (in bulk, or by another thread): carrying on opens it again
+            let row = if middles.is_none() && crate::bridge::asks::reopens(row.as_ref(), from_channel) {
+                if !online {
+                    return Err("the machine for that channel is offline".into());
+                }
+                self.edit_ask(to_channel, thread, |r| {
+                    r.state = AskState::Approved;
+                    r.reopenable = false;
+                    r.stop_owed = None;
+                })
+                .await;
+                rlog("info", &format!("ask: {to_channel}:{thread} opened again by a follow-up from {from_channel}:{from_thread}"));
+                row.map(|r| AskedFrom { state: AskState::Approved, reopenable: false, stop_owed: None, ..r })
+            } else {
+                row
+            };
             match (&middles, row.as_ref()) {
                 (Some(_), Some(r)) => check_follow_up(Some(r), &r.channel, &r.thread_ts, online)?,
                 _ => check_follow_up(row.as_ref(), from_channel, from_thread, online)?,
@@ -5170,6 +5197,7 @@ impl Fleet {
             line: Some(line.clone()),
             title: Some(title.clone()),
             stop_owed: None,
+            reopenable: false,
         };
         self.put_ask(to_channel, &root, row).await;
         self.poke_boards();
@@ -5226,24 +5254,104 @@ impl Fleet {
             .get(to_thread)
             .filter(|(ch, _)| ch == to_channel)
             .map(|(_, r)| r.clone());
-        let ended_before = crate::bridge::asks::check_end(row.as_ref(), from_channel, from_thread)?;
+        let check = crate::bridge::asks::check_end(row.as_ref(), from_channel, from_thread)?;
         // Ended already: nothing of its own to do, but whatever was left open below it still closes
-        let top = (!ended_before).then_some(canceled);
-        let stops = self.close_tree(to_channel, to_thread, top).await;
+        let top = (!check.ended).then_some(canceled);
+        // Closed from another thread of the channel: marked, so a follow-up opens it again
+        let stops = self.close_tree(to_channel, to_thread, top, check.aside).await;
         self.poke_boards();
-        let results = self.send_stops(&stops).await;
-        if ended_before {
+        let results = self.send_stops(&stops, false).await;
+        if check.ended {
             return Ok(serde_json::json!({"status": "already_ended"}));
         }
         let outcome = if canceled { "canceled" } else { "done" };
-        Ok(match results.into_iter().find(|(s, _)| !s.cascaded).map(|(_, r)| r) {
+        let mut out = match results.into_iter().find(|(s, _)| !s.cascaded).map(|(_, r)| r) {
             Some(Err(why)) => serde_json::json!({
                 "status": "ended",
                 "outcome": outcome,
                 "note": format!("the exchange is ended, but its agent could not be stopped now ({why}); it is stopped when its machine is back"),
             }),
             _ => serde_json::json!({"status": "ended", "outcome": outcome}),
-        })
+        };
+        if check.aside {
+            out["reopens_on_follow_up"] = true.into();
+        }
+        Ok(out)
+    }
+
+    /// `end_ask` with `idle_days`: close, in one go, every exchange this channel asked (from any of
+    /// its threads) that owes no reply — neither it nor anything open below it — and has not moved for
+    /// `idle_ms` (asked that long ago, and its agent still that long when it can be read). Only into
+    /// `to_channel` when one is given.
+    ///
+    /// **Quiet**: nothing is posted in the closed threads, and their agents are not woken — one still
+    /// running is stopped, the way `end_ask` stops it. Every close is marked, so a follow-up opens it
+    /// again. The records close before this returns; the stops go out after, so a long list does not
+    /// keep the asking agent waiting.
+    pub(crate) async fn end_idle_asks(
+        self: &Arc<Self>,
+        from_channel: &str,
+        to_channel: Option<&str>,
+        idle_ms: u64,
+        canceled: bool,
+        now: u64,
+    ) -> Result<serde_json::Value, String> {
+        let candidates: Vec<(String, String, crate::bridge::state::AskedFrom, bool)> = {
+            let asks = self.asks.lock().await;
+            let mut out: Vec<_> = asks
+                .iter()
+                .filter(|(_, (ch, r))| r.channel == from_channel && to_channel.is_none_or(|t| t == ch))
+                .filter(|(_, (_, r))| r.state != crate::bridge::state::AskState::Ended)
+                .map(|(ts, (ch, r))| {
+                    let owed_below = crate::bridge::asks::open_asks_below(&asks, ch, ts)
+                        .iter()
+                        .any(|(c, t)| asks.get(t).is_some_and(|(rc, r)| rc == c && r.outstanding));
+                    (ch.clone(), ts.clone(), r.clone(), owed_below)
+                })
+                .collect();
+            out.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+            out
+        };
+        // The agents' stillness, read all at once; only for the asks old enough to be closed at all
+        let old: Vec<&(String, String, crate::bridge::state::AskedFrom, bool)> =
+            candidates.iter().filter(|(_, ts, _, _)| now.saturating_sub(board::ts_ms(ts)) >= idle_ms).collect();
+        let reads = futures_util::future::join_all(old.iter().map(|(ch, ts, _, _)| self.read_thread(ch, ts))).await;
+        let quiet: HashMap<(String, String), u64> = old
+            .iter()
+            .zip(reads)
+            .filter_map(|((ch, ts, _, _), snap)| {
+                let s = snap?["last_activity_seconds_ago"].as_u64()?;
+                Some(((ch.clone(), ts.clone()), s * 1000))
+            })
+            .collect();
+        let (mut closed, mut skipped) = (Vec::new(), std::collections::BTreeMap::<&str, u32>::new());
+        let mut stops = Vec::new();
+        for (ch, ts, row, owed_below) in &candidates {
+            let quiet_ms = quiet.get(&(ch.clone(), ts.clone())).copied();
+            if let Some(why) = crate::bridge::asks::bulk_skip(row, board::ts_ms(ts), quiet_ms, *owed_below, idle_ms, now) {
+                *skipped.entry(why).or_default() += 1;
+                continue;
+            }
+            stops.extend(self.close_tree(ch, ts, Some(canceled), true).await);
+            closed.push(serde_json::json!({"channel": ch, "thread_ts": ts, "title": row.title.clone().unwrap_or_default()}));
+        }
+        rlog("info", &format!("ask: {} closed in bulk from {from_channel} (idle {}h, {} stops)", closed.len(), idle_ms / 3_600_000, stops.len()));
+        if !stops.is_empty() {
+            self.poke_boards();
+            let fleet = self.clone();
+            tokio::spawn(async move {
+                fleet.send_stops(&stops, true).await;
+            });
+        }
+        let outcome = if canceled { "canceled" } else { "done" };
+        Ok(serde_json::json!({
+            "status": "ended",
+            "outcome": outcome,
+            "closed_count": closed.len(),
+            "closed": closed,
+            "left_open": skipped,
+            "note": "Closed quietly: nothing was posted in those threads. A follow-up (ask_channel with that thread_ts) opens one again.",
+        }))
     }
 
     /// The thread `channel`/`thread` closed (`end_ask` into it — then `top` is how: `Some(canceled)` —
@@ -5254,7 +5362,10 @@ impl Fleet {
     ///
     /// Returns what to stop, **leaves first and the top last**. Each row also keeps `stop_owed` until
     /// its stop gets through ([`Self::send_stops`]), so a restart or an offline machine loses none.
-    async fn close_tree(&self, channel: &str, thread: &str, top: Option<bool>) -> Vec<Stop> {
+    ///
+    /// `mark`: closed from afar (in bulk, or by another thread than the one the exchange belongs to) —
+    /// every row closed here is marked `reopenable`, so a follow-up opens it again.
+    async fn close_tree(&self, channel: &str, thread: &str, top: Option<bool>, mark: bool) -> Vec<Stop> {
         use crate::bridge::state::AskState;
         let outcome = |canceled: bool| if canceled { "canceled" } else { "done" }.to_string();
         let mut asks = self.asks.lock().await;
@@ -5275,6 +5386,7 @@ impl Fleet {
                 r.state = AskState::Ended;
                 r.outstanding = false;
                 r.stop_owed = Some(outcome(s.canceled));
+                r.reopenable = mark;
                 notes.push(RouteNote::Asked { channel: s.channel.clone(), thread_ts: s.thread.clone(), asked_from: Some(r.clone()) });
             }
         }
@@ -5290,9 +5402,21 @@ impl Fleet {
     /// Tell each closed thread so and stop its agent, in the order given. A line that cannot be posted
     /// does not hold the stop up, and a stop that cannot be delivered (the machine is away) stays owed
     /// for when the machine is back ([`Self::resend_stops`]). Returns each stop's delivery.
-    async fn send_stops(&self, stops: &[Stop]) -> Vec<(Stop, Result<(), String>)> {
+    ///
+    /// `quiet` (a bulk close): no line is posted; the stop rides on a ts of its own.
+    async fn send_stops(&self, stops: &[Stop], quiet: bool) -> Vec<(Stop, Result<(), String>)> {
         let mut out = Vec::new();
         for s in stops {
+            if quiet {
+                let delivered = self.deliver_stop(s, stop_ts()).await;
+                let late = match &delivered {
+                    Ok(()) => String::new(),
+                    Err(e) => format!("; its agent is stopped when its machine is back ({e})"),
+                };
+                rlog("info", &format!("ask {}:{}: closed in bulk by {}{late}", s.channel, s.thread, s.from_channel));
+                out.push((s.clone(), delivered));
+                continue;
+            }
             let from_channel = &s.from_channel;
             let said = match s.canceled {
                 _ if s.cascaded => crate::t!(
@@ -5362,23 +5486,27 @@ impl Fleet {
     /// stop is left alone: nothing is posted, and its stop stays owed.
     pub(crate) async fn resend_stops(&self) {
         let Ok(_one_at_a_time) = self.resending.try_lock() else { return };
-        let owed: Vec<Stop> = self
+        let owed: Vec<(bool, Stop)> = self
             .asks
             .lock()
             .await
             .iter()
             .filter_map(|(ts, (ch, r))| {
                 let how = r.stop_owed.as_deref()?;
-                Some(Stop { channel: ch.clone(), thread: ts.clone(), from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled: how != "done", cascaded: false })
+                Some((r.reopenable, Stop { channel: ch.clone(), thread: ts.clone(), from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled: how != "done", cascaded: false }))
             })
             .collect();
-        for s in owed {
+        for (quiet, s) in owed {
             if self.agent_route(&s.channel, &s.thread).await.is_err() {
                 continue;
             }
             match self.deliver_stop(&s, stop_ts()).await {
                 Ok(()) => {
                     rlog("info", &format!("ask {}:{}: the stop owed since it was closed reached its machine", s.channel, s.thread));
+                    // Closed from afar (in bulk): it stays as quiet as the close was
+                    if quiet {
+                        continue;
+                    }
                     let said = crate::t!(
                         "This thread was closed while its machine was away; its agent is stopped now.",
                         "このスレッドはマシンが離れている間に閉じられたので、いまエージェントを止めました。"
@@ -6144,8 +6272,8 @@ impl Fleet {
     /// (They used to keep running and only stop passing replies back; the agents below worked on
     /// for nobody.) A person writing in the thread again resumes its agent, not the closed asks.
     async fn on_ask_ended(&self, channel: &str, thread: &str) {
-        let stops = self.close_tree(channel, thread, None).await;
-        self.send_stops(&stops).await;
+        let stops = self.close_tree(channel, thread, None, false).await;
+        self.send_stops(&stops, false).await;
         // Said where the person ended it too: `exit` reads as "resume later", and the work it had
         // asked for is gone for good — nobody would know without this line
         if !stops.is_empty() {
@@ -10904,10 +11032,89 @@ mod ask_tests {
         r.fleet.on_machine_frame("parent", reply_frame(&thread, "reply", "here")).await;
         let m = r.msgs.try_recv().expect("delivered to the new asker");
         assert_eq!((m.channel.as_str(), m.thread_ts.as_deref(), m.text.as_str()), ("C1", Some("9.9"), "here"));
-        // Only the thread it belongs to now may close it
-        assert!(r.fleet.end_ask("C1", "1.1", "C2", &thread, false).await.is_err(), "the old thread");
-        assert!(r.fleet.end_ask("C1", "9.9", "C2", &thread, false).await.is_ok());
+        // The thread it belongs to closes it for good
+        let out = r.fleet.end_ask("C1", "9.9", "C2", &thread, false).await.unwrap();
+        assert!(out.get("reopens_on_follow_up").is_none(), "{out}");
+        assert!(!r.fleet.asks.lock().await[&thread].1.reopenable);
         assert!(r.fleet.ask("C1", "9.9", "C2", Some(&thread), "more", None, &[]).await.unwrap_err().contains("new thread"), "closed stays closed");
+    }
+
+    /// Another thread of the channel that asked may close an exchange too (a Lead cleaning up from
+    /// where it is now). Closed from afar, it is marked, and a follow-up opens it again.
+    #[tokio::test]
+    async fn another_thread_of_the_asking_channel_closes_an_ask_and_a_follow_up_opens_it_again() {
+        let (mut r, thread) = approved("endaside").await;
+        let out = r.fleet.end_ask("C1", "7.7", "C2", &thread, true).await.unwrap();
+        assert_eq!((out["status"].as_str(), out["reopens_on_follow_up"].as_bool()), (Some("ended"), Some(true)), "{out}");
+        let row = r.fleet.asks.lock().await[&thread].1.clone();
+        assert_eq!((row.state, row.reopenable, row.thread_ts.as_str()), (AskState::Ended, true, "1.1"), "closing does not take it over");
+        let stop = r.msgs.try_recv().expect("its agent is stopped");
+        assert_eq!(stop.from_agent.unwrap().kind, DeliveryKind::End);
+        // Carrying on from the channel opens it again; the thread that carries on takes it over
+        let out = r.fleet.ask("C1", "8.8", "C2", Some(&thread), "one more thing", None, &[]).await.unwrap();
+        assert_eq!(out["status"], "delivered");
+        let m = r.msgs.try_recv().expect("the follow-up reaches the asked thread");
+        assert_eq!((m.text.as_str(), m.from_agent.unwrap().kind), ("one more thing", DeliveryKind::Ask));
+        let row = r.fleet.asks.lock().await[&thread].1.clone();
+        assert_eq!((row.state, row.reopenable, row.outstanding, row.thread_ts.as_str()), (AskState::Approved, false, true, "8.8"));
+        assert!(row.stop_owed.is_none());
+        // Another channel can neither close nor reopen it
+        assert!(r.fleet.end_ask("C9", "9.9", "C2", &thread, false).await.is_err());
+    }
+
+    /// `end_ask` with `idle_days`: every ask of the channel that owes no reply (nor anything below it)
+    /// and has not moved for that long closes in one go, quietly and marked; the rest stay open.
+    #[tokio::test]
+    async fn idle_asks_close_in_bulk_quietly_and_the_owed_ones_stay_open() {
+        use crate::bridge::state::AskedFrom;
+        let r = rig("bulk", FakeChat::in_channels(&[("C2", "lead")]));
+        let now = now_ms();
+        let recent = format!("{}.000100", now / 1000 - 3600);
+        let row = |ch: &str, th: &str, outstanding: bool, state: AskState| AskedFrom {
+            channel: ch.into(),
+            thread_ts: th.into(),
+            state,
+            outstanding,
+            missed: 0,
+            origin_closed: false,
+            line: None,
+            title: Some(format!("t-{th}")),
+            stop_owed: None,
+            reopenable: false,
+        };
+        r.fleet.put_ask("C2", "100.1", row("C1", "1.1", false, AskState::Approved)).await; // closes
+        r.fleet.put_ask("C3", "100.2", row("C1", "2.2", false, AskState::Approved)).await; // closes (other thread of C1)
+        r.fleet.put_ask("C2", "100.3", row("C1", "1.1", true, AskState::Approved)).await; // owes a reply
+        r.fleet.put_ask("C2", "100.4", row("C1", "1.1", false, AskState::Approved)).await; // something below owes
+        r.fleet.put_ask("C3", "100.5", row("C2", "100.4", true, AskState::Approved)).await;
+        r.fleet.put_ask("C2", "100.6", row("C1", "1.1", false, AskState::Approved)).await; // closes, and below it
+        r.fleet.put_ask("C3", "100.7", row("C2", "100.6", false, AskState::Approved)).await; //   this one with it
+        r.fleet.put_ask("C2", &recent, row("C1", "1.1", false, AskState::Approved)).await; // moved lately
+        r.fleet.put_ask("C2", "100.8", row("C9", "9.9", false, AskState::Approved)).await; // another channel's
+        r.fleet.put_ask("C2", "100.9", row("C1", "1.1", false, AskState::Ended)).await; // ended already
+        let before = calls(&r.api).len();
+        let out = r.fleet.end_idle_asks("C1", None, 86_400_000, true, now).await.unwrap();
+        let closed: Vec<&str> = out["closed"].as_array().unwrap().iter().map(|c| c["thread_ts"].as_str().unwrap()).collect();
+        assert_eq!(closed, ["100.1", "100.2", "100.6"], "{out}");
+        assert_eq!(out["closed_count"], 3);
+        assert_eq!((out["left_open"]["owes a reply"].as_u64(), out["left_open"]["moved lately"].as_u64()), (Some(2), Some(1)), "{out}");
+        let asks = r.fleet.asks.lock().await.clone();
+        for ts in ["100.1", "100.2", "100.6", "100.7"] {
+            assert_eq!((asks[ts].1.state, asks[ts].1.reopenable), (AskState::Ended, true), "{ts}");
+        }
+        for ts in ["100.3", "100.4", "100.5", recent.as_str(), "100.8"] {
+            assert_eq!(asks[ts].1.state, AskState::Approved, "{ts} stays open");
+        }
+        assert!(!asks["100.9"].1.reopenable, "an ask closed before is not marked");
+        // The stops go out after the answer, and nothing is posted in the closed threads
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(calls(&r.api)[before..].iter().all(|c| !c.starts_with("post")), "{:?}", &calls(&r.api)[before..]);
+        // Narrowed to one channel, with a shorter idle time: the recent one goes too, nothing else
+        r.fleet.put_ask("C3", "200.1", row("C1", "1.1", false, AskState::Approved)).await;
+        let out = r.fleet.end_idle_asks("C1", Some("C2"), 60_000, true, now).await.unwrap();
+        let closed: Vec<&str> = out["closed"].as_array().unwrap().iter().map(|c| c["thread_ts"].as_str().unwrap()).collect();
+        assert_eq!(closed, [recent.as_str()], "{out}");
+        assert_eq!(r.fleet.asks.lock().await["200.1"].1.state, AskState::Approved, "another channel's asks are left");
     }
 
     /// The thread that asked was closed (`exit`), which closes what it asked: another thread of the
@@ -11124,6 +11331,7 @@ mod ask_tests {
             line: None,
             title: None,
             stop_owed: None,
+            reopenable: false,
         }
     }
 
@@ -11136,7 +11344,7 @@ mod ask_tests {
         r.fleet.put_ask("C3", "3.1", asked_row("C2", "2.1", AskState::Approved)).await;
         r.fleet.put_ask("C4", "4.1", asked_row("C3", "3.1", AskState::Approved)).await;
         let before = calls(&r.api).len();
-        let stops = r.fleet.close_tree("C2", "2.1", Some(true)).await;
+        let stops = r.fleet.close_tree("C2", "2.1", Some(true), false).await;
         let order: Vec<&str> = stops.iter().map(|s| s.thread.as_str()).collect();
         assert_eq!(order, ["4.1", "3.1", "2.1"], "leaves first, the top last");
         assert_eq!(calls(&r.api).len(), before, "nothing posted yet");
@@ -11344,6 +11552,7 @@ mod ask_tests {
             line: None,
             title: None,
             stop_owed: None,
+            reopenable: false,
         };
         {
             let mut asks = r.fleet.asks.lock().await;
@@ -11669,10 +11878,10 @@ mod ask_tests {
     }
 
     #[tokio::test]
-    async fn only_the_asking_thread_may_end_an_ask() {
+    async fn only_the_asking_channel_may_end_an_ask() {
         let (mut r, thread) = approved("endother").await;
         let before = calls(&r.api).len();
-        assert!(r.fleet.end_ask("C9", "9.9", "C2", &thread, false).await.is_err(), "another thread");
+        assert!(r.fleet.end_ask("C9", "9.9", "C2", &thread, false).await.is_err(), "another channel");
         assert!(r.fleet.end_ask("C1", "1.1", "C3", &thread, false).await.is_err(), "the wrong channel");
         assert!(r.fleet.end_ask("C1", "1.1", "C2", "7.7", false).await.is_err(), "a thread nobody asked");
         assert_eq!(calls(&r.api).len(), before, "nothing posted");

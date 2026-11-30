@@ -277,6 +277,11 @@ pub struct AskedFrom {
     /// sent again when an offline machine comes back. Kept in threads.json so a restart keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_owed: Option<String>,
+    /// Closed by someone other than the thread the exchange belongs to: in bulk (`end_ask` with
+    /// `idle_days`) or from another thread of the asking channel. A follow-up opens it again, so a
+    /// close made from afar can be undone by simply carrying on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reopenable: bool,
 }
 
 fn no_missed(n: &u32) -> bool {

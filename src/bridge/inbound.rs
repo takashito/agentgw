@@ -370,6 +370,7 @@ impl Bridge {
             line: None,
             title: None,
             stop_owed: None,
+            reopenable: false,
         };
         self.threads.set_asked(root_ts, channel, Some(row));
         if let Err(e) = self.threads.save() {

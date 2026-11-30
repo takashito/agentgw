@@ -438,6 +438,7 @@ mod tests {
             line: None,
             title: None,
             stop_owed: None,
+            reopenable: false,
         }
     }
 

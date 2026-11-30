@@ -3684,16 +3684,36 @@ pub async fn execute_ask_tool(
     };
     let (from_channel, from_thread) = (entry.channel_id.clone().unwrap_or_default(), root.clone());
     if tool == "end_ask" {
-        let (Some(to_channel), Some(to_thread)) = (opt("channel_id"), opt("thread_ts")) else {
-            return Err("channel_id and thread_ts are required".into());
+        // A number, or a number written as text (an agent may quote it)
+        let idle_days = match &args["idle_days"] {
+            serde_json::Value::Null => None,
+            v => match v.as_f64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())) {
+                Some(d) if d > 0.0 && d.is_finite() => Some(d),
+                _ => return Err("idle_days must be a number of days above 0".into()),
+            },
         };
         let canceled = match opt("outcome").as_deref() {
-            None | Some("done") => false,
+            // A bulk close asserts nothing about the work: closed without the ✅ unless said so
+            None => idle_days.is_some(),
+            Some("done") => false,
             Some("canceled") => true,
             Some(other) => return Err(format!("outcome must be done or canceled, not {other}")),
         };
+        if idle_days.is_some() {
+            if opt("thread_ts").is_some() {
+                return Err("give thread_ts (one thread) or idle_days (in bulk), not both".into());
+            }
+            let to_channel = opt("channel_id").unwrap_or_default();
+            let out = ask
+                .ask(|req_id| LinkFrame::EndAsk { req_id, from_channel, from_thread, to_channel, to_thread: String::new(), canceled, idle_days })
+                .await?;
+            return Ok(out.to_string());
+        }
+        let (Some(to_channel), Some(to_thread)) = (opt("channel_id"), opt("thread_ts")) else {
+            return Err("channel_id and thread_ts are required (or idle_days, to close in bulk)".into());
+        };
         let out = ask
-            .ask(|req_id| LinkFrame::EndAsk { req_id, from_channel, from_thread, to_channel, to_thread, canceled })
+            .ask(|req_id| LinkFrame::EndAsk { req_id, from_channel, from_thread, to_channel, to_thread, canceled, idle_days: None })
             .await?;
         return Ok(out.to_string());
     }

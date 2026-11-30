@@ -84,12 +84,43 @@ pub fn check_follow_up(
 }
 
 /// Whether `from_channel`/`from_thread` may end the asked thread whose record is `row` (`end_ask`):
-/// only the thread that asked it can. `Ok(true)` = it has ended already, nothing more to do.
-pub fn check_end(row: Option<&AskedFrom>, from_channel: &str, from_thread: &str) -> Result<bool, String> {
-    let Some(row) = row.filter(|r| r.channel == from_channel && r.thread_ts == from_thread) else {
-        return Err("that thread was not asked from this thread; you can only end threads you asked".into());
+/// any thread of the channel that asked it — the same threads that may follow it up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndCheck {
+    /// It has ended already: nothing more to do.
+    pub ended: bool,
+    /// The exchange belongs to another thread of the channel: a close from here is marked, so a
+    /// follow-up opens it again.
+    pub aside: bool,
+}
+
+pub fn check_end(row: Option<&AskedFrom>, from_channel: &str, from_thread: &str) -> Result<EndCheck, String> {
+    let Some(row) = row.filter(|r| r.channel == from_channel) else {
+        return Err("that thread was not asked from this channel; you can only end threads this channel asked".into());
     };
-    Ok(row.state == AskState::Ended)
+    Ok(EndCheck { ended: row.state == AskState::Ended, aside: row.thread_ts != from_thread })
+}
+
+/// Whether a follow-up from `from_channel` opens the closed exchange `row` again: it was closed from
+/// afar (in bulk, or by another thread), and the follow-up comes from the channel that asked it.
+pub fn reopens(row: Option<&AskedFrom>, from_channel: &str) -> bool {
+    row.is_some_and(|r| r.state == AskState::Ended && r.reopenable && r.channel == from_channel)
+}
+
+/// Why an open ask is left alone by a bulk close (`end_ask` with `idle_days`), or `None` to close it.
+/// `made_ms` is when it was asked, `quiet_ms` how long its agent has been still (`None`: not known —
+/// then the ask's own age decides), `owed_below` whether an exchange open below it still owes a reply.
+pub fn bulk_skip(row: &AskedFrom, made_ms: u64, quiet_ms: Option<u64>, owed_below: bool, idle_ms: u64, now: u64) -> Option<&'static str> {
+    if row.state == AskState::Ended {
+        return Some("ended");
+    }
+    if row.outstanding || owed_below {
+        return Some("owes a reply");
+    }
+    if now.saturating_sub(made_ms) < idle_ms || quiet_ms.is_some_and(|q| q < idle_ms) {
+        return Some("moved lately");
+    }
+    None
 }
 
 /// What closing `channel`/`thread_ts` closes with it: every exchange still open that was asked from
@@ -896,6 +927,7 @@ mod decision_tests {
             line: None,
             title: None,
             stop_owed: None,
+            reopenable: false,
         }
     }
 
@@ -1059,14 +1091,42 @@ mod decision_tests {
     }
 
     #[test]
-    fn only_the_asking_thread_may_end_an_ask() {
+    fn any_thread_of_the_asking_channel_may_end_an_ask() {
         let ok = row("C1", "1.1", AskState::Approved);
-        assert_eq!(check_end(Some(&ok), "C1", "1.1"), Ok(false));
-        assert!(check_end(Some(&ok), "C1", "9.9").is_err(), "another thread");
+        assert_eq!(check_end(Some(&ok), "C1", "1.1"), Ok(EndCheck { ended: false, aside: false }));
+        assert_eq!(check_end(Some(&ok), "C1", "9.9"), Ok(EndCheck { ended: false, aside: true }), "another thread: marked");
         assert!(check_end(Some(&ok), "C9", "1.1").is_err(), "another channel");
         assert!(check_end(None, "C1", "1.1").is_err(), "a thread nobody asked");
         let ended = row("C1", "1.1", AskState::Ended);
-        assert_eq!(check_end(Some(&ended), "C1", "1.1"), Ok(true), "ending twice is fine");
+        assert_eq!(check_end(Some(&ended), "C1", "1.1"), Ok(EndCheck { ended: true, aside: false }), "ending twice is fine");
+    }
+
+    #[test]
+    fn a_follow_up_reopens_only_a_marked_close_from_the_asking_channel() {
+        let mut r = row("C1", "1.1", AskState::Ended);
+        assert!(!reopens(Some(&r), "C1"), "closed by its own thread: stays closed");
+        r.reopenable = true;
+        assert!(reopens(Some(&r), "C1"));
+        assert!(!reopens(Some(&r), "C9"), "another channel");
+        r.state = AskState::Approved;
+        assert!(!reopens(Some(&r), "C1"), "open already");
+        assert!(!reopens(None, "C1"));
+    }
+
+    #[test]
+    fn a_bulk_close_leaves_owed_and_moving_asks() {
+        const DAY: u64 = 86_400_000;
+        let now = 10 * DAY;
+        let open = row("C1", "1.1", AskState::Approved);
+        assert_eq!(bulk_skip(&open, 0, None, false, DAY, now), None, "old, still, owes nothing");
+        assert_eq!(bulk_skip(&open, 0, Some(2 * DAY), false, DAY, now), None);
+        assert_eq!(bulk_skip(&open, 0, Some(DAY / 2), false, DAY, now), Some("moved lately"), "its agent moved");
+        assert_eq!(bulk_skip(&open, now - DAY / 2, None, false, DAY, now), Some("moved lately"), "asked lately");
+        assert_eq!(bulk_skip(&open, 0, None, true, DAY, now), Some("owes a reply"), "below it owes");
+        let owed = AskedFrom { outstanding: true, ..open.clone() };
+        assert_eq!(bulk_skip(&owed, 0, None, false, DAY, now), Some("owes a reply"));
+        let ended = row("C1", "1.1", AskState::Ended);
+        assert_eq!(bulk_skip(&ended, 0, None, false, DAY, now), Some("ended"));
     }
 }
 

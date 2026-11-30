@@ -170,15 +170,16 @@ impl Mcp {
             }),
             serde_json::json!({
                 "name": "end_ask",
-                "description": "Close a thread you asked with ask_channel, once you are done with it (the request is finished, or no longer wanted). Its agent is stopped at once, even in the middle of its work (only a reply it is already sending goes out first), and a line there says you closed it and whether it was completed. Any threads it asked in turn are closed with it, all the way down, and their late replies are not passed back. Only the thread an exchange belongs to (the one that asked, or the one that took it over with a follow-up) can close it. No more follow-ups go to it afterwards; ask in a new thread if you need more.",
+                "description": "Close a thread this channel asked with ask_channel, once you are done with it (the request is finished, or no longer wanted). Its agent is stopped at once, even in the middle of its work (only a reply it is already sending goes out first), and a line there says it was closed and whether it was completed. Any threads it asked in turn are closed with it, all the way down, and their late replies are not passed back. Any thread of this channel can close it; closed from a thread other than the one the exchange belongs to, a follow-up (ask_channel with that thread_ts) opens it again. Otherwise no more follow-ups go to it; ask in a new thread if you need more.\n\nTo clean up old asks in bulk, give idle_days instead of thread_ts: every thread this channel asked (from any of its threads) that owes no reply — nor anything it asked in turn — and has not moved for that many days is closed, quietly (nothing is posted there and no agent is woken). channel_id then narrows it to asks into that channel. The result lists what was closed and counts what was left open and why. Each one opens again on a follow-up.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "channel_id": { "type": "string", "description": "The channel you asked (C...)." },
-                        "thread_ts": { "type": "string", "description": "The thread_ts of the thread you asked (from ask_channel's result or the reply's from_thread)." },
-                        "outcome": { "type": "string", "enum": ["done", "canceled"], "description": "done (the default): the request was completed — the thread is marked done with ✅. canceled: it is no longer wanted — closed without the mark." },
+                        "channel_id": { "type": "string", "description": "The channel you asked (C...). With idle_days: optional, only the asks into that channel." },
+                        "thread_ts": { "type": "string", "description": "The thread_ts of the thread you asked (from ask_channel's result or the reply's from_thread). Leave out with idle_days." },
+                        "idle_days": { "type": "number", "description": "Close in bulk instead of one thread: the asks of this channel that owe no reply and have not moved for this many days (fractions allowed, above 0)." },
+                        "outcome": { "type": "string", "enum": ["done", "canceled"], "description": "done: the request was completed — the thread is marked done with ✅ (the default for one thread). canceled: it is no longer wanted — closed without the mark (the default with idle_days)." },
                     },
-                    "required": ["channel_id", "thread_ts"],
+                    "required": [],
                 },
             }),
             serde_json::json!({
@@ -728,7 +729,7 @@ mod tests {
         assert_eq!(req("fetch_messages"), ["channel"]);
         assert_eq!(req("set_thread_title"), ["title"]);
         assert_eq!(req("ask_channel"), ["channel_id", "text"]);
-        assert_eq!(req("end_ask"), ["channel_id", "thread_ts"]);
+        assert!(req("end_ask").is_empty(), "thread_ts or idle_days");
         assert_eq!(req("end_session"), ["outcome"]);
         assert_eq!(req("thread_activity"), ["channel_id", "thread_ts"]);
         assert!(req("list_channels").is_empty());
