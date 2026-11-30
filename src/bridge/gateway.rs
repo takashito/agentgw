@@ -11865,7 +11865,7 @@ mod ask_tests {
     /// tree, a real post does.
     #[tokio::test]
     async fn a_post_in_the_exited_thread_starts_the_resume() {
-        let (mut r, thread) = approved("resume-post").await;
+        let (r, thread) = approved("resume-post").await;
         std::fs::write(r.fleet.dir.path().join(".env"), "AGENTGW_RESUME_AFTER_EXIT=on\n").unwrap();
         r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: "exit".into() }).await;
         let ts = format!("{}.000100", now_ms() / 1000 + 5);
@@ -13081,6 +13081,7 @@ mod ask_tests {
             title: Some(format!("t-{th}")),
             stop_owed: None,
             reopenable: false,
+            exit_closed: None,
         };
         r.fleet.put_ask("C2", &old_a, row("C1", "1.1", false)).await; // closes
         r.fleet.put_ask("C3", &old_b, row("C9", "9.9", false)).await; // closes: any channel that asks
