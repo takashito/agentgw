@@ -4935,21 +4935,41 @@ impl Fleet {
     /// thread), and those named by an answered request another Claude passed on
     /// ([`crate::bridge::asks::owner_candidates`]). A post that fails the check is named in
     /// `unverified`, not dropped silently.
+    ///
+    /// With `AGENTGW_OWNER_QUOTES` on, the Owner's posts the asking thread holds are added without being
+    /// named ([`crate::bridge::asks::auto_owner_candidates`]) — skipping any a request already posted in
+    /// the follow-up's thread (`to`) carried. `observe` checks them and writes them down, attaching none.
     async fn owner_quotes(
         &self,
         text: &str,
         from_channel: &str,
         from_thread: &str,
         covers: &[String],
-        follow_up: bool,
+        to: (&str, Option<&str>),
     ) -> crate::chat::OwnerQuotes {
-        use crate::bridge::asks::{owner_candidates, pick_owner_post};
+        use crate::bridge::asks::{AutoQuotes, auto_owner_candidates, carried_posts, owner_candidates, pick_owner_post};
         let owner = self.access().owner;
+        let follow_up = to.1.is_some();
         // The asking thread: what the ask answers, or the request it is working on
         let asking = self.api.replies(from_channel, from_thread, 200).await.unwrap_or_default();
         let links = owner_candidates(text, from_channel, from_thread, covers, follow_up, &asking, &owner);
+        let mode = AutoQuotes::of(self.setting(&[AutoQuotes::KEY]).as_deref());
+        let mut auto = Vec::new();
+        if mode != AutoQuotes::Off {
+            let carried = match to.1 {
+                Some(thread) => carried_posts(&self.api.replies(to.0, thread, 200).await.unwrap_or_default()),
+                None => Vec::new(),
+            };
+            auto = auto_owner_candidates(from_channel, from_thread, &asking, &owner)
+                .into_iter()
+                .filter(|(_, l)| !links.iter().any(|n| n.channel == l.channel && n.ts == l.ts))
+                .filter(|(_, l)| !carried.iter().any(|(c, t)| c == &l.channel && t == &l.ts))
+                .collect();
+        }
         let mut out = crate::chat::OwnerQuotes::default();
-        for mut link in links {
+        let named = links.into_iter().map(|l| (None, l));
+        let picked = auto.into_iter().map(|(k, l)| (Some(k), l));
+        for (kind, mut link) in named.chain(picked) {
             if link.url.is_empty() {
                 link.url = self.api.get_permalink(&link.channel, &link.ts).await.unwrap_or_default();
             }
@@ -4962,6 +4982,15 @@ impl Fleet {
                     Err(_) => Err("Slack did not return it"),
                 }
             };
+            if let Some(kind) = kind {
+                // Not named: a post that is not the Owner's is just not attached (nobody claimed it was)
+                let attached = mode == AutoQuotes::On && got.is_ok();
+                self.owner_quote_log(mode, kind.as_str(), from_channel, from_thread, to, &link, got.as_ref().err().copied(), attached);
+                if attached {
+                    out.verified.extend(got.ok());
+                }
+                continue;
+            }
             match got {
                 Ok(q) => out.verified.push(q),
                 Err(why) => {
@@ -4971,6 +5000,47 @@ impl Fleet {
             }
         }
         out
+    }
+
+    /// One line in `owner-quotes.jsonl` (and the relay log) for a post picked up without being named:
+    /// what `observe` would have attached, and what `on` did.
+    #[allow(clippy::too_many_arguments)]
+    fn owner_quote_log(
+        &self,
+        mode: crate::bridge::asks::AutoQuotes,
+        kind: &str,
+        from_channel: &str,
+        from_thread: &str,
+        to: (&str, Option<&str>),
+        link: &crate::bridge::asks::MessageLink,
+        refused: Option<&str>,
+        attached: bool,
+    ) {
+        let verdict = match (refused, attached) {
+            (Some(why), _) => format!("not the Owner's ({why})"),
+            (None, true) => "attached".to_string(),
+            (None, false) => "would attach".to_string(),
+        };
+        rlog("info", &format!("ask: auto quote {kind} {}:{} from {from_channel}:{from_thread} -> {}: {verdict}", link.channel, link.ts, to.0));
+        let line = serde_json::json!({
+            "at": crate::clock::iso8601(now_ms()),
+            "mode": format!("{mode:?}").to_ascii_lowercase(),
+            "kind": kind,
+            "from": format!("{from_channel}:{from_thread}"),
+            "to": format!("{}:{}", to.0, to.1.unwrap_or("new")),
+            "post": format!("{}:{}", link.channel, link.ts),
+            "permalink": link.url,
+            "verdict": verdict,
+        });
+        let path = self.dir.path().join("owner-quotes.jsonl");
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()));
+        if let Err(e) = written {
+            rlog("error", &format!("ask: could not write owner-quotes.jsonl: {e}"));
+        }
     }
 
     /// An agent in `from_channel`/`from_thread` asks the agent in `to_channel` for something: a new
@@ -4992,7 +5062,7 @@ impl Fleet {
         let title = crate::bridge::asks::request_title(title, text);
         // The Owner's posts the request links to, checked here against Slack — the only way the
         // Owner's own words reach the asked agent as theirs
-        let quotes = self.owner_quotes(text, from_channel, from_thread, covers, to_thread.is_some()).await;
+        let quotes = self.owner_quotes(text, from_channel, from_thread, covers, (to_channel, to_thread)).await;
         // Shown under the heading: people see what the gateway checked, and the next hop finds it
         // there when its agent passes this request on
         let named = owner_post_lines(&quotes);
@@ -10309,6 +10379,91 @@ mod ask_tests {
         assert!(env.contains(&format!("ts=\"1700000005.000500\" posted_at=\"{posted}\"")), "{env}");
         assert!(env.contains("\ndeploy it\n</owner_message>"), "{env}");
         assert!(!env.contains("approved=") && !env.to_lowercase().contains("verified approval"), "{env}");
+    }
+
+    /// `AGENTGW_OWNER_QUOTES`: an ask that names nothing carries the post that started the Owner's thread
+    /// and the Owner's newest post (with the question it answers) when `on`; `observe` writes them down
+    /// and attaches nothing; `off` is the old behaviour. A follow-up does not attach again what an
+    /// earlier request in that thread carried.
+    #[tokio::test]
+    async fn an_ask_from_the_owners_thread_carries_its_posts_without_naming_them() {
+        let post = |ts: &str, user: &str, text: &str| crate::chat::FetchedMsg {
+            ts: ts.into(),
+            user: user.into(),
+            text: text.into(),
+            thread_ts: Some("1700000000.000100".into()),
+        };
+        let msgs = vec![
+            post("1700000000.000100", "U_OWNER", "fix the notice link"),
+            post("1700000003.000300", "U_BOT", "ready to deploy d7abe0b?"),
+            post("1700000005.000500", "U_OWNER", "deploy it"),
+            post("1700000006.000600", "U_LEAD", "a reply from the Lead"),
+        ];
+        let run = |name: &'static str, setting: &'static str, msgs: Vec<crate::chat::FetchedMsg>| async move {
+            let mut chat = FakeChat::in_channels(&[("C2", "lead")]);
+            chat.msgs = msgs;
+            let mut r = rig(name, chat);
+            if !setting.is_empty() {
+                std::fs::write(r.fleet.dir.path().join(".env"), format!("AGENTGW_OWNER_QUOTES={setting}\n")).unwrap();
+            }
+            // Woken by the Lead's reply: message_ids name only that, and the text has no link
+            let covers = vec!["1700000006.000600".to_string()];
+            r.fleet.ask("C1", "1700000000.000100", "C2", None, "Please deploy d7abe0b.", None, &covers).await.unwrap();
+            let m = r.msgs.try_recv().unwrap();
+            let q = m.from_agent.expect("from an agent").quotes;
+            let log = std::fs::read_to_string(r.fleet.dir.path().join("owner-quotes.jsonl")).unwrap_or_default();
+            (q, log)
+        };
+
+        let (q, log) = run("autooff", "", msgs.clone()).await;
+        assert!(q.verified.is_empty() && q.unverified.is_empty(), "{q:?}");
+        assert!(log.is_empty(), "{log}");
+
+        let (q, log) = run("autoobs", "observe", msgs.clone()).await;
+        assert!(q.verified.is_empty() && q.unverified.is_empty(), "observe attaches nothing: {q:?}");
+        assert_eq!(log.lines().count(), 2, "{log}");
+        assert!(log.contains("\"kind\":\"root\"") && log.contains("\"kind\":\"latest\"") && log.contains("would attach"), "{log}");
+
+        let (q, log) = run("autoon", "on", msgs.clone()).await;
+        let got: Vec<(&str, &str)> = q.verified.iter().map(|v| (v.ts.as_str(), v.text.as_str())).collect();
+        assert_eq!(got, [("1700000000.000100", "fix the notice link"), ("1700000005.000500", "deploy it")]);
+        assert_eq!(q.verified[1].before.as_ref().unwrap().text, "ready to deploy d7abe0b?", "what the yes answers");
+        assert!(q.unverified.is_empty(), "a post picked up on its own is never named unverified: {q:?}");
+        assert_eq!(log.matches("\"attached\"").count(), 2, "{log}");
+
+        // Someone else's thread: the Owner never wrote, nothing is attached
+        let others: Vec<_> = msgs.iter().map(|m| crate::chat::FetchedMsg { user: "U_ALICE".into(), ..m.clone() }).collect();
+        let (q, _) = run("autoother", "on", others).await;
+        assert!(q.verified.is_empty(), "{q:?}");
+    }
+
+    /// A follow-up into a thread whose earlier request carried the Owner's first post attaches only what is new.
+    #[tokio::test]
+    async fn a_follow_up_does_not_attach_again_what_the_thread_already_carried() {
+        let post = |ts: &str, user: &str, text: &str| crate::chat::FetchedMsg {
+            ts: ts.into(),
+            user: user.into(),
+            text: text.into(),
+            thread_ts: Some("1700000000.000100".into()),
+        };
+        let mut chat = FakeChat::in_channels(&[("C2", "lead")]);
+        // (The fake answers every thread with these: the asking thread and the asked one alike)
+        chat.msgs = vec![
+            post("1700000000.000100", "U_OWNER", "fix the notice link"),
+            post("1700000003.000300", "U_BOT", "ready to deploy?"),
+            post("1700000005.000500", "U_OWNER", "deploy it"),
+            post("1700000006.000600", "U_BOT", ":robot_face: request from <#C1> :bust_in_silhouette: Owner's post, checked by agentgw: \
+                  <https://ws.slack.com/archives/C1/p1700000000000100>  fix it"),
+        ];
+        let mut r = rig("autofollow", chat);
+        std::fs::write(r.fleet.dir.path().join(".env"), "AGENTGW_OWNER_QUOTES=on\n").unwrap();
+        let out = r.fleet.ask("C1", "1700000000.000100", "C2", None, "first", None, &[]).await.unwrap();
+        let _ = r.msgs.try_recv();
+        let thread = out["thread_ts"].as_str().unwrap().to_string();
+        r.fleet.ask("C1", "1700000000.000100", "C2", Some(&thread), "Deploy now.", None, &["1700000003.000300".to_string()]).await.unwrap();
+        let q = r.msgs.try_recv().unwrap().from_agent.expect("from an agent").quotes;
+        let got: Vec<&str> = q.verified.iter().map(|v| v.ts.as_str()).collect();
+        assert_eq!(got, ["1700000005.000500"], "{q:?}");
     }
 
     /// The real second hop: the middle's thread holds the top's request **as Slack gives it
