@@ -52,6 +52,13 @@ struct ThreadActivity {
     /// The agent settled something in this turn: a reply, `no_reply`, or passing the work on with
     /// an ask. A turn in an asked thread that ends without any of these is news to the asker.
     answered_in_turn: bool,
+    /// The last thing the agent posted in this turn was a progress report (`reply` with `kind:
+    /// progress`): it said work is under way, so ending the turn now leaves that work undone
+    /// unless something it started is still going (`waits_in_turn`).
+    progress_last: bool,
+    /// The agent started something in this turn that goes on after the turn ends and wakes it
+    /// again: a background command or subagent, a monitor, a wakeup, or an ask of another channel.
+    waits_in_turn: bool,
     last_activity_ms: u64,
     session_ended: bool,
     /// The agent's window went away in the middle of its work (it crashed, or its tmux server did).
@@ -86,6 +93,8 @@ impl ActivityBook {
             row.turn_started_ms = Some(now);
             row.replied_in_turn = false;
             row.answered_in_turn = false;
+            row.progress_last = false;
+            row.waits_in_turn = false;
         }
         row.in_turn = true;
         row.turn_ended_ms = None;
@@ -182,6 +191,22 @@ impl ActivityBook {
         row.last_report_ms = Some(now);
         row.replied_in_turn = true;
         row.answered_in_turn = true;
+    }
+
+    /// What kind of post [`Self::report`] was: only the last one in the turn counts.
+    pub fn report_kind(&mut self, key: &ThreadKey, progress: bool, now: u64) {
+        self.row(key, now).progress_last = progress;
+    }
+
+    /// The agent started something that outlives the turn (see `waits_in_turn`).
+    pub fn waits(&mut self, key: &ThreadKey, now: u64) {
+        self.row(key, now).waits_in_turn = true;
+    }
+
+    /// The turn so far ends on a progress report with nothing left running to carry the work on:
+    /// the agent said it is doing something and is about to stop doing anything.
+    pub fn ends_on_progress(&self, key: &ThreadKey) -> bool {
+        self.threads.get(key).is_some_and(|r| r.progress_last && !r.waits_in_turn)
     }
 
     /// `no_reply`, or the work passed on with an ask: settled without a post here.

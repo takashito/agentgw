@@ -3394,6 +3394,65 @@ mod tests {
         }
     }
 
+    /// **A turn in an asked thread that ends on "doing X now" with nothing running is pushed once.**
+    /// The agent wrote a progress report and stopped: the asker would wait on work nobody does. A
+    /// background command started in the turn, a push already given, or a reply that is the result
+    /// let the turn end.
+    #[tokio::test]
+    async fn a_turn_ending_on_progress_with_nothing_running_is_pushed_once() {
+        let (mut b, _up, sid) = asked_thread("progress-stop").await;
+        b.workers.warm_mut(&sid).mcp_ready = true;
+        let key = ThreadKey::new("C_ADMIN", ROOT);
+        b.on_turn_start(Some(&key), &LogCtx::default());
+        let progress = |text: &str| {
+            let mut d = dispo("reply", &[ROOT], Some(text), &sid);
+            d.body.as_mut().unwrap().kind = "progress".into();
+            d
+        };
+        let stop = |active: bool| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (
+                HookEvent {
+                    kind: "stop".into(),
+                    session_id: sid.clone(),
+                    payload: serde_json::json!({"stop_hook_active": active}),
+                    respond: Some(tx),
+                },
+                rx,
+            )
+        };
+        b.on_disposition(progress("building and installing on 4 machines now")).await;
+        let (ev, rx) = stop(false);
+        b.on_hook(ev).await;
+        let out = rx.await.unwrap();
+        assert_eq!(out["decision"], "block", "{out}");
+        assert!(out["reason"].as_str().unwrap().contains("kind: progress"), "{out}");
+
+        // The push was given: the next stop goes through whatever it says
+        let (ev, rx) = stop(true);
+        b.on_hook(ev).await;
+        assert_eq!(rx.await.unwrap(), serde_json::json!({}));
+
+        // A background build started after the report: it is waiting, not stalled
+        b.on_turn_start(Some(&key), &LogCtx::default());
+        b.on_disposition(progress("building now")).await;
+        b.on_progress(Some(&key), &serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "t1",
+            "tool_input": {"command": "cargo dist", "run_in_background": true}}));
+        let (ev, rx) = stop(false);
+        b.on_hook(ev).await;
+        assert_eq!(rx.await.unwrap(), serde_json::json!({}));
+
+        // A foreground command does not carry the work on; a result after the report ends it
+        b.on_turn_start(Some(&key), &LogCtx::default());
+        b.on_progress(Some(&key), &serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "t2",
+            "tool_input": {"command": "ls"}}));
+        b.on_disposition(progress("checking")).await;
+        b.on_disposition(dispo("reply", &[ROOT], Some("done: all 4 machines run it"), &sid)).await;
+        let (ev, rx) = stop(false);
+        b.on_hook(ev).await;
+        assert_eq!(rx.await.unwrap(), serde_json::json!({}));
+    }
+
     fn replies_up(rx: &mut mpsc::UnboundedReceiver<crate::bridge::gateway::link::LinkFrame>) -> Vec<(String, String)> {
         let mut out = Vec::new();
         while let Ok(f) = rx.try_recv() {

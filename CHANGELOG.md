@@ -17,6 +17,7 @@ in [README.md](README.md#release-notes).
 - A request a thread makes into its own channel now starts an independent task instead of a linked request. Its replies stay in its own thread, and closing either thread no longer stops the other. Links of this kind made by earlier versions are removed on restart.
 
 ### Fixed
+- When the Claude doing a request posts a progress update ("building now") and then stops without having started anything that is still running, it is now told right away to carry on, or to reply with the result or a question. Before, the requester waited on work nobody was doing until the stall notice minutes later. A Claude waiting on a background task or on another channel's answer can still stop.
 - A message that stays in the agent's input box after it was typed in is now submitted again (Enter is pressed up to three times, 20 seconds apart), instead of sitting there until the notice that it never arrived. Nothing is typed twice. The log now records what the agent's screen showed when this happens.
 
 ## [0.79.0] - 2026-11-30

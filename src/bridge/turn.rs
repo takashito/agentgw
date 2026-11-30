@@ -2995,7 +2995,13 @@ impl Bridge {
         let shown = detail(summary);
         let outcome = match status {
             slack::ToolStatus::Pending => {
-                self.note_activity(|b, now| b.tool_start(key, id, name, &shown, now));
+                let waits = outlives_turn(name, &p["tool_input"]);
+                self.note_activity(|b, now| {
+                    b.tool_start(key, id, name, &shown, now);
+                    if waits {
+                        b.waits(key, now);
+                    }
+                });
                 return;
             }
             slack::ToolStatus::Done => "ok",
@@ -3098,10 +3104,26 @@ impl Bridge {
             }
         }
         if block {
-            bridge::Disposition::block_output(&pending)
-        } else {
-            serde_json::json!({})
+            return bridge::Disposition::block_output(&pending);
         }
+        // A thread another channel's agent asked for, whose turn ends on "I'm doing X now" with
+        // nothing started to do it: the asker waits on work that is not happening, and only hears of
+        // it from the stall watch minutes later. Push once (never after a push: `stop_hook_active`)
+        let progress_only = key.is_some_and(|k| {
+            mcp_ready
+                && !ev.payload["stop_hook_active"].as_bool().unwrap_or(false)
+                && k.split().1.is_some_and(|root| self.asked_and_open(&root))
+                && self.activity.lock().is_ok_and(|b| b.ends_on_progress(k))
+        });
+        if progress_only {
+            ctx.info(
+                "bridge",
+                "stop blocked: the turn ended on a progress reply with nothing left running \
+                 → re-prompting worker to carry on or answer",
+            );
+            return serde_json::json!({ "decision": "block", "reason": PROGRESS_STOP_REASON });
+        }
+        serde_json::json!({})
     }
 
     /// A tool "answered" — drop it from the ledger and settle the progress message.
@@ -3170,7 +3192,11 @@ impl Bridge {
             return;
         }
         if matches!(d.kind, "reply" | "edit") {
-            self.note_activity(|b, now| b.report(&key, now));
+            let progress = d.kind == "reply" && d.body.as_ref().is_some_and(|b| b.kind == "progress");
+            self.note_activity(|b, now| {
+                b.report(&key, now);
+                b.report_kind(&key, progress, now);
+            });
         } else if matches!(d.kind, "no_reply" | "ask") {
             self.note_activity(|b, now| b.answered(&key, now));
         }
@@ -3797,6 +3823,22 @@ fn usage_warning_notice(pct: u32, reset: &str, projected_hit: Option<WallClock>)
 // main loop, which clears the ledger in `on_disposition` above.
 
 /// Send a disposition to main's ledger. Waits if full (dropping it would leave the ledger entry behind).
+/// Handed to an agent whose turn ended on a progress reply with nothing running. **It may still
+/// end** — waiting on something it started earlier is fine — but it has to say so, not leave the
+/// asker reading "doing X now" about work nobody is doing.
+pub const PROGRESS_STOP_REASON: &str = "Your last reply was a progress report (kind: progress) saying work is under way, but you are ending your turn and nothing you started in this turn is still running: no background command, background subagent, monitor, wakeup, or ask to another channel. Ending now leaves that work undone and the asker waiting. Either do the work now (run it, or start it in the background), or reply with kind: done (the result) or kind: question (what you need). If you really are waiting on something started earlier that will wake you (a background task, another channel's answer), you may end your turn now.";
+
+/// Whether a tool call starts something that goes on after the turn ends and wakes the agent
+/// again, so a turn ending right after a progress report is waiting, not stalled.
+pub(crate) fn outlives_turn(name: &str, input: &serde_json::Value) -> bool {
+    let background = input["run_in_background"].as_bool().unwrap_or(false);
+    match name {
+        "Bash" | "PowerShell" | "Agent" | "Task" => background,
+        "Monitor" | "ScheduleWakeup" | "CronCreate" | "Workflow" => true,
+        _ => name.ends_with("__ask_channel"),
+    }
+}
+
 /// The `kind` a `reply` / `edit_message` call gave: `progress`, `question` or `done`, or empty when it gave
 /// none or one of no meaning (read as `done`, so a reply is never kept from the asker by a typo).
 fn reply_kind(args: &serde_json::Value) -> String {
@@ -4453,6 +4495,18 @@ pub async fn execute_tool(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_work_that_goes_on_after_the_turn_counts_as_waiting() {
+        use super::outlives_turn;
+        let bg = serde_json::json!({"command": "cargo dist", "run_in_background": true});
+        let fg = serde_json::json!({"command": "cargo dist"});
+        assert!(outlives_turn("Bash", &bg) && outlives_turn("Agent", &bg));
+        assert!(!outlives_turn("Bash", &fg) && !outlives_turn("Agent", &fg));
+        assert!(outlives_turn("Monitor", &fg) && outlives_turn("ScheduleWakeup", &fg));
+        assert!(outlives_turn("mcp__agentgw__ask_channel", &fg));
+        assert!(!outlives_turn("mcp__agentgw__reply", &fg) && !outlives_turn("Read", &fg));
+    }
 
     #[test]
     fn a_reply_kind_is_one_of_three_or_none() {
