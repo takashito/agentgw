@@ -76,6 +76,10 @@ pub struct Flush {
     pub to: Target,
     pub ts: Option<String>,
     pub blocks: Value,
+    /// The message's `text`: what a notification and a screen without blocks show. Masked like the blocks.
+    pub text: String,
+    /// This draw marks the post done (the last one it gets).
+    pub done: bool,
 }
 
 #[derive(Debug, Default)]
@@ -176,7 +180,7 @@ impl MirrorBook {
             m.dirty = false;
             m.posting = m.ts.is_none();
             m.last_flush_ms = Some(now_ms);
-            out.push(Flush { key: key.clone(), to: m.to.clone(), ts: m.ts.clone(), blocks: render(m) });
+            out.push(Flush { key: key.clone(), to: m.to.clone(), ts: m.ts.clone(), blocks: render(m), text: fallback(m), done: m.done });
             if m.done && m.ts.is_some() {
                 finished.push(key.clone());
             }
@@ -200,6 +204,23 @@ fn heading(link: Option<&str>, title: Option<&str>, done: bool) -> String {
     } else {
         crate::t!(":hourglass_flowing_sand: *Progress in {there}*{about}", ":hourglass_flowing_sand: *{there}の途中経過*{about}")
     }
+}
+
+/// The message's `text`: the heading without the link, and the report's first line. Shown where the
+/// blocks are not (a notification, a screen reader, `conversations.history` read as text).
+fn fallback(m: &Mirror) -> String {
+    let about = m.to.title.as_deref().filter(|t| !t.is_empty()).map(|t| format!(" — {t}")).unwrap_or_default();
+    let head = if m.done {
+        crate::t!("✅ Progress in the asked thread{about} — answered", "✅ 依頼先のスレッドの途中経過{about} — 完了")
+    } else {
+        crate::t!("⏳ Progress in the asked thread{about}", "⏳ 依頼先のスレッドの途中経過{about}")
+    };
+    let first = m.progress.as_deref().and_then(|p| p.trim().lines().next()).map(|l| clip_chars(l, 150));
+    let text = match first {
+        Some(l) if !l.is_empty() => format!("{head}\n{l}"),
+        _ => head,
+    };
+    crate::bridge::activity::redact(&text)
 }
 
 /// The first [`PROGRESS_LINES`] lines and [`PROGRESS_CHARS`] characters, closed with `…` when cut.
@@ -341,6 +362,19 @@ mod tests {
     }
 
     #[test]
+    fn the_text_names_the_ask_and_says_when_it_is_done() {
+        let mut b = MirrorBook::default();
+        b.on_progress(&key(), to(), "Half way\nmore", 0);
+        let f = b.take_dirty(0).remove(0);
+        assert!(f.text.contains("the ask") && f.text.contains("Half way") && !f.text.contains("more"), "{}", f.text);
+        assert!(!f.done);
+        b.set_posted(&key(), Some("1.5".into()), None);
+        b.on_done(&key());
+        let f = b.take_dirty(MIN_GAP_MS).remove(0);
+        assert!(f.done && f.text.contains("✅"), "{}", f.text);
+    }
+
+    #[test]
     fn rewrites_are_paced() {
         let mut b = MirrorBook::default();
         b.on_progress(&key(), to(), "a", 0);
@@ -395,9 +429,11 @@ mod tests {
         ]);
         b.on_sticky(&key(), to(), &sticky, 0);
         b.on_progress(&key(), to(), &format!("token is {secret}"), 0);
-        let s = b.take_dirty(0)[0].blocks.to_string();
+        let f = b.take_dirty(0).remove(0);
+        let s = f.blocks.to_string();
         assert!(!s.contains("1234567890-abcdefghijkl"), "{s}");
         assert!(s.contains("***"), "{s}");
+        assert!(!f.text.contains("1234567890-abcdefghijkl") && f.text.contains("***"), "{}", f.text);
     }
 
     #[test]

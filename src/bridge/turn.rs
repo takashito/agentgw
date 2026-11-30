@@ -3319,10 +3319,24 @@ impl Bridge {
             }
             m.take_dirty(now)
         };
-        let alt = crate::t!("Progress of an ask", "依頼の途中経過");
         for f in flushes {
-            let (api, book, alt) = (self.deps.slack.clone(), self.mirror.clone(), alt.clone());
+            let (api, book, alt) = (self.deps.slack.clone(), self.mirror.clone(), f.text.clone());
             let ctx = LogCtx { session_id: None, thread_key: Some(f.key.clone()) };
+            // What goes out, as sent (already masked): the only record of what the copy shows, since
+            // reading a post's blocks back from Slack is not open to us
+            ctx.info(
+                "bridge",
+                &format!(
+                    "ask progress copy {} {}:{}{}{}: text={:?} blocks={}",
+                    if f.ts.is_some() { "update" } else { "post" },
+                    f.to.channel,
+                    f.to.thread_ts,
+                    f.ts.as_deref().map(|t| format!(" {t}")).unwrap_or_default(),
+                    if f.done { " (marked done)" } else { "" },
+                    f.text,
+                    f.blocks
+                ),
+            );
             tokio::spawn(async move {
                 match f.ts {
                     Some(ts) => {
