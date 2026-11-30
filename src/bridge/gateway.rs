@@ -11861,6 +11861,78 @@ mod ask_tests {
         }
     }
 
+    /// End to end through the gateway's receiving path (test posts, by a test user): #C1's thread asked
+    /// #C2, which asked #C3, which asked #C4. A person types `exit` in #C1's thread: the post goes on to
+    /// the machine, whose `exit` sends `AskEnded` (`bridge::tests::exit_sends_ask_ended_from_either_side`
+    /// covers that half); the three asks below close and their agents are told to stop, the deepest
+    /// first. The person writes in #C1's thread again: the three open again from the top down, each
+    /// handed "carry on" from the thread that asked it, and #C1's thread gets one list.
+    #[tokio::test]
+    async fn exit_then_writing_again_stops_and_resumes_a_three_level_tree() {
+        let mut r = rig("exit-resume-e2e", FakeChat::in_channels(&[("C2", "top"), ("C3", "middle"), ("C4", "bottom")]));
+        std::fs::write(r.fleet.dir.path().join(".env"), "AGENTGW_RESUME_AFTER_EXIT=on\n").unwrap();
+        let top = r.fleet.ask("C1", "1.1", "C2", None, "[test] plan", Some("OPS-40 test top"), &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        let middle = r.fleet.ask("C2", &top, "C3", None, "[test] build", Some("OPS-40 test middle"), &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        let bottom = r.fleet.ask("C3", &middle, "C4", None, "[test] wait", Some("OPS-40 test bottom"), &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        while r.msgs.try_recv().is_ok() {}
+        // 1. A person types `exit` in #C1's thread: the gateway passes it on to the machine
+        let secs = now_ms() / 1000;
+        let exit = serde_json::json!({"channel": "C1", "user": "U_TESTER", "text": "exit", "ts": format!("{secs}.000100"), "thread_ts": "1.1"});
+        r.fleet.on_event("message", &exit).await;
+        let passed = std::iter::from_fn(|| r.msgs.try_recv().ok()).any(|m| m.channel == "C1" && m.text == "exit");
+        assert!(passed, "the exit reaches the machine");
+        // ...whose exit tells the gateway
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: "exit".into() }).await;
+        let stopped: Vec<(String, DeliveryKind)> = std::iter::from_fn(|| r.msgs.try_recv().ok())
+            .map(|m| (m.channel.clone(), m.from_agent.unwrap().kind))
+            .collect();
+        assert_eq!(stopped, vec![("C4".into(), DeliveryKind::End), ("C3".into(), DeliveryKind::End), ("C2".into(), DeliveryKind::End)], "stopped, the deepest first");
+        for t in [&top, &middle, &bottom] {
+            assert_eq!(r.fleet.asks.lock().await[t].1.state, AskState::Ended, "{t}");
+        }
+        // A second copy of the `exit` post (Slack sends some twice) resumes nothing
+        r.fleet.on_event("message", &exit).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(r.fleet.asks.lock().await[&top].1.state, AskState::Ended);
+        while r.msgs.try_recv().is_ok() {}
+        // 2. The person writes in #C1's thread again
+        let before = calls(&r.api).len();
+        let back = serde_json::json!({"channel": "C1", "user": "U_TESTER", "text": "[test] carry on", "ts": format!("{}.000100", secs + 60), "thread_ts": "1.1"});
+        r.fleet.on_event("message", &back).await;
+        let mut got: Vec<(String, String, String, String)> = Vec::new();
+        for _ in 0..100 {
+            while let Ok(m) = r.msgs.try_recv() {
+                let o = m.from_agent.clone();
+                got.push((m.channel.clone(), m.thread_ts.clone().unwrap_or_default(), o.as_ref().and_then(|o| o.thread_ts.clone()).unwrap_or_default(), m.text.clone()));
+            }
+            if got.iter().filter(|g| g.3 == crate::bridge::asks::RESUME_NOTE).count() == 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let resumed: Vec<(String, String, String)> = got.iter().filter(|g| g.3 == crate::bridge::asks::RESUME_NOTE).map(|g| (g.0.clone(), g.1.clone(), g.2.clone())).collect();
+        assert_eq!(
+            resumed,
+            vec![("C2".into(), top.clone(), "1.1".into()), ("C3".into(), middle.clone(), top.clone()), ("C4".into(), bottom.clone(), middle.clone())],
+            "top down, each from the thread that asked it; got {got:?}"
+        );
+        assert!(got.iter().any(|g| g.0 == "C1" && g.3 == "[test] carry on"), "the post itself still reaches #C1's machine");
+        for t in [&top, &middle, &bottom] {
+            let row = r.fleet.asks.lock().await[t].1.clone();
+            assert_eq!((row.state, row.outstanding, row.exit_closed.is_none()), (AskState::Approved, true, true), "{t}");
+        }
+        let lists: Vec<String> = calls(&r.api)[before..].iter().filter(|c| c.starts_with("post C1 1.1 ")).cloned().collect();
+        assert_eq!(lists.len(), 1, "{lists:?}");
+        assert!(["OPS-40 test top", "OPS-40 test middle", "OPS-40 test bottom"].iter().all(|t| lists[0].contains(t)), "{}", lists[0]);
+        // The answers flow up again, and writing once more resumes nothing twice
+        r.fleet.on_machine_frame("parent", reply_frame(&top, "reply", "[test] done")).await;
+        assert!(std::iter::from_fn(|| r.msgs.try_recv().ok()).any(|m| m.channel == "C1" && m.text == "[test] done"));
+        let more = serde_json::json!({"channel": "C1", "user": "U_TESTER", "text": "[test] again", "ts": format!("{}.000100", secs + 120), "thread_ts": "1.1"});
+        r.fleet.on_event("message", &more).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!std::iter::from_fn(|| r.msgs.try_recv().ok()).any(|m| m.text == crate::bridge::asks::RESUME_NOTE));
+    }
+
     /// The gateway sees a person's post in the thread: a word command (`status`) does not resume the
     /// tree, a real post does.
     #[tokio::test]
