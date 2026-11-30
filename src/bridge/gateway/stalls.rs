@@ -171,7 +171,6 @@ impl Fleet {
             tick.tick().await;
             self.stall_round(now_ms()).await;
             self.nudge_round(now_ms()).await;
-            self.long_run_round(now_ms()).await;
         }
     }
 

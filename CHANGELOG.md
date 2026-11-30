@@ -8,9 +8,6 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
-### Added
-- `AGENTGW_LONG_RUN_NOTICES` (in the gateway's `.env`; `off` by default, `observe` or `on`): when the Claude doing a request keeps working for `AGENTGW_LONG_RUN_MINUTES` minutes (30 by default) without posting anything back, the thread that made the request is told what it is doing, so it can check in before the final answer. A progress reply starts the count again.
-
 ## [0.79.0] - 2026-11-30
 
 Most of this release improves requests: the Claude in one Slack channel can hand a piece of work to the Claude in another channel with `ask_channel`. The work runs in a new thread in that channel, and its reply comes back to the thread that made the request. A thread doing a request can make requests of its own, so one piece of work can pass through several threads.
