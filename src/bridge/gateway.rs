@@ -1990,7 +1990,9 @@ struct ClosedLine {
 /// (`how`: `exit` / `done` / `end_session`, empty = `exit` from an older machine), what that did to
 /// them (their agents stop, finished or not), how to carry on, and each request by name with whether
 /// it was cut off mid-work or had already answered. A bare list of channel links said none of this.
-fn closed_notice(how: &str, lines: &[ClosedLine]) -> String {
+/// `reopen`: a follow-up from the asking channel opens a closed request again
+/// (`AGENTGW_REOPEN_ASKS=on`), so the notice says so instead of "ask again".
+fn closed_notice(how: &str, lines: &[ClosedLine], reopen: bool) -> String {
     let n = lines.len();
     // "and the ones they made" only when some were made further down: said always, it read as more
     // closing than there was
@@ -2033,10 +2035,17 @@ fn closed_notice(how: &str, lines: &[ClosedLine]) -> String {
             "`exit` でこのスレッドのセッションを終了したので、このスレッドが出していた依頼 {n} 件も閉じました。"
         ),
     };
-    let after = crate::t!(
-        "A closed request's agent stops, even if its work is not finished. Writing here again resumes this thread, not these requests: ask again for any that is still needed.",
-        "閉じた依頼のエージェントは、作業の途中でも止まります。このスレッドにまた書けばこのスレッドは再開しますが、閉じた依頼は戻りません。まだ要る物は、もう一度頼んでください。"
-    );
+    let after = if reopen {
+        crate::t!(
+            "A closed request's agent stops, even if its work is not finished. Writing here again resumes this thread; to go on with a request, send it a follow-up — the same thread opens again and its agent carries on from where it stopped.",
+            "閉じた依頼のエージェントは、作業の途中でも止まります。このスレッドにまた書けばこのスレッドは再開します。依頼を続けるときは、その依頼のスレッドに続きを送れば、同じスレッドが開き直り、エージェントは止まった所から続けます。"
+        )
+    } else {
+        crate::t!(
+            "A closed request's agent stops, even if its work is not finished. Writing here again resumes this thread, not these requests: ask again for any that is still needed.",
+            "閉じた依頼のエージェントは、作業の途中でも止まります。このスレッドにまた書けばこのスレッドは再開しますが、閉じた依頼は戻りません。まだ要る物は、もう一度頼んでください。"
+        )
+    };
     let list = lines
         .iter()
         .map(|l| {
@@ -4199,7 +4208,7 @@ impl Fleet {
                             let to = Some(to_channel.as_str()).filter(|c| !c.is_empty());
                             fleet.end_idle_asks(&from_channel, to, (days * 86_400_000.0) as u64, canceled, now_ms()).await
                         }
-                        None => fleet.end_ask(&from_channel, &from_thread, &to_channel, &to_thread, canceled).await,
+                        None => fleet.end_ask(&from_channel, &from_thread, &to_channel, &crate::bridge::asks::plain_ts(&to_thread), canceled).await,
                     };
                     if !fleet.send_frame(&machine, &link::LinkFrame::AskAnswer { req_id, result }).await {
                         rlog("info", &format!("{machine}: could not return an end_ask's answer (link dropped)"));
@@ -4209,7 +4218,7 @@ impl Fleet {
             link::LinkFrame::ThreadActivity { req_id, from_channel, from_thread, to_channel, to_thread } => {
                 let (fleet, machine) = (self.clone(), bridge_id.to_string());
                 tokio::spawn(async move {
-                    let result = fleet.thread_activity(&from_channel, &from_thread, &to_channel, &to_thread).await;
+                    let result = fleet.thread_activity(&from_channel, &from_thread, &to_channel, &crate::bridge::asks::plain_ts(&to_thread)).await;
                     if !fleet.send_frame(&machine, &link::LinkFrame::AskAnswer { req_id, result }).await {
                         rlog("info", &format!("{machine}: could not return a thread_activity answer (link dropped)"));
                     }
@@ -5208,6 +5217,9 @@ impl Fleet {
         use crate::bridge::asks::{AgentDelivery, DIRECT_ASKS_KEY, DIRECT_NOTE, DeliveryKind, Switch, check_follow_up, check_new, owner_post_lines};
         use crate::bridge::state::{AskState, AskedFrom};
         let note = "The reply arrives as a message in your thread. Do not poll or wait.";
+        // A permalink's number for the thread is read as its ts (it used to be refused as unknown)
+        let plain = to_thread.map(crate::bridge::asks::plain_ts);
+        let to_thread = plain.as_deref();
         let given = title.map(str::trim).filter(|t| !t.is_empty());
         let auto = crate::bridge::asks::TitleMode::of(self.setting(&[crate::bridge::asks::AUTO_TITLES_KEY]).as_deref())
             .title(&crate::bridge::asks::auto_title(title, text));
@@ -5238,8 +5250,11 @@ impl Fleet {
                 }
                 _ => None,
             };
-            // Closed from afar (in bulk, or by another thread): carrying on opens it again
-            let row = if middles.is_none() && crate::bridge::asks::reopens(row.as_ref(), from_channel) {
+            // Closed from afar (in bulk, or by another thread) — or closed in any way, with
+            // `AGENTGW_REOPEN_ASKS=on`: carrying on opens it again, in the same thread, and its agent
+            // picks up the conversation where it stopped
+            let reopen = Switch::of(self.setting(&[crate::bridge::asks::REOPEN_ASKS_KEY]).as_deref());
+            let row = if middles.is_none() && crate::bridge::asks::reopens(row.as_ref(), from_channel, reopen) {
                 if !online {
                     return Err("the machine for that channel is offline".into());
                 }
@@ -5247,11 +5262,22 @@ impl Fleet {
                     r.state = AskState::Approved;
                     r.reopenable = false;
                     r.stop_owed = None;
+                    r.origin_closed = false;
                 })
                 .await;
                 rlog("info", &format!("ask: {to_channel}:{thread} opened again by a follow-up from {from_channel}:{from_thread}"));
-                row.map(|r| AskedFrom { state: AskState::Approved, reopenable: false, stop_owed: None, ..r })
+                row.map(|r| AskedFrom { state: AskState::Approved, reopenable: false, stop_owed: None, origin_closed: false, ..r })
             } else {
+                if middles.is_none() && crate::bridge::asks::would_reopen(row.as_ref(), from_channel, reopen) {
+                    rlog("info", &format!("ask: {to_channel}:{thread} is closed; a follow-up from {from_channel}:{from_thread} would open it again (reopen: {reopen:?})"));
+                    if reopen == Switch::Observe {
+                        let link = self.api.get_permalink(to_channel, thread).await.unwrap_or_default();
+                        return Err(format!(
+                            "this exchange has ended ({link}); ask again in a new thread. (With the gateway's AGENTGW_REOPEN_ASKS=on, \
+                             this follow-up would open that thread again instead.)"
+                        ));
+                    }
+                }
                 row
             };
             match (&middles, row.as_ref()) {
@@ -5550,6 +5576,15 @@ impl Fleet {
                     "<#{from_channel}> closed this thread without completing it.",
                     "<#{from_channel}> がこのスレッドを、完了にせずに閉じました。"
                 ),
+            };
+            let said = if self.reopen_on() {
+                let more = crate::t!(
+                    "A follow-up from <#{from_channel}> opens this thread again, and its agent carries on from here.",
+                    "<#{from_channel}> から続きが届けば、このスレッドは開き直り、エージェントはここから続けます。"
+                );
+                format!("{said} {more}")
+            } else {
+                said
             };
             let delivered = self.stop_agent(s, &said).await;
             let outcome = if s.canceled { "canceled" } else { "done" };
@@ -5951,6 +5986,12 @@ impl Fleet {
         if let Err(e) = self.api.post_markdown(&prev.channel, &said, Some(&prev.thread_ts)).await {
             rlog("error", &format!("ask: could not tell {}:{} it was taken over: {e}", prev.channel, prev.thread_ts));
         }
+    }
+
+    /// `AGENTGW_REOPEN_ASKS=on`: any closed exchange opens again on a follow-up from the asking channel.
+    fn reopen_on(&self) -> bool {
+        crate::bridge::asks::Switch::of(self.setting(&[crate::bridge::asks::REOPEN_ASKS_KEY]).as_deref())
+            == crate::bridge::asks::Switch::On
     }
 
     async fn edit_ask(&self, channel: &str, thread: &str, f: impl FnOnce(&mut crate::bridge::state::AskedFrom)) {
@@ -6384,7 +6425,7 @@ impl Fleet {
             let link = self.api.get_permalink(&s.channel, &s.thread).await.unwrap_or_default();
             shown.push(ClosedLine { depth, name, link, title: s.title.clone(), owed: s.owed });
         }
-        self.post(channel, Some(thread), &closed_notice(how, &shown)).await;
+        self.post(channel, Some(thread), &closed_notice(how, &shown, self.reopen_on())).await;
     }
 
     /// `exit` (or `end_session`) in `channel`/`thread`: an exchange asked into it ends, and every
@@ -7541,7 +7582,7 @@ mod tests {
             ClosedLine { depth: 0, name: "#agentops".into(), link: "https://slack/a".into(), title: "OPS-38 fix the errors".into(), owed: true },
             ClosedLine { depth: 1, name: "#agentgw".into(), link: String::new(), title: String::new(), owed: false },
         ];
-        let text = closed_notice("exit", &lines);
+        let text = closed_notice("exit", &lines, false);
         assert_eq!(
             text,
             ":lock: `exit` ended this thread's session, so the 2 requests it had made (and the ones they made) were closed too.\n\
@@ -7550,12 +7591,12 @@ mod tests {
              • #agentgw — :white_check_mark: had already answered"
         );
         // An older machine does not say what ended it: read as `exit`
-        assert_eq!(closed_notice("", &lines), text);
-        assert!(closed_notice("done", &lines[..1]).starts_with(":lock: `done` ended this thread's session, so the request it had made was closed too."));
-        assert!(closed_notice("end_session", &lines[..1]).starts_with(":lock: Claude ended this thread's session"));
+        assert_eq!(closed_notice("", &lines, false), text);
+        assert!(closed_notice("done", &lines[..1], false).starts_with(":lock: `done` ended this thread's session, so the request it had made was closed too."));
+        assert!(closed_notice("end_session", &lines[..1], false).starts_with(":lock: Claude ended this thread's session"));
         // Two requests made by this thread alone: no "the ones they made"
         let flat = vec![lines[0].clone(), ClosedLine { depth: 0, ..lines[1].clone() }];
-        assert!(closed_notice("exit", &flat).starts_with(":lock: `exit` ended this thread's session, so the 2 requests it had made were closed too.\n"));
+        assert!(closed_notice("exit", &flat, false).starts_with(":lock: `exit` ended this thread's session, so the 2 requests it had made were closed too.\n"));
     }
 
     /// The asker is told who ended the exchange: its Claude (`end_session`) is not "a person".
@@ -7570,7 +7611,7 @@ mod tests {
     #[test]
     fn the_closed_notice_mentions_nobody() {
         let lines = vec![ClosedLine { depth: 0, name: "#a".into(), link: "https://slack/a".into(), title: "t".into(), owed: true }];
-        let text = closed_notice("exit", &lines);
+        let text = closed_notice("exit", &lines, false);
         assert!(!text.contains("<@") && !text.contains("<!"), "{text}");
     }
 
@@ -7579,7 +7620,7 @@ mod tests {
     fn the_closed_notice_in_japanese() {
         let _ja = crate::i18n::pin(crate::i18n::Lang::Ja);
         let lines = vec![ClosedLine { depth: 0, name: "#a".into(), link: String::new(), title: "WORK-1 題".into(), owed: true }];
-        let text = closed_notice("exit", &lines);
+        let text = closed_notice("exit", &lines, false);
         assert!(text.starts_with(":lock: `exit` でこのスレッドのセッションを終了したので、このスレッドが出していた依頼も閉じました。"), "{text}");
         assert!(text.contains("• #a WORK-1 題 — :octagonal_sign: 途中で止めた"), "{text}");
     }
@@ -11492,6 +11533,59 @@ mod ask_tests {
         assert_eq!(r.fleet.asks.lock().await[&thread].1.state, AskState::Ended);
         r.fleet.on_machine_frame("parent", reply_frame(&thread, "reply", "done")).await;
         assert!(r.msgs.try_recv().is_err());
+    }
+
+    /// `AGENTGW_REOPEN_ASKS`: an exchange the asking thread closed itself (or an `exit` above closed)
+    /// is refused a follow-up when off; observe refuses it too, naming the closed thread; on opens the
+    /// same thread again and hands the follow-up to its agent. Another channel is refused in any mode.
+    #[tokio::test]
+    async fn reopen_asks_setting_opens_any_closed_exchange_on_a_follow_up() {
+        for setting in ["off", "observe", "on"] {
+            let mut r = rig(&format!("reopen-{setting}"), FakeChat::in_channels(&[("C2", "repo")]));
+            std::fs::write(r.fleet.dir.path().join(".env"), format!("AGENTGW_REOPEN_ASKS={setting}\n")).unwrap();
+            let t = r.fleet.ask("C1", "1.1", "C2", None, "look", None, &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+            r.fleet.end_ask("C1", "1.1", "C2", &t, false).await.unwrap();
+            assert!(!r.fleet.asks.lock().await[&t].1.reopenable, "closed by its own thread: not marked");
+            while r.msgs.try_recv().is_ok() {}
+            let closed_line = calls(&r.api).into_iter().find(|c| c.starts_with(&format!("post_md C2 {t} ")) && c.contains("marked this thread done")).unwrap();
+            assert_eq!(closed_line.contains("opens this thread again"), setting == "on", "{setting}: {closed_line}");
+            assert!(r.fleet.ask("C9", "9.9", "C2", Some(&t), "me too", None, &[]).await.is_err(), "{setting}: another channel");
+            let out = r.fleet.ask("C1", "1.1", "C2", Some(&t), "one more thing", None, &[]).await;
+            let row = r.fleet.asks.lock().await[&t].1.clone();
+            match setting {
+                "on" => {
+                    assert_eq!(out.unwrap()["thread_ts"], t.as_str());
+                    assert_eq!((row.state, row.outstanding), (AskState::Approved, true));
+                    let m = r.msgs.try_recv().unwrap();
+                    assert_eq!((m.thread_ts.as_deref(), m.text.as_str()), (Some(t.as_str()), "one more thing"));
+                }
+                _ => {
+                    let why = out.unwrap_err();
+                    assert!(why.contains("has ended"), "{why}");
+                    assert_eq!(why.contains("AGENTGW_REOPEN_ASKS=on"), setting == "observe", "{setting}: {why}");
+                    assert_eq!(row.state, AskState::Ended);
+                    assert!(r.msgs.try_recv().is_err());
+                }
+            }
+        }
+    }
+
+    /// With reopen on, an exchange an `exit` above closed opens again on a follow-up from the thread
+    /// that asked it once that thread is back, and its replies are passed on again.
+    #[tokio::test]
+    async fn with_reopen_on_an_exchange_closed_by_exit_carries_on() {
+        let (mut r, thread) = approved("reopen-exit").await;
+        std::fs::write(r.fleet.dir.path().join(".env"), "AGENTGW_REOPEN_ASKS=on\n").unwrap();
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new() }).await;
+        while r.msgs.try_recv().is_ok() {}
+        let row = r.fleet.asks.lock().await[&thread].1.clone();
+        assert_eq!((row.state, row.origin_closed), (AskState::Ended, true));
+        r.fleet.ask("C1", "1.1", "C2", Some(&thread), "carry on", None, &[]).await.unwrap();
+        let row = r.fleet.asks.lock().await[&thread].1.clone();
+        assert_eq!((row.state, row.origin_closed, row.outstanding), (AskState::Approved, false, true));
+        while r.msgs.try_recv().is_ok() {}
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "reply", "here it is")).await;
+        assert!(r.msgs.try_recv().is_ok(), "the reply goes back to the thread that asked");
     }
 
     /// Top → Middle → repo: the top closes the middle's thread, and the leaf's thread closes with it.
