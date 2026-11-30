@@ -8,6 +8,11 @@
 //! and left alone. **The post is kept**: a later ask from the same thread rewrites that same post,
 //! now listing only the asks under way, instead of adding another post to the thread.
 //!
+//! **Kept near the bottom.** A post rewritten in place sinks out of sight as the thread goes on. When
+//! what the board says changes and posts came after it, it is posted again at the bottom and the old
+//! post deleted, at most every five minutes (each move is a new reply people following the thread see).
+//! Written in `AGENTGW_BOARD_LANG` (`ja` / `en`, English by default).
+//!
 //! What each thread shows, in words a person reads: working, waiting (on a person, on its own ask
 //! below, or for the next instruction after answering), stopped (still for the stall time, its turn
 //! failed, its agent gone), cannot be read (its machine offline), or finished.
@@ -25,8 +30,12 @@
 use super::*;
 use crate::bridge::gateway::perms::LeadMode as BoardMode;
 use crate::bridge::state::{AskState, AskedFrom};
+use crate::i18n::Lang;
 
 const MODE_KEY: [&str; 1] = ["AGENTGW_ASK_BOARD"];
+/// The language the board is written in (`ja` / `en`, default English). Everything else the gateway posts
+/// is English; the board is read by the person who asked, at a glance, so it may be in their language.
+const LANG_KEY: [&str; 1] = ["AGENTGW_BOARD_LANG"];
 const LOG_FILE: &str = "ask-board.jsonl";
 const FILE: &str = "ask-boards.json";
 const ROUND: std::time::Duration = std::time::Duration::from_secs(60);
@@ -126,7 +135,9 @@ pub struct Line {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
-    Working(String),
+    /// Thinking or running a command. Which command is not shown: a command line means nothing to the
+    /// person reading the board, and it can carry paths and values that are not theirs to read.
+    Working,
     WaitingPerson,
     WaitingBelow,
     /// Answered and waiting for the next instruction (or for `end_ask`).
@@ -155,14 +166,7 @@ pub fn status(snap: Option<&serde_json::Value>, open: bool, outstanding: bool, b
         return Status::Stopped(now.saturating_sub(still.quiet_ms));
     }
     match snap["state"].as_str().unwrap_or_default() {
-        "running_tool" => {
-            let r = &snap["running"][0];
-            let detail = r["detail"].as_str().unwrap_or_default().lines().next().unwrap_or_default().replace('`', "'");
-            let detail: String = detail.chars().take(60).collect();
-            let tool = r["tool"].as_str().unwrap_or_default();
-            Status::Working(if detail.is_empty() { tool.to_string() } else { format!("{tool}: {detail}") })
-        }
-        "thinking" => Status::Working(String::new()),
+        "running_tool" | "thinking" => Status::Working,
         "waiting_for_permission" | "waiting_for_person" => Status::WaitingPerson,
         "turn_failed" => Status::Failed,
         "agent_gone" => Status::Gone,
@@ -177,24 +181,37 @@ fn hhmm(ms: u64) -> String {
     crate::clock::iso8601_shown(ms).get(11..16).unwrap_or_default().to_string()
 }
 
+/// Words in the board's language.
+fn say(lang: Lang, en: &str, ja: &str) -> String {
+    match lang {
+        Lang::En => en.to_string(),
+        Lang::Ja => ja.to_string(),
+    }
+}
+
 impl Status {
-    fn shown(&self) -> String {
+    fn shown(&self, lang: Lang) -> String {
         match self {
-            Status::Working(w) if w.is_empty() => crate::t!(":large_green_circle: working", ":large_green_circle: 動いている"),
-            Status::Working(w) => crate::t!(":large_green_circle: working (`{w}`)", ":large_green_circle: 動いている(`{w}`)"),
-            Status::WaitingPerson => crate::t!(":large_yellow_circle: waiting for a person to decide", ":large_yellow_circle: 人の判断を待っている"),
-            Status::WaitingBelow => crate::t!(":large_yellow_circle: waiting on its own asks below", ":large_yellow_circle: 下の依頼の返事を待っている"),
-            Status::Answered => crate::t!(":large_yellow_circle: answered, waiting for the next instruction", ":large_yellow_circle: 返事をして、次の指示を待っている"),
-            Status::Received => crate::t!(":large_yellow_circle: just handed the request", ":large_yellow_circle: 依頼を受け取ったところ"),
+            Status::Working => say(lang, ":large_green_circle: working on it", ":large_green_circle: 作業中"),
+            Status::WaitingPerson => say(lang, ":raising_hand: waiting for a person to decide", ":raising_hand: 人の判断を待っている"),
+            Status::WaitingBelow => {
+                say(lang, ":hourglass_flowing_sand: waiting for answers to the asks it made", ":hourglass_flowing_sand: 自分が出した依頼の返事を待っている")
+            }
+            Status::Answered => say(
+                lang,
+                ":speech_balloon: answered; not closed yet (waiting for the next instruction)",
+                ":speech_balloon: 返事済み・まだ閉じていない(次の指示待ち)",
+            ),
+            Status::Received => say(lang, ":inbox_tray: just received the request", ":inbox_tray: 依頼を受け取ったところ"),
             Status::Stopped(at) => {
                 let t = hhmm(*at);
-                crate::t!(":red_circle: stopped (no movement since {t})", ":red_circle: 止まった({t} から動きなし)")
+                say(lang, &format!(":red_circle: stopped (no movement since {t})"), &format!(":red_circle: 止まっている({t} から動きなし)"))
             }
-            Status::Failed => crate::t!(":red_circle: stopped (its last turn failed)", ":red_circle: 止まった(最後のターンが失敗)"),
-            Status::Gone => crate::t!(":red_circle: stopped (its agent went away)", ":red_circle: 止まった(エージェントが落ちた)"),
-            Status::Unreadable => crate::t!(":white_circle: cannot be read (machine offline?)", ":white_circle: 様子が読めない(マシンがオフライン?)"),
+            Status::Failed => say(lang, ":red_circle: stopped (its last turn failed)", ":red_circle: 止まっている(最後の作業が失敗)"),
+            Status::Gone => say(lang, ":red_circle: stopped (its agent went away)", ":red_circle: 止まっている(エージェントが落ちた)"),
+            Status::Unreadable => say(lang, ":white_circle: cannot be read (machine offline?)", ":white_circle: 様子が読めない(マシンがオフライン?)"),
             // Closed, however: whether its answer came first is not kept, so it is not called "finished"
-            Status::Finished => crate::t!(":lock: closed", ":lock: 閉じた"),
+            Status::Finished => say(lang, ":lock: closed", ":lock: 閉じた"),
         }
     }
 }
@@ -203,7 +220,7 @@ impl Status {
 ///
 /// Kept within `budget` characters: finished threads with nothing open below them are only counted, and
 /// when what is left is still too long, the lines that do not fit are counted at the end.
-pub fn render(lines: &[Line], budget: usize) -> String {
+pub fn render(lines: &[Line], budget: usize, lang: Lang) -> String {
     // A finished line stays when something under it (deeper, before the next line at its depth) is open
     let keep: Vec<bool> = (0..lines.len())
         .map(|i| {
@@ -215,14 +232,18 @@ pub fn render(lines: &[Line], budget: usize) -> String {
         })
         .collect();
     let finished = keep.iter().filter(|k| !**k).count();
-    let shown: Vec<String> = lines.iter().zip(&keep).filter(|(_, k)| **k).map(|(l, _)| line(l)).collect();
+    let shown: Vec<String> = lines.iter().zip(&keep).filter(|(_, k)| **k).map(|(l, _)| line(l, lang)).collect();
     let tail = |more: usize| {
         let mut parts = Vec::new();
         if more > 0 {
-            parts.push(crate::t!("…and {more} more", "…ほか {more} 件"));
+            parts.push(say(lang, &format!("…and {more} more"), &format!("…ほか {more} 件")));
         }
         if finished > 0 {
-            parts.push(crate::t!(":lock: {finished} closed", ":lock: 閉じた依頼 {finished} 件"));
+            parts.push(say(
+                lang,
+                &format!(":lock: {finished} more asks from this thread are closed"),
+                &format!(":lock: ほかに、このスレッドから出して、もう閉じた依頼 {finished} 件"),
+            ));
         }
         parts.join("\n")
     };
@@ -249,34 +270,31 @@ pub fn render(lines: &[Line], budget: usize) -> String {
 }
 
 /// What a board says that is worth moving it to the bottom for: which threads it lists and the state of
-/// each, leaving out the command a working thread is running (that changes every round, and moving the
-/// post each time would tell the people following the thread of a new reply every minute).
+/// each, whatever the budget cuts.
 pub fn gist(lines: &[Line]) -> String {
-    let plain: Vec<Line> = lines
-        .iter()
-        .map(|l| Line {
-            status: match &l.status {
-                Status::Working(_) => Status::Working(String::new()),
-                s => s.clone(),
-            },
-            ..l.clone()
-        })
-        .collect();
-    render(&plain, usize::MAX)
+    render(lines, usize::MAX, Lang::En)
 }
 
-fn line(l: &Line) -> String {
+fn line(l: &Line, lang: Lang) -> String {
     let indent = "    ".repeat(l.depth);
     let title = if l.title.is_empty() { String::new() } else { format!(" {}", l.title) };
-    format!("{indent}• [{}]({}){title} — {}", l.name, l.link, l.status.shown())
+    format!("{indent}• [{}]({}){title} — {}", l.name, l.link, l.status.shown(lang))
 }
 
-fn heading(now: u64, finished: bool) -> String {
+fn heading(now: u64, finished: bool, lang: Lang) -> String {
     let t = hhmm(now);
     if finished {
-        crate::t!(":clipboard: *Asks from this thread* — all closed ({t})", ":clipboard: *このスレッドからの依頼* — すべて閉じました({t})")
+        say(
+            lang,
+            &format!(":clipboard: *Asks from this thread* — all closed ({t})"),
+            &format!(":clipboard: *このスレッドから出した依頼* — すべて閉じました({t})"),
+        )
     } else {
-        crate::t!(":clipboard: *Asks from this thread* (updated {t})", ":clipboard: *このスレッドからの依頼*({t} 更新)")
+        say(
+            lang,
+            &format!(":clipboard: *Asks from this thread and how each is doing* (updated {t})"),
+            &format!(":clipboard: *このスレッドから出した依頼と、いまの様子*({t} 更新)"),
+        )
     }
 }
 
@@ -490,6 +508,7 @@ impl Fleet {
             return;
         }
         let on_since = self.on_since(now);
+        let lang = Lang::parse(self.setting(&LANG_KEY).as_deref());
         let limit = self.stall_limit_ms();
         let rows = self.asks.lock().await.clone();
         // The threads that asked something still open since the board went on may get a board; a
@@ -564,7 +583,7 @@ impl Fleet {
                     status: status(snap.as_ref(), open, r.outstanding, below, now, limit),
                 });
             }
-            let body = render(&lines, board.budget());
+            let body = render(&lines, board.budget(), lang);
             let gist = gist(&lines);
             // What it says moved on since it was put at the bottom: move it there again, at most every
             // MOVE_GAP_MS (the last write, all closed, goes at once — nothing follows it)
@@ -573,7 +592,7 @@ impl Fleet {
                 && (!any_open || now.saturating_sub(board.placed_at) >= MOVE_GAP_MS);
             if !lines.is_empty() && (body != board.body || (to_move && mode == BoardMode::On)) {
                 // The time it is written, not when the round began (a round posting many boards is slow)
-                let text = format!("{}\n{body}", heading(now_ms(), !any_open));
+                let text = format!("{}\n{body}", heading(now_ms(), !any_open, lang));
                 if mode == BoardMode::On {
                     match board.ts.clone() {
                         Some(ts) if to_move => self.move_board(&mut board, &key, &channel, &thread, &ts, &text, gist, now).await,
@@ -671,8 +690,8 @@ mod tests {
     #[test]
     fn each_state_reads_as_a_person_would_say_it() {
         let now: u64 = 100 * 60_000 + 9999 * 1000;
-        assert_eq!(status(Some(&snap("running_tool", 5)), true, true, false, now, LIMIT), Status::Working("Bash: cargo test".into()));
-        assert_eq!(status(Some(&snap("thinking", 5)), true, true, false, now, LIMIT), Status::Working(String::new()));
+        assert_eq!(status(Some(&snap("running_tool", 5)), true, true, false, now, LIMIT), Status::Working);
+        assert_eq!(status(Some(&snap("thinking", 5)), true, true, false, now, LIMIT), Status::Working);
         assert_eq!(status(Some(&snap("thinking", 20 * 60)), true, false, false, now, LIMIT), Status::Stopped(now - 20 * 60_000));
         assert_eq!(status(Some(&snap("waiting_for_permission", 9999)), true, true, false, now, LIMIT), Status::WaitingPerson);
         assert_eq!(status(Some(&snap("turn_ended", 9999)), true, false, false, now, LIMIT), Status::Answered);
@@ -706,7 +725,7 @@ mod tests {
     #[test]
     fn the_board_indents_asks_of_asks() {
         let l = |depth, name: &str, status| Line { depth, name: name.into(), link: format!("https://x/{name}"), title: "do it".into(), status };
-        let body = render(&[l(0, "#a", Status::WaitingBelow), l(1, "#b", Status::Received)], BODY_BUDGET);
+        let body = render(&[l(0, "#a", Status::WaitingBelow), l(1, "#b", Status::Received)], BODY_BUDGET, Lang::En);
         let mut lines = body.lines();
         assert!(lines.next().unwrap().starts_with("• [#a](https://x/#a) do it — "));
         assert!(lines.next().unwrap().starts_with("    • [#b](https://x/#b) do it — "));
@@ -735,19 +754,20 @@ mod tests {
                 l(1, "#d", Status::Finished),
             ],
             BODY_BUDGET,
+            Lang::En,
         );
         assert!(body.contains("[#a]") && body.contains("[#b]"), "{body}");
         assert!(!body.contains("[#c]") && !body.contains("[#d]"), "{body}");
-        assert!(body.ends_with("閉じた依頼 2 件") || body.ends_with("2 closed"), "{body}");
+        assert!(body.ends_with(":lock: 2 more asks from this thread are closed"), "{body}");
     }
 
     #[test]
     fn a_board_of_many_asks_stays_within_slacks_limit() {
         // 120 open asks of asks, about 170 characters each: 20,000 characters unfitted, past Slack's 12,000
-        let lines = many(120, |_| Status::Working("Bash: cargo test --lib bridge::gateway::board::tests".into()));
-        assert!(lines.iter().map(|l| line(l).chars().count() + 1).sum::<usize>() > 12_000);
-        let body = render(&lines, BODY_BUDGET);
-        let text = format!("{}\n{body}", heading(0, false));
+        let lines = many(120, |_| Status::Working);
+        assert!(lines.iter().map(|l| line(l, Lang::En).chars().count() + 1).sum::<usize>() > 12_000);
+        let body = render(&lines, BODY_BUDGET, Lang::En);
+        let text = format!("{}\n{body}", heading(0, false, Lang::En));
         assert!(text.chars().count() <= 12_000 - 1_000, "{}", text.chars().count());
         assert!(body.chars().count() <= BODY_BUDGET);
         let last = body.lines().last().unwrap();
@@ -757,9 +777,25 @@ mod tests {
         let more: usize = last.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap();
         assert_eq!(shown + more, 120);
         // Mostly finished: the finished are a count, the open ones all shown
-        let body = render(&many(120, |i| if i % 3 == 0 && i < 30 { Status::Received } else { Status::Finished }), BODY_BUDGET);
+        let body = render(&many(120, |i| if i % 3 == 0 && i < 30 { Status::Received } else { Status::Finished }), BODY_BUDGET, Lang::En);
         assert!(body.chars().count() <= BODY_BUDGET);
-        assert!(!body.contains("ほか") && !body.contains("more"), "{body}");
+        assert!(!body.contains("…ほか") && !body.contains("…and"), "{body}");
+    }
+
+    #[test]
+    fn the_board_can_be_written_in_japanese() {
+        let l = |depth, name: &str, status| Line { depth, name: name.into(), link: "https://x".into(), title: "OPS-1 題".into(), status };
+        let lines = [l(0, "#a", Status::Working), l(0, "#b", Status::Answered), l(0, "#c", Status::Finished), l(0, "#d", Status::Finished)];
+        let body = render(&lines, BODY_BUDGET, Lang::Ja);
+        assert_eq!(
+            body,
+            "• [#a](https://x) OPS-1 題 — :large_green_circle: 作業中\n\
+             • [#b](https://x) OPS-1 題 — :speech_balloon: 返事済み・まだ閉じていない(次の指示待ち)\n\
+             :lock: ほかに、このスレッドから出して、もう閉じた依頼 2 件"
+        );
+        assert!(heading(0, false, Lang::Ja).starts_with(":clipboard: *このスレッドから出した依頼と、いまの様子*("), "{}", heading(0, false, Lang::Ja));
+        // The command a thread runs is not shown in either language
+        assert!(!render(&lines, BODY_BUDGET, Lang::En).contains('`'));
     }
 
     #[test]
@@ -769,7 +805,7 @@ mod tests {
         shrink_if_too_long(&mut b, "C:1", "Slack API error: msg_too_long");
         assert_eq!(b.budget(), BODY_BUDGET / 2);
         let lines = many(120, |_| Status::Received);
-        let (long, short) = (render(&lines, BODY_BUDGET), render(&lines, b.budget()));
+        let (long, short) = (render(&lines, BODY_BUDGET, Lang::En), render(&lines, b.budget(), Lang::En));
         assert_ne!(long, short, "the next round writes a different, shorter body");
         assert!(short.chars().count() <= BODY_BUDGET / 2);
         // Other failures leave it alone; it never goes below the floor

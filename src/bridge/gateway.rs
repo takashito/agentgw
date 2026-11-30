@@ -13563,7 +13563,7 @@ mod ask_tests {
         let first = board_texts(&r, "C1");
         assert_eq!(first.len(), 1, "{first:?}");
         assert!(first[0].starts_with("post_md C1 1.1 "), "{}", first[0]);
-        assert!(first[0].contains("plan the work") && first[0].contains("    • [#C3]") && first[0].contains("cargo test"), "{}", first[0]);
+        assert!(first[0].contains("plan the work") && first[0].contains("    • [#C3]") && first[0].contains(":large_green_circle:") && !first[0].contains("cargo test"), "{}", first[0]);
         // The lead thread has a board of its own, for what it asked
         assert_eq!(board_texts(&r, "C2").len(), 1);
         // Nothing changed: nothing rewritten
@@ -13583,7 +13583,7 @@ mod ask_tests {
         while r.msgs.try_recv().is_ok() {}
         r.fleet.board_round(now + 180_000).await;
         let last = board_texts(&r, "C1").pop().unwrap();
-        assert!(last.starts_with(&format!("update_md C1 {post_ts} ")) && last.contains(":lock: 2 closed") && !last.contains(":large_"), "{last}");
+        assert!(last.starts_with(&format!("update_md C1 {post_ts} ")) && last.contains(":lock: 2 more asks from this thread are closed") && !last.contains(":large_"), "{last}");
         let n = calls(&r.api).len();
         r.fleet.board_round(now + 240_000).await;
         assert!(!calls(&r.api)[n..].iter().any(|c| c.contains(":clipboard:")), "left alone");
@@ -13605,8 +13605,8 @@ mod ask_tests {
         assert!(revived.contains("the next job") && !revived.contains("plan the work") && revived.contains(":large_green_circle:"), "{revived}");
     }
 
-    /// Posts came after the board: it moves to the bottom when what it says changes (not for the command a
-    /// working thread runs), at most every five minutes; the last write, all closed, moves at once.
+    /// Posts came after the board: it moves to the bottom when what it says changes, at most every five
+    /// minutes; the last write, all closed, moves at once.
     #[tokio::test]
     async fn the_board_moves_to_the_bottom_when_its_states_change() {
         let mut chat = FakeChat::in_channels(&[("C2", "lead")]);
@@ -13629,11 +13629,11 @@ mod ask_tests {
         r.fleet.board_round(now).await;
         let first = ts_now();
         let n = calls(&r.api).len();
-        // Only the command changed, long after: rewritten where it is
+        // Only the command changed, long after: the board does not show it, so nothing is written
         book.lock().unwrap().insert(lead.clone(), running("cargo test"));
         r.fleet.board_round(now + 10 * 60_000).await;
         let c = calls(&r.api)[n..].to_vec();
-        assert!(c.iter().any(|c| c.starts_with(&format!("update_md C1 {first} "))) && !c.iter().any(|c| c.starts_with("post_md C1 ")), "{c:?}");
+        assert!(!c.iter().any(|c| c.contains(":clipboard:") || c.starts_with("delete ")), "{c:?}");
         assert_eq!(ts_now(), first);
         // Its state changed: posted again at the bottom, the old one taken down
         book.lock().unwrap().insert(lead.clone(), serde_json::json!({"state": "waiting_for_person", "summary": "s", "last_activity_seconds_ago": 5}));
