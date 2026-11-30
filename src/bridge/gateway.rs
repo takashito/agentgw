@@ -293,6 +293,11 @@ pub mod link {
             /// A new thread even when this channel already asked there for the same issue.
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             new_thread: bool,
+            /// The asking thread's name, as its machine knows it: an issue in it that differs from the
+            /// request's marks the ask as other work (absent from a machine too old to send it, or
+            /// while the thread has no name).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            from_title: Option<String>,
         },
         /// machine → gateway: the agent in `from_thread` is done with a thread it asked (`end_ask`):
         /// end the exchange and the asked thread's agent. Answered with [`LinkFrame::AskAnswer`].
@@ -4187,13 +4192,14 @@ impl Fleet {
                 title,
                 covers,
                 new_thread,
+                from_title,
             } => {
                 // **Off the link loop**: an ask makes several Slack calls, and the loop that called
                 // us also carries this machine's pings and its other frames
                 let (fleet, machine) = (self.clone(), bridge_id.to_string());
                 tokio::spawn(async move {
                     let result = fleet
-                        .ask_with(&from_channel, &from_thread, &to_channel, to_thread.as_deref(), &text, title.as_deref(), &covers, new_thread)
+                        .ask_with(&from_channel, &from_thread, &to_channel, to_thread.as_deref(), &text, title.as_deref(), &covers, new_thread, from_title.as_deref())
                         .await;
                     if !fleet.send_frame(&machine, &link::LinkFrame::AskAnswer { req_id, result }).await {
                         rlog("info", &format!("{machine}: could not return an ask's answer (link dropped)"));
@@ -5106,15 +5112,28 @@ impl Fleet {
         from_thread: &str,
         covers: &[String],
         to: (&str, Option<&str>),
+        request_issue: Option<&str>,
+        from_title: Option<&str>,
     ) -> crate::chat::OwnerQuotes {
-        use crate::bridge::asks::{OWNER_QUOTES_KEY, Switch, auto_owner_candidates, carried_posts, owner_candidates, pick_owner_post};
+        use crate::bridge::asks::{
+            OWNER_QUOTES_KEY, Switch, auto_owner_candidates, carried_posts, owner_candidates, pick_owner_post, skip_auto_owner, title_issue,
+        };
         let owner = self.access().owner;
         // The asking thread: what the ask answers, or the request it is working on
         let asking = self.api.replies(from_channel, from_thread, 200).await.unwrap_or_default();
         let links = owner_candidates(text, from_channel, from_thread, covers, &asking, &owner);
         let mode = Switch::of(self.setting(&[OWNER_QUOTES_KEY]).as_deref());
         let mut auto = Vec::new();
-        if mode != Switch::Off {
+        // The asking thread's issue: from its name, else from the record of the ask that started it
+        let thread_issue = match from_title.and_then(title_issue) {
+            Some(i) => Some(i),
+            None => self.asks.lock().await.get(from_thread).filter(|(ch, _)| ch == from_channel).and_then(|(_, r)| r.issue.clone()),
+        };
+        let skip = skip_auto_owner(!links.is_empty(), request_issue, thread_issue.as_deref());
+        if let (Some(why), true) = (&skip, mode != Switch::Off) {
+            rlog("info", &format!("ask: {from_channel}:{from_thread} — the thread's own Owner posts not picked up: {why}"));
+        }
+        if mode != Switch::Off && skip.is_none() {
             let carried = match to.1 {
                 Some(thread) => carried_posts(&self.api.replies(to.0, thread, 200).await.unwrap_or_default()),
                 None => Vec::new(),
@@ -5215,7 +5234,7 @@ impl Fleet {
         title: Option<&str>,
         covers: &[String],
     ) -> Result<serde_json::Value, String> {
-        self.ask_with(from_channel, from_thread, to_channel, to_thread, text, title, covers, false).await
+        self.ask_with(from_channel, from_thread, to_channel, to_thread, text, title, covers, false, None).await
     }
 
     /// [`Fleet::ask`], with `new_thread`: the asker wants a new thread even when this channel already
@@ -5231,6 +5250,7 @@ impl Fleet {
         title: Option<&str>,
         covers: &[String],
         new_thread: bool,
+        from_title: Option<&str>,
     ) -> Result<serde_json::Value, String> {
         use crate::bridge::asks::{AgentDelivery, DIRECT_ASKS_KEY, DIRECT_NOTE, DeliveryKind, Switch, check_follow_up, check_new, owner_post_lines};
         use crate::bridge::state::{AskState, AskedFrom};
@@ -5245,7 +5265,9 @@ impl Fleet {
         let title = crate::bridge::asks::request_title(title, text);
         // The Owner's posts the request links to, checked here against Slack — the only way the
         // Owner's own words reach the asked agent as theirs
-        let quotes = self.owner_quotes(text, from_channel, from_thread, covers, (to_channel, to_thread)).await;
+        let quotes = self
+            .owner_quotes(text, from_channel, from_thread, covers, (to_channel, to_thread), issue.as_deref(), from_title)
+            .await;
         // Shown under the heading: people see what the gateway checked, and the next hop finds it
         // there when its agent passes this request on
         let named = owner_post_lines(&quotes);
@@ -11117,7 +11139,7 @@ mod ask_tests {
         assert!(e.contains(&format!("thread_ts {newest}")) && e.contains("OPS-41") && e.contains("new_thread"), "{e}");
         assert!(!calls(&r.api)[before..].iter().any(|c| c.starts_with("post_md")), "{:?}", &calls(&r.api)[before..]);
         // …unless a new thread is wanted on purpose
-        let out = r.fleet.ask_with("C1", "1.4", "C2", None, text, None, &[], true).await.unwrap();
+        let out = r.fleet.ask_with("C1", "1.4", "C2", None, text, None, &[], true, None).await.unwrap();
         assert!(out.get("same_issue_thread").is_none(), "{out}");
         // Another issue, another channel asked, or another asking channel: not the same
         assert!(r.fleet.ask("C1", "1.5", "C2", None, "OPS-42 something else", None, &[]).await.is_ok());
@@ -11316,6 +11338,101 @@ mod ask_tests {
         assert_eq!(first.channel, "C3");
         let told = r.msgs.try_recv().expect("observe tells the thread in between");
         assert_eq!((told.channel.as_str(), told.thread_ts.as_deref()), ("C2", Some(t2.as_str())));
+    }
+
+    /// A long thread asks for other work too. What started it is not picked up when the ask names its
+    /// own Owner's posts, or when the request's issue differs from the one in the asking thread's name
+    /// (or the asking thread's own ask) — for the Owner's post that started it (`root`) and for the ones
+    /// the request that started it carried (`passed`) alike. Same issue, nothing named: as before.
+    #[tokio::test]
+    async fn an_ask_for_other_work_does_not_carry_what_started_the_thread() {
+        let post = |ts: &str, user: &str, text: &str| crate::chat::FetchedMsg {
+            ts: ts.into(),
+            user: user.into(),
+            text: text.into(),
+            thread_ts: Some("1700000000.000100".into()),
+        };
+        let owner_root = vec![
+            post("1700000000.000100", "U_OWNER", "have Fable review the design"),
+            post("1700000005.000500", "U_OWNER", "test the redesign in another thread"),
+        ];
+        // A request the gateway posted started the thread, carrying an Owner's post from elsewhere
+        // (The fake answers every thread with these, so the carried post is found as the Owner's)
+        let passed_root = vec![
+            post(
+                "1700000000.000100",
+                "U_BOT",
+                ":robot_face: request from <#C9> :bust_in_silhouette: Owner's post, checked by agentgw: \
+                 <https://ws.slack.com/archives/C9/p1700000001000100>  WORK-322: plan it",
+            ),
+            post("1700000001.000100", "U_OWNER", "plan the redesign"),
+        ];
+        let link = "https://ws.slack.com/archives/C1/p1700000005000500?thread_ts=1700000000.000100";
+        let run = |name: &'static str, msgs: Vec<crate::chat::FetchedMsg>, text: String, from_title: Option<&'static str>| async move {
+            let mut chat = FakeChat::in_channels(&[("C2", "lead")]);
+            chat.msgs = msgs;
+            let mut r = rig(name, chat);
+            std::fs::write(r.fleet.dir.path().join(".env"), "AGENTGW_OWNER_QUOTES=on\n").unwrap();
+            r.fleet.ask_with("C1", "1700000000.000100", "C2", None, &text, None, &[], false, from_title).await.unwrap();
+            let q = r.msgs.try_recv().unwrap().from_agent.expect("from an agent").quotes;
+            q.verified.iter().map(|v| v.ts.clone()).collect::<Vec<_>>()
+        };
+
+        // Names the Owner's later post: only that one, not the start
+        let got = run("autonamed", owner_root.clone(), format!("OPS-56: test it, see {link}"), Some("WORK-322 redesign")).await;
+        assert_eq!(got, ["1700000005.000500"]);
+        let got = run("autonamed2", owner_root.clone(), format!("WORK-322: test it, see {link}"), Some("WORK-322 redesign")).await;
+        assert_eq!(got, ["1700000005.000500"], "named wins even for the same issue");
+        // Another issue than the thread's name: nothing picked up
+        assert!(run("autoissue", owner_root.clone(), "OPS-56: test the redesign".into(), Some("WORK-322 redesign")).await.is_empty());
+        // Same issue, nothing named: the start rides along as before; so it does with no name to compare
+        let got = run("autosame", owner_root.clone(), "WORK-322: next step".into(), Some("WORK-322 redesign")).await;
+        assert_eq!(got, ["1700000000.000100"]);
+        let got = run("autonotitle", owner_root.clone(), "OPS-56: test the redesign".into(), None).await;
+        assert_eq!(got, ["1700000000.000100"]);
+
+        // `passed` follows the same rule
+        assert!(run("passissue", passed_root.clone(), "OPS-57: fix the quotes".into(), Some("WORK-322 plan")).await.is_empty());
+        let got = run("passsame", passed_root.clone(), "WORK-322: next step".into(), Some("WORK-322 plan")).await;
+        assert_eq!(got, ["1700000001.000100"]);
+    }
+
+    /// With no name from the machine, the issue of the ask that started the asking thread stands in.
+    #[tokio::test]
+    async fn the_asking_threads_own_ask_gives_its_issue() {
+        let mut chat = FakeChat::in_channels(&[("C1", "lead"), ("C2", "repo")]);
+        // The asking thread was started by a request the gateway posted, carrying an Owner's post
+        chat.msgs = vec![crate::chat::FetchedMsg {
+            ts: "1700000000.000100".into(),
+            user: "U_BOT".into(),
+            text: ":robot_face: request from <#C9> :bust_in_silhouette: Owner's post, checked by agentgw: \
+                   <https://ws.slack.com/archives/C9/p1700000001000100>  WORK-322: plan it"
+                .into(),
+            thread_ts: Some("1700000000.000100".into()),
+        }];
+        chat.msgs.push(crate::chat::FetchedMsg {
+            ts: "1700000001.000100".into(),
+            user: "U_OWNER".into(),
+            text: "plan the redesign".into(),
+            thread_ts: Some("1700000000.000100".into()),
+        });
+        let mut r = rig("autoaskissue", chat);
+        std::fs::write(r.fleet.dir.path().join(".env"), "AGENTGW_OWNER_QUOTES=on\n").unwrap();
+        // That request's record: asked from #C9 for WORK-322
+        let t = r.fleet.ask("C9", "1.1", "C1", None, "WORK-322: plan it", None, &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        let _ = r.msgs.try_recv();
+        {
+            let mut asks = r.fleet.asks.lock().await;
+            let row = asks[&t].1.clone();
+            assert_eq!(row.issue.as_deref(), Some("WORK-322"));
+            asks.insert("1700000000.000100".into(), ("C1".into(), row));
+        }
+        r.fleet.ask("C1", "1700000000.000100", "C2", None, "OPS-57: fix the quotes", None, &[]).await.unwrap();
+        let q = r.msgs.try_recv().unwrap().from_agent.unwrap().quotes;
+        assert!(q.verified.is_empty(), "{q:?}");
+        r.fleet.ask("C1", "1700000000.000100", "C2", None, "WORK-322: next step", None, &[]).await.unwrap();
+        let q = r.msgs.try_recv().unwrap().from_agent.unwrap().quotes;
+        assert_eq!(q.verified.iter().map(|v| v.ts.as_str()).collect::<Vec<_>>(), ["1700000001.000100"]);
     }
 
     /// A follow-up into a thread whose earlier request carried the Owner's first post does not attach it again.
