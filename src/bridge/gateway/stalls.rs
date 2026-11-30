@@ -119,7 +119,7 @@ impl Fleet {
         StallMode::of(self.setting(&MODE_KEY).as_deref())
     }
 
-    fn stall_limit_ms(&self) -> u64 {
+    pub(super) fn stall_limit_ms(&self) -> u64 {
         let m = self
             .setting(&MINUTES_KEY)
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -152,7 +152,7 @@ impl Fleet {
 
     /// What a thread's agent is doing, read on the machine that runs it. `None` when it is offline or
     /// does not answer — nothing can be judged then (an offline machine is told of on its own).
-    async fn read_thread(&self, channel: &str, thread_ts: &str) -> Option<serde_json::Value> {
+    pub(super) async fn read_thread(&self, channel: &str, thread_ts: &str) -> Option<serde_json::Value> {
         let (routes, connected) = (self.access().bridges(), self.links.connected());
         let thread_routes = self.thread_routes.lock().await.clone();
         let machine = match Delivery::decide(Some(channel), Some(thread_ts), &thread_routes, &routes, &self.self_id, |b| {
