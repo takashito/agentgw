@@ -3497,6 +3497,56 @@ mod tests {
         assert!(!slack.calls()[n..].iter().any(mirrored), "{:?}", &slack.calls()[n..]);
     }
 
+    /// A restart between two progress reports keeps the one copy: the next report rewrites the same
+    /// post (its place is in threads.json, not only in memory) and the answer marks it done.
+    #[tokio::test]
+    async fn the_copy_survives_a_restart_and_is_marked_done_in_place() {
+        let (d, slack, _agent, clock) = flow_deps("ask-mirror-restart");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, _up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        let settle = || async {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let progress = |t: &str| {
+            let mut d = dispo("reply", &[], Some(t), &sid);
+            d.body.as_mut().unwrap().kind = "progress".into();
+            d
+        };
+        b.on_disposition(progress("before the restart")).await;
+        b.flush_mirrors();
+        settle().await;
+        clock.advance(crate::bridge::mirror::MIN_GAP_MS);
+        b.flush_mirrors(); // writes the post's place down
+        settle().await;
+        let rec = b.threads.get(ROOT).and_then(|e| e.ask_copy.clone()).expect("kept in threads.json");
+        assert_eq!(rec.channel, "C_LAN");
+        // The restart: what was in memory is gone, threads.json is not
+        b.mirror = Default::default();
+        b.on_disposition(progress("after the restart")).await;
+        clock.advance(crate::bridge::mirror::MIN_GAP_MS);
+        b.flush_mirrors();
+        settle().await;
+        let calls = slack.calls();
+        assert_eq!(calls.iter().filter(|c| c.starts_with("post_blocks C_LAN ")).count(), 1, "still one post: {calls:?}");
+        let up = calls.iter().rfind(|c| c.starts_with(&format!("update_blocks C_LAN {} ", rec.ts))).expect("the same post rewritten");
+        assert!(up.contains("after the restart"), "{up}");
+        b.mirror = Default::default();
+        let mut d = dispo("reply", &[], Some("finished"), &sid);
+        d.body.as_mut().unwrap().kind = "done".into();
+        b.on_disposition(d).await;
+        clock.advance(crate::bridge::mirror::MIN_GAP_MS);
+        b.flush_mirrors();
+        settle().await;
+        let last = slack.calls().into_iter().rfind(|c| c.starts_with("update_blocks C_LAN ")).unwrap();
+        assert!(last.starts_with(&format!("update_blocks C_LAN {} ", rec.ts)) && last.contains("white_check_mark"), "{last}");
+        assert!(b.threads.get(ROOT).unwrap().ask_copy.is_none(), "let go once done");
+    }
+
     fn origin_frames(rx: &mut mpsc::UnboundedReceiver<crate::bridge::gateway::link::LinkFrame>) -> Vec<(String, String, String, String, bool)> {
         let mut out = Vec::new();
         while let Ok(f) = rx.try_recv() {

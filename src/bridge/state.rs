@@ -246,8 +246,26 @@ pub struct ThreadEntry {
     /// A second loss before the answer tells the asker instead of waking them again.
     #[serde(rename = "owedResumed", default, skip_serializing_if = "Vec::is_empty")]
     pub owed_resumed: Vec<String>,
+    /// This asked thread's copy of its progress in the thread that asked (`bridge::mirror`): kept here
+    /// so a restart rewrites the same post, and marks it done, instead of opening a second one.
+    #[serde(rename = "askCopy", default, skip_serializing_if = "Option::is_none")]
+    pub ask_copy: Option<AskCopy>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The post copying an asked thread's progress into the thread that asked: where it is, and what it
+/// last showed of the progress report (the sticky's rows are drawn again by the next turn).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AskCopy {
+    pub channel: String,
+    #[serde(rename = "threadTs")]
+    pub thread_ts: String,
+    pub ts: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
 }
 
 /// Where an asked thread was asked from, and how far the exchange has got.
