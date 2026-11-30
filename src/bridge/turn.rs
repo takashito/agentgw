@@ -1831,7 +1831,9 @@ impl Bridge {
         };
         let plans = self.plans.saved_form();
         if activity != self.books_saved.0 {
-            match self.deps.dir.write_atomic(crate::bridge::activity::FILE, &activity) {
+            // 0600: it holds the agents' command lines (cut short and masked only when read out)
+            let path = self.deps.dir.join(crate::bridge::activity::FILE);
+            match crate::state_dir::write_atomic_mode(&path, &activity, Some(0o600)) {
                 Ok(()) => self.books_saved.0 = activity,
                 Err(e) => LogCtx::default().error("bridge", &format!("{} save failed: {e}", crate::bridge::activity::FILE)),
             }
