@@ -52,10 +52,24 @@ enum CutOff {
 /// fine.
 const RECEIPT_GRACE_MS: u64 = 180_000;
 
+/// How often a body that sits unsent in the input box gets Enter pressed again, and how many times.
+/// The retries inside the delivery itself cover the first second or two; these cover a box that is
+/// still full well after it (2026-11-30, a Windows machine: a body sat unsent for 3 minutes until
+/// the notice, the agent's own record showing it never took it in). Enter alone cannot make a
+/// second copy, which is why this presses and never types.
+const UNSENT_NUDGE_EVERY_MS: u64 = 20_000;
+const UNSENT_NUDGE_MAX: u32 = 3;
+
 /// How long a window may keep refusing a message before the agent that asked for this thread (another
 /// channel's) is told it has not got through. A passing refusal clears within a retry or two
 /// ([`DELIVERY_RETRY_WAIT_MS`] apart), so this is four of them: only trouble that stays is reported.
 const ASKER_UNDELIVERED_MS: u64 = 120_000;
+
+/// A screen's lines as one log line (` ⏎ ` between them), cut at 800 characters.
+fn one_line(screen: &str) -> String {
+    let joined = screen.lines().map(str::trim_end).collect::<Vec<_>>().join(" ⏎ ");
+    joined.chars().take(800).collect()
+}
 
 /// A time of day for a notice to another agent, in UTC (`05:53 UTC`).
 fn utc_clock(ms: u64) -> String {
@@ -1964,6 +1978,10 @@ impl Bridge {
                         done.window.clone(),
                     ),
                 );
+                self.receipt_nudges.insert(
+                    done.msg_ts.clone(),
+                    (self.deps.clock.now_ms() + UNSENT_NUDGE_EVERY_MS, 0),
+                );
                 if let Some(q) = self.pending.get_mut(&root_ts) {
                     q.retain(|m| m.ts != done.msg_ts);
                     if q.is_empty() {
@@ -2059,6 +2077,49 @@ impl Bridge {
         }
     }
 
+    /// A body still sitting in the input box some time after it was typed in gets Enter pressed
+    /// again — every [`UNSENT_NUDGE_EVERY_MS`], at most [`UNSENT_NUDGE_MAX`] times, and only while
+    /// the box holds text and no dialog covers it (`Agent::submit_left_input` checks both). The
+    /// screen as it was is logged each time, so the next box that will not empty says why.
+    fn nudge_unsent(&mut self, ctx: &LogCtx) {
+        let now = self.deps.clock.now_ms();
+        let awaiting = &self.awaiting_receipt;
+        self.receipt_nudges.retain(|ts, _| awaiting.contains_key(ts));
+        let due: Vec<String> = self
+            .receipt_nudges
+            .iter()
+            .filter(|(_, (at, n))| now >= *at && *n < UNSENT_NUDGE_MAX)
+            .map(|(ts, _)| ts.clone())
+            .collect();
+        for ts in due {
+            let Some((key, _, window)) = self.awaiting_receipt.get(&ts).cloned() else {
+                continue;
+            };
+            if !self.ledger.unreceived(&key).contains(&ts) {
+                self.receipt_nudges.remove(&ts);
+                continue; // it went in
+            }
+            let n = self.receipt_nudges.get(&ts).map_or(0, |(_, n)| *n) + 1;
+            self.receipt_nudges
+                .insert(ts.clone(), (now + UNSENT_NUDGE_EVERY_MS, n));
+            let Some(screen) = self.deps.agent.submit_left_input(&Window::of(&window)) else {
+                continue; // nothing sits in the box, or a dialog covers it: nothing to press
+            };
+            let ctx = LogCtx {
+                thread_key: Some(key.clone()),
+                ..ctx.clone()
+            };
+            ctx.info(
+                "bridge",
+                &format!(
+                    "message_id={ts} still sat unsent in the input box — pressed Enter again \
+                     ({n}/{UNSENT_NUDGE_MAX}); screen before: {}",
+                    one_line(&screen)
+                ),
+            );
+        }
+    }
+
     /// A body that was typed in and never turned up anywhere. **Told once, and never retyped** — retyping
     /// is what stacked four copies of the same request in one input box. The ledger is the judge: an id
     /// still unreceived after [`RECEIPT_GRACE_MS`] reached no one, whatever the screen looked like.
@@ -2066,6 +2127,7 @@ impl Bridge {
     /// The thread is settled with it, as a told failure is elsewhere: left unanswered, the silence watcher
     /// puts up `is thinking…` for a turn that will never start.
     pub(super) fn warn_unreceived(&mut self, ctx: &LogCtx) {
+        self.nudge_unsent(ctx);
         let now = self.deps.clock.now_ms();
         let due: Vec<String> = self
             .awaiting_receipt
@@ -2084,9 +2146,15 @@ impl Bridge {
                 thread_key: Some(key.clone()),
                 ..ctx.clone()
             };
+            // The screen goes with it: without it, a body that never went in leaves nothing to tell why
+            let screen = self
+                .deps
+                .agent
+                .screen_tail(&Window::of(&window))
+                .map_or_else(|| "unreadable".to_string(), |s| one_line(&s));
             ctx.error(
                 "bridge",
-                &format!("message_id={ts} was typed in but never reached the agent"),
+                &format!("message_id={ts} was typed in but never reached the agent; screen: {screen}"),
             );
             // **Still in the box, a resend only adds to it** — the next body lands behind this one and
             // is not sent either. Stop clears the box (it sends Escape); after that a resend goes in

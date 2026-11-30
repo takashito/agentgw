@@ -16,6 +16,9 @@ in [README.md](README.md#release-notes).
 - `AGENTGW_BOARD_LANG=ja` (in the gateway's `.env`) writes that list in Japanese. Everything else agentgw posts stays in English.
 - A request a thread makes into its own channel now starts an independent task instead of a linked request. Its replies stay in its own thread, and closing either thread no longer stops the other. Links of this kind made by earlier versions are removed on restart.
 
+### Fixed
+- A message that stays in the agent's input box after it was typed in is now submitted again (Enter is pressed up to three times, 20 seconds apart), instead of sitting there until the notice that it never arrived. Nothing is typed twice. The log now records what the agent's screen showed when this happens.
+
 ## [0.79.0] - 2026-11-30
 
 Most of this release improves requests: the Claude in one Slack channel can hand a piece of work to the Claude in another channel with `ask_channel`. The work runs in a new thread in that channel, and its reply comes back to the thread that made the request. A thread doing a request can make requests of its own, so one piece of work can pass through several threads.

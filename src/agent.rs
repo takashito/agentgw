@@ -714,6 +714,12 @@ pub trait Agent: Send + Sync + 'static {
     fn dialog(&self, w: &Window) -> Option<Dialog>;
     /// Whether text sits in the input box, unsent. Reads the screen and presses nothing.
     fn input_left(&self, w: &Window) -> bool;
+    /// Presses Enter once, **only** when text sits in the input box unsent and nothing covers the
+    /// box. Returns the end of the screen as it was before the press (for the log), or `None` when
+    /// nothing was pressed. Never types: a second copy of a body cannot come of it.
+    fn submit_left_input(&self, w: &Window) -> Option<String>;
+    /// The end of the window's screen, for the log. Reads only.
+    fn screen_tail(&self, w: &Window) -> Option<String>;
     /// Answers the question tool's dialog, every question of it, and submits: `answers[i]` is
     /// the answer to `questions[i]`. Errs, having pressed nothing further, the moment the screen
     /// is not what the next key expects.
@@ -870,6 +876,9 @@ pub mod fake {
         pub fail_deliver: std::sync::atomic::AtomicBool,
         /// What `input_left` answers: text sitting unsent in the input box.
         pub input_left: std::sync::atomic::AtomicBool,
+        /// Windows `submit_left_input` pressed Enter in. Pressing empties the box when `submit_clears`.
+        pub submits: Mutex<Vec<String>>,
+        pub submit_clears: std::sync::atomic::AtomicBool,
         /// Sessions whose conversation history exists (others can't be resumed).
         pub histories: Mutex<Vec<String>>,
         /// What `failure_type` answers (what the agent's own record says a failed turn died of).
@@ -1001,6 +1010,19 @@ pub mod fake {
         }
         fn input_left(&self, _w: &Window) -> bool {
             self.input_left.load(Ordering::SeqCst)
+        }
+        fn submit_left_input(&self, w: &Window) -> Option<String> {
+            if !self.input_left.load(Ordering::SeqCst) {
+                return None;
+            }
+            self.submits.lock().unwrap().push(w.as_str().to_string());
+            if self.submit_clears.load(Ordering::SeqCst) {
+                self.input_left.store(false, Ordering::SeqCst);
+            }
+            Some("❯ <channel …>".to_string())
+        }
+        fn screen_tail(&self, _w: &Window) -> Option<String> {
+            Some("❯ <channel …>".to_string())
         }
         async fn answer_questions(
             &self,

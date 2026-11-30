@@ -213,6 +213,9 @@ pub struct Bridge {
     /// got in from disappearing without a word.
     /// Keyed by message ts: the thread, when to judge, and the window it was typed into.
     awaiting_receipt: HashMap<String, (ThreadKey, u64, String)>,
+    /// For the bodies in `awaiting_receipt`: when to look at the input box next, and how many
+    /// times Enter was pressed again (see [`Bridge::nudge_unsent`]).
+    receipt_nudges: HashMap<String, (u64, u32)>,
     /// The exact text built for a message that has not been confirmed yet, by message ts.
     ///
     /// **Only the first hand-over has it.** A message built with a loop guard ("this bot has posted N
@@ -495,6 +498,7 @@ impl Bridge {
             pending: HashMap::new(),
             delivering: HashMap::new(),
             awaiting_receipt: HashMap::new(),
+            receipt_nudges: HashMap::new(),
             pending_envelopes: HashMap::new(),
             delivery_trouble: HashMap::new(),
             deliv_tx: config.deliv_tx,
@@ -6308,6 +6312,49 @@ mod tests {
         let calls = slack.calls();
         assert!(calls.iter().any(|c| c.contains("still sitting in the agent's input box")), "{calls:?}");
         assert!(!calls.iter().any(|c| c.contains("Send it again if")), "{calls:?}");
+    }
+
+    /// **A body still in the input box gets Enter pressed again, never typed again.** Every 20s, three
+    /// times at most, and only while the box holds text (2026-11-30: a body sat unsent on a Windows
+    /// machine until the 3-minute notice, with nothing pressing it).
+    #[tokio::test]
+    async fn a_body_left_in_the_input_box_gets_enter_again() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (d, _slack, agent, clock) = flow_deps("nudge-unsent");
+        let ((mut b, _fx), mut deliv) = Bridge::for_test_with_deliveries(d);
+        running_thread(&mut b, &agent).await;
+        b.on_inbound(&in_thread("1782000000.000200", "hello")).await;
+        settle_deliveries(&mut b, &mut deliv).await;
+        agent.input_left.store(true, SeqCst);
+        let presses = || agent.submits.lock().unwrap().len();
+
+        clock.advance(10_000);
+        b.warn_unreceived(&LogCtx::default());
+        assert_eq!(presses(), 0, "too soon: the delivery's own retries cover the first seconds");
+        for want in 1..=3 {
+            clock.advance(20_000);
+            b.warn_unreceived(&LogCtx::default());
+            assert_eq!(presses(), want);
+        }
+        clock.advance(20_000);
+        b.warn_unreceived(&LogCtx::default());
+        assert_eq!(presses(), 3, "pressed past the cap");
+        assert_eq!(agent.deliver_attempts.load(SeqCst), 1, "typed in again");
+    }
+
+    /// An empty box (the body went in, or its receipt is merely slow) is not pressed.
+    #[tokio::test]
+    async fn an_empty_input_box_is_not_pressed() {
+        let (d, _slack, agent, clock) = flow_deps("nudge-empty");
+        let ((mut b, _fx), mut deliv) = Bridge::for_test_with_deliveries(d);
+        running_thread(&mut b, &agent).await;
+        b.on_inbound(&in_thread("1782000000.000200", "hello")).await;
+        settle_deliveries(&mut b, &mut deliv).await;
+        for _ in 0..4 {
+            clock.advance(20_000);
+            b.warn_unreceived(&LogCtx::default());
+        }
+        assert!(agent.submits.lock().unwrap().is_empty());
     }
 
     /// An asked thread with deliveries running off the loop, its first request answered. Returns the

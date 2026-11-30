@@ -73,6 +73,10 @@ const DELIVER_SUBMIT_RETRIES: u32 = 9;
 const DELIVER_SUBMIT_RETRIES_MAX: u32 = 50;
 const DELIVER_SUBMIT_POLL: Duration = Duration::from_millis(200);
 
+/// How much of a screen goes into the log when a body sits unsent: enough to show the input box,
+/// the status line under it and what the agent printed last.
+const SCREEN_TAIL_LINES: usize = 12;
+
 fn submit_retries(text: &str) -> u32 {
     (DELIVER_SUBMIT_RETRIES + (text.len() / 1024) as u32).min(DELIVER_SUBMIT_RETRIES_MAX)
 }
@@ -1571,6 +1575,20 @@ impl crate::agent::Agent for Claude {
         })
     }
 
+    fn submit_left_input(&self, w: &Window) -> Option<String> {
+        let pane = self.tmux.capture(w).ok()?;
+        // A dialog over the box would take the Enter as its answer; an empty box has nothing to send
+        if Self::not_accepting_keys(&pane).is_some() || Pane::new(&pane).input_box_empty() {
+            return None;
+        }
+        self.tmux.send_enter(w).ok()?;
+        Some(last_lines(&pane, SCREEN_TAIL_LINES))
+    }
+
+    fn screen_tail(&self, w: &Window) -> Option<String> {
+        self.tmux.capture(w).ok().map(|pane| last_lines(&pane, SCREEN_TAIL_LINES))
+    }
+
     async fn answer_dialog(
         &self,
         w: &Window,
@@ -2692,6 +2710,21 @@ mod tests {
         let (calls, c) = deliver_probe(vec!["❯ \u{a0}", "❯ </channel>\n", "❯ \u{a0}"]);
         c.deliver(&Window::of("@42"), "hello").unwrap();
         assert_eq!(enters(&calls.lock().unwrap()), 2, "最初の1発 + 押し直し1回");
+    }
+
+    /// The late press: Enter only on a box that holds text with nothing over it.
+    #[test]
+    fn submit_left_input_presses_only_a_full_uncovered_box() {
+        let (calls, c) = deliver_probe(vec!["done\n❯ <channel source=…>\n  ⏵⏵ auto mode on"]);
+        let screen = c.submit_left_input(&Window::of("@42")).expect("pressed");
+        assert!(screen.contains("❯ <channel"), "{screen}");
+        assert_eq!(enters(&calls.lock().unwrap()), 1);
+
+        let (calls, c) = deliver_probe(vec!["❯ \u{a0}"]);
+        assert!(c.submit_left_input(&Window::of("@42")).is_none(), "empty box");
+        let (calls2, c2) = deliver_probe(vec![USAGE_LIMIT_WAIT]);
+        assert!(c2.submit_left_input(&Window::of("@42")).is_none(), "a dialog over the box");
+        assert_eq!(enters(&calls.lock().unwrap()) + enters(&calls2.lock().unwrap()), 0);
     }
 
     /// **A box that will not empty is not a failed delivery.** A busy TUI is only slower to swallow
