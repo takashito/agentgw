@@ -8,6 +8,9 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Added
+- An optional gateway setting keeps one thread per issue between two channels: a new request for an issue that already has an open thread there is either flagged with that thread or turned back to it, unless a new thread is asked for on purpose.
+
 ### Changed
 - When ending a thread also closes the requests it had made, the notice now says why they closed, that their agents stop even if unfinished, and lists each request by its title with whether it was cut short; `exit` says how to pick the conversation up again, and replies from other channels name the request they answer.
 

@@ -445,6 +445,7 @@ mod tests {
             title: None,
             stop_owed: None,
             reopenable: false,
+            issue: None,
         }
     }
 

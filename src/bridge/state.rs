@@ -282,6 +282,10 @@ pub struct AskedFrom {
     /// close made from afar can be undone by simply carrying on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reopenable: bool,
+    /// The issue the request is about (`OPS-41`), read from the head of the request or its title, so
+    /// a later new ask for the same issue can be pointed here. Absent on records from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
 }
 
 fn no_missed(n: &u32) -> bool {
