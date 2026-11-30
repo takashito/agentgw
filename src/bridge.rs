@@ -5553,6 +5553,25 @@ mod tests {
         assert_eq!(b.over_cap_logged, 12, "the over-cap line was not said");
     }
 
+    /// **A turn the agent woke for on its own is not a quiet end.** After it answered, a background
+    /// task it left running finishes and starts a turn with nothing owed: ending that turn without a
+    /// word must not tell the asker. A turn started by a message still must answer it.
+    #[tokio::test]
+    async fn a_turn_with_nothing_owed_counts_as_answered() {
+        let (d, _slack, _agent, _clock) = flow_deps("woke-on-its-own");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let k = ThreadKey::new("C_ASKED", "7.1");
+        let ctx = LogCtx::default();
+
+        b.on_turn_start(Some(&k), &ctx);
+        assert!(b.activity.lock().unwrap().answered_in_turn(&k), "woke on its own, yet counted as owing an answer");
+        b.note_activity(|a, now| a.turn_end(&k, now));
+
+        b.ledger.track(&k, "m1");
+        b.on_turn_start(Some(&k), &ctx);
+        assert!(!b.activity.lock().unwrap().answered_in_turn(&k), "a message came in, yet counted as answered");
+    }
+
     /// An agent not seen since start is unknown: kept while warm, taken once cold past the absolute
     /// limit — so one inherited and forgotten cannot stay forever.
     #[tokio::test]

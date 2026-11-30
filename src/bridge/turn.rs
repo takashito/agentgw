@@ -1728,12 +1728,21 @@ impl Bridge {
 
     /// The moment the agent took in the input. This is **proof of receipt** — switch delivered ones from 👀 to 🤖,
     /// fold the previous round's progress message and start a new one.
-    fn on_turn_start(&mut self, key: Option<&ThreadKey>, ctx: &LogCtx) {
+    pub(super) fn on_turn_start(&mut self, key: Option<&ThreadKey>, ctx: &LogCtx) {
         let Some(key) = key else { return };
+        // A turn with no message left to answer was not started by one: the agent woke on its own
+        // (a background task it left running finished). Whatever it had to answer is answered
+        // already, so ending this turn without a word is not news to the thread that asked.
+        let owed = !self.ledger.pending(key).is_empty();
         let ids = self.ledger.mark_received(key);
         self.received(key, ids, ctx);
         self.sticky.on_turn_start(key);
-        self.note_activity(|b, now| b.turn_start(key, now));
+        self.note_activity(|b, now| {
+            b.turn_start(key, now);
+            if !owed {
+                b.answered(key, now);
+            }
+        });
     }
 
     fn key_of_session(&self, session_id: &str) -> Option<ThreadKey> {
