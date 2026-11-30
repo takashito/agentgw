@@ -418,10 +418,7 @@ pub fn owner_links(text: &str) -> Vec<MessageLink> {
 ///    (the gateway asks Slack for its permalink);
 /// 3. one step on: in an answered post that is **not** the Owner's (a request another Claude passed
 ///    on), the link right after each [`OWNER_POST_MARK`] — the gateway's lines naming the Owner's posts.
-///    When a **follow-up** answers nothing (`covers` empty), the newest request the gateway posted into the
-///    asking thread (starts with [`REQUEST_MARK`]) stands in — only when it carries the mark — as the
-///    request that thread is working on. Never an older request, never another thread, and never for a
-///    new ask (a new piece of work carries only what it names).
+///    Nothing stands in when the ask answers nothing: which request it is about only the ask can say.
 ///
 /// Only places to look: whatever comes out is checked against Slack's author before it counts. An ts
 /// not in the asking thread is ignored, so an ask cannot point at another thread through `covers`.
@@ -430,7 +427,6 @@ pub fn owner_candidates(
     from_channel: &str,
     from_thread: &str,
     covers: &[String],
-    follow_up: bool,
     thread: &[crate::chat::FetchedMsg],
     owner: &str,
 ) -> Vec<MessageLink> {
@@ -444,18 +440,11 @@ pub fn owner_candidates(
         add(&mut out, l);
     }
     let is_owners = |m: &crate::chat::FetchedMsg| !owner.is_empty() && m.user == owner;
-    let mut answered: Vec<&crate::chat::FetchedMsg> =
+    // Only what the ask answers. **Never "the newest request" when nothing is named**: a thread that
+    // works on several requests holds the Owner's posts for other work, and one of those rode along on
+    // an unrelated follow-up as if the Owner had approved it
+    let answered: Vec<&crate::chat::FetchedMsg> =
         covers.iter().filter_map(|id| thread.iter().find(|m| &m.ts == id)).collect();
-    if covers.is_empty() && follow_up {
-        // Nothing named: the newest request carrying the gateway's mark (by ts, whatever order Slack gave)
-        answered = thread
-            .iter()
-            .filter(|m| !is_owners(m) && m.text.starts_with(REQUEST_MARK))
-            .max_by(|a, b| a.ts.cmp(&b.ts))
-            .filter(|m| m.text.contains(OWNER_POST_MARK))
-            .into_iter()
-            .collect();
-    }
     for m in &answered {
         if is_owners(m) {
             let l = MessageLink {
@@ -494,8 +483,6 @@ pub const OWNER_AUTO_MAX: usize = 3;
 pub enum AutoKind {
     /// The Owner's post that started the asking thread.
     Root,
-    /// The Owner's newest post in the asking thread (an approval comes after the question).
-    Latest,
     /// An Owner's post the request that started the asking thread carried (one hop down).
     Passed,
 }
@@ -504,25 +491,27 @@ impl AutoKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Root => "root",
-            Self::Latest => "latest",
             Self::Passed => "passed",
         }
     }
 }
 
-/// Whether the gateway attaches the Owner's posts an ask does not name (`AGENTGW_OWNER_QUOTES`).
+/// Where the gateway reads an off / observe / on setting from (`.env`, then the environment).
+/// Attach the Owner's posts an ask does not name ([`auto_owner_candidates`]).
+pub const OWNER_QUOTES_KEY: &str = "AGENTGW_OWNER_QUOTES";
+/// Let a follow-up go straight to a thread further down the chain of asks ([`direct_path`]).
+pub const DIRECT_ASKS_KEY: &str = "AGENTGW_DIRECT_ASKS";
+
+/// A feature that is switched on in steps: `off` (as before), `observe` (do the safe half and write
+/// down the rest), `on`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AutoQuotes {
-    /// Only what the ask names (as before).
+pub enum Switch {
     Off,
-    /// Check what would be attached and write it down, attach nothing.
     Observe,
     On,
 }
 
-impl AutoQuotes {
-    pub const KEY: &'static str = "AGENTGW_OWNER_QUOTES";
-
+impl Switch {
     pub fn of(v: Option<&str>) -> Self {
         match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             Some("on") => Self::On,
@@ -532,13 +521,69 @@ impl AutoQuotes {
     }
 }
 
+/// The line in front of a follow-up that came straight from a thread higher up the chain. Read by the
+/// agent, so English only.
+pub const DIRECT_NOTE: &str = "agentgw: this follow-up was sent straight to you from a thread above the one \
+    that asked you (from_channel/from_thread). Your reply still goes to the thread that asked you, as before.";
+
+/// How deep [`direct_path`] looks before it gives up (a chain of asks is a handful of hops).
+const CHAIN_MAX: usize = 16;
+
+/// When `to_channel`/`to_thread` lies **below** a thread `from_channel` asked — asked by a thread that
+/// was itself asked, on up to one of `from_channel`'s asks — the threads in between, top first. `None`
+/// when it is not (and when `from_channel` asked it directly: that is a plain follow-up).
+///
+/// `rows` maps an asked thread's ts to (its channel, its record).
+pub fn direct_path(
+    rows: &std::collections::HashMap<String, (String, AskedFrom)>,
+    to_channel: &str,
+    to_thread: &str,
+    from_channel: &str,
+) -> Option<Vec<(String, String)>> {
+    let mut middles: Vec<(String, String)> = Vec::new();
+    let (mut ch, mut th) = (to_channel.to_string(), to_thread.to_string());
+    for _ in 0..CHAIN_MAX {
+        let (_, row) = rows.get(&th).filter(|(c, _)| *c == ch)?;
+        if row.channel == from_channel {
+            middles.reverse();
+            return (!middles.is_empty()).then_some(middles);
+        }
+        let up = (row.channel.clone(), row.thread_ts.clone());
+        if middles.contains(&up) || (up.0 == to_channel && up.1 == to_thread) {
+            return None;
+        }
+        middles.push(up.clone());
+        (ch, th) = up;
+    }
+    None
+}
+
+/// The threads `channel`/`thread_ts` asked (its own asks, one level down), oldest first, as
+/// (channel, thread ts, record).
+pub fn asked_by(
+    rows: &std::collections::HashMap<String, (String, AskedFrom)>,
+    channel: &str,
+    thread_ts: &str,
+) -> Vec<(String, String, AskedFrom)> {
+    let mut out: Vec<(String, String, AskedFrom)> = rows
+        .iter()
+        .filter(|(_, (_, r))| r.channel == channel && r.thread_ts == thread_ts)
+        .map(|(ts, (ch, r))| (ch.clone(), ts.clone(), r.clone()))
+        .collect();
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
+}
+
 /// The Owner's posts an ask from `from_channel`/`from_thread` carries **without naming them**, from the
 /// asking thread (`thread`, as Slack returned it), first [`OWNER_AUTO_MAX`]:
 /// 1. the post that started the thread, when the Owner wrote it;
-/// 2. the Owner's newest post in the thread, when it is not that one;
-/// 3. when the thread was started by a request the gateway posted (another Claude asked this one),
+/// 2. when the thread was started by a request the gateway posted (another Claude asked this one),
 ///    the Owner's posts that request carried ([`OWNER_POST_MARK`]) — so the Owner's words go on down
 ///    the chain without anyone naming them again.
+///
+/// **Only what started the thread** — never "the Owner's newest post": a thread holds the Owner's
+/// words about other work too, and a newest post that answers something else would read as approval
+/// of this ask. A later post counts only when the ask names it (`message_ids`, a link).
 ///
 /// Like [`owner_candidates`], only places to look: each one is checked against Slack's author before it
 /// counts. Nothing when no Owner is set.
@@ -563,10 +608,6 @@ pub fn auto_owner_candidates(
         if r.user == owner {
             out.push((AutoKind::Root, here(&r.ts)));
         }
-    }
-    let latest = thread.iter().filter(|m| m.user == owner).max_by(|a, b| a.ts.cmp(&b.ts));
-    if let Some(m) = latest.filter(|m| m.ts != from_thread) {
-        out.push((AutoKind::Latest, here(&m.ts)));
     }
     if let Some(r) = root.filter(|r| r.user != owner && r.text.starts_with(REQUEST_MARK)) {
         for l in marked_links(&r.text) {
@@ -756,6 +797,34 @@ mod frame_tests {
 mod decision_tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_thread_further_down_the_chain_is_found_with_the_threads_in_between() {
+        // #top asked #lead (L1); L1 asked #repo (R1); R1 asked #deep (D1). #lead also asked #repo (R2) from L9
+        let mut rows: HashMap<String, (String, AskedFrom)> = HashMap::new();
+        rows.insert("L1".into(), ("C_LEAD".into(), row("C_TOP", "T1", AskState::Approved)));
+        rows.insert("R1".into(), ("C_REPO".into(), row("C_LEAD", "L1", AskState::Approved)));
+        rows.insert("D1".into(), ("C_DEEP".into(), row("C_REPO", "R1", AskState::Approved)));
+        rows.insert("R2".into(), ("C_REPO".into(), row("C_LEAD", "L9", AskState::Approved)));
+        let p = |c: &str, t: &str| (c.to_string(), t.to_string());
+        assert_eq!(direct_path(&rows, "C_REPO", "R1", "C_TOP"), Some(vec![p("C_LEAD", "L1")]));
+        assert_eq!(direct_path(&rows, "C_DEEP", "D1", "C_TOP"), Some(vec![p("C_LEAD", "L1"), p("C_REPO", "R1")]), "top first");
+        // Its own ask is a plain follow-up, not a direct one
+        assert_eq!(direct_path(&rows, "C_LEAD", "L1", "C_TOP"), None);
+        // Not under any of #top's asks: L9 was never asked by #top
+        assert_eq!(direct_path(&rows, "C_REPO", "R2", "C_TOP"), None);
+        // A ts in another channel does not count, nor a thread nobody asked
+        assert_eq!(direct_path(&rows, "C_OTHER", "R1", "C_TOP"), None);
+        assert_eq!(direct_path(&rows, "C_REPO", "R9", "C_TOP"), None);
+        // A broken record that loops back ends the walk
+        rows.insert("X1".into(), ("C_X".into(), row("C_Y", "Y1", AskState::Approved)));
+        rows.insert("Y1".into(), ("C_Y".into(), row("C_X", "X1", AskState::Approved)));
+        assert_eq!(direct_path(&rows, "C_X", "X1", "C_TOP"), None);
+
+        let below: Vec<(String, String)> = asked_by(&rows, "C_LEAD", "L1").into_iter().map(|(c, t, _)| (c, t)).collect();
+        assert_eq!(below, vec![p("C_REPO", "R1")]);
+        assert!(asked_by(&rows, "C_DEEP", "D1").is_empty());
+    }
 
     fn row(ch: &str, th: &str, s: AskState) -> AskedFrom {
         AskedFrom {
@@ -1111,49 +1180,36 @@ mod owner_link_tests {
 
         // The middle answers the request: the Owner's post named on the gateway's line is followed —
         // not the heading's link, and not the link inside the top's own words
-        let got = owner_candidates("deploying now", "C0LEAD", "1700000010.000100", &["1700000010.000100".into()], false, &thread, "U_OWNER");
+        let got = owner_candidates("deploying now", "C0LEAD", "1700000010.000100", &["1700000010.000100".into()], &thread, "U_OWNER");
         assert_eq!(ids(got), vec![own("C0COS", "1700000008.000800", "1700000001.000100", false)]);
 
-        // No message_ids: the newest request the gateway posted here stands in, and only that one
+        // No message_ids: nothing stands in — not the newest request, which may be about other work
         let older = ":robot_face: request from <#C0COS> :bust_in_silhouette: Owner's post, checked by agentgw: \
                      <https://ws.slack.com/archives/C0COS/p1700000002000200>  an older job";
         let mut with_old = thread.clone();
         with_old.push(at("1700000009.000100", "U_BOT", older));
-        let got = owner_candidates("deploying", "C0LEAD", "1700000010.000100", &[], true, &with_old, "U_OWNER");
-        assert_eq!(ids(got), vec![own("C0COS", "1700000008.000800", "1700000001.000100", false)]);
-        // A **new** ask without message_ids carries nothing: a new piece of work names what it carries
-        assert!(owner_candidates("deploying", "C0LEAD", "1700000010.000100", &[], false, &with_old, "U_OWNER").is_empty());
-        // …not a Claude's reply that copies the mark (it is not a request), and not the Owner's own posts
-        let copied = at("1700000013.000100", "U_BOT", "done. :bust_in_silhouette: Owner's post, checked by agentgw: <https://ws.slack.com/archives/C0COS/p1700000003000300>");
-        let mut with_copy = thread.clone();
-        with_copy.push(copied);
-        let got = owner_candidates("", "C0LEAD", "1700000010.000100", &[], true, &with_copy, "U_OWNER");
-        assert_eq!(ids(got), vec![own("C0COS", "1700000008.000800", "1700000001.000100", false)]);
-        // A newer request without the mark ends it: the older request's Owner post does not ride along
-        let mut newer = thread.clone();
-        newer.push(at("1700000014.000100", "U_BOT", ":robot_face: follow-up from <#C0COS>  check the logs"));
-        assert!(owner_candidates("", "C0LEAD", "1700000010.000100", &[], true, &newer, "U_OWNER").is_empty());
+        assert!(owner_candidates("deploying", "C0LEAD", "1700000010.000100", &[], &with_old, "U_OWNER").is_empty());
 
         // The Owner's own post in the asking thread, answered: taken as it is (its link is asked of Slack)
-        let got = owner_candidates("", "C0LEAD", "1700000010.000100", &["1700000011.000100".into()], false, &thread, "U_OWNER");
+        let got = owner_candidates("", "C0LEAD", "1700000010.000100", &["1700000011.000100".into()], &thread, "U_OWNER");
         assert_eq!(ids(got), vec![own("C0LEAD", "1700000011.000100", "1700000010.000100", true)]);
 
         // Not answered → not looked at, whatever the thread holds (no request here: nothing stands in);
         // a ts from another thread is not found
-        assert!(owner_candidates("", "C0LEAD", "1700000010.000100", &[], true, &thread[1..], "U_OWNER").is_empty());
-        assert!(owner_candidates("", "C0LEAD", "1700000010.000100", &["1700000099.000100".into()], false, &thread, "U_OWNER").is_empty());
+        assert!(owner_candidates("", "C0LEAD", "1700000010.000100", &[], &thread[1..], "U_OWNER").is_empty());
+        assert!(owner_candidates("", "C0LEAD", "1700000010.000100", &["1700000099.000100".into()], &thread, "U_OWNER").is_empty());
         // A post that is not the Owner's and has no gateway line adds nothing
-        assert!(owner_candidates("", "C0LEAD", "1700000010.000100", &["1700000012.000100".into()], false, &thread, "U_OWNER").is_empty());
+        assert!(owner_candidates("", "C0LEAD", "1700000010.000100", &["1700000012.000100".into()], &thread, "U_OWNER").is_empty());
 
         // The text's links come first; the total stays at OWNER_LINKS_MAX, without duplicates
         let text = "https://ws.slack.com/archives/C0COS/p1700000008000800 https://ws.slack.com/archives/C1/p1700000001000100 \
                     https://ws.slack.com/archives/C2/p1700000002000200";
         let all = ["1700000010.000100".to_string(), "1700000011.000100".to_string()];
-        let got = owner_candidates(text, "C0LEAD", "1700000010.000100", &all, false, &thread, "U_OWNER");
+        let got = owner_candidates(text, "C0LEAD", "1700000010.000100", &all, &thread, "U_OWNER");
         assert_eq!(got.len(), OWNER_LINKS_MAX);
         assert_eq!(got.iter().map(|l| l.channel.as_str()).collect::<Vec<_>>(), ["C0COS", "C1", "C2"]);
         // With no Owner set, an answered post is never taken as the Owner's
-        let got = owner_candidates("", "C0LEAD", "1700000010.000100", &["1700000011.000100".into()], false, &thread, "");
+        let got = owner_candidates("", "C0LEAD", "1700000010.000100", &["1700000011.000100".into()], &thread, "");
         assert!(got.is_empty(), "{got:?}");
     }
 
@@ -1173,29 +1229,22 @@ mod owner_link_tests {
         };
         let k = |kind: AutoKind, c: &str, t: &str| (kind, c.to_string(), t.to_string());
 
-        // The Owner started the thread, a Claude asked a question, the Owner said yes: both posts
+        // The Owner started the thread, a Claude asked a question, the Owner said yes: only the start.
+        // The "yes" may answer other work in the same thread; it rides along only when the ask names it
         let cos = vec![
             at("1700000001.000100", "U_OWNER", "please fix the deploy script"),
             at("1700000002.000100", "U_BOT", "shall I also bump the docs?"),
             at("1700000003.000100", "U_OWNER", "yes"),
             at("1700000004.000100", "U_BOT", "asking #agentgw"),
         ];
-        assert_eq!(
-            got(&cos, "U_OWNER"),
-            vec![k(AutoKind::Root, "C0COS", "1700000001.000100"), k(AutoKind::Latest, "C0COS", "1700000003.000100")]
-        );
-        // Their own links point into the asking thread; the gateway asks Slack for the permalink
+        assert_eq!(got(&cos, "U_OWNER"), vec![k(AutoKind::Root, "C0COS", "1700000001.000100")]);
+        // Its link points into the asking thread; the gateway asks Slack for the permalink
         let links = auto_owner_candidates("C0COS", "1700000001.000100", &cos, "U_OWNER");
         assert!(links.iter().all(|(_, l)| l.url.is_empty() && l.thread_ts == "1700000001.000100"));
-        // Only the start: one post, not twice
-        assert_eq!(got(&cos[..2], "U_OWNER"), vec![k(AutoKind::Root, "C0COS", "1700000001.000100")]);
-        // Someone else started it and the Owner never wrote: nothing (a post by someone else is not the Owner's)
-        let other = vec![at("1700000001.000100", "U_ALICE", "please fix it"), at("1700000002.000100", "U_BOT", "on it")];
+        // Someone else started it: nothing, even with the Owner's later post in it
+        let mut other = vec![at("1700000001.000100", "U_ALICE", "please fix it"), at("1700000002.000100", "U_BOT", "on it")];
+        other.push(at("1700000005.000100", "U_OWNER", "go ahead"));
         assert!(got(&other, "U_OWNER").is_empty());
-        // …but a later Owner post in it is still theirs
-        let mut joined = other.clone();
-        joined.push(at("1700000005.000100", "U_OWNER", "go ahead"));
-        assert_eq!(got(&joined, "U_OWNER"), vec![k(AutoKind::Latest, "C0COS", "1700000005.000100")]);
         // No Owner set: nothing at all
         assert!(got(&cos, "").is_empty());
 
@@ -1218,10 +1267,10 @@ mod owner_link_tests {
 
     #[test]
     fn the_auto_quote_setting_reads_off_observe_on() {
-        assert_eq!(AutoQuotes::of(None), AutoQuotes::Off);
-        assert_eq!(AutoQuotes::of(Some("bogus")), AutoQuotes::Off);
-        assert_eq!(AutoQuotes::of(Some(" Observe ")), AutoQuotes::Observe);
-        assert_eq!(AutoQuotes::of(Some("on")), AutoQuotes::On);
+        assert_eq!(Switch::of(None), Switch::Off);
+        assert_eq!(Switch::of(Some("bogus")), Switch::Off);
+        assert_eq!(Switch::of(Some(" Observe ")), Switch::Observe);
+        assert_eq!(Switch::of(Some("on")), Switch::On);
     }
 
     #[test]

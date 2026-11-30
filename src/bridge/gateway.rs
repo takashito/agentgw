@@ -4947,15 +4947,14 @@ impl Fleet {
         covers: &[String],
         to: (&str, Option<&str>),
     ) -> crate::chat::OwnerQuotes {
-        use crate::bridge::asks::{AutoQuotes, auto_owner_candidates, carried_posts, owner_candidates, pick_owner_post};
+        use crate::bridge::asks::{OWNER_QUOTES_KEY, Switch, auto_owner_candidates, carried_posts, owner_candidates, pick_owner_post};
         let owner = self.access().owner;
-        let follow_up = to.1.is_some();
         // The asking thread: what the ask answers, or the request it is working on
         let asking = self.api.replies(from_channel, from_thread, 200).await.unwrap_or_default();
-        let links = owner_candidates(text, from_channel, from_thread, covers, follow_up, &asking, &owner);
-        let mode = AutoQuotes::of(self.setting(&[AutoQuotes::KEY]).as_deref());
+        let links = owner_candidates(text, from_channel, from_thread, covers, &asking, &owner);
+        let mode = Switch::of(self.setting(&[OWNER_QUOTES_KEY]).as_deref());
         let mut auto = Vec::new();
-        if mode != AutoQuotes::Off {
+        if mode != Switch::Off {
             let carried = match to.1 {
                 Some(thread) => carried_posts(&self.api.replies(to.0, thread, 200).await.unwrap_or_default()),
                 None => Vec::new(),
@@ -4984,7 +4983,7 @@ impl Fleet {
             };
             if let Some(kind) = kind {
                 // Not named: a post that is not the Owner's is just not attached (nobody claimed it was)
-                let attached = mode == AutoQuotes::On && got.is_ok();
+                let attached = mode == Switch::On && got.is_ok();
                 self.owner_quote_log(mode, kind.as_str(), from_channel, from_thread, to, &link, got.as_ref().err().copied(), attached);
                 if attached {
                     out.verified.extend(got.ok());
@@ -5007,7 +5006,7 @@ impl Fleet {
     #[allow(clippy::too_many_arguments)]
     fn owner_quote_log(
         &self,
-        mode: crate::bridge::asks::AutoQuotes,
+        mode: crate::bridge::asks::Switch,
         kind: &str,
         from_channel: &str,
         from_thread: &str,
@@ -5055,7 +5054,7 @@ impl Fleet {
         title: Option<&str>,
         covers: &[String],
     ) -> Result<serde_json::Value, String> {
-        use crate::bridge::asks::{AgentDelivery, DeliveryKind, check_follow_up, check_new, owner_post_lines};
+        use crate::bridge::asks::{AgentDelivery, DIRECT_ASKS_KEY, DIRECT_NOTE, DeliveryKind, Switch, check_follow_up, check_new, owner_post_lines};
         use crate::bridge::state::{AskState, AskedFrom};
         let note = "The reply arrives as a message in your thread. Do not poll or wait.";
         let given = title.map(str::trim).filter(|t| !t.is_empty());
@@ -5076,7 +5075,20 @@ impl Fleet {
                 .filter(|(ch, _)| ch == to_channel)
                 .map(|(_, r)| r.clone());
             let online = self.thread_online(to_channel, thread).await;
-            check_follow_up(row.as_ref(), from_channel, from_thread, online)?;
+            // A thread further down the chain of this channel's asks: straight there, with the threads
+            // in between only told (`AGENTGW_DIRECT_ASKS`). It does not take the exchange over: the answer
+            // still goes to the thread that asked it
+            let direct = Switch::of(self.setting(&[DIRECT_ASKS_KEY]).as_deref());
+            let middles = match row.as_ref() {
+                Some(r) if direct != Switch::Off && r.channel != from_channel => {
+                    crate::bridge::asks::direct_path(&*self.asks.lock().await, to_channel, thread, from_channel)
+                }
+                _ => None,
+            };
+            match (&middles, row.as_ref()) {
+                (Some(_), Some(r)) => check_follow_up(Some(r), &r.channel, &r.thread_ts, online)?,
+                _ => check_follow_up(row.as_ref(), from_channel, from_thread, online)?,
+            }
             if let Some(prev) = row.as_ref().filter(|r| crate::bridge::asks::takes_over(r, from_channel, from_thread)) {
                 self.take_over_ask(to_channel, thread, prev, from_thread).await;
             }
@@ -5085,11 +5097,15 @@ impl Fleet {
             let ts = crate::bridge::turn::post_chunked(self.api.as_ref(), self.dir.path(), to_channel, &shown, Some(thread), true).await?;
             let permalink = self.api.get_permalink(to_channel, &ts).await.unwrap_or_default();
             self.finish_asked_line(from_channel, &line, to_channel, &title, &permalink, true).await;
+            let text = match &middles {
+                Some(_) => format!("{DIRECT_NOTE}\n{text}"),
+                None => text.to_string(),
+            };
             self.deliver_agent(AgentDelivery {
                 channel: to_channel.to_string(),
                 thread_ts: thread.to_string(),
                 ts: ts.clone(),
-                text: text.to_string(),
+                text,
                 origin_channel: Some(from_channel.to_string()),
                 origin_thread: Some(from_thread.to_string()),
                 kind: DeliveryKind::Ask,
@@ -5098,6 +5114,9 @@ impl Fleet {
             })
             .await?;
             self.edit_ask(to_channel, thread, |r| r.outstanding = true).await;
+            if let Some(middles) = &middles {
+                self.tell_middles(middles, direct, from_channel, to_channel, &permalink).await;
+            }
             return Ok(serde_json::json!({"thread_ts": thread, "permalink": permalink, "status": "delivered", "note": note}));
         }
         check_new(to_channel)?;
@@ -5364,7 +5383,31 @@ impl Fleet {
             .get(to_thread)
             .filter(|(ch, _)| ch == to_channel)
             .map(|(_, r)| r.clone());
-        let exchange_ended = crate::bridge::asks::check_read(row.as_ref(), from_channel, from_thread)?;
+        // With direct asks on, a thread further down this channel's chain of asks can be read too: the
+        // one a follow-up would go straight to
+        let below = {
+            use crate::bridge::asks::{DIRECT_ASKS_KEY, Switch, direct_path};
+            let asks = self.asks.lock().await;
+            Switch::of(self.setting(&[DIRECT_ASKS_KEY]).as_deref()) != Switch::Off
+                && row.as_ref().is_some_and(|r| r.channel != from_channel)
+                && direct_path(&asks, to_channel, to_thread, from_channel).is_some()
+        };
+        let exchange_ended = match row.as_ref() {
+            Some(r) if below => crate::bridge::asks::check_read(Some(r), &r.channel, &r.thread_ts)?,
+            _ => crate::bridge::asks::check_read(row.as_ref(), from_channel, from_thread)?,
+        };
+        // What that thread asked in turn, so the asker can find the thread a follow-up should go to
+        let asked: Vec<serde_json::Value> = crate::bridge::asks::asked_by(&*self.asks.lock().await, to_channel, to_thread)
+            .into_iter()
+            .map(|(ch, ts, r)| {
+                serde_json::json!({
+                    "channel": ch,
+                    "thread_ts": ts,
+                    "title": r.title.unwrap_or_default(),
+                    "state": if r.state == crate::bridge::state::AskState::Ended { "ended" } else if r.outstanding { "working" } else { "answered" },
+                })
+            })
+            .collect();
         let (routes, connected) = (self.access().bridges(), self.links.connected());
         let thread_routes = self.thread_routes.lock().await.clone();
         let decision = Delivery::decide(
@@ -5384,6 +5427,7 @@ impl Fleet {
                     "summary": format!("The machine for that thread ({b}) is not connected to the gateway now; its agent may still be working, but nothing can be read."),
                     "machine": b,
                     "exchange_ended": exchange_ended,
+                    "asked": asked,
                 }));
             }
             Delivery::UnknownChannel => return Err("no channel given".into()),
@@ -5397,6 +5441,9 @@ impl Fleet {
         };
         out["machine"] = machine.into();
         out["exchange_ended"] = exchange_ended.into();
+        if !asked.is_empty() {
+            out["asked"] = asked.into();
+        }
         Ok(out)
     }
 
@@ -5498,6 +5545,32 @@ impl Fleet {
             Err(e) => {
                 rlog("info", &format!("ask: could not tell {channel}:{thread}: {e}"));
                 false
+            }
+        }
+    }
+
+    /// After a follow-up went straight past them ([`crate::bridge::asks::direct_path`]): one line in each
+    /// thread in between, so the people reading it see what was sent below. With the setting at
+    /// `observe` its agent is handed the line as well; at `on` it is not woken.
+    async fn tell_middles(&self, middles: &[(String, String)], mode: crate::bridge::asks::Switch, from_channel: &str, to_channel: &str, link: &str) {
+        let from = self.channel_label(from_channel).await;
+        let to = self.channel_label(to_channel).await;
+        let shown = crate::t!(
+            ":arrow_heading_down: {from} sent this straight to the thread in {to} that this thread asked: {link}",
+            ":arrow_heading_down: {from} から、このスレッドが依頼した {to} のスレッドへ直接送りました: {link}"
+        );
+        for (ch, th) in middles {
+            rlog("info", &format!("ask: direct from {from_channel} to {to_channel} passed {ch}:{th} ({mode:?})"));
+            if mode == crate::bridge::asks::Switch::On {
+                if let Err(e) = self.api.post_markdown(ch, &shown, Some(th)).await {
+                    rlog("error", &format!("ask: could not post to {ch}:{th}: {e}"));
+                }
+            } else {
+                let for_agent = format!(
+                    "agentgw: {from_channel} sent a follow-up straight to {to_channel} ({link}), a thread this thread asked. \
+                     Its answer still comes to you. Nothing to do unless you need to step in."
+                );
+                self.tell_origin(ch, th, &shown, &for_agent).await;
             }
         }
     }
@@ -10382,7 +10455,7 @@ mod ask_tests {
     }
 
     /// `AGENTGW_OWNER_QUOTES`: an ask that names nothing carries the post that started the Owner's thread
-    /// and the Owner's newest post (with the question it answers) when `on`; `observe` writes them down
+    /// when `on`; `observe` writes them down
     /// and attaches nothing; `off` is the old behaviour. A follow-up does not attach again what an
     /// earlier request in that thread carried.
     #[tokio::test]
@@ -10421,15 +10494,16 @@ mod ask_tests {
 
         let (q, log) = run("autoobs", "observe", msgs.clone()).await;
         assert!(q.verified.is_empty() && q.unverified.is_empty(), "observe attaches nothing: {q:?}");
-        assert_eq!(log.lines().count(), 2, "{log}");
-        assert!(log.contains("\"kind\":\"root\"") && log.contains("\"kind\":\"latest\"") && log.contains("would attach"), "{log}");
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("\"kind\":\"root\"") && log.contains("would attach"), "{log}");
 
         let (q, log) = run("autoon", "on", msgs.clone()).await;
+        // Only the post that started the thread: the later "deploy it" may answer other work, and
+        // rides along only when the ask names it
         let got: Vec<(&str, &str)> = q.verified.iter().map(|v| (v.ts.as_str(), v.text.as_str())).collect();
-        assert_eq!(got, [("1700000000.000100", "fix the notice link"), ("1700000005.000500", "deploy it")]);
-        assert_eq!(q.verified[1].before.as_ref().unwrap().text, "ready to deploy d7abe0b?", "what the yes answers");
+        assert_eq!(got, [("1700000000.000100", "fix the notice link")]);
         assert!(q.unverified.is_empty(), "a post picked up on its own is never named unverified: {q:?}");
-        assert_eq!(log.matches("\"attached\"").count(), 2, "{log}");
+        assert_eq!(log.matches("\"attached\"").count(), 1, "{log}");
 
         // Someone else's thread: the Owner never wrote, nothing is attached
         let others: Vec<_> = msgs.iter().map(|m| crate::chat::FetchedMsg { user: "U_ALICE".into(), ..m.clone() }).collect();
@@ -10437,7 +10511,56 @@ mod ask_tests {
         assert!(q.verified.is_empty(), "{q:?}");
     }
 
-    /// A follow-up into a thread whose earlier request carried the Owner's first post attaches only what is new.
+    /// `AGENTGW_DIRECT_ASKS`: #C1 asked #C2, whose thread asked #C3. With it `on`, #C1 can send a
+    /// follow-up straight to the #C3 thread: it arrives there, #C2's thread gets one line and its agent
+    /// is not woken, and the exchange stays #C2's (no take-over). `observe` hands #C2's agent the line
+    /// too; `off` refuses as before. `thread_activity` on #C2's thread lists the #C3 thread.
+    #[tokio::test]
+    async fn a_follow_up_goes_straight_down_the_chain_only_when_switched_on() {
+        async fn chain(name: &str, setting: &str) -> (Rig, String, String) {
+            let mut r = rig(name, FakeChat::in_channels(&[("C2", "lead"), ("C3", "repo")]));
+            if !setting.is_empty() {
+                std::fs::write(r.fleet.dir.path().join(".env"), format!("AGENTGW_DIRECT_ASKS={setting}\n")).unwrap();
+            }
+            let t2 = r.fleet.ask("C1", "1.1", "C2", None, "fix it", None, &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+            let _ = r.msgs.try_recv();
+            let t3 = r.fleet.ask("C2", &t2, "C3", None, "fix the code", None, &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+            let _ = r.msgs.try_recv();
+            (r, t2, t3)
+        }
+
+        let (r, _, t3) = chain("directoff", "").await;
+        let err = r.fleet.ask("C1", "1.1", "C3", Some(&t3), "go", None, &[]).await.unwrap_err();
+        assert!(err.contains("not asked from this channel"), "{err}");
+
+        let (mut r, t2, t3) = chain("directon", "on").await;
+        let before = calls(&r.api).len();
+        let out = r.fleet.ask("C1", "1.1", "C3", Some(&t3), "Deploy it.", None, &[]).await.unwrap();
+        assert_eq!(out["status"], "delivered");
+        let m = r.msgs.try_recv().expect("delivered below");
+        assert_eq!((m.channel.as_str(), m.thread_ts.as_deref()), ("C3", Some(t3.as_str())));
+        assert!(m.text.starts_with(crate::bridge::asks::DIRECT_NOTE) && m.text.ends_with("Deploy it."), "{}", m.text);
+        assert!(r.msgs.try_recv().is_err(), "the thread in between is not woken");
+        let said = calls(&r.api)[before..].to_vec();
+        assert!(said.iter().any(|c| c.starts_with(&format!("post_md C2 {t2} ")) && c.contains(&format!("https://slack/C3/"))), "{said:?}");
+        // The exchange is still #C2's: its answer goes there
+        let row = r.fleet.asks.lock().await[&t3].1.clone();
+        assert_eq!((row.channel.as_str(), row.thread_ts.as_str()), ("C2", t2.as_str()));
+        // #C1 can read #C2's thread and finds the thread it asked; and the one below
+        let act = r.fleet.thread_activity("C1", "1.1", "C2", &t2).await.unwrap();
+        assert_eq!(act["asked"][0]["thread_ts"], t3.as_str(), "{act}");
+        assert_eq!(act["asked"][0]["channel"], "C3", "{act}");
+        assert!(r.fleet.thread_activity("C1", "1.1", "C3", &t3).await.is_ok());
+
+        let (mut r, t2, t3) = chain("directobs", "observe").await;
+        r.fleet.ask("C1", "1.1", "C3", Some(&t3), "Deploy it.", None, &[]).await.unwrap();
+        let first = r.msgs.try_recv().expect("delivered below");
+        assert_eq!(first.channel, "C3");
+        let told = r.msgs.try_recv().expect("observe tells the thread in between");
+        assert_eq!((told.channel.as_str(), told.thread_ts.as_deref()), ("C2", Some(t2.as_str())));
+    }
+
+    /// A follow-up into a thread whose earlier request carried the Owner's first post does not attach it again.
     #[tokio::test]
     async fn a_follow_up_does_not_attach_again_what_the_thread_already_carried() {
         let post = |ts: &str, user: &str, text: &str| crate::chat::FetchedMsg {
@@ -10462,13 +10585,12 @@ mod ask_tests {
         let thread = out["thread_ts"].as_str().unwrap().to_string();
         r.fleet.ask("C1", "1700000000.000100", "C2", Some(&thread), "Deploy now.", None, &["1700000003.000300".to_string()]).await.unwrap();
         let q = r.msgs.try_recv().unwrap().from_agent.expect("from an agent").quotes;
-        let got: Vec<&str> = q.verified.iter().map(|v| v.ts.as_str()).collect();
-        assert_eq!(got, ["1700000005.000500"], "{q:?}");
+        assert!(q.verified.is_empty(), "the start rode along on the first request already: {q:?}");
     }
 
     /// The real second hop: the middle's thread holds the top's request **as Slack gives it
     /// back** — line breaks gone, the gateway's mark mid-text — and the middle sends a follow-up to a
-    /// thread it asked before, with or without `message_ids`. The Owner's post still reaches the
+    /// thread it asked before, naming that request in `message_ids`. The Owner's post still reaches the
     /// asked agent, and only after the gateway checked its author on Slack.
     #[tokio::test]
     async fn a_follow_up_passing_on_a_relayed_request_carries_the_owners_post() {
@@ -10493,7 +10615,7 @@ mod ask_tests {
             at("1700000010.000100", "U_BOT", relayed),
             at("1700000011.000100", "U_BOT", forged),
         ];
-        for (name, covers) in [("relay-ids", vec!["1700000010.000100".to_string()]), ("relay-noids", Vec::new())] {
+        for (name, covers) in [("relay-ids", vec!["1700000010.000100".to_string()])] {
             let mut chat = FakeChat::in_channels(&[("C2", "repo")]);
             chat.msgs = thread[..5].to_vec();
             let mut r = rig(name, chat);
@@ -10513,6 +10635,18 @@ mod ask_tests {
             let shown = calls(&r.api)[before..].iter().find(|c| c.starts_with(&format!("post_md C2 {to} "))).unwrap().clone();
             assert!(shown.contains(":bust_in_silhouette:") && shown.contains("p1700000008000800"), "{name}: {shown}");
         }
+
+        // A follow-up that answers nothing carries nothing: the newest request in the thread may be
+        // about other work (it rode along on an unrelated follow-up once, read as the Owner's approval)
+        let mut chat = FakeChat::in_channels(&[("C2", "repo")]);
+        chat.msgs = thread[..5].to_vec();
+        let mut r = rig("relay-noids", chat);
+        let first = r.fleet.ask("C0LEAD", "1700000001.000100", "C2", None, "first", None, &[]).await.unwrap();
+        let _ = r.msgs.try_recv();
+        let to = first["thread_ts"].as_str().unwrap().to_string();
+        r.fleet.ask("C0LEAD", "1700000001.000100", "C2", Some(&to), "edit the .env", None, &[]).await.unwrap();
+        let q = r.msgs.try_recv().unwrap().from_agent.unwrap().quotes;
+        assert!(q.is_empty(), "{q:?}");
 
         // A **new** ask from the same thread, answering nothing, carries nothing: the request this
         // thread is working on is not stuck onto unrelated work
