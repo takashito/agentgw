@@ -19,6 +19,54 @@ pub struct Api {
     client: Arc<SlackHyperClient>,
     token: SlackApiToken,
     bot_token: String,
+    /// Channel and user names already looked up. Notices that name a channel are rewritten every few
+    /// seconds, and `conversations.info` is rate-limited: asking Slack each time ran out of quota and
+    /// showed the bare id (`#C0…`) instead of the name.
+    names: NameCache,
+}
+
+/// Names by id. A name is asked again after `FRESH`; until then, and whenever Slack refuses
+/// (rate limit, outage), the last name is used. An id Slack could not name is not asked again for `RETRY`.
+#[derive(Default)]
+struct NameCache {
+    known: std::sync::Mutex<std::collections::HashMap<String, (Option<String>, std::time::Instant)>>,
+}
+
+impl NameCache {
+    const FRESH: std::time::Duration = std::time::Duration::from_secs(3600);
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// `Ok(name)` when no lookup is needed; `Err(stale)` when it is, carrying the last name to fall back on.
+    fn get(&self, id: &str) -> Result<Option<String>, Option<String>> {
+        let known = self.known.lock().unwrap();
+        match known.get(id) {
+            Some((Some(n), at)) if at.elapsed() < Self::FRESH => Ok(Some(n.clone())),
+            Some((None, at)) if at.elapsed() < Self::RETRY => Ok(None),
+            Some((n, _)) => Err(n.clone()),
+            None => Err(None),
+        }
+    }
+
+    /// Record a lookup. A failed one keeps the last good name (and asks again after `RETRY`).
+    fn put(&self, id: &str, looked_up: Result<Option<String>, ()>) -> Option<String> {
+        let mut known = self.known.lock().unwrap();
+        let now = std::time::Instant::now();
+        let name = match looked_up {
+            Ok(n) => n,
+            Err(()) => {
+                let stale = known.get(id).and_then(|(n, _)| n.clone());
+                if let Some(n) = stale {
+                    // Keep it, but ask again soon rather than in an hour.
+                    let at = now.checked_sub(Self::FRESH - Self::RETRY).unwrap_or(now);
+                    known.insert(id.to_string(), (Some(n.clone()), at));
+                    return Some(n);
+                }
+                None
+            }
+        };
+        known.insert(id.to_string(), (name.clone(), now));
+        name
+    }
 }
 
 impl Api {
@@ -27,6 +75,7 @@ impl Api {
             client: Arc::new(SlackClient::new(SlackClientHyperConnector::new()?)),
             token: SlackApiToken::new(bot_token.to_string().into()),
             bot_token: bot_token.to_string(),
+            names: NameCache::default(),
         })
     }
 
@@ -722,6 +771,9 @@ impl Api {
                 .filter(|x| !x.is_empty())
                 .map(str::to_string)
         };
+        if let Ok(known) = self.names.get(channel) {
+            return known;
+        }
         let resolved: Result<Option<String>, String> = async {
             let c = self
                 .get_json("conversations.info", &[("channel", channel)])
@@ -736,15 +788,15 @@ impl Api {
             Ok(self.user_display_name(&peer).await)
         }
         .await;
-        resolved.unwrap_or_else(|e| {
+        let looked_up = resolved.map_err(|e| {
             let ctx = LogCtx {
                 session_id: None,
                 thread_key: Some(ThreadKey::parse(channel)),
             };
             let m = format!("status: channel name resolve failed for {channel}: {e}");
             ctx.debug("bridge", &m);
-            None
-        })
+        });
+        self.names.put(channel, looked_up)
     }
 
     /// Human-readable `@name`. A raw `U…` tells nobody who it is, so the owner field of `status` and
@@ -756,6 +808,9 @@ impl Api {
                 .filter(|x| !x.is_empty())
                 .map(str::to_string)
         };
+        if let Ok(known) = self.names.get(user) {
+            return known;
+        }
         let resolved: Result<Option<String>, String> = async {
             let u = self.get_json("users.info", &[("user", user)]).await?;
             let u = u.get("user").cloned().unwrap_or_default();
@@ -766,11 +821,11 @@ impl Api {
                 .map(|n| format!("@{n}")))
         }
         .await;
-        resolved.unwrap_or_else(|e| {
+        let looked_up = resolved.map_err(|e| {
             let m = format!("status: user name resolve failed for {user}: {e}");
             LogCtx::default().debug("bridge", &m);
-            None
-        })
+        });
+        self.names.put(user, looked_up)
     }
 
     /// This bot's own user id (`U…`) and display name. The id is needed to strip self-mentions from text commands,
@@ -2502,6 +2557,32 @@ impl SlackId {
 
 #[cfg(test)]
 mod tests {
+    use super::NameCache;
+
+    #[test]
+    fn a_known_name_is_not_asked_again() {
+        let c = NameCache::default();
+        assert_eq!(c.get("C1"), Err(None));
+        assert_eq!(c.put("C1", Ok(Some("#agentops".into()))), Some("#agentops".into()));
+        assert_eq!(c.get("C1"), Ok(Some("#agentops".into())));
+    }
+
+    #[test]
+    fn a_refused_lookup_keeps_the_last_name() {
+        let c = NameCache::default();
+        c.put("C1", Ok(Some("#agentops".into())));
+        // Slack rate-limits the next lookup: the name stays, not the id.
+        assert_eq!(c.put("C1", Err(())), Some("#agentops".into()));
+        assert_eq!(c.get("C1"), Ok(Some("#agentops".into())));
+    }
+
+    #[test]
+    fn an_unnamed_id_waits_before_asking_again() {
+        let c = NameCache::default();
+        assert_eq!(c.put("C9", Err(())), None);
+        assert_eq!(c.get("C9"), Ok(None));
+    }
+
 
     #[test]
     fn a_message_ts_is_taken_in_the_shapes_an_agent_writes_it() {
