@@ -79,13 +79,17 @@ pub struct Board {
     /// each refusal, so the same refusal is not repeated every round.
     #[serde(skip)]
     pub budget: usize,
-    /// What the post said (its [`gist`]) when it was last put at the bottom of the thread (memory only:
-    /// after a restart the first change moves it).
-    #[serde(skip)]
+    /// What the post said (its [`gist`]) when it was last put at the bottom of the thread. Kept on disk,
+    /// so a restart (every deploy) does not move every board once more.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub placed: String,
-    /// When it was last moved to the bottom (ms; memory only).
-    #[serde(skip)]
+    /// When it was last moved to the bottom (ms).
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub placed_at: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Board {
@@ -107,6 +111,11 @@ pub struct BoardBook {
 impl BoardBook {
     pub fn is_empty(&self) -> bool {
         self.boards.is_empty()
+    }
+
+    /// What the board in `key` said when it was last put at the bottom, and when.
+    pub fn placed_of(&self, key: &str) -> Option<(String, u64)> {
+        self.boards.get(key).map(|b| (b.placed.clone(), b.placed_at))
     }
 
     /// The post of the board in the asking thread `key` ("channel:thread"), once made.

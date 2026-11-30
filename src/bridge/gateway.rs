@@ -13668,6 +13668,9 @@ mod ask_tests {
         r.fleet.board_round(now + 31 * 60_000).await;
         let c = calls(&r.api)[n..].to_vec();
         assert!(c.iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains(":lock:")) && c.contains(&format!("delete C1 {third}")), "{c:?}");
+        // Where it was put, and what it said, survive a restart
+        let kept = crate::bridge::gateway::board::load(&r.fleet.dir);
+        assert!(kept.placed_of("C1:1.1").is_some_and(|(g, at)| !g.is_empty() && at == now + 31 * 60_000));
     }
 
     #[tokio::test]
