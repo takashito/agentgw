@@ -23,6 +23,7 @@ pub mod board;
 pub mod perms;
 pub mod reply_kinds;
 pub mod stalls;
+pub mod sweep;
 
 pub mod link {
     //! The Relay ⇄ Bridge link protocol — the frames carried over WebSocket and the connection
@@ -5465,11 +5466,54 @@ impl Fleet {
         canceled: bool,
         now: u64,
     ) -> Result<serde_json::Value, String> {
+        let (idle, skipped) = self.idle_asks(Some(from_channel), to_channel, idle_ms, now).await;
+        let mut closed = Vec::new();
+        let mut stops = Vec::new();
+        for (ch, ts, row) in &idle {
+            stops.extend(self.close_tree(ch, ts, Some(canceled), true).await);
+            closed.push(serde_json::json!({"channel": ch, "thread_ts": ts, "title": row.title.clone().unwrap_or_default()}));
+        }
+        rlog("info", &format!("ask: {} closed in bulk from {from_channel} (idle {}h, {} stops)", closed.len(), idle_ms / 3_600_000, stops.len()));
+        self.send_stops_later(stops);
+        let outcome = if canceled { "canceled" } else { "done" };
+        Ok(serde_json::json!({
+            "status": "ended",
+            "outcome": outcome,
+            "closed_count": closed.len(),
+            "closed": closed,
+            "left_open": skipped,
+            "note": "Closed quietly: nothing was posted in those threads. A follow-up (ask_channel with that thread_ts) opens one again.",
+        }))
+    }
+
+    /// Send the stops of a quiet close in the background, so a long list keeps nobody waiting.
+    fn send_stops_later(self: &Arc<Self>, stops: Vec<Stop>) {
+        if stops.is_empty() {
+            return;
+        }
+        self.poke_boards();
+        let fleet = self.clone();
+        tokio::spawn(async move {
+            fleet.send_stops(&stops, true).await;
+        });
+    }
+
+    /// The open exchanges a quiet close would close: asked by `from_channel` (any channel when `None`),
+    /// into `to_channel` when one is given, owing no reply (neither it nor anything open below it) and
+    /// still for `idle_ms` (asked that long ago, and its agent still that long when it can be read).
+    /// Oldest first; with how many were left open, by why.
+    async fn idle_asks(
+        &self,
+        from_channel: Option<&str>,
+        to_channel: Option<&str>,
+        idle_ms: u64,
+        now: u64,
+    ) -> (Vec<(String, String, crate::bridge::state::AskedFrom)>, std::collections::BTreeMap<&'static str, u32>) {
         let candidates: Vec<(String, String, crate::bridge::state::AskedFrom, bool)> = {
             let asks = self.asks.lock().await;
             let mut out: Vec<_> = asks
                 .iter()
-                .filter(|(_, (ch, r))| r.channel == from_channel && to_channel.is_none_or(|t| t == ch))
+                .filter(|(_, (ch, r))| from_channel.is_none_or(|f| r.channel == f) && to_channel.is_none_or(|t| t == ch))
                 .filter(|(_, (_, r))| r.state != crate::bridge::state::AskState::Ended)
                 .map(|(ts, (ch, r))| {
                     let owed_below = crate::bridge::asks::open_asks_below(&asks, ch, ts)
@@ -5493,34 +5537,16 @@ impl Fleet {
                 Some(((ch.clone(), ts.clone()), s * 1000))
             })
             .collect();
-        let (mut closed, mut skipped) = (Vec::new(), std::collections::BTreeMap::<&str, u32>::new());
-        let mut stops = Vec::new();
-        for (ch, ts, row, owed_below) in &candidates {
+        let (mut idle, mut skipped) = (Vec::new(), std::collections::BTreeMap::<&'static str, u32>::new());
+        for (ch, ts, row, owed_below) in candidates {
             let quiet_ms = quiet.get(&(ch.clone(), ts.clone())).copied();
-            if let Some(why) = crate::bridge::asks::bulk_skip(row, board::ts_ms(ts), quiet_ms, *owed_below, idle_ms, now) {
+            if let Some(why) = crate::bridge::asks::bulk_skip(&row, board::ts_ms(&ts), quiet_ms, owed_below, idle_ms, now) {
                 *skipped.entry(why).or_default() += 1;
                 continue;
             }
-            stops.extend(self.close_tree(ch, ts, Some(canceled), true).await);
-            closed.push(serde_json::json!({"channel": ch, "thread_ts": ts, "title": row.title.clone().unwrap_or_default()}));
+            idle.push((ch, ts, row));
         }
-        rlog("info", &format!("ask: {} closed in bulk from {from_channel} (idle {}h, {} stops)", closed.len(), idle_ms / 3_600_000, stops.len()));
-        if !stops.is_empty() {
-            self.poke_boards();
-            let fleet = self.clone();
-            tokio::spawn(async move {
-                fleet.send_stops(&stops, true).await;
-            });
-        }
-        let outcome = if canceled { "canceled" } else { "done" };
-        Ok(serde_json::json!({
-            "status": "ended",
-            "outcome": outcome,
-            "closed_count": closed.len(),
-            "closed": closed,
-            "left_open": skipped,
-            "note": "Closed quietly: nothing was posted in those threads. A follow-up (ask_channel with that thread_ts) opens one again.",
-        }))
+        (idle, skipped)
     }
 
     /// The thread `channel`/`thread` closed (`end_ask` into it — then `top` is how: `Some(canceled)` —
@@ -12961,8 +12987,23 @@ mod ask_tests {
         assert!(last.starts_with(&format!("update_md C1 {post_ts} ")) && last.contains(":white_check_mark:") && !last.contains(":large_"), "{last}");
         let n = calls(&r.api).len();
         r.fleet.board_round(now + 240_000).await;
-        assert!(!calls(&r.api)[n..].iter().any(|c| c.contains(":clipboard:")), "let go");
-        assert!(r.fleet.boards.lock().unwrap().is_empty());
+        assert!(!calls(&r.api)[n..].iter().any(|c| c.contains(":clipboard:")), "left alone");
+        // The finished board is kept, so a later ask from the same thread rewrites that post
+        assert_eq!(r.fleet.boards.lock().unwrap().ts_of("C1:1.1"), Some(post_ts.clone()));
+        let again = r.fleet.ask("C1", "1.1", "C2", None, "next", Some("the next job"), &[]).await.unwrap()["thread_ts"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        while r.msgs.try_recv().is_ok() {}
+        r.fleet.thread_routes.lock().await.insert(again.clone(), "pve".into());
+        book.lock().unwrap().insert(again.clone(), running.clone());
+        r.fleet.board_round(now + 300_000).await;
+        let texts = board_texts(&r, "C1");
+        assert_eq!(texts.iter().filter(|t| t.starts_with("post_md ")).count(), 1, "no second post: {texts:?}");
+        let revived = texts.last().unwrap();
+        assert!(revived.starts_with(&format!("update_md C1 {post_ts} ")), "{revived}");
+        // It shows the asks now under way, not the ones finished before
+        assert!(revived.contains("the next job") && !revived.contains("plan the work") && revived.contains(":large_green_circle:"), "{revived}");
     }
 
     #[tokio::test]
@@ -13005,5 +13046,87 @@ mod ask_tests {
         r.fleet.board_round(now_ms()).await;
         assert!(board_texts(&r, "C1").is_empty());
         assert!(!r.fleet.dir.path().join("ask-board.jsonl").exists());
+    }
+
+    // ── Old asks close by themselves (OPS-43) ─────────────────────────────────────────
+
+    fn sweep_records(r: &Rig) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(r.fleet.dir.path().join("auto-closed-asks.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// Off does nothing; observe writes down what would close and closes nothing; on closes the old,
+    /// still asks of every channel quietly and marked, and leaves the owed and the recent ones open.
+    #[tokio::test]
+    async fn old_asks_close_by_themselves_only_when_switched_on() {
+        use crate::bridge::state::AskedFrom;
+        let r = rig("sweep", FakeChat::in_channels(&[("C2", "lead")]));
+        let now = now_ms();
+        let day = 86_400_000;
+        // Asked 4 and 2 days before `now`
+        let ts_at = |ms: u64, n: u32| format!("{}.{n:06}", ms / 1000);
+        let (old_a, old_b, owed, young) = (ts_at(now - 4 * day, 1), ts_at(now - 4 * day, 2), ts_at(now - 4 * day, 3), ts_at(now - 2 * day, 4));
+        let below = ts_at(now - 4 * day, 5);
+        let row = |ch: &str, th: &str, outstanding: bool| AskedFrom {
+            channel: ch.into(),
+            thread_ts: th.into(),
+            state: AskState::Approved,
+            outstanding,
+            missed: 0,
+            origin_closed: false,
+            line: None,
+            title: Some(format!("t-{th}")),
+            stop_owed: None,
+            reopenable: false,
+        };
+        r.fleet.put_ask("C2", &old_a, row("C1", "1.1", false)).await; // closes
+        r.fleet.put_ask("C3", &old_b, row("C9", "9.9", false)).await; // closes: any channel that asks
+        r.fleet.put_ask("C2", &owed, row("C1", "1.1", true)).await; // owes a reply
+        r.fleet.put_ask("C2", &young, row("C1", "1.1", false)).await; // only 2 days
+        r.fleet.put_ask("C3", &below, row("C2", &old_a, false)).await; // below the first: closes with it
+        async fn open(r: &Rig) -> Vec<String> {
+            let asks = r.fleet.asks.lock().await;
+            let mut v: Vec<String> = asks.iter().filter(|(_, (_, a))| a.state == AskState::Approved).map(|(t, _)| t.clone()).collect();
+            v.sort();
+            v
+        }
+        let all = open(&r).await;
+        // Off (the default)
+        assert_eq!(r.fleet.sweep_round(now).await, 0);
+        assert!(sweep_records(&r).is_empty());
+        // Observe: written down, nothing closed
+        stall_env(&r, "AGENTGW_AUTO_CLOSE_ASKS=observe\n");
+        assert_eq!(r.fleet.sweep_round(now).await, 3);
+        assert_eq!(open(&r).await, all, "observe closes nothing");
+        let recs = sweep_records(&r);
+        let seen: Vec<(&str, &str)> = recs.iter().map(|l| (l["event"].as_str().unwrap(), l["thread_ts"].as_str().unwrap())).collect();
+        assert_eq!(seen, [("would_close", old_a.as_str()), ("would_close", old_b.as_str()), ("would_close", below.as_str())]);
+        assert_eq!(recs[0]["from_channel"], "C1");
+        // On, at the default age written out: the same two (and the one below the first)
+        stall_env(&r, "AGENTGW_AUTO_CLOSE_ASKS=on\nAGENTGW_AUTO_CLOSE_ASK_DAYS=3\n");
+        let before = calls(&r.api).len();
+        assert_eq!(r.fleet.sweep_round(now).await, 3, "the one below closes with the first, once");
+        assert_eq!(open(&r).await, {
+            let mut v = vec![owed.clone(), young.clone()];
+            v.sort();
+            v
+        });
+        {
+            let asks = r.fleet.asks.lock().await;
+            for ts in [&old_a, &old_b, &below] {
+                assert_eq!((asks[ts].1.state, asks[ts].1.reopenable), (AskState::Ended, true), "{ts}: closed, and a follow-up opens it again");
+            }
+        }
+        let closed: Vec<String> = sweep_records(&r).iter().filter(|l| l["event"] == "closed").map(|l| l["thread_ts"].as_str().unwrap().to_string()).collect();
+        assert_eq!(closed.len(), 3, "{closed:?}");
+        assert!([&old_a, &old_b, &below].iter().all(|t| closed.contains(t)), "{closed:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(calls(&r.api)[before..].iter().all(|c| !c.starts_with("post")), "quiet: {:?}", &calls(&r.api)[before..]);
+        stall_env(&r, "AGENTGW_AUTO_CLOSE_ASKS=on\nAGENTGW_AUTO_CLOSE_ASK_DAYS=1.5\n");
+        assert_eq!(r.fleet.sweep_round(now).await, 1, "the 2-day-old one, at 1.5 days");
+        assert_eq!(open(&r).await, [owed.clone()]);
     }
 }

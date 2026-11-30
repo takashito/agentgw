@@ -5,7 +5,8 @@
 //! ask is made or ended) the gateway reads the threads below it, the same reads `thread_activity`
 //! makes, and rewrites the post when what it shows changed. A thread stays on the board until the
 //! board is done; once every ask below has ended, the board is written one last time (all ended)
-//! and left alone. A later ask from the same thread starts a new board.
+//! and left alone. **The post is kept**: a later ask from the same thread rewrites that same post,
+//! now listing only the asks under way, instead of adding another post to the thread.
 //!
 //! What each thread shows, in words a person reads: working, waiting (on a person, on its own ask
 //! below, or for the next instruction after answering), stopped (still for the stall time, its turn
@@ -52,6 +53,9 @@ pub struct Board {
     /// What the post says now, without its heading (memory only: a restart rewrites once).
     #[serde(skip)]
     pub body: String,
+    /// Everything below has finished: the post is left alone until the thread asks again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
 }
 
 #[derive(Default)]
@@ -334,8 +338,10 @@ impl Fleet {
         let on_since = self.on_since(now);
         let limit = self.stall_limit_ms();
         let rows = self.asks.lock().await.clone();
-        // The threads that asked something still open since the board went on may get a board
-        let mut keys: Vec<String> = self.board_book().boards.keys().cloned().collect();
+        // The threads that asked something still open since the board went on may get a board; a
+        // finished board is read again only when its thread has such an ask
+        let mut keys: Vec<String> =
+            self.board_book().boards.iter().filter(|(_, b)| !b.done).map(|(k, _)| k.clone()).collect();
         for (_, r) in rows.iter().filter(|(ts, (_, r))| is_open(r) && ts_ms(ts) >= on_since).map(|(_, v)| v) {
             let key = format!("{}:{}", r.channel, r.thread_ts);
             if !keys.contains(&key) {
@@ -368,11 +374,22 @@ impl Fleet {
                 }
                 let snap = snap_of(c, t).await;
                 if counts(t, snap.as_ref(), on_since, now) {
-                    let pair = (c.clone(), t.clone());
-                    if !board.members.contains(&pair) {
-                        board.members.push(pair.clone());
-                    }
-                    live.push(pair);
+                    live.push((c.clone(), t.clone()));
+                }
+            }
+            if board.done {
+                if live.is_empty() {
+                    continue;
+                }
+                // Asked again: the same post, now showing only what is under way
+                rlog("info", &format!("board: {key} asked again; rewriting the same post"));
+                board.done = false;
+                board.members.clear();
+                board.body.clear();
+            }
+            for pair in &live {
+                if !board.members.contains(pair) {
+                    board.members.push(pair.clone());
                 }
             }
             let shown: Vec<&(usize, String, String)> =
@@ -393,11 +410,8 @@ impl Fleet {
                     status: status(snap.as_ref(), open, r.outstanding, below, now, limit),
                 });
             }
-            if lines.is_empty() {
-                continue;
-            }
             let body = render(&lines);
-            if body != board.body {
+            if !lines.is_empty() && body != board.body {
                 // The time it is written, not when the round began (a round posting many boards is slow)
                 let text = format!("{}\n{body}", heading(now_ms(), !any_open));
                 if mode == BoardMode::On {
@@ -415,13 +429,14 @@ impl Fleet {
                 board.body = body;
                 changed = true;
             }
-            let mut book = self.board_book();
-            // Kept while something below still counts; open asks gone quiet for hours do not hold it
-            if !live.is_empty() {
-                book.boards.insert(key, board);
-            } else if book.boards.remove(&key).is_some() || changed {
-                rlog("info", &format!("board: {key} all finished; let go"));
+            // Read each round while something below still counts (open asks gone quiet for hours do not
+            // hold it); then kept as done, so the next ask from this thread rewrites the same post
+            if live.is_empty() {
+                rlog("info", &format!("board: {key} all finished; kept for the next ask"));
+                board.done = true;
+                changed = true;
             }
+            self.board_book().boards.insert(key, board);
         }
         if changed {
             self.save_boards();
