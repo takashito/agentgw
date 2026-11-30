@@ -518,6 +518,9 @@ pub struct Farewell {
     pub line: Option<String>,
     /// The thread is finished, not just stopped: ✅ goes on its root message.
     pub done: bool,
+    /// The line goes to the gateway, which posts it with the threads that closed with this one
+    /// (it was told of the ending by an `AskEnded`). Posted here when the gateway cannot be reached.
+    pub via_gateway: bool,
 }
 
 // ── starting, pooling and reaping agents ──
@@ -611,9 +614,20 @@ impl Bridge {
                 sid.unwrap_or("none")
             ),
         );
-        if let Some(Farewell { channel, thread_ts, line, done }) = farewell {
+        if let Some(Farewell { channel, thread_ts, line, done, via_gateway }) = farewell {
             if let Some(line) = line {
-                self.post(&channel, &thread_ts, line, key);
+                let frame = crate::bridge::gateway::link::LinkFrame::Farewell {
+                    channel: channel.clone(),
+                    thread_ts: thread_ts.clone(),
+                    line: line.clone(),
+                    done,
+                };
+                // A link that is down would hold the line until it is back: say it here instead
+                let link_up = self.link.as_ref().is_none_or(|l| l.up.load(std::sync::atomic::Ordering::Relaxed));
+                let sent = via_gateway && link_up && self.ask_gateway.as_ref().is_some_and(|up| up.send(frame).is_ok());
+                if !sent {
+                    self.post(&channel, &thread_ts, line, key);
+                }
             }
             // The agent will not answer here any more: Slack shows the session as closed
             self.presence_close(key);

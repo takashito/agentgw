@@ -423,6 +423,7 @@ impl FromRelay {
             | F::PermApplied { .. }
             | F::PermClosed { .. }
             | F::AskEnded { .. }
+            | F::Farewell { .. }
             | F::ProjectRead { .. }
             | F::Routes { .. }
             | F::PwdOn { .. }

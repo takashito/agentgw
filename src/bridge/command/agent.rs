@@ -168,17 +168,9 @@ impl Bridge {
     /// The agent ends its own session (`end_session`), after the turn it is in. Like `exit`, the
     /// thread stays and the next message resumes it; `done` marks the thread finished.
     pub(in crate::bridge) async fn agent_exit(&mut self, channel: &str, key: &ThreadKey, root_ts: &str, done: bool, ctx: &LogCtx) {
-        let line = match done {
-            true => crate::t!(
-                "Claude marked this thread done and ended the session. To continue, write here again.",
-                "Claude がこのスレッドを完了にして、セッションを終えました。続けるときは、ここにまた書いてください。"
-            ),
-            false => crate::t!(
-                "Claude ended the session without marking this thread done. To continue, write here again.",
-                "Claude がセッションを終えました(完了にはしていません)。続けるときは、ここにまた書いてください。"
-            ),
-        };
-        self.end_agent(channel, key, root_ts, ctx, Some("end_session"), Some(line.to_string()), done).await;
+        // The same words as `done` / `exit`: what happened to the thread, not who did it
+        let line = exit_line(done);
+        self.end_agent(channel, key, root_ts, ctx, Some("end_session"), Some(line), done).await;
     }
 
     /// What `exit` does, also used when the agent that asked this thread ends it (`end_ask`). Then
@@ -202,6 +194,8 @@ impl Bridge {
             thread_ts: root_ts.to_string(),
             line,
             done,
+            // The gateway posts it with the threads that closed with this one, as one post
+            via_gateway: tell.is_some() && self.ask_gateway.is_some(),
         });
         // An exchange between agents through this thread ends here, whichever end it is
         if let Some(how) = tell {
@@ -211,6 +205,7 @@ impl Bridge {
                     channel: channel.to_string(),
                     thread_ts: root_ts.to_string(),
                     how: how.to_string(),
+                    done,
                 });
             }
         } else {
@@ -1781,11 +1776,11 @@ pub(super) fn help_sections(agent: &dyn Agent) -> Vec<(String, Vec<(String, Stri
 pub(in crate::bridge) fn exit_line(done: bool) -> String {
     match done {
         true => crate::t!(
-            "Marked this thread done and ended the session. To continue, write here again.",
+            "Thread done and session exited. To continue, write here again.",
             "このスレッドを完了にして、セッションを終えました。続けるときは、ここにまた書いてください。"
         ),
         false => crate::t!(
-            "Ended the session. To continue, write here again.",
+            "Session exited. To continue, write here again.",
             "セッションを終えました。続けるときは、ここにまた書いてください。"
         ),
     }

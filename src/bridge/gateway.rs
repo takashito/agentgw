@@ -489,6 +489,20 @@ pub mod link {
             /// can say why. Empty from an older machine: read as `exit`.
             #[serde(default, skip_serializing_if = "String::is_empty")]
             how: String,
+            /// The thread was marked done (`done`, or `end_session` with outcome done), not only
+            /// exited: the threads closed with it are told theirs "was closed", not "was exited".
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            done: bool,
+        },
+        /// machine → gateway: the line that ends a thread's session (after an [`LinkFrame::AskEnded`]
+        /// and the turn it waited for), for the gateway to post with the list of the threads that
+        /// closed with it, as one post, the line first. The machine posts it itself only when this
+        /// cannot be sent.
+        Farewell {
+            channel: String,
+            thread_ts: String,
+            line: String,
+            done: bool,
         },
         /// gateway → machine: read the project notes of this channel's folder. Answered with [`LinkFrame::ProjectRead`].
         ReadProject { req_id: String, channel: String },
@@ -1939,6 +1953,8 @@ struct Stop {
     title: String,
     /// It still owed an answer when it closed: its agent is cut off mid-work, not just let go.
     owed: bool,
+    /// (`cascaded`) The thread above was exited, not closed as done: the line says "was exited".
+    asker_exited: bool,
 }
 
 /// A message ts for a stop whose line could not be posted: the delivery needs one of its own, and
@@ -1980,62 +1996,46 @@ fn closed_tree<'a>(channel: &str, thread: &str, stops: &'a [Stop]) -> Vec<(usize
     out
 }
 
-/// One request in [`closed_notice`].
+/// One thread in [`farewell_text`]'s list.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ClosedLine {
+pub(crate) struct ClosedLine {
     depth: usize,
-    name: String,
+    /// Its channel, shown as a Slack channel link.
+    channel: String,
+    /// Its thread, which the title links to (empty when Slack gave no link).
     link: String,
     title: String,
-    /// It still owed an answer: its agent was stopped mid-work.
-    owed: bool,
 }
 
-/// What the thread that was ended is told about the requests that closed with it, in one short
-/// notice under the line that says the session ended (that line already says what ended it and how
-/// to carry on): how many closed, each by name and title with whether its answer had come back or it
-/// was stopped before answering, and — only when one was stopped — how to pick it up again.
-/// The Owner reads it: the long version (what ended it, said twice; what a closed request's agent
-/// does; "had already answered") was read as noise. Posted as Markdown so the links render.
-/// `reopen`: a follow-up from this thread opens a closed request again (`AGENTGW_REOPEN_ASKS=on`).
-fn closed_notice(lines: &[ClosedLine], reopen: bool) -> String {
-    let n = lines.len();
-    let head = match n {
-        1 => crate::t!("Closed the request this thread had made:", "このスレッドから出した依頼を閉じました:"),
-        _ => crate::t!("Closed the {n} requests made from this thread:", "このスレッドから出した依頼 {n} 件を閉じました:"),
+/// The one post that ends a thread's session: the line the machine wrote (what ended, how to go
+/// on), then the threads that closed with it, each as its channel and its title linked to the
+/// thread, those it asked in turn indented under it. The Owner reads it: the long version (what
+/// ended it said twice, what a closed request's agent does, "had already answered") was noise, and
+/// two posts from two places came out in either order. Posted as Markdown so the links render.
+fn farewell_text(line: &str, lines: &[ClosedLine], done: bool) -> String {
+    if lines.is_empty() {
+        return line.to_string();
+    }
+    let head = match done {
+        true => "These threads were also closed:",
+        false => "These threads were also exited:",
     };
     let list = lines
         .iter()
         .map(|l| {
             let indent = "    ".repeat(l.depth);
-            let place = if l.link.is_empty() { l.name.clone() } else { format!("[{}]({})", l.name, l.link) };
-            let title = if l.title.is_empty() { String::new() } else { format!(" {}", crate::bridge::asks::link_text(&l.title)) };
-            let state = match l.owed {
-                true => crate::t!(":octagonal_sign: stopped before answering", ":octagonal_sign: 返事の前に止めた"),
-                false => crate::t!(":white_check_mark: answered", ":white_check_mark: 返事は受け取り済み"),
+            let words = crate::bridge::asks::link_text(&l.title);
+            let title = match (words.is_empty(), l.link.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => format!(" [thread]({})", l.link),
+                (false, true) => format!(" {words}"),
+                (false, false) => format!(" [{words}]({})", l.link),
             };
-            format!("{indent}• {place}{title} — {state}")
+            format!("{indent}• <#{}>{title}", l.channel)
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let after = match (lines.iter().any(|l| l.owed), reopen) {
-        (false, _) => String::new(),
-        (true, true) => format!(
-            "\n{}",
-            crate::t!(
-                "To finish a stopped one, write here again and have Claude send it a follow-up.",
-                "止めた依頼を続けるときは、ここにまた書いて、Claude から続きを送らせてください。"
-            )
-        ),
-        (true, false) => format!(
-            "\n{}",
-            crate::t!(
-                "A stopped one does not come back: ask again if it is still needed.",
-                "止めた依頼は戻りません。まだ要るなら、頼み直してください。"
-            )
-        ),
-    };
-    format!(":lock: {head}\n{list}{after}")
+    format!("{line}\n{head}\n{list}")
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -2735,6 +2735,9 @@ pub struct Fleet {
     pub asks: AsyncMutex<HashMap<String, (String, crate::bridge::state::AskedFrom)>>,
     /// `list_channels` waiting for a machine to read a folder's notes (req_id → the answer).
     pub reads: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>,
+    /// Ended thread (channel, ts) → the requests closed with it, held for its [`link::LinkFrame::Farewell`]
+    /// so the line and the list go out as one post. Memory only.
+    pub(crate) closed_with: std::sync::Mutex<HashMap<(String, String), Vec<ClosedLine>>>,
     /// Machines whose link dropped, and when. Their asks are only given up once they stay away past
     /// [`ASK_OFFLINE_GRACE_MS`] — a restart or an update drops the link for a moment, workers and all intact.
     pub departed: std::sync::Mutex<HashMap<String, u64>>,
@@ -4100,7 +4103,8 @@ impl Fleet {
                 posted_in_asker,
                 kind,
             } => self.on_agent_reply(&channel, &thread_ts, &ts, text, needs_human, &outcome, posted_in_asker, &kind).await,
-            link::LinkFrame::AskEnded { channel, thread_ts, how } => self.on_ask_ended(&channel, &thread_ts, &how).await,
+            link::LinkFrame::AskEnded { channel, thread_ts, how, done } => self.on_ask_ended(&channel, &thread_ts, &how, done).await,
+            link::LinkFrame::Farewell { channel, thread_ts, line, done } => self.on_farewell(&channel, &thread_ts, &line, done).await,
             link::LinkFrame::NeedsHuman { channel, thread_ts, ts, closed_too, what, todo } => {
                 self.on_needs_human(&channel, &thread_ts, &ts, closed_too, &what, &todo).await
             }
@@ -5616,11 +5620,11 @@ impl Fleet {
         if let Some(canceled) = top
             && let Some((_, r)) = asks.get(thread).filter(|(ch, _)| ch == channel)
         {
-            stops.push(Stop { channel: channel.into(), thread: thread.into(), from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled, cascaded: false, title: r.title.clone().unwrap_or_default(), owed: r.outstanding });
+            stops.push(Stop { channel: channel.into(), thread: thread.into(), from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled, cascaded: false, title: r.title.clone().unwrap_or_default(), owed: r.outstanding, asker_exited: false });
         }
         for (ch, ts) in crate::bridge::asks::open_asks_below(&asks, channel, thread) {
             if let Some((_, r)) = asks.get(&ts).filter(|(c, _)| *c == ch) {
-                stops.push(Stop { channel: ch, thread: ts, from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled: true, cascaded: true, title: r.title.clone().unwrap_or_default(), owed: r.outstanding });
+                stops.push(Stop { channel: ch, thread: ts, from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled: true, cascaded: true, title: r.title.clone().unwrap_or_default(), owed: r.outstanding, asker_exited: false });
             }
         }
         let mut notes = Vec::new();
@@ -5661,21 +5665,24 @@ impl Fleet {
                 continue;
             }
             let from_channel = &s.from_channel;
+            // Short, in the words `exit` / `done` use: exited = its session ended, done = the thread
+            // is finished too. Whether and when it picks up again, only where it can
             let said = match s.canceled {
+                _ if s.cascaded && s.asker_exited => crate::t!(
+                    "Session exited because the thread in <#{from_channel}> that asked for this was exited.",
+                    "依頼元の <#{from_channel}> のスレッドのセッションが終わったので、このセッションも終えました。"
+                ),
                 _ if s.cascaded => crate::t!(
-                    "The thread in <#{from_channel}> that asked for this was closed, so this thread is closed too. Work here stops.",
-                    "依頼元の <#{from_channel}> のスレッドが閉じたので、このスレッドも閉じました。ここでの作業は止まります。"
+                    "Session exited because the thread in <#{from_channel}> that asked for this was closed.",
+                    "依頼元の <#{from_channel}> のスレッドが閉じたので、このセッションも終えました。"
                 ),
-                false => crate::t!("<#{from_channel}> marked this thread done.", "<#{from_channel}> がこのスレッドを完了にしました。"),
-                true => crate::t!(
-                    "<#{from_channel}> closed this thread without completing it.",
-                    "<#{from_channel}> がこのスレッドを、完了にせずに閉じました。"
-                ),
+                false => crate::t!("Thread done and session exited by <#{from_channel}>.", "<#{from_channel}> がこのスレッドを完了にして、セッションを終えました。"),
+                true => crate::t!("Session exited by <#{from_channel}>.", "<#{from_channel}> がセッションを終えました。"),
             };
-            let said = if self.reopen_on() {
+            let said = if self.reopen_on() && (s.canceled || s.cascaded) {
                 let more = crate::t!(
-                    "A follow-up from <#{from_channel}> opens this thread again, and its agent carries on from here.",
-                    "<#{from_channel}> から続きが届けば、このスレッドは開き直り、エージェントはここから続けます。"
+                    "It resumes when <#{from_channel}> sends a follow-up.",
+                    "<#{from_channel}> から続きが届けば再開します。"
                 );
                 format!("{said} {more}")
             } else {
@@ -5745,7 +5752,7 @@ impl Fleet {
             .iter()
             .filter_map(|(ts, (ch, r))| {
                 let how = r.stop_owed.as_deref()?;
-                Some((r.reopenable, Stop { channel: ch.clone(), thread: ts.clone(), from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled: how != "done", cascaded: false, title: r.title.clone().unwrap_or_default(), owed: r.outstanding }))
+                Some((r.reopenable, Stop { channel: ch.clone(), thread: ts.clone(), from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled: how != "done", cascaded: false, title: r.title.clone().unwrap_or_default(), owed: r.outstanding, asker_exited: false }))
             })
             .collect();
         for (quiet, s) in owed {
@@ -6512,16 +6519,23 @@ impl Fleet {
         }
     }
 
-    /// The notice in the thread that was ended, listing each request that closed with it.
-    async fn tell_what_closed_with(&self, channel: &str, thread: &str, stops: &[Stop], how: &str) {
+    /// The threads that closed with the thread that was ended, held for its farewell line
+    /// ([`Self::on_farewell`]) so the two go out as one post.
+    async fn tell_what_closed_with(&self, channel: &str, thread: &str, stops: &[Stop]) {
         let mut shown = Vec::new();
         for (depth, s) in closed_tree(channel, thread, stops) {
-            let name = self.channel_label(&s.channel).await;
             let link = self.api.get_permalink(&s.channel, &s.thread).await.unwrap_or_default();
-            shown.push(ClosedLine { depth, name, link, title: s.title.clone(), owed: s.owed });
+            shown.push(ClosedLine { depth, channel: s.channel.clone(), link, title: s.title.clone() });
         }
-        let text = closed_notice(&shown, self.reopen_on());
-        rlog("info", &format!("ask: {channel}:{thread} ended by {}; {} closed with it", if how.is_empty() { "exit" } else { how }, shown.len()));
+        rlog("info", &format!("ask: {channel}:{thread} ended; {} closed with it, held for its farewell", shown.len()));
+        self.closed_with.lock().unwrap_or_else(|e| e.into_inner()).insert((channel.to_string(), thread.to_string()), shown);
+    }
+
+    /// The machine's line that ends `channel`/`thread`'s session: posted here with the threads that
+    /// closed with it (held by [`Self::tell_what_closed_with`]), as one post.
+    async fn on_farewell(&self, channel: &str, thread: &str, line: &str, done: bool) {
+        let lines = self.closed_with.lock().unwrap_or_else(|e| e.into_inner()).remove(&(channel.to_string(), thread.to_string())).unwrap_or_default();
+        let text = farewell_text(line, &lines, done);
         if let Err(e) = self.api.post_markdown(channel, &text, Some(thread)).await {
             rlog("error", &format!("could not post to {channel}: {e}"));
         }
@@ -6531,7 +6545,7 @@ impl Fleet {
     /// exchange still open below it is closed the way `end_ask` closes one, down the whole chain.
     /// (They used to keep running and only stop passing replies back; the agents below worked on
     /// for nobody.) A person writing in the thread again resumes its agent, not the closed asks.
-    async fn on_ask_ended(&self, channel: &str, thread: &str, how: &str) {
+    async fn on_ask_ended(&self, channel: &str, thread: &str, how: &str, done: bool) {
         // Was this thread itself an open exchange? (`exit` closes it below, with the rest)
         let own_open = self
             .asks
@@ -6539,7 +6553,11 @@ impl Fleet {
             .await
             .get(thread)
             .is_some_and(|(ch, r)| ch == channel && r.state != crate::bridge::state::AskState::Ended);
-        let stops = self.close_tree(channel, thread, None, false).await;
+        let mut stops = self.close_tree(channel, thread, None, false).await;
+        // What the threads closed with it are told: theirs was exited, or closed (done)
+        for s in &mut stops {
+            s.asker_exited = !done && how != "done";
+        }
         // A person's `exit` (not `done`, not the agent's own end_session): what it closed is marked
         // with it, so writing in this thread again can open those again, the top first
         if how.is_empty() || how == "exit" {
@@ -6557,7 +6575,7 @@ impl Fleet {
         // Said where the person ended it too: `exit` reads as "resume later", and the work it had
         // asked for is gone for good — nobody would know without this line
         if !stops.is_empty() {
-            self.tell_what_closed_with(channel, thread, &stops, how).await;
+            self.tell_what_closed_with(channel, thread, &stops).await;
         }
         let touched: Vec<(String, String)> = self
             .asks
@@ -6626,7 +6644,6 @@ impl Fleet {
         rlog("info", &format!("ask: {channel}:{thread} written in again after exit; {} closed by it ({mode:?})", order.len()));
         let mut shown = Vec::new();
         for (depth, (ch, ts, row)) in order {
-            let name = self.channel_label(&ch).await;
             let link = self.api.get_permalink(&ch, &ts).await.unwrap_or_default();
             let title = row.title.clone().unwrap_or_default();
             // This thread itself (it was an asked thread): its exchange opens with it, nothing to deliver
@@ -6643,34 +6660,32 @@ impl Fleet {
             }
             let state = match mode {
                 Switch::On => match self.resume_one(&ch, &ts, &row).await {
-                    Ok(()) => crate::t!(":arrow_forward: carrying on", ":arrow_forward: 再開した"),
+                    Ok(()) => String::new(),
                     Err(why) => {
                         rlog("info", &format!("ask {ch}:{ts}: not resumed after exit: {why}"));
-                        crate::t!(":warning: could not be resumed ({why}); send it a follow-up", ":warning: 再開できなかった({why})。続きを送ってください")
+                        crate::t!(
+                            " — not resumed ({why}). To continue, write here again.",
+                            " — 再開できなかった({why})。続けるときは、ここにまた書いてください。"
+                        )
                     }
                 },
-                _ if self.reopen_on() => crate::t!(":pause_button: closed; a follow-up opens it again", ":pause_button: 閉じたまま。続きを送れば開き直る"),
-                _ => crate::t!(":pause_button: closed", ":pause_button: 閉じたまま"),
+                _ => String::new(),
             };
-            shown.push(format!(
-                "{}• {} — {state}",
-                "    ".repeat(depth.saturating_sub(1)),
-                if link.is_empty() { format!("{name}{}", if title.is_empty() { String::new() } else { format!(" {title}") }) } else if title.is_empty() { format!("[{name}]({link})") } else { format!("[{name}]({link}) {title}") }
-            ));
+            let words = crate::bridge::asks::link_text(&title);
+            let shown_title = match (words.is_empty(), link.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => format!(" [thread]({link})"),
+                (false, true) => format!(" {words}"),
+                (false, false) => format!(" [{words}]({link})"),
+            };
+            shown.push(format!("{}• <#{ch}>{shown_title}{state}", "    ".repeat(depth.saturating_sub(1))));
         }
         if shown.is_empty() {
             return;
         }
-        let n = shown.len();
         let head = match mode {
-            Switch::On => crate::t!(
-                ":arrow_forward: This thread is back, so the {n} request(s) the `exit` had closed carry on, from the top down:",
-                ":arrow_forward: このスレッドが再開したので、`exit` で閉じた依頼 {n} 件を上から順に再開しました:"
-            ),
-            _ => crate::t!(
-                ":pause_button: This thread is back. The {n} request(s) the `exit` had closed are still closed:",
-                ":pause_button: このスレッドが再開しました。`exit` で閉じた依頼 {n} 件は閉じたままです:"
-            ),
+            Switch::On => crate::t!("Resumed the threads that were exited with this one:", "このスレッドと一緒に終えたスレッドを再開しました:"),
+            _ => crate::t!("The threads exited with this one are still exited:", "このスレッドと一緒に終えたスレッドは、終えたままです:"),
         };
         // Markdown, like the notice the `exit` gave: through mrkdwn the `[name](link)` showed as is
         if let Err(e) = self.api.post_markdown(channel, &format!("{head}\n{}", shown.join("\n")), Some(thread)).await {
@@ -6696,8 +6711,8 @@ impl Fleet {
         .await;
         let from = &row.channel;
         let said = crate::t!(
-            ":arrow_forward: The thread in <#{from}> that asked for this is back, so this request carries on from where it stopped.",
-            ":arrow_forward: この依頼を出した <#{from}> のスレッドが再開したので、この依頼も止まった所から再開します。"
+            "Resumed because the thread in <#{from}> that asked for this was resumed.",
+            "依頼元の <#{from}> のスレッドが再開したので、再開しました。"
         );
         let line = self.api.post_markdown(ch, &said, Some(ts)).await.unwrap_or_else(|_| stop_ts());
         let delivered = self
@@ -7819,6 +7834,7 @@ mod tests {
             cascaded: from != ("C0", "1.0"),
             title: title.into(),
             owed,
+            asker_exited: false,
         }
     }
 
@@ -7837,28 +7853,25 @@ mod tests {
         assert_eq!(got, vec![(0, "first"), (1, "grandchild"), (0, "second"), (0, "stray")]);
     }
 
-    /// The notice is short: how many closed, each by a working link and its title with whether its
-    /// answer had come back, and how to go on only when one was stopped mid-work.
+    /// One post: the machine's line first, then the threads closed with it, each as a channel link
+    /// and its title linked to its thread; exit says "exited", done "closed". No list, just the line.
     #[test]
-    fn the_closed_notice_is_short_and_links_each_request() {
+    fn the_farewell_is_the_line_then_the_threads_closed_with_it() {
         let lines = vec![
-            ClosedLine { depth: 0, name: "#agentops".into(), link: "https://slack/a".into(), title: "OPS-38 fix the [errors](https://x)".into(), owed: true },
-            ClosedLine { depth: 1, name: "#agentgw".into(), link: String::new(), title: String::new(), owed: false },
+            ClosedLine { depth: 0, channel: "C1".into(), link: "https://slack/a".into(), title: "OPS-38 fix the [errors](https://x)".into() },
+            ClosedLine { depth: 1, channel: "C2".into(), link: String::new(), title: String::new() },
+            ClosedLine { depth: 1, channel: "C3".into(), link: "https://slack/c".into(), title: String::new() },
         ];
         assert_eq!(
-            closed_notice(&lines, false),
-            ":lock: Closed the 2 requests made from this thread:\n\
-             • [#agentops](https://slack/a) OPS-38 fix the errors — :octagonal_sign: stopped before answering\n    \
-             • #agentgw — :white_check_mark: answered\n\
-             A stopped one does not come back: ask again if it is still needed."
+            farewell_text("Session exited. To continue, write here again.", &lines, false),
+            "Session exited. To continue, write here again.\n\
+             These threads were also exited:\n\
+             • <#C1> [OPS-38 fix the errors](https://slack/a)\n    \
+             • <#C2>\n    \
+             • <#C3> [thread](https://slack/c)"
         );
-        assert!(closed_notice(&lines, true).ends_with("\nTo finish a stopped one, write here again and have Claude send it a follow-up."));
-        // Everything had answered: nothing to carry on, so no advice
-        let answered = vec![ClosedLine { depth: 0, name: "#cos-hq".into(), link: "https://slack/c".into(), title: "OPS-46 a title".into(), owed: false }];
-        assert_eq!(
-            closed_notice(&answered, true),
-            ":lock: Closed the request this thread had made:\n• [#cos-hq](https://slack/c) OPS-46 a title — :white_check_mark: answered"
-        );
+        assert!(farewell_text("Thread done and session exited.", &lines, true).starts_with("Thread done and session exited.\nThese threads were also closed:\n"));
+        assert_eq!(farewell_text("Session exited.", &[], false), "Session exited.");
     }
 
     /// The asker is told who ended the exchange: its Claude (`end_session`) is not "a person".
@@ -7871,20 +7884,10 @@ mod tests {
 
     /// No mention, nothing that wakes the Owner: the notice is for whoever reads the thread.
     #[test]
-    fn the_closed_notice_mentions_nobody() {
-        let lines = vec![ClosedLine { depth: 0, name: "#a".into(), link: "https://slack/a".into(), title: "t".into(), owed: true }];
-        let text = closed_notice(&lines, false);
+    fn the_farewell_mentions_nobody() {
+        let lines = vec![ClosedLine { depth: 0, channel: "C1".into(), link: "https://slack/a".into(), title: "t".into() }];
+        let text = farewell_text("Session exited.", &lines, false);
         assert!(!text.contains("<@") && !text.contains("<!"), "{text}");
-    }
-
-    /// Japanese reads naturally too (the CLI language; Slack posts are English).
-    #[test]
-    fn the_closed_notice_in_japanese() {
-        let _ja = crate::i18n::pin(crate::i18n::Lang::Ja);
-        let lines = vec![ClosedLine { depth: 0, name: "#a".into(), link: String::new(), title: "WORK-1 題".into(), owed: true }];
-        let text = closed_notice(&lines, false);
-        assert!(text.starts_with(":lock: このスレッドから出した依頼を閉じました:\n"), "{text}");
-        assert!(text.contains("• #a WORK-1 題 — :octagonal_sign: 返事の前に止めた"), "{text}");
     }
 
     const TOKEN: &str = "the-shared-secret";
@@ -8705,6 +8708,7 @@ mod tests {
             renaming: Default::default(),
             asks: Default::default(),
             reads: Default::default(),
+            closed_with: Default::default(),
             departed: Default::default(),
             ask_capable: Default::default(),
             catch_up: Default::default(),
@@ -11025,6 +11029,7 @@ mod ask_tests {
             tunnels: Default::default(),
             renaming: Default::default(),
             reads: Default::default(),
+            closed_with: Default::default(),
             departed: Default::default(),
             ask_capable: Default::default(),
             catch_up: Default::default(),
@@ -11696,7 +11701,7 @@ mod ask_tests {
     #[tokio::test]
     async fn after_exit_another_thread_asks_anew_instead_of_taking_over() {
         let (mut r, thread) = approved("takeoverclosed").await;
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new(), done: false }).await;
         while r.msgs.try_recv().is_ok() {}
         assert!(r.fleet.ask("C1", "9.9", "C2", Some(&thread), "go on", None, &[]).await.unwrap_err().contains("new thread"));
         assert!(r.fleet.ask("C1", "9.9", "C2", None, "go on", None, &[]).await.is_ok());
@@ -11821,19 +11826,30 @@ mod ask_tests {
     async fn exit_in_the_asking_thread_closes_what_it_asked() {
         let (mut r, thread) = approved("closed").await;
         let before = calls(&r.api).len();
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new(), done: false }).await;
         assert_eq!(r.fleet.asks.lock().await[&thread].1.state, AskState::Ended);
         let m = r.msgs.try_recv().expect("the asked thread is told to end");
         assert_eq!((m.channel.as_str(), m.thread_ts.as_deref(), m.text.as_str()), ("C2", Some(thread.as_str()), crate::chat::END_CANCELED));
         assert_eq!(m.from_agent.unwrap().kind, DeliveryKind::End);
         assert!(
-            calls(&r.api)[before..].iter().any(|c| c.starts_with(&format!("post_md C2 {thread} ")) && c.contains("was closed, so this thread is closed too")),
+            calls(&r.api)[before..].iter().any(|c| c.starts_with(&format!("post_md C2 {thread} ")) && c.contains("Session exited because the thread in <#C1> that asked for this was exited.")),
             "{:?}",
             &calls(&r.api)[before..]
         );
-        // The thread that was ended says so too, as Markdown so the link renders: each request by name and link
-        let line = calls(&r.api)[before..].iter().find(|c| c.starts_with("post_md C1 1.1 ") && c.contains("Closed the request")).cloned();
-        assert!(line.as_deref().is_some_and(|l| l.contains(&format!("(https://slack/C2/{thread})"))), "{line:?}");
+        // Nothing in the ended thread yet: the list waits for its farewell line, to go out as one post
+        assert!(!calls(&r.api)[before..].iter().any(|c| c.contains(" C1 1.1 ")), "{:?}", &calls(&r.api)[before..]);
+        r.fleet
+            .on_machine_frame("parent", link::LinkFrame::Farewell { channel: "C1".into(), thread_ts: "1.1".into(), line: "Session exited. To continue, write here again.".into(), done: false })
+            .await;
+        let posts: Vec<String> = calls(&r.api)[before..].iter().filter(|c| c.contains(" C1 1.1 ")).cloned().collect();
+        assert_eq!(posts.len(), 1, "one post: {posts:?}");
+        assert!(posts[0].starts_with("post_md C1 1.1 Session exited. To continue, write here again.\nThese threads were also exited:\n• <#C2> "), "{posts:?}");
+        assert!(posts[0].contains(&format!("(https://slack/C2/{thread})")), "{posts:?}");
+        // A farewell with nothing closed is the line alone
+        r.fleet
+            .on_machine_frame("parent", link::LinkFrame::Farewell { channel: "C1".into(), thread_ts: "1.1".into(), line: "Session exited.".into(), done: false })
+            .await;
+        assert_eq!(calls(&r.api).last().map(String::as_str), Some("post_md C1 1.1 Session exited."));
         // The last turn's answer still comes: the closed thread is not woken
         r.fleet.on_machine_frame("parent", reply_frame(&thread, "reply", "one")).await;
         r.fleet.on_machine_frame("parent", reply_frame(&thread, "stopped", "")).await;
@@ -11846,7 +11862,7 @@ mod ask_tests {
     #[tokio::test]
     async fn a_person_back_after_exit_does_not_reopen_the_asks_it_closed() {
         let (mut r, thread) = approved("reopen").await;
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new(), done: false }).await;
         let post = serde_json::json!({"channel": "C1", "user": "U_OWNER", "text": "go on", "ts": "1.9", "thread_ts": "1.1"});
         r.fleet.on_event("message", &post).await;
         while r.msgs.try_recv().is_ok() {}
@@ -11867,8 +11883,9 @@ mod ask_tests {
             r.fleet.end_ask("C1", "1.1", "C2", &t, false).await.unwrap();
             assert!(!r.fleet.asks.lock().await[&t].1.reopenable, "closed by its own thread: not marked");
             while r.msgs.try_recv().is_ok() {}
-            let closed_line = calls(&r.api).into_iter().find(|c| c.starts_with(&format!("post_md C2 {t} ")) && c.contains("marked this thread done")).unwrap();
-            assert_eq!(closed_line.contains("opens this thread again"), setting == "on", "{setting}: {closed_line}");
+            // Done is finished: nothing says when it resumes, whatever the setting
+            let closed_line = calls(&r.api).into_iter().find(|c| c.starts_with(&format!("post_md C2 {t} ")) && c.contains("Thread done and session exited by <#C1>.")).unwrap();
+            assert!(!closed_line.contains("It resumes"), "{setting}: {closed_line}");
             assert!(r.fleet.ask("C9", "9.9", "C2", Some(&t), "me too", None, &[]).await.is_err(), "{setting}: another channel");
             let out = r.fleet.ask("C1", "1.1", "C2", Some(&t), "one more thing", None, &[]).await;
             let row = r.fleet.asks.lock().await[&t].1.clone();
@@ -11896,7 +11913,7 @@ mod ask_tests {
     async fn with_reopen_on_an_exchange_closed_by_exit_carries_on() {
         let (mut r, thread) = approved("reopen-exit").await;
         std::fs::write(r.fleet.dir.path().join(".env"), "AGENTGW_REOPEN_ASKS=on\n").unwrap();
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new(), done: false }).await;
         while r.msgs.try_recv().is_ok() {}
         let row = r.fleet.asks.lock().await[&thread].1.clone();
         assert_eq!((row.state, row.origin_closed), (AskState::Ended, true));
@@ -11919,7 +11936,7 @@ mod ask_tests {
             let lead = r.fleet.ask("C1", "1.1", "C2", None, "plan", Some("OPS-1 plan"), &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
             let repo = r.fleet.ask("C2", &lead, "C3", None, "build", None, &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
             let deeper = r.fleet.ask("C3", &repo, "C4", None, "dig", None, &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
-            r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: "exit".into() }).await;
+            r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: "exit".into(), done: false }).await;
             while r.msgs.try_recv().is_ok() {}
             for t in [&lead, &repo, &deeper] {
                 let row = r.fleet.asks.lock().await[t].1.clone();
@@ -11945,8 +11962,8 @@ mod ask_tests {
                         assert_eq!((row.state, row.outstanding, row.origin_closed, row.exit_closed.is_none()), (AskState::Approved, true, false, true), "{t}");
                     }
                     assert_eq!(summary.len(), 1, "{said:?}");
-                    assert!(summary[0].contains("carry on") && summary[0].contains("OPS-1 plan"), "{}", summary[0]);
-                    assert!(said.iter().any(|c| c.starts_with(&format!("post_md C3 {repo} ")) && c.contains("is back")), "{said:?}");
+                    assert!(summary[0].contains("Resumed the threads that were exited with this one:") && summary[0].contains("OPS-1 plan"), "{}", summary[0]);
+                    assert!(said.iter().any(|c| c.starts_with(&format!("post_md C3 {repo} ")) && c.contains("Resumed because the thread in <#C2> that asked for this was resumed.")), "{said:?}");
                     // the replies flow again
                     r.fleet.on_machine_frame("parent", reply_frame(&lead, "reply", "here")).await;
                     assert!(r.msgs.try_recv().is_ok());
@@ -11954,7 +11971,7 @@ mod ask_tests {
                 "observe" => {
                     assert!(delivered.is_empty());
                     assert_eq!(summary.len(), 1, "{said:?}");
-                    assert!(summary[0].contains("still closed"), "{}", summary[0]);
+                    assert!(summary[0].contains("The threads exited with this one are still exited:"), "{}", summary[0]);
                     assert!([&lead, &repo, &deeper].iter().all(|t| asks[*t].1.state == AskState::Ended && asks[*t].1.exit_closed.is_none()));
                 }
                 _ => {
@@ -11993,7 +12010,7 @@ mod ask_tests {
         let passed = std::iter::from_fn(|| r.msgs.try_recv().ok()).any(|m| m.channel == "C1" && m.text == "exit");
         assert!(passed, "the exit reaches the machine");
         // ...whose exit tells the gateway
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: "exit".into() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: "exit".into(), done: false }).await;
         let stopped: Vec<(String, DeliveryKind)> = std::iter::from_fn(|| r.msgs.try_recv().ok())
             .map(|m| (m.channel.clone(), m.from_agent.unwrap().kind))
             .collect();
@@ -12050,7 +12067,7 @@ mod ask_tests {
     async fn a_post_in_the_exited_thread_starts_the_resume() {
         let (r, thread) = approved("resume-post").await;
         std::fs::write(r.fleet.dir.path().join(".env"), "AGENTGW_RESUME_AFTER_EXIT=on\n").unwrap();
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: "exit".into() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: "exit".into(), done: false }).await;
         let ts = format!("{}.000100", now_ms() / 1000 + 5);
         for (text, opens) in [("status", false), ("let's go on", true)] {
             let post = serde_json::json!({"channel": "C1", "user": "U_OWNER", "text": text, "ts": ts, "thread_ts": "1.1"});
@@ -12089,8 +12106,8 @@ mod ask_tests {
         assert_eq!(ends, vec![("C4".into(), deeper.clone()), ("C3".into(), repo.clone()), ("C2".into(), lead.clone())]);
         assert!(asks.values().all(|(_, r)| r.stop_owed.is_none()), "every stop got through");
         let said = &calls(&r.api)[before..];
-        assert!(said.iter().any(|c| c.starts_with(&format!("post_md C3 {repo} ")) && c.contains("<#C2>") && c.contains("closed too")), "{said:?}");
-        assert!(said.iter().any(|c| c.starts_with(&format!("post_md C4 {deeper} ")) && c.contains("<#C3>") && c.contains("closed too")), "{said:?}");
+        assert!(said.iter().any(|c| c.starts_with(&format!("post_md C3 {repo} ")) && c.contains("Session exited because the thread in <#C2> that asked for this was closed.")), "{said:?}");
+        assert!(said.iter().any(|c| c.starts_with(&format!("post_md C4 {deeper} ")) && c.contains("Session exited because the thread in <#C3> that asked for this was closed.")), "{said:?}");
         // The leaf's answer comes after: not handed to the closed Middle
         let mut f = reply_frame(&repo, "reply", "found it");
         if let link::LinkFrame::AgentReply { channel, .. } = &mut f {
@@ -12214,7 +12231,7 @@ mod ask_tests {
     #[tokio::test]
     async fn exit_without_asks_adds_no_line() {
         let r = rig("exitplain", FakeChat::in_channels(&[]));
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C1".into(), thread_ts: "1.1".into(), how: String::new(), done: false }).await;
         assert!(calls(&r.api).iter().all(|c| !c.starts_with("post")), "{:?}", calls(&r.api));
     }
 
@@ -12259,7 +12276,7 @@ mod ask_tests {
     #[tokio::test]
     async fn exit_in_the_asked_thread_ends_the_exchange() {
         let (r, thread) = approved("target-exit").await;
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C2".into(), thread_ts: thread.clone(), how: String::new() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C2".into(), thread_ts: thread.clone(), how: String::new(), done: false }).await;
         assert_eq!(r.fleet.asks.lock().await[&thread].1.state, AskState::Ended);
         assert!(r.fleet.ask("C1", "1.1", "C2", Some(&thread), "more", None, &[]).await.unwrap_err().contains("new thread"));
     }
@@ -12308,7 +12325,7 @@ mod ask_tests {
     #[tokio::test]
     async fn no_person_needed_notice_once_the_exchange_ended() {
         let (r, thread) = approved("humanended").await;
-        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C2".into(), thread_ts: thread.clone(), how: String::new() }).await;
+        r.fleet.on_machine_frame("parent", link::LinkFrame::AskEnded { channel: "C2".into(), thread_ts: thread.clone(), how: String::new(), done: false }).await;
         let before = calls(&r.api).len();
         r.fleet.on_machine_frame("parent", link::LinkFrame::NeedsHuman { channel: "C2".into(), thread_ts: thread, ts: "2.9".into(), closed_too: false, what: String::new(), todo: String::new() }).await;
         assert!(calls(&r.api)[before..].iter().all(|c| !c.contains("person is needed")), "{:?}", &calls(&r.api)[before..]);
@@ -12580,7 +12597,7 @@ mod ask_tests {
         // A line in the asked thread says who ended it, and its agent is told to end
         let said = &calls(&r.api)[before..];
         assert!(
-            said.iter().any(|c| c.starts_with(&format!("post_md C2 {thread} ")) && c.contains("<#C1> marked this thread done.")),
+            said.iter().any(|c| c.starts_with(&format!("post_md C2 {thread} ")) && c.contains("Thread done and session exited by <#C1>.")),
             "{said:?}"
         );
         assert!(!said.iter().any(|c| c.contains("Thanks for your work")), "{said:?}");
@@ -12604,7 +12621,7 @@ mod ask_tests {
         let out = r.fleet.end_ask("C1", "1.1", "C2", &thread, true).await.unwrap();
         assert_eq!((out["status"].as_str(), out["outcome"].as_str()), (Some("ended"), Some("canceled")));
         let said = &calls(&r.api)[before..];
-        assert!(said.iter().any(|c| c.contains("<#C1> closed this thread without completing it.")), "{said:?}");
+        assert!(said.iter().any(|c| c.contains("Session exited by <#C1>.")), "{said:?}");
         let m = r.msgs.try_recv().expect("handed to the asked thread");
         assert_eq!(m.text, crate::chat::END_CANCELED);
         assert_eq!(m.from_agent.unwrap().kind, DeliveryKind::End);
