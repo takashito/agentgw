@@ -12623,8 +12623,23 @@ mod ask_tests {
         assert!(last.starts_with(&format!("update_md C1 {post_ts} ")) && last.contains(":white_check_mark:") && !last.contains(":large_"), "{last}");
         let n = calls(&r.api).len();
         r.fleet.board_round(now + 240_000).await;
-        assert!(!calls(&r.api)[n..].iter().any(|c| c.contains(":clipboard:")), "let go");
-        assert!(r.fleet.boards.lock().unwrap().is_empty());
+        assert!(!calls(&r.api)[n..].iter().any(|c| c.contains(":clipboard:")), "left alone");
+        // The finished board is kept, so a later ask from the same thread rewrites that post
+        assert_eq!(r.fleet.boards.lock().unwrap().ts_of("C1:1.1"), Some(post_ts.clone()));
+        let again = r.fleet.ask("C1", "1.1", "C2", None, "next", Some("the next job"), &[]).await.unwrap()["thread_ts"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        while r.msgs.try_recv().is_ok() {}
+        r.fleet.thread_routes.lock().await.insert(again.clone(), "pve".into());
+        book.lock().unwrap().insert(again.clone(), running.clone());
+        r.fleet.board_round(now + 300_000).await;
+        let texts = board_texts(&r, "C1");
+        assert_eq!(texts.iter().filter(|t| t.starts_with("post_md ")).count(), 1, "no second post: {texts:?}");
+        let revived = texts.last().unwrap();
+        assert!(revived.starts_with(&format!("update_md C1 {post_ts} ")), "{revived}");
+        // It shows the asks now under way, not the ones finished before
+        assert!(revived.contains("the next job") && !revived.contains("plan the work") && revived.contains(":large_green_circle:"), "{revived}");
     }
 
     #[tokio::test]
