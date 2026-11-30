@@ -25,6 +25,7 @@ pub mod perms;
 pub mod reply_kinds;
 pub mod stalls;
 pub mod nudges;
+pub mod long_runs;
 pub mod sweep;
 
 pub mod link {
@@ -2765,6 +2766,8 @@ pub struct Fleet {
     /// Stops in asked threads already told to the threads that asked (see [`stalls`]). Memory only.
     pub stalls: std::sync::Mutex<stalls::StallBook>,
     pub nudges: std::sync::Mutex<nudges::NudgeBook>,
+    /// Asked threads working long without a word back, already told (see [`long_runs`]). Memory only.
+    pub long_runs: std::sync::Mutex<long_runs::LongRunBook>,
     /// The ask boards in the threads that asked (see [`board`]).
     pub boards: std::sync::Mutex<board::BoardBook>,
 }
@@ -8755,6 +8758,7 @@ mod tests {
             perms: Default::default(),
             stalls: Default::default(),
             nudges: Default::default(),
+            long_runs: Default::default(),
             boards: Default::default(),
         });
         (fleet, msg_rx)
@@ -11077,6 +11081,7 @@ mod ask_tests {
             perms: Default::default(),
             stalls: Default::default(),
             nudges: Default::default(),
+            long_runs: Default::default(),
             boards: Default::default(),
         });
         Rig { fleet, api, msgs, _notes: notes }
@@ -13277,6 +13282,72 @@ mod ask_tests {
         book.lock().unwrap().insert(thread.clone(), still(200));
         r.fleet.stall_round(now + 7 * 60_000).await;
         assert!(next_delivery(&got).await.is_some(), "told again");
+    }
+
+    /// An asked agent working on and on without a word back has the thread that asked told once per
+    /// stretch; a progress post starts the count again.
+    #[tokio::test]
+    async fn an_asked_agent_working_long_without_a_word_is_told_to_the_asker() {
+        let (r, thread) = approved("longrun").await;
+        stall_env(&r, "AGENTGW_LONG_RUN_NOTICES=on\nAGENTGW_LONG_RUN_MINUTES=2\n");
+        let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
+        let got = stall_machine(&r, book.clone());
+        r.fleet.thread_routes.lock().await.insert(thread.clone(), "pve".into());
+        r.fleet.thread_routes.lock().await.insert("1.1".into(), "pve".into());
+        let working = |turn_s: u64, post_s: Option<u64>| {
+            serde_json::json!({"state": "running_tool", "summary": "Running Bash for 20s: cargo test",
+                "last_activity_seconds_ago": 3, "turn_started_seconds_ago": turn_s,
+                "last_report": post_s.map(|s| serde_json::json!({"seconds_ago": s})),
+                "last_tool": {"tool": "Edit", "detail": "src/x.rs"}})
+        };
+        let now = now_ms();
+        book.lock().unwrap().insert(thread.clone(), working(60, None));
+        r.fleet.long_run_round(now).await;
+        assert!(next_delivery(&got).await.is_none(), "a minute in");
+        book.lock().unwrap().insert(thread.clone(), working(180, None));
+        r.fleet.long_run_round(now).await;
+        let m = next_delivery(&got).await.expect("told");
+        assert_eq!((m.channel.as_str(), m.thread_ts.as_str()), ("C1", "1.1"));
+        assert!(m.text.contains("working for 3 minutes") && m.text.contains("cargo test") && m.text.contains("Edit: src/x.rs"), "{}", m.text);
+        r.fleet.long_run_round(now + 60_000).await;
+        assert!(next_delivery(&got).await.is_none(), "once per stretch");
+        // A progress post: counted again from it
+        book.lock().unwrap().insert(thread.clone(), working(300, Some(30)));
+        r.fleet.long_run_round(now + 2 * 60_000).await;
+        assert!(next_delivery(&got).await.is_none(), "posted half a minute ago");
+        book.lock().unwrap().insert(thread.clone(), working(420, Some(150)));
+        r.fleet.long_run_round(now + 4 * 60_000).await;
+        assert!(next_delivery(&got).await.is_some(), "told again after the time without a post");
+        // Still (nothing new for the stall time) is a stall, not a long run
+        book.lock().unwrap().insert(thread.clone(), serde_json::json!({"state": "running_tool", "summary": "s",
+            "last_activity_seconds_ago": 3600, "turn_started_seconds_ago": 7200}));
+        r.fleet.long_run_round(now + 60 * 60_000).await;
+        assert!(next_delivery(&got).await.is_none());
+        let recs: Vec<serde_json::Value> = std::fs::read_to_string(r.fleet.dir.path().join("long-run-notices.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0]["event"], "told");
+    }
+
+    #[tokio::test]
+    async fn long_run_notices_off_or_observing_tell_nobody() {
+        let (r, thread) = approved("longrun-off").await;
+        let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
+        let got = stall_machine(&r, book.clone());
+        r.fleet.thread_routes.lock().await.insert(thread.clone(), "pve".into());
+        r.fleet.thread_routes.lock().await.insert("1.1".into(), "pve".into());
+        book.lock().unwrap().insert(thread.clone(), serde_json::json!({"state": "thinking", "summary": "s",
+            "last_activity_seconds_ago": 1, "turn_started_seconds_ago": 7200}));
+        r.fleet.long_run_round(now_ms()).await;
+        assert!(next_delivery(&got).await.is_none(), "off by default");
+        stall_env(&r, "AGENTGW_LONG_RUN_NOTICES=observe\n");
+        r.fleet.long_run_round(now_ms()).await;
+        assert!(next_delivery(&got).await.is_none(), "observing");
+        let log = std::fs::read_to_string(r.fleet.dir.path().join("long-run-notices.jsonl")).unwrap();
+        assert!(log.contains("\"would_tell\""), "{log}");
     }
 
     #[tokio::test]

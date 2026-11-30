@@ -391,6 +391,16 @@ The thread that asked for work can hear when that work stops, so it does not hav
 
 The agent receives these as notices from agentgw, not as answers from the asked thread. This is off by default. Set `AGENTGW_STALL_NOTICES` in the gateway's `.env`: `off`, `observe` (nothing is posted; what would have been told is written to `~/.local/state/agentgw/stall-notices.jsonl`) or `on`. `AGENTGW_STALL_NOTICE_MINUTES` sets the time (default 15). Both are read at each check, so no restart is needed.
 
+### Long-run notices for asked threads
+
+The opposite case to a stall: the asked agent keeps working — thinking, running one tool after another — but sends nothing back for a long time. Nothing else wakes the asking thread then, so it would only see the work at the final answer. With this on, the asking thread is told once the asked agent has been working for the set time without posting in its thread, with a summary of what it is doing, so it can let it go on or steer it.
+
+- The time counts from the agent's last post in its thread (a progress reply counts), the start of its current turn, or the last notice, whichever is latest.
+- An agent that goes quiet (no new output for the stall time) is reported as a stall instead, and one that is resting or waiting on a person is not reported.
+- An agent still working after a notice is told about again after the same time, not at every check.
+
+This is off by default. Set `AGENTGW_LONG_RUN_NOTICES` in the gateway's `.env`: `off`, `observe` (nothing is posted; what would have been told is written to `~/.local/state/agentgw/long-run-notices.jsonl`) or `on`. `AGENTGW_LONG_RUN_MINUTES` sets the time (default 30). Both are read at each check, so no restart is needed.
+
 ### Progress replies from asked threads
 
 An agent answering a request from another channel says what each reply is with `reply`'s `kind`: `progress` (work under way), `question` (the asking agent must answer) or `done` (the result; the default when `kind` is left out). With this on, a progress reply is still linked in the asking thread but does not wake the agent there, and the request stays open, so a stop after a progress reply is still reported as a stall. Questions, results and replies marked `needs_human` wake it as before.
