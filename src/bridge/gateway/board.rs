@@ -40,6 +40,10 @@ const FRESH_MS: u64 = 2 * 60 * 60_000;
 const BODY_BUDGET: usize = 8_000;
 /// The smallest budget a refused board is cut down to.
 const MIN_BUDGET: usize = 1_000;
+/// A board is moved to the bottom of its thread at most this often (ms). Each move is a new reply in the
+/// thread, which the people following it are told of; a change in between is written in place and moved
+/// at the first round after this.
+const MOVE_GAP_MS: u64 = 5 * 60_000;
 /// After an ask is made or ended, wait this long before reading, so the asked thread has its agent.
 const SETTLE: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(0)
@@ -66,6 +70,13 @@ pub struct Board {
     /// each refusal, so the same refusal is not repeated every round.
     #[serde(skip)]
     pub budget: usize,
+    /// What the post said (its [`gist`]) when it was last put at the bottom of the thread (memory only:
+    /// after a restart the first change moves it).
+    #[serde(skip)]
+    pub placed: String,
+    /// When it was last moved to the bottom (ms; memory only).
+    #[serde(skip)]
+    pub placed_at: u64,
 }
 
 impl Board {
@@ -235,6 +246,23 @@ pub fn render(lines: &[Line], budget: usize) -> String {
         body.push_str(&rest);
     }
     body
+}
+
+/// What a board says that is worth moving it to the bottom for: which threads it lists and the state of
+/// each, leaving out the command a working thread is running (that changes every round, and moving the
+/// post each time would tell the people following the thread of a new reply every minute).
+pub fn gist(lines: &[Line]) -> String {
+    let plain: Vec<Line> = lines
+        .iter()
+        .map(|l| Line {
+            status: match &l.status {
+                Status::Working(_) => Status::Working(String::new()),
+                s => s.clone(),
+            },
+            ..l.clone()
+        })
+        .collect();
+    render(&plain, usize::MAX)
 }
 
 fn line(l: &Line) -> String {
@@ -412,6 +440,42 @@ impl Fleet {
         link
     }
 
+    /// Write the board at the bottom of its thread: when posts came after it, post it again below them and
+    /// take the old post down (so there is still one); when none did, rewrite it where it is.
+    #[allow(clippy::too_many_arguments)]
+    async fn move_board(&self, board: &mut Board, key: &str, channel: &str, thread: &str, ts: &str, text: &str, gist: String, now: u64) {
+        let after = self.api.newer_in_thread(channel, thread, ts, 5).await;
+        if let Ok(n) = after
+            && n > 0
+        {
+            match self.api.post_markdown(channel, text, Some(thread)).await {
+                Ok(new_ts) => {
+                    if let Err(e) = self.api.delete_message(channel, ts).await {
+                        rlog("error", &format!("board: old post {ts} of {key} not deleted: {e}"));
+                    }
+                    rlog("info", &format!("board: {key} moved to the bottom: {ts} -> {new_ts} ({n}+ posts after it)"));
+                    board.ts = Some(new_ts);
+                    board.placed = gist;
+                    board.placed_at = now;
+                }
+                Err(e) => {
+                    rlog("error", &format!("board: could not post {key} again at the bottom: {e}"));
+                    shrink_if_too_long(board, key, &e);
+                }
+            }
+            return;
+        }
+        match after {
+            // Nothing after it: it is at the bottom already
+            Ok(_) => board.placed = gist,
+            Err(e) => rlog("info", &format!("board: could not read what came after {key} ({ts}): {e}")),
+        }
+        if let Err(e) = self.api.update_markdown(channel, ts, text).await {
+            rlog("error", &format!("board: could not update {key} ({ts}): {e}"));
+            shrink_if_too_long(board, key, &e);
+        }
+    }
+
     /// One round: start boards for threads with asks open, read what is below each, and rewrite the
     /// posts whose text changed; a board with nothing open below is written once more and let go.
     pub(crate) async fn board_round(&self, now: u64) {
@@ -501,19 +565,30 @@ impl Fleet {
                 });
             }
             let body = render(&lines, board.budget());
-            if !lines.is_empty() && body != board.body {
+            let gist = gist(&lines);
+            // What it says moved on since it was put at the bottom: move it there again, at most every
+            // MOVE_GAP_MS (the last write, all closed, goes at once — nothing follows it)
+            let to_move = board.ts.is_some()
+                && gist != board.placed
+                && (!any_open || now.saturating_sub(board.placed_at) >= MOVE_GAP_MS);
+            if !lines.is_empty() && (body != board.body || (to_move && mode == BoardMode::On)) {
                 // The time it is written, not when the round began (a round posting many boards is slow)
                 let text = format!("{}\n{body}", heading(now_ms(), !any_open));
                 if mode == BoardMode::On {
-                    match &board.ts {
+                    match board.ts.clone() {
+                        Some(ts) if to_move => self.move_board(&mut board, &key, &channel, &thread, &ts, &text, gist, now).await,
                         Some(ts) => {
-                            if let Err(e) = self.api.update_markdown(&channel, ts, &text).await {
+                            if let Err(e) = self.api.update_markdown(&channel, &ts, &text).await {
                                 rlog("error", &format!("board: could not update {key} ({ts}): {e}"));
                                 shrink_if_too_long(&mut board, &key, &e);
                             }
                         }
                         None => match self.api.post_markdown(&channel, &text, Some(&thread)).await {
-                            Ok(ts) => board.ts = Some(ts),
+                            Ok(ts) => {
+                                board.ts = Some(ts);
+                                board.placed = gist;
+                                board.placed_at = now;
+                            }
                             Err(e) => {
                                 rlog("error", &format!("board: could not post in {key}: {e}"));
                                 shrink_if_too_long(&mut board, &key, &e);

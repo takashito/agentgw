@@ -13605,6 +13605,71 @@ mod ask_tests {
         assert!(revived.contains("the next job") && !revived.contains("plan the work") && revived.contains(":large_green_circle:"), "{revived}");
     }
 
+    /// Posts came after the board: it moves to the bottom when what it says changes (not for the command a
+    /// working thread runs), at most every five minutes; the last write, all closed, moves at once.
+    #[tokio::test]
+    async fn the_board_moves_to_the_bottom_when_its_states_change() {
+        let mut chat = FakeChat::in_channels(&[("C2", "lead")]);
+        // A post in the asking thread after every post the fake makes
+        chat.msgs = vec![crate::chat::FetchedMsg { ts: "99.0".into(), user: "U_OWNER".into(), text: "later".into(), thread_ts: Some("1.1".into()) }];
+        let r = rig("board-bottom", chat);
+        stall_env(&r, "AGENTGW_ASK_BOARD=on\n");
+        std::fs::write(r.fleet.dir.path().join("ask-board-on"), "0").unwrap();
+        let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
+        let _got = stall_machine(&r, book.clone());
+        let lead = r.fleet.ask("C1", "1.1", "C2", None, "plan", Some("plan the work"), &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        r.fleet.thread_routes.lock().await.insert(lead.clone(), "pve".into());
+        let running = |cmd: &str| {
+            serde_json::json!({"state": "running_tool", "summary": "s", "last_activity_seconds_ago": 2,
+                "running": [{"tool": "Bash", "detail": cmd, "seconds": 2}]})
+        };
+        book.lock().unwrap().insert(lead.clone(), running("cargo build"));
+        let now = now_ms();
+        let ts_now = || r.fleet.boards.lock().unwrap().ts_of("C1:1.1").expect("posted");
+        r.fleet.board_round(now).await;
+        let first = ts_now();
+        let n = calls(&r.api).len();
+        // Only the command changed, long after: rewritten where it is
+        book.lock().unwrap().insert(lead.clone(), running("cargo test"));
+        r.fleet.board_round(now + 10 * 60_000).await;
+        let c = calls(&r.api)[n..].to_vec();
+        assert!(c.iter().any(|c| c.starts_with(&format!("update_md C1 {first} "))) && !c.iter().any(|c| c.starts_with("post_md C1 ")), "{c:?}");
+        assert_eq!(ts_now(), first);
+        // Its state changed: posted again at the bottom, the old one taken down
+        book.lock().unwrap().insert(lead.clone(), serde_json::json!({"state": "waiting_for_person", "summary": "s", "last_activity_seconds_ago": 5}));
+        let n = calls(&r.api).len();
+        r.fleet.board_round(now + 11 * 60_000).await;
+        let c = calls(&r.api)[n..].to_vec();
+        let second = ts_now();
+        assert_ne!(second, first);
+        assert!(c.iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains(":clipboard:")), "{c:?}");
+        assert!(c.contains(&format!("delete C1 {first}")), "{c:?}");
+        // Changed again within five minutes: rewritten where it is…
+        book.lock().unwrap().insert(lead.clone(), running("cargo test"));
+        let n = calls(&r.api).len();
+        r.fleet.board_round(now + 13 * 60_000).await;
+        let c = calls(&r.api)[n..].to_vec();
+        assert!(c.iter().any(|c| c.starts_with(&format!("update_md C1 {second} "))) && !c.iter().any(|c| c.starts_with("post_md C1 ")), "{c:?}");
+        // …and moved at the first round after the five minutes, with nothing new to say
+        let n = calls(&r.api).len();
+        r.fleet.board_round(now + 15 * 60_000).await;
+        assert_eq!(calls(&r.api)[n..].iter().filter(|c| c.starts_with("post_md C1 ")).count(), 0, "not yet");
+        r.fleet.board_round(now + 16 * 60_000).await;
+        let c = calls(&r.api)[n..].to_vec();
+        let third = ts_now();
+        assert!(third != second && c.contains(&format!("delete C1 {second}")), "{c:?}");
+        // Nothing changes: nothing written
+        let n = calls(&r.api).len();
+        r.fleet.board_round(now + 30 * 60_000).await;
+        assert!(!calls(&r.api)[n..].iter().any(|c| c.contains(":clipboard:") || c.starts_with("delete ")), "{:?}", &calls(&r.api)[n..]);
+        // All closed: moved at once
+        r.fleet.end_ask("C1", "1.1", "C2", &lead, false).await.unwrap();
+        let n = calls(&r.api).len();
+        r.fleet.board_round(now + 31 * 60_000).await;
+        let c = calls(&r.api)[n..].to_vec();
+        assert!(c.iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains(":lock:")) && c.contains(&format!("delete C1 {third}")), "{c:?}");
+    }
+
     #[tokio::test]
     async fn asks_open_from_before_the_board_went_on_get_no_board() {
         let (r, thread) = approved("boardold").await;
