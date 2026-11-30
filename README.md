@@ -397,6 +397,18 @@ An agent answering a request from another channel says what each reply is with `
 
 This is off by default. Set `AGENTGW_REPLY_KINDS` in the gateway's `.env`: `off`, `observe` (every reply is delivered as before; each progress reply that would have been held is written to the log) or `on`. It is read for each reply, so no restart is needed.
 
+### Notices straight to the top of a chain of asks
+
+A program on the gateway's host — a sign-in callback that an agent started, say — can tell the person at the top of a chain of asks that something happened, without waking any agent on the way:
+
+```bash
+agentgw notify --from <channel ID>:<thread ts> --text "Sign-in received"
+```
+
+`--from` is the thread the program works for (an asked thread). The gateway follows the asks up from it to the thread a person started and posts the line there, prefixed with the channel it came from. The threads in between get nothing. A thread nobody asked gets the line itself. Anything that looks like a secret is masked, and the same line to the same thread within 10 minutes is posted once. On success it prints a link to the post and exits 0; otherwise it prints why and exits non-zero. Run it on the gateway: only the gateway keeps the chains of asks. The same request can be sent as `POST http://127.0.0.1:<link port>/notify` with the header `x-api-token: <AGENTGW_LINK_TOKEN>` and the body `{"from_channel": "C…", "from_thread": "…", "text": "…"}`.
+
+This is off by default. Set `AGENTGW_DIRECT_NOTIFY` in the gateway's `.env`: `off` (refused), `observe` (nothing is posted; the answer and the log say where it would go) or `on`. It is read for each call, so no restart is needed.
+
 ## CLI
 
 ```bash
@@ -406,6 +418,7 @@ agentgw restart              # swap in a new binary; running agents keep going
 agentgw shutdown             # stop the service and its agents
 agentgw start                # start the service
 agentgw uninstall            # remove the service definition (tokens and state are kept)
+agentgw notify --from <channel>:<thread> --text <line>   # post one line to the top of a chain of asks (gateway)
 agentgw --version
 ```
 

@@ -37,6 +37,7 @@ fn spec(cmd: &str) -> Option<Spec> {
             &["--name", "--from", "-i", "--identity"],
         ),
         "route" | "unroute" | "remove-machine" => (&["--yes", "-y"], &[]),
+        "notify" => (&[], &["--from", "--text"]),
         _ => return None,
     };
     Some(Spec { flags, valued })
@@ -114,6 +115,7 @@ fn usage(cmd: &str) -> String {
              --print                接続文字列を出すだけ(Windows 用)"
         ),
         "route" | "unroute" | "remove-machine" => crate::bridge::gateway::admin::usage(cmd),
+        "notify" => crate::bridge::gateway::notify::usage(),
         "serve" => crate::t!(
             "Usage: agentgw serve\n  What the service runs; you don't need to type it.",
             "使い方: agentgw serve\n  サービスが呼ぶ本体です(手で打つ必要はありません)。"
@@ -174,7 +176,7 @@ mod tests {
     fn help_stops_every_subcommand_before_it_runs() {
         for cmd in [
             "install", "uninstall", "start", "restart", "shutdown", "status", "update", "link",
-            "add-machine", "route", "unroute", "remove-machine", "serve", "supervise",
+            "add-machine", "route", "unroute", "remove-machine", "notify", "serve", "supervise",
         ] {
             for h in ["--help", "-h"] {
                 match check(cmd, &a(&[h])) {
