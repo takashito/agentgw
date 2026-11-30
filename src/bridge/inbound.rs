@@ -404,6 +404,7 @@ impl Bridge {
             reopenable: false,
             issue: None,
             exit_closed: None,
+            last_kind: None,
         };
         self.threads.set_asked(root_ts, channel, Some(row));
         if let Err(e) = self.threads.save() {

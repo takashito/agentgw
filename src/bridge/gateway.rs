@@ -5371,7 +5371,11 @@ impl Fleet {
                 auto_title: auto.clone(),
             })
             .await?;
-            self.edit_ask(to_channel, thread, |r| r.outstanding = true).await;
+            self.edit_ask(to_channel, thread, |r| {
+                r.outstanding = true;
+                r.last_kind = None;
+            })
+            .await;
             if let Some(middles) = &middles {
                 self.tell_middles(middles, direct, from_channel, to_channel, &permalink).await;
             }
@@ -5412,6 +5416,7 @@ impl Fleet {
             reopenable: false,
             issue: issue.clone(),
             exit_closed: None,
+            last_kind: None,
         };
         self.put_ask(to_channel, &root, row).await;
         self.poke_boards();
@@ -6299,6 +6304,10 @@ impl Fleet {
                 if outcome == "deleted" {
                     r.state = AskState::Ended;
                 }
+                // What the answer said it was, for the ask board: a result left open reads "finished"
+                if outcome == "reply" {
+                    r.last_kind = Some(if kind.is_empty() { "done".to_string() } else { kind.to_string() });
+                }
             })
             .await;
         }
@@ -6853,6 +6862,7 @@ impl Fleet {
             r.stop_owed = None;
             r.origin_closed = false;
             r.outstanding = true;
+            r.last_kind = None;
         })
         .await;
         let from = &row.channel;
@@ -11902,6 +11912,7 @@ mod ask_tests {
             reopenable: false,
             issue: None,
             exit_closed: None,
+            last_kind: None,
         };
         r.fleet.put_ask("C2", "100.1", row("C1", "1.1", false, AskState::Approved)).await; // closes
         r.fleet.put_ask("C3", "100.2", row("C1", "2.2", false, AskState::Approved)).await; // closes (other thread of C1)
@@ -12413,6 +12424,7 @@ mod ask_tests {
             reopenable: false,
             issue: None,
             exit_closed: None,
+            last_kind: None,
         }
     }
 
@@ -12636,6 +12648,7 @@ mod ask_tests {
             reopenable: false,
             issue: None,
             exit_closed: None,
+            last_kind: None,
         };
         {
             let mut asks = r.fleet.asks.lock().await;
@@ -13673,6 +13686,51 @@ mod ask_tests {
         assert!(kept.placed_of("C1:1.1").is_some_and(|(g, at)| !g.is_empty() && at == now + 31 * 60_000));
     }
 
+    /// A thread owing an answer whose own asks below are not moving is stopped, not waiting; a result
+    /// left open reads as finished and waiting to be closed (OPS-66).
+    #[tokio::test]
+    async fn the_board_tells_stopped_from_waiting_and_finished() {
+        let mut r = rig("board-states", FakeChat::in_channels(&[("C2", "lead"), ("C3", "repo")]));
+        stall_env(&r, "AGENTGW_ASK_BOARD=on\nAGENTGW_BOARD_LANG=ja\nAGENTGW_REPLY_KINDS=on\n");
+        std::fs::write(r.fleet.dir.path().join("ask-board-on"), "0").unwrap();
+        let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
+        let _got = stall_machine(&r, book.clone());
+        let lead = r.fleet.ask("C1", "1.1", "C2", None, "plan", Some("plan the work"), &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        let repo = r.fleet.ask("C2", &lead, "C3", None, "build", Some("build it"), &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        while r.msgs.try_recv().is_ok() {}
+        for t in [&lead, &repo] {
+            r.fleet.thread_routes.lock().await.insert(t.clone(), "pve".into());
+        }
+        let ended = |quiet: u64| serde_json::json!({"state": "turn_ended", "summary": "s", "last_activity_seconds_ago": quiet});
+        let now = now_ms();
+        let last = |r: &Rig| board_texts(r, "C1").pop().unwrap();
+        // Both owe an answer and both ended their work three minutes ago: both stopped
+        book.lock().unwrap().insert(lead.clone(), ended(180));
+        book.lock().unwrap().insert(repo.clone(), ended(180));
+        r.fleet.board_round(now).await;
+        let text = last(&r);
+        assert_eq!(text.matches("止まっている: 返事をせずに作業を終えた").count(), 2, "{text}");
+        assert!(!text.contains("待っている(依頼先"), "{text}");
+        // The one below is at work: the lead is rightly waiting on it
+        book.lock().unwrap().insert(repo.clone(), serde_json::json!({"state": "thinking", "summary": "s", "last_activity_seconds_ago": 2}));
+        r.fleet.board_round(now + 60_000).await;
+        let text = last(&r);
+        assert!(text.contains("自分が出した依頼の返事を待っている(依頼先は動いている)") && text.contains(":large_green_circle: 作業中"), "{text}");
+        // The one below answers with its result and is left open: finished, waiting to be closed
+        let mut f = reply_frame(&repo, "reply", "done");
+        if let link::LinkFrame::AgentReply { channel, kind, .. } = &mut f {
+            *channel = "C3".into();
+            *kind = "done".into();
+        }
+        r.fleet.on_machine_frame("pve", f).await;
+        book.lock().unwrap().insert(repo.clone(), ended(30));
+        r.fleet.board_round(now + 120_000).await;
+        let text = last(&r);
+        assert!(text.contains(":white_check_mark: 終わった・閉じるのを待っている"), "{text}");
+        // …and the lead, owing its own answer with nothing moving below, has stopped
+        assert!(text.contains("止まっている: 返事をせずに作業を終えた"), "{text}");
+    }
+
     #[tokio::test]
     async fn asks_open_from_before_the_board_went_on_get_no_board() {
         let (r, thread) = approved("boardold").await;
@@ -13784,6 +13842,7 @@ mod ask_tests {
             stop_owed: None,
             reopenable: false,
             exit_closed: None,
+            last_kind: None,
             issue: None,
         };
         r.fleet.put_ask("C2", &old_a, row("C1", "1.1", false)).await; // closes

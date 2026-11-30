@@ -5871,6 +5871,7 @@ mod tests {
                 reopenable: false,
                 issue: None,
                 exit_closed: None,
+                last_kind: None,
             }
         };
         // keys[8] asked another channel and waits; keys[9]'s ask was answered, still open.

@@ -149,8 +149,14 @@ pub enum Status {
     Working,
     WaitingPerson,
     WaitingBelow,
-    /// Answered and waiting for the next instruction (or for `end_ask`).
+    /// Answered and waiting for the next instruction (or for `end_ask`), what kind of answer not known.
     Answered,
+    /// Its last answer was the result: finished, left open until the thread that asked closes it.
+    Done,
+    /// Its last answer was a question to the thread that asked.
+    Asking,
+    /// Owing an answer, it ended its work without one; still since this time (ms).
+    StoppedOwing(u64),
     /// Handed the request, not yet started on it.
     Received,
     /// Still since this time (ms).
@@ -161,10 +167,23 @@ pub enum Status {
     Finished,
 }
 
+/// A thread owing an answer whose turn ended this long ago (ms) has stopped without answering; before
+/// that it is between two steps of its work.
+pub const OWING_GRACE_MS: u64 = 2 * 60_000;
+
 /// What `snap` (an asked thread's activity, `None` = it could not be read) says, for an exchange
 /// that is `open` (not ended), still owing an answer (`outstanding`), with asks of its own open below
-/// (`below`), read at `now`, a thread still for `limit_ms` mid-turn or owing being stopped.
-pub fn status(snap: Option<&serde_json::Value>, open: bool, outstanding: bool, below: bool, now: u64, limit_ms: u64) -> Status {
+/// that are still moving (`below`), whose last answer said it was `last_kind`, read at `now`, a thread
+/// still for `limit_ms` mid-turn or owing being stopped.
+pub fn status(
+    snap: Option<&serde_json::Value>,
+    open: bool,
+    outstanding: bool,
+    below: bool,
+    last_kind: Option<&str>,
+    now: u64,
+    limit_ms: u64,
+) -> Status {
     if !open {
         return Status::Finished;
     }
@@ -174,6 +193,7 @@ pub fn status(snap: Option<&serde_json::Value>, open: bool, outstanding: bool, b
     if let Some(still) = crate::bridge::gateway::stalls::judge(snap, outstanding && !below, limit_ms) {
         return Status::Stopped(now.saturating_sub(still.quiet_ms));
     }
+    let quiet_ms = snap["last_activity_seconds_ago"].as_u64().unwrap_or(0) * 1000;
     match snap["state"].as_str().unwrap_or_default() {
         "running_tool" | "thinking" => Status::Working,
         "waiting_for_permission" | "waiting_for_person" => Status::WaitingPerson,
@@ -181,9 +201,21 @@ pub fn status(snap: Option<&serde_json::Value>, open: bool, outstanding: bool, b
         "agent_gone" => Status::Gone,
         "machine_offline" | "no_answer" => Status::Unreadable,
         _ if below => Status::WaitingBelow,
+        // Owing an answer, nothing running and nothing moving below: it ended its work without answering
+        "turn_ended" | "idle" if outstanding && quiet_ms >= OWING_GRACE_MS => Status::StoppedOwing(now.saturating_sub(quiet_ms)),
+        "turn_ended" if outstanding => Status::Working,
         _ if outstanding => Status::Received,
-        _ => Status::Answered,
+        _ => match last_kind {
+            Some("done") => Status::Done,
+            Some("question") => Status::Asking,
+            _ => Status::Answered,
+        },
     }
+}
+
+/// Whether a thread in this state is still moving (so the thread that asked it is rightly waiting).
+pub fn is_live(s: &Status) -> bool {
+    matches!(s, Status::Working | Status::WaitingPerson | Status::WaitingBelow | Status::Received)
 }
 
 fn hhmm(ms: u64) -> String {
@@ -204,7 +236,7 @@ impl Status {
             Status::Working => say(lang, ":large_green_circle: working on it", ":large_green_circle: 作業中"),
             Status::WaitingPerson => say(lang, ":raising_hand: waiting for a person to decide", ":raising_hand: 人の判断を待っている"),
             Status::WaitingBelow => {
-                say(lang, ":hourglass_flowing_sand: waiting for answers to the asks it made", ":hourglass_flowing_sand: 自分が出した依頼の返事を待っている")
+                say(lang, ":hourglass_flowing_sand: waiting for the asks it made, which are moving", ":hourglass_flowing_sand: 自分が出した依頼の返事を待っている(依頼先は動いている)")
             }
             Status::Answered => say(
                 lang,
@@ -212,6 +244,16 @@ impl Status {
                 ":speech_balloon: 返事済み・まだ閉じていない(次の指示待ち)",
             ),
             Status::Received => say(lang, ":inbox_tray: just received the request", ":inbox_tray: 依頼を受け取ったところ"),
+            Status::Done => say(lang, ":white_check_mark: finished; waiting to be closed", ":white_check_mark: 終わった・閉じるのを待っている"),
+            Status::Asking => say(lang, ":question: asked a question; waiting for the answer", ":question: 質問を返した・その答えを待っている"),
+            Status::StoppedOwing(at) => {
+                let t = hhmm(*at);
+                say(
+                    lang,
+                    &format!(":red_circle: stopped: ended its work without answering (no movement since {t})"),
+                    &format!(":red_circle: 止まっている: 返事をせずに作業を終えた({t} から動きなし)"),
+                )
+            }
             Status::Stopped(at) => {
                 let t = hhmm(*at);
                 say(lang, &format!(":red_circle: stopped (no movement since {t})"), &format!(":red_circle: 止まっている({t} から動きなし)"))
@@ -576,20 +618,38 @@ impl Fleet {
             }
             let shown: Vec<&(usize, String, String)> =
                 all.iter().filter(|(_, c, t)| board.members.contains(&(c.clone(), t.clone()))).collect();
-            let mut lines = Vec::new();
             let mut any_open = false;
+            // Read first, then judged from the bottom up: whether a thread is rightly waiting on its own
+            // asks depends on whether those are moving
+            let mut found = Vec::new();
             for (depth, c, t) in shown {
                 let Some((_, r)) = rows.get(t).filter(|(rc, _)| rc == c) else { continue };
                 let open = is_open(r);
                 any_open |= open;
                 let snap = if open { snap_of(c, t).await } else { None };
                 let below = rows.values().any(|(_, b)| b.channel == *c && b.thread_ts == *t && is_open(b));
+                found.push((*depth, c.clone(), t.clone(), r.clone(), open, snap, below));
+            }
+            let mut statuses = vec![Status::Finished; found.len()];
+            for i in (0..found.len()).rev() {
+                let (depth, _, _, r, open, snap, below) = &found[i];
+                let under: Vec<&Status> = (i + 1..found.len())
+                    .take_while(|k| found[*k].0 > *depth)
+                    .filter(|k| found[*k].0 == depth + 1)
+                    .map(|k| &statuses[k])
+                    .collect();
+                // Asks below that are not on the board cannot be judged: taken as moving
+                let moving = *below && (under.is_empty() || under.iter().any(|s| is_live(s)));
+                statuses[i] = status(snap.as_ref(), *open, r.outstanding, moving, r.last_kind.as_deref(), now, limit);
+            }
+            let mut lines = Vec::new();
+            for ((depth, c, t, r, ..), st) in found.into_iter().zip(statuses) {
                 lines.push(Line {
-                    depth: *depth,
-                    name: self.channel_label(c).await,
-                    link: self.asked_link(c, t).await,
+                    depth,
+                    name: self.channel_label(&c).await,
+                    link: self.asked_link(&c, &t).await,
                     title: r.title.clone().unwrap_or_default(),
-                    status: status(snap.as_ref(), open, r.outstanding, below, now, limit),
+                    status: st,
                 });
             }
             let body = render(&lines, board.budget(), lang);
@@ -663,6 +723,7 @@ mod tests {
             reopenable: false,
             issue: None,
             exit_closed: None,
+            last_kind: None,
         }
     }
 
@@ -699,20 +760,27 @@ mod tests {
     #[test]
     fn each_state_reads_as_a_person_would_say_it() {
         let now: u64 = 100 * 60_000 + 9999 * 1000;
-        assert_eq!(status(Some(&snap("running_tool", 5)), true, true, false, now, LIMIT), Status::Working);
-        assert_eq!(status(Some(&snap("thinking", 5)), true, true, false, now, LIMIT), Status::Working);
-        assert_eq!(status(Some(&snap("thinking", 20 * 60)), true, false, false, now, LIMIT), Status::Stopped(now - 20 * 60_000));
-        assert_eq!(status(Some(&snap("waiting_for_permission", 9999)), true, true, false, now, LIMIT), Status::WaitingPerson);
-        assert_eq!(status(Some(&snap("turn_ended", 9999)), true, false, false, now, LIMIT), Status::Answered);
-        assert_eq!(status(Some(&snap("idle", 30)), true, true, false, now, LIMIT), Status::Received);
-        assert_eq!(status(Some(&snap("idle", 9999)), true, true, false, now, LIMIT), Status::Stopped(now - 9999 * 1000));
+        assert_eq!(status(Some(&snap("running_tool", 5)), true, true, false, None, now, LIMIT), Status::Working);
+        assert_eq!(status(Some(&snap("thinking", 5)), true, true, false, None, now, LIMIT), Status::Working);
+        assert_eq!(status(Some(&snap("thinking", 20 * 60)), true, false, false, None, now, LIMIT), Status::Stopped(now - 20 * 60_000));
+        assert_eq!(status(Some(&snap("waiting_for_permission", 9999)), true, true, false, None, now, LIMIT), Status::WaitingPerson);
+        assert_eq!(status(Some(&snap("turn_ended", 9999)), true, false, false, None, now, LIMIT), Status::Answered);
+        // What its last answer said it was
+        assert_eq!(status(Some(&snap("turn_ended", 9999)), true, false, false, Some("done"), now, LIMIT), Status::Done);
+        assert_eq!(status(Some(&snap("turn_ended", 9999)), true, false, false, Some("question"), now, LIMIT), Status::Asking);
+        // Owing an answer with its turn over: between steps at first, then stopped without answering
+        assert_eq!(status(Some(&snap("turn_ended", 30)), true, true, false, None, now, LIMIT), Status::Working);
+        assert_eq!(status(Some(&snap("turn_ended", 180)), true, true, false, None, now, LIMIT), Status::StoppedOwing(now - 180_000));
+        assert!(!is_live(&Status::StoppedOwing(0)) && !is_live(&Status::Done) && is_live(&Status::Working));
+        assert_eq!(status(Some(&snap("idle", 30)), true, true, false, None, now, LIMIT), Status::Received);
+        assert_eq!(status(Some(&snap("idle", 9999)), true, true, false, None, now, LIMIT), Status::Stopped(now - 9999 * 1000));
         // Owing an answer while its own ask below is open is waiting, however long
-        assert_eq!(status(Some(&snap("turn_ended", 9999)), true, true, true, now, LIMIT), Status::WaitingBelow);
-        assert_eq!(status(Some(&snap("turn_failed", 1)), true, false, false, now, LIMIT), Status::Failed);
-        assert_eq!(status(Some(&snap("agent_gone", 1)), true, false, false, now, LIMIT), Status::Gone);
-        assert_eq!(status(None, true, false, false, now, LIMIT), Status::Unreadable);
-        assert_eq!(status(Some(&serde_json::Value::Null), true, false, false, now, LIMIT), Status::Unreadable);
-        assert_eq!(status(None, false, false, false, now, LIMIT), Status::Finished);
+        assert_eq!(status(Some(&snap("turn_ended", 9999)), true, true, true, None, now, LIMIT), Status::WaitingBelow);
+        assert_eq!(status(Some(&snap("turn_failed", 1)), true, false, false, None, now, LIMIT), Status::Failed);
+        assert_eq!(status(Some(&snap("agent_gone", 1)), true, false, false, None, now, LIMIT), Status::Gone);
+        assert_eq!(status(None, true, false, false, None, now, LIMIT), Status::Unreadable);
+        assert_eq!(status(Some(&serde_json::Value::Null), true, false, false, None, now, LIMIT), Status::Unreadable);
+        assert_eq!(status(None, false, false, false, None, now, LIMIT), Status::Finished);
     }
 
     #[test]

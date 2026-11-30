@@ -442,6 +442,7 @@ mod tests {
             reopenable: false,
             issue: None,
             exit_closed: None,
+            last_kind: None,
         }
     }
 

@@ -309,6 +309,10 @@ pub struct AskedFrom {
     /// (`AGENTGW_RESUME_AFTER_EXIT`), the top of the tree first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_closed: Option<ExitMark>,
+    /// What the asked thread's last reply to this request said it was (`done` / `question` /
+    /// `progress`), until a new request in the exchange is delivered. Absent before its first reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_kind: Option<String>,
 }
 
 /// The `exit` that closed an exchange: the thread it was typed in, and when (ms).

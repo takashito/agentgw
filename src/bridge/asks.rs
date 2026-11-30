@@ -1020,6 +1020,7 @@ mod same_issue_tests {
             reopenable,
             issue: issue.map(str::to_string),
             exit_closed: None,
+            last_kind: None,
         }
     }
 
@@ -1169,6 +1170,7 @@ mod decision_tests {
             reopenable: false,
             issue: None,
             exit_closed: None,
+            last_kind: None,
         }
     }
 
