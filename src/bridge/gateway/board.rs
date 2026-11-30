@@ -34,6 +34,12 @@ const ROUND: std::time::Duration = std::time::Duration::from_secs(60);
 const ON_FILE: &str = "ask-board-on";
 /// An ask with no movement for this long is not counted.
 const FRESH_MS: u64 = 2 * 60 * 60_000;
+/// The most a board's body may hold, in characters. Slack refuses a `markdown` block over about 12,000
+/// (`msg_too_long`); a board listing every ask of asks under a busy thread passed that and failed every
+/// round. Kept well below, since the heading and Slack's own counting ride on top.
+const BODY_BUDGET: usize = 8_000;
+/// The smallest budget a refused board is cut down to.
+const MIN_BUDGET: usize = 1_000;
 /// After an ask is made or ended, wait this long before reading, so the asked thread has its agent.
 const SETTLE: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(0)
@@ -56,6 +62,16 @@ pub struct Board {
     /// Everything below has finished: the post is left alone until the thread asks again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub done: bool,
+    /// The body's budget once Slack refused it as too long (memory only; 0 = [`BODY_BUDGET`]). Halved at
+    /// each refusal, so the same refusal is not repeated every round.
+    #[serde(skip)]
+    pub budget: usize,
+}
+
+impl Board {
+    fn budget(&self) -> usize {
+        if self.budget == 0 { BODY_BUDGET } else { self.budget }
+    }
 }
 
 #[derive(Default)]
@@ -172,16 +188,58 @@ impl Status {
 }
 
 /// The board's body: one line per asked thread, asks of asks indented under the thread that made them.
-pub fn render(lines: &[Line]) -> String {
-    lines
-        .iter()
-        .map(|l| {
-            let indent = "    ".repeat(l.depth);
-            let title = if l.title.is_empty() { String::new() } else { format!(" {}", l.title) };
-            format!("{indent}• [{}]({}){title} — {}", l.name, l.link, l.status.shown())
+///
+/// Kept within `budget` characters: finished threads with nothing open below them are only counted, and
+/// when what is left is still too long, the lines that do not fit are counted at the end.
+pub fn render(lines: &[Line], budget: usize) -> String {
+    // A finished line stays when something under it (deeper, before the next line at its depth) is open
+    let keep: Vec<bool> = (0..lines.len())
+        .map(|i| {
+            lines[i].status != Status::Finished
+                || lines[i + 1..]
+                    .iter()
+                    .take_while(|l| l.depth > lines[i].depth)
+                    .any(|l| l.status != Status::Finished)
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+    let finished = keep.iter().filter(|k| !**k).count();
+    let shown: Vec<String> = lines.iter().zip(&keep).filter(|(_, k)| **k).map(|(l, _)| line(l)).collect();
+    let tail = |more: usize| {
+        let mut parts = Vec::new();
+        if more > 0 {
+            parts.push(crate::t!("…and {more} more", "…ほか {more} 件"));
+        }
+        if finished > 0 {
+            parts.push(crate::t!(":white_check_mark: {finished} finished", ":white_check_mark: 終わった依頼 {finished} 件"));
+        }
+        parts.join("\n")
+    };
+    let mut out: Vec<&str> = Vec::new();
+    let mut used = 0;
+    for (i, l) in shown.iter().enumerate() {
+        let room = budget.saturating_sub(tail(shown.len() - i).chars().count() + 1);
+        let n = l.chars().count() + 1;
+        if used + n > room {
+            break;
+        }
+        out.push(l);
+        used += n;
+    }
+    let mut body = out.join("\n");
+    let rest = tail(shown.len() - out.len());
+    if !rest.is_empty() {
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(&rest);
+    }
+    body
+}
+
+fn line(l: &Line) -> String {
+    let indent = "    ".repeat(l.depth);
+    let title = if l.title.is_empty() { String::new() } else { format!(" {}", l.title) };
+    format!("{indent}• [{}]({}){title} — {}", l.name, l.link, l.status.shown())
 }
 
 fn heading(now: u64, finished: bool) -> String {
@@ -246,6 +304,19 @@ pub fn counts(ts: &str, snap: Option<&serde_json::Value>, on_since: u64, now: u6
         .map(|s| now.saturating_sub(s * 1000))
         .unwrap_or(0);
     now.saturating_sub(made.max(active)) <= FRESH_MS
+}
+
+/// Slack refused the board as too long: halve its budget, so the next round writes a shorter one
+/// instead of the same refusal every minute.
+fn shrink_if_too_long(board: &mut Board, key: &str, err: &str) {
+    if !err.contains("msg_too_long") {
+        return;
+    }
+    let next = (board.budget() / 2).max(MIN_BUDGET);
+    if next < board.budget() {
+        rlog("info", &format!("board: {key} too long for Slack; cutting it to {next} characters"));
+    }
+    board.budget = next;
 }
 
 impl Fleet {
@@ -410,16 +481,24 @@ impl Fleet {
                     status: status(snap.as_ref(), open, r.outstanding, below, now, limit),
                 });
             }
-            let body = render(&lines);
+            let body = render(&lines, board.budget());
             if !lines.is_empty() && body != board.body {
                 // The time it is written, not when the round began (a round posting many boards is slow)
                 let text = format!("{}\n{body}", heading(now_ms(), !any_open));
                 if mode == BoardMode::On {
                     match &board.ts {
-                        Some(ts) => self.rewrite(&channel, ts, &text).await,
+                        Some(ts) => {
+                            if let Err(e) = self.api.update_markdown(&channel, ts, &text).await {
+                                rlog("error", &format!("board: could not update {key} ({ts}): {e}"));
+                                shrink_if_too_long(&mut board, &key, &e);
+                            }
+                        }
                         None => match self.api.post_markdown(&channel, &text, Some(&thread)).await {
                             Ok(ts) => board.ts = Some(ts),
-                            Err(e) => rlog("error", &format!("board: could not post in {key}: {e}")),
+                            Err(e) => {
+                                rlog("error", &format!("board: could not post in {key}: {e}"));
+                                shrink_if_too_long(&mut board, &key, &e);
+                            }
                         },
                     }
                 } else {
@@ -532,9 +611,78 @@ mod tests {
     #[test]
     fn the_board_indents_asks_of_asks() {
         let l = |depth, name: &str, status| Line { depth, name: name.into(), link: format!("https://x/{name}"), title: "do it".into(), status };
-        let body = render(&[l(0, "#a", Status::WaitingBelow), l(1, "#b", Status::Finished)]);
+        let body = render(&[l(0, "#a", Status::WaitingBelow), l(1, "#b", Status::Received)], BODY_BUDGET);
         let mut lines = body.lines();
         assert!(lines.next().unwrap().starts_with("• [#a](https://x/#a) do it — "));
         assert!(lines.next().unwrap().starts_with("    • [#b](https://x/#b) do it — "));
+    }
+
+    fn many(n: usize, status: impl Fn(usize) -> Status) -> Vec<Line> {
+        (0..n)
+            .map(|i| Line {
+                depth: i % 3,
+                name: format!("#channel-{i}"),
+                link: format!("https://example.slack.com/archives/C0CGJ8WKKLL/p17960258{i:08}"),
+                title: "OPS-99 依頼の題名がそこそこ長い場合の行の長さを確かめるための文".into(),
+                status: status(i),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn finished_threads_with_nothing_open_below_are_only_counted() {
+        let l = |depth, name: &str, status| Line { depth, name: name.into(), link: "https://x".into(), title: String::new(), status };
+        let body = render(
+            &[
+                l(0, "#a", Status::Finished),
+                l(1, "#b", Status::Received), // keeps #a, the thread it hangs from
+                l(0, "#c", Status::Finished),
+                l(1, "#d", Status::Finished),
+            ],
+            BODY_BUDGET,
+        );
+        assert!(body.contains("[#a]") && body.contains("[#b]"), "{body}");
+        assert!(!body.contains("[#c]") && !body.contains("[#d]"), "{body}");
+        assert!(body.ends_with("終わった依頼 2 件") || body.ends_with("2 finished"), "{body}");
+    }
+
+    #[test]
+    fn a_board_of_many_asks_stays_within_slacks_limit() {
+        // 120 open asks of asks, about 170 characters each: 20,000 characters unfitted, past Slack's 12,000
+        let lines = many(120, |_| Status::Working("Bash: cargo test --lib bridge::gateway::board::tests".into()));
+        assert!(lines.iter().map(|l| line(l).chars().count() + 1).sum::<usize>() > 12_000);
+        let body = render(&lines, BODY_BUDGET);
+        let text = format!("{}\n{body}", heading(0, false));
+        assert!(text.chars().count() <= 12_000 - 1_000, "{}", text.chars().count());
+        assert!(body.chars().count() <= BODY_BUDGET);
+        let last = body.lines().last().unwrap();
+        assert!(last.contains("more") || last.contains("ほか"), "{last}");
+        // Every line shown is whole, and the count at the end makes up the rest
+        let shown = body.lines().filter(|l| l.trim_start().starts_with('•')).count();
+        let more: usize = last.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap();
+        assert_eq!(shown + more, 120);
+        // Mostly finished: the finished are a count, the open ones all shown
+        let body = render(&many(120, |i| if i % 3 == 0 && i < 30 { Status::Received } else { Status::Finished }), BODY_BUDGET);
+        assert!(body.chars().count() <= BODY_BUDGET);
+        assert!(!body.contains("ほか") && !body.contains("more"), "{body}");
+    }
+
+    #[test]
+    fn a_refused_board_is_cut_shorter_instead_of_refused_every_round() {
+        let mut b = Board::default();
+        assert_eq!(b.budget(), BODY_BUDGET);
+        shrink_if_too_long(&mut b, "C:1", "Slack API error: msg_too_long");
+        assert_eq!(b.budget(), BODY_BUDGET / 2);
+        let lines = many(120, |_| Status::Received);
+        let (long, short) = (render(&lines, BODY_BUDGET), render(&lines, b.budget()));
+        assert_ne!(long, short, "the next round writes a different, shorter body");
+        assert!(short.chars().count() <= BODY_BUDGET / 2);
+        // Other failures leave it alone; it never goes below the floor
+        shrink_if_too_long(&mut b, "C:1", "ratelimited");
+        assert_eq!(b.budget(), BODY_BUDGET / 2);
+        for _ in 0..10 {
+            shrink_if_too_long(&mut b, "C:1", "msg_too_long");
+        }
+        assert_eq!(b.budget(), MIN_BUDGET);
     }
 }
