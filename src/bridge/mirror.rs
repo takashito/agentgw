@@ -18,6 +18,10 @@
 //!   are kept and the whole message stays under [`MAX_BYTES`] — a post Slack refuses as too long
 //!   would freeze.
 //! - **Paced.** One rewrite per post every [`MIN_GAP_MS`] at most.
+//! - **Kept at the bottom.** A post rewritten in place sinks out of sight as the asking thread goes
+//!   on. When the copy changes and other posts have come after it, it is posted again at the bottom
+//!   and the old one deleted (so there is still one): at once for a new progress report, at most every
+//!   [`RELOCATE_GAP_MS`] for the rows of the sticky.
 //! - **Masked.** Every text in the copy goes through [`crate::bridge::activity::redact`].
 //! - **The direct asker only.** A chain of asks shows each level's work one level up.
 
@@ -28,6 +32,9 @@ use std::collections::HashMap;
 /// A post is rewritten at most once in this long (ms). The sticky itself goes once a second; the
 /// copy is read by someone checking in, not watching every row.
 pub const MIN_GAP_MS: u64 = 3_000;
+/// A copy whose sticky rows changed is moved to the bottom at most this often (ms); a new progress
+/// report moves it at once.
+pub const RELOCATE_GAP_MS: u64 = 60_000;
 /// An ask with no progress report gets its post once its thread has been at work this long (ms).
 pub const OPEN_AFTER_MS: u64 = 120_000;
 /// The progress report is cut to this many lines…
@@ -67,6 +74,9 @@ struct Mirror {
     since_ms: u64,
     /// A progress report came: the post opens without waiting for [`OPEN_AFTER_MS`].
     open_now: bool,
+    /// The copy changed since it was last checked for being at the bottom; `.1` = by a new progress report.
+    moved: (bool, bool),
+    last_relocate_ms: Option<u64>,
 }
 
 /// One post to draw: a new one when `ts` is `None`.
@@ -80,6 +90,9 @@ pub struct Flush {
     pub text: String,
     /// How the post stands after this draw: an ended one gets no more.
     pub end: End,
+    /// An update that is to go to the bottom instead when other posts came after it. The post is held
+    /// (`posting`) until [`MirrorBook::set_posted`] says where it ended up.
+    pub relocate: bool,
 }
 
 /// Whether a copy is still followed, and if not, why.
@@ -116,6 +129,8 @@ impl MirrorBook {
             last_flush_ms: None,
             since_ms: now_ms,
             open_now: false,
+            moved: (false, false),
+            last_relocate_ms: None,
         });
         m.to = to;
         m
@@ -126,11 +141,15 @@ impl MirrorBook {
         let m = self.entry(key, to, now_ms);
         m.sticky = blocks.as_array().cloned().unwrap_or_default();
         m.dirty = true;
+        m.moved.0 = true;
     }
 
     /// The asked agent sent a progress report.
     pub fn on_progress(&mut self, key: &ThreadKey, to: Target, text: &str, now_ms: u64) {
         let m = self.entry(key, to, now_ms);
+        if m.progress.as_deref() != Some(text) {
+            m.moved = (true, true);
+        }
         m.progress = Some(text.to_string());
         m.open_now = true;
         m.dirty = true;
@@ -242,10 +261,27 @@ impl MirrorBook {
             if m.ts.is_none() && !m.open_now && now_ms.saturating_sub(m.since_ms) < OPEN_AFTER_MS {
                 continue;
             }
+            let relocate = m.ts.is_some()
+                && m.end == End::Open
+                && m.moved.0
+                && (m.moved.1 || m.last_relocate_ms.is_none_or(|t| now_ms.saturating_sub(t) >= RELOCATE_GAP_MS));
+            // A new post is at the bottom already
+            if relocate || m.ts.is_none() {
+                m.moved = (false, false);
+                m.last_relocate_ms = Some(now_ms);
+            }
             m.dirty = false;
-            m.posting = m.ts.is_none();
+            m.posting = m.ts.is_none() || relocate;
             m.last_flush_ms = Some(now_ms);
-            out.push(Flush { key: key.clone(), to: m.to.clone(), ts: m.ts.clone(), blocks: render(m), text: fallback(m), end: m.end });
+            out.push(Flush {
+                key: key.clone(),
+                to: m.to.clone(),
+                ts: m.ts.clone(),
+                blocks: render(m),
+                text: fallback(m),
+                end: m.end,
+                relocate,
+            });
             if m.end != End::Open && m.ts.is_some() {
                 finished.push(key.clone());
             }
@@ -480,6 +516,34 @@ mod tests {
         b.on_sticky(&key(), to(), &json!([card(1)]), 0);
         b.close(&key());
         assert!(b.take_dirty(OPEN_AFTER_MS * 2).is_empty());
+    }
+
+    #[test]
+    fn a_new_report_asks_to_move_the_post_down_at_once_and_rows_once_a_minute() {
+        let mut b = MirrorBook::default();
+        b.on_progress(&key(), to(), "a", 0);
+        assert!(!b.take_dirty(0)[0].relocate, "a first post is at the bottom");
+        b.set_posted(&key(), Some("1.5".into()), None);
+        // The sticky's rows: within the minute after the post, rewritten in place
+        b.on_sticky(&key(), to(), &json!([card(1)]), MIN_GAP_MS);
+        let f = b.take_dirty(MIN_GAP_MS).remove(0);
+        assert!(!f.relocate);
+        b.on_sticky(&key(), to(), &json!([card(2)]), RELOCATE_GAP_MS);
+        let f = b.take_dirty(RELOCATE_GAP_MS).remove(0);
+        assert!(f.relocate, "a minute on, the rows may move it");
+        // Held until it is known where the post went
+        b.on_progress(&key(), to(), "b", RELOCATE_GAP_MS + 1);
+        assert!(b.take_dirty(RELOCATE_GAP_MS + MIN_GAP_MS).is_empty());
+        b.set_posted(&key(), Some("1.9".into()), None);
+        // A new report moves it at once, from the new post
+        let f = b.take_dirty(RELOCATE_GAP_MS + MIN_GAP_MS).remove(0);
+        assert!(f.relocate);
+        assert_eq!(f.ts.as_deref(), Some("1.9"));
+        b.set_posted(&key(), Some("1.9".into()), None);
+        // The same report again is no news
+        b.on_progress(&key(), to(), "b", RELOCATE_GAP_MS + 2 * MIN_GAP_MS);
+        assert!(!b.take_dirty(RELOCATE_GAP_MS + 2 * MIN_GAP_MS)[0].relocate);
+        assert_eq!(b.records()[0].1.ts, "1.9");
     }
 
     #[test]

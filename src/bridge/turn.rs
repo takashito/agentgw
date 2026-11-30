@@ -3397,6 +3397,37 @@ impl Bridge {
             );
             tokio::spawn(async move {
                 match f.ts {
+                    // Posts came after the copy: post it again at the bottom and take the old one down
+                    Some(ts) if f.relocate => {
+                        let below = api.newer_in_thread(&f.to.channel, &f.to.thread_ts, &ts, 5).await;
+                        let now_at = match below {
+                            Ok(n) if n > 0 => match api.post_blocks(&f.to.channel, &alt, f.blocks.clone(), Some(&f.to.thread_ts)).await {
+                                Ok(new_ts) => {
+                                    if let Err(e) = api.delete_message(&f.to.channel, &ts).await {
+                                        ctx.error("bridge", &format!("ask progress copy: old post {ts} not deleted: {e}"));
+                                    }
+                                    ctx.info("bridge", &format!("ask progress copy moved to the bottom of {}:{}: {ts} -> {new_ts} ({n}+ posts after it)", f.to.channel, f.to.thread_ts));
+                                    new_ts
+                                }
+                                Err(e) => {
+                                    ctx.error("bridge", &format!("ask progress copy repost failed: {e}"));
+                                    ts
+                                }
+                            },
+                            other => {
+                                if let Err(e) = other {
+                                    ctx.info("bridge", &format!("ask progress copy: could not read what came after {ts}: {e}"));
+                                }
+                                if let Err(e) = api.update_blocks(&f.to.channel, &ts, &alt, f.blocks).await {
+                                    ctx.error("bridge", &format!("ask progress copy update failed: {e}"));
+                                }
+                                ts
+                            }
+                        };
+                        if let Ok(mut m) = book.lock() {
+                            m.set_posted(&f.key, Some(now_at), None);
+                        }
+                    }
                     Some(ts) => {
                         if let Err(e) = api.update_blocks(&f.to.channel, &ts, &alt, f.blocks).await {
                             ctx.error("bridge", &format!("ask progress copy update failed: {e}"));

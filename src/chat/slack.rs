@@ -1262,6 +1262,20 @@ impl crate::chat::Chat for Api {
     ) -> Result<Vec<FetchedMsg>, String> {
         Api::replies(self, channel, thread_ts, limit).await
     }
+    async fn newer_in_thread(&self, channel: &str, thread_ts: &str, after_ts: &str, limit: u16) -> Result<usize, String> {
+        let limit = limit.to_string();
+        let page = self
+            .get_json(
+                "conversations.replies",
+                &[("channel", channel), ("ts", thread_ts), ("oldest", after_ts), ("inclusive", "false"), ("limit", &limit)],
+            )
+            .await?;
+        let after: f64 = after_ts.parse().unwrap_or(0.0);
+        // The thread's root comes back first whatever `oldest` says
+        Ok(messages_of(&page)
+            .filter(|m| str_of(m, "ts").and_then(|t| t.parse::<f64>().ok()).is_some_and(|t| t > after))
+            .count())
+    }
     async fn parent_thread_of(&self, channel: &str, ts: &str) -> Option<String> {
         Api::parent_thread_of(self, channel, ts).await
     }

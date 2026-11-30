@@ -24,6 +24,7 @@ pub mod notify;
 pub mod perms;
 pub mod reply_kinds;
 pub mod stalls;
+pub mod nudges;
 pub mod sweep;
 
 pub mod link {
@@ -2758,6 +2759,7 @@ pub struct Fleet {
     pub perms: std::sync::Mutex<HashMap<String, perms::GwPerm>>,
     /// Stops in asked threads already told to the threads that asked (see [`stalls`]). Memory only.
     pub stalls: std::sync::Mutex<stalls::StallBook>,
+    pub nudges: std::sync::Mutex<nudges::NudgeBook>,
     /// The ask boards in the threads that asked (see [`board`]).
     pub boards: std::sync::Mutex<board::BoardBook>,
 }
@@ -3301,6 +3303,17 @@ impl Fleet {
             let (fleet, ch) = (self.clone(), ch.to_string());
             tokio::spawn(async move { fleet.on_bot_joined(&ch).await });
             return;
+        }
+
+        // The Owner posting in a thread: followed for the list nudges (`nudges.rs`)
+        if ev.name == "message"
+            && ev.str_at("subtype").is_none()
+            && let (Some(ch), Some(th), Some(ts)) = (channel, ev.thread(), ev.str_at("ts"))
+            && let Some(owner) = self.owner()
+            && ev.user() == Some(owner.as_str())
+            && let Some(at_ms) = ts.parse::<f64>().ok().map(|t| (t * 1000.0) as u64)
+        {
+            self.note_owner_post(ch, th, at_ms);
         }
 
         // A person back in a thread they ended with `exit`: what that `exit` closed may carry on
@@ -8719,6 +8732,7 @@ mod tests {
             admin_waits: Default::default(),
             perms: Default::default(),
             stalls: Default::default(),
+            nudges: Default::default(),
             boards: Default::default(),
         });
         (fleet, msg_rx)
@@ -11040,6 +11054,7 @@ mod ask_tests {
             admin_waits: Default::default(),
             perms: Default::default(),
             stalls: Default::default(),
+            nudges: Default::default(),
             boards: Default::default(),
         });
         Rig { fleet, api, msgs, _notes: notes }
@@ -13072,6 +13087,38 @@ mod ask_tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         None
+    }
+
+    #[tokio::test]
+    async fn a_thread_the_owner_follows_is_nudged_for_the_list_while_its_asks_are_open() {
+        let (r, thread) = approved("nudge").await;
+        stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=2\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=10\n");
+        let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
+        let got = stall_machine(&r, book.clone());
+        r.fleet.thread_routes.lock().await.insert("1.1".into(), "pve".into());
+        let posted = |s: u64| serde_json::json!({"state": "turn_ended", "summary": "x", "last_activity_seconds_ago": s, "last_report": {"seconds_ago": s}});
+        book.lock().unwrap().insert("1.1".into(), posted(180));
+        let now = now_ms();
+        r.fleet.nudge_round(now).await;
+        assert!(next_delivery(&got).await.is_none(), "nobody is following");
+        r.fleet.note_owner_post("C1", "1.1", now - 60_000);
+        book.lock().unwrap().insert("1.1".into(), posted(60));
+        r.fleet.nudge_round(now).await;
+        assert!(next_delivery(&got).await.is_none(), "posted a minute ago");
+        book.lock().unwrap().insert("1.1".into(), posted(180));
+        r.fleet.nudge_round(now).await;
+        let m = next_delivery(&got).await.expect("nudged");
+        assert_eq!((m.channel.as_str(), m.thread_ts.as_str()), ("C1", "1.1"));
+        assert!(m.text.contains("time for the list") && m.text.contains("1 ask(s)"), "{}", m.text);
+        r.fleet.nudge_round(now + 60_000).await;
+        assert!(next_delivery(&got).await.is_none(), "not again within the time");
+        r.fleet.nudge_round(now + 2 * 60_000).await;
+        assert!(next_delivery(&got).await.is_some(), "again once the time is up");
+        // The ask is closed: nothing to report on
+        r.fleet.end_ask("C1", "1.1", "C2", &thread, false).await.unwrap();
+        while next_delivery(&got).await.is_some() {}
+        r.fleet.nudge_round(now + 5 * 60_000).await;
+        assert!(next_delivery(&got).await.is_none(), "no open asks");
     }
 
     #[tokio::test]

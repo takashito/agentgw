@@ -436,6 +436,8 @@ pub trait Chat: Send + Sync + 'static {
         thread_ts: &str,
         limit: u16,
     ) -> Result<Vec<FetchedMsg>, String>;
+    /// How many posts in the thread `thread_ts` came after the one at `after_ts` (counted up to `limit`).
+    async fn newer_in_thread(&self, channel: &str, thread_ts: &str, after_ts: &str, limit: u16) -> Result<usize, String>;
     async fn parent_thread_of(&self, channel: &str, ts: &str) -> Option<String>;
     async fn message_at(&self, channel: &str, ts: &str) -> Option<MessageAt>;
     async fn thread_root_gone(&self, channel: &str, thread_ts: &str) -> bool;
@@ -732,6 +734,11 @@ pub mod fake {
                 return Err("channel_not_found".into());
             }
             Ok(self.msgs.clone())
+        }
+        async fn newer_in_thread(&self, c: &str, t: &str, after: &str, _l: u16) -> Result<usize, String> {
+            self.record(format!("newer {c} {t} {after}"))?;
+            let after: f64 = after.parse().unwrap_or(0.0);
+            Ok(self.msgs.iter().filter(|m| m.ts.parse::<f64>().unwrap_or(0.0) > after).count())
         }
         async fn parent_thread_of(&self, _c: &str, _t: &str) -> Option<String> {
             None

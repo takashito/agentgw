@@ -1332,6 +1332,7 @@ impl Bridge {
                 admin_waits: Default::default(),
                 perms: std::sync::Mutex::new(crate::bridge::gateway::perms::load_open(&dir)),
                 stalls: Default::default(),
+                nudges: Default::default(),
                 boards: std::sync::Mutex::new(crate::bridge::gateway::board::load(&dir)),
             });
             // One listener per address: loopback for whatever terminates TLS in front, the LAN address
