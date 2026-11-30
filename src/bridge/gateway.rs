@@ -13222,6 +13222,10 @@ mod ask_tests {
         book.lock().unwrap().insert("1.1".into(), posted(60));
         r.fleet.nudge_round(now).await;
         assert!(next_delivery(&got).await.is_none(), "posted a minute ago");
+        // Answering the Owner's post: no nudge on top of the answer
+        book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "thinking", "summary": "x", "last_activity_seconds_ago": 5, "last_report": {"seconds_ago": 1500}, "turn_started_seconds_ago": 20}));
+        r.fleet.nudge_round(now).await;
+        assert!(next_delivery(&got).await.is_none(), "mid-turn");
         book.lock().unwrap().insert("1.1".into(), posted(180));
         r.fleet.nudge_round(now).await;
         let m = next_delivery(&got).await.expect("nudged");
