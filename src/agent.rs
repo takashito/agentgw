@@ -695,6 +695,9 @@ pub trait Agent: Send + Sync + 'static {
         poll_ms: u64,
         ctx: &LogCtx,
     ) -> SpawnOutcome;
+    /// Whether the window sits at the sign-in screen ("Not logged in"). Such an agent is alive but
+    /// can do nothing — no key clears the screen — so it must not be adopted or handed work.
+    fn login_required(&self, w: &Window) -> bool;
     /// The worker's process. The only proof that it is alive.
     fn pid_of(&self, window_id: Option<&str>, window_name: &str) -> Option<Pid>;
     /// Every window the agent's session holds, workers or not.
@@ -872,6 +875,10 @@ pub mod fake {
         pub signed_in: Mutex<Option<Option<bool>>>,
         /// Sign-in codes handed to `login_submit_code`.
         pub submitted_codes: Mutex<Vec<String>>,
+        /// What `login_required` answers for every window (the sign-in screen is up).
+        pub login_screen: std::sync::atomic::AtomicBool,
+        /// When set, `deliver` fails the way tmux does when the window can't be found.
+        pub lose_window: std::sync::atomic::AtomicBool,
         /// When set, `spawn` fails (the agent can't be started at all).
         pub fail_spawn: std::sync::atomic::AtomicBool,
         /// Folders `workdir_exists` says are missing (every other folder exists).
@@ -935,6 +942,9 @@ pub mod fake {
         }
         fn deliver(&self, w: &Window, text: &str) -> Result<(), String> {
             self.deliver_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.lose_window.load(Ordering::SeqCst) {
+                return Err(format!("tmux [\"send-keys\", \"-t\", \"{w}\"] failed: can't find window: {w}"));
+            }
             if self.fail_deliver.load(Ordering::SeqCst) {
                 return Err(format!("{w}: a dialog is open"));
             }
@@ -959,6 +969,9 @@ pub mod fake {
             _c: &LogCtx,
         ) -> SpawnOutcome {
             SpawnOutcome::NoScreen
+        }
+        fn login_required(&self, _w: &Window) -> bool {
+            self.login_screen.load(Ordering::SeqCst)
         }
         fn pid_of(&self, id: Option<&str>, name: &str) -> Option<Pid> {
             let rows = self.windows.lock().unwrap();

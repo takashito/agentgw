@@ -6284,6 +6284,143 @@ mod tests {
         assert_eq!(b.pools.session_of(&home), Some("kept-sid"));
     }
 
+    /// Starts a window under `sid`'s name straight through the fake, the way a previous Bridge left it.
+    fn window_for(agent: &FakeAgent, sid: &str) -> crate::agent::Window {
+        use crate::agent::{Agent, SessionId, SpawnReq};
+        agent
+            .spawn(&SpawnReq {
+                session_id: SessionId::from(sid.to_string()),
+                cwd: Host::home(),
+                prompt: None,
+                resume_from: None,
+                window: SessionId::from(sid.to_string()).window_name(),
+                state: crate::agent::WorkerState::Absent,
+                hooks_file: String::new(),
+                mcp_config: String::new(),
+                moved_from: None,
+            })
+            .unwrap()
+    }
+
+    fn windows_named(agent: &FakeAgent, sid: &str) -> usize {
+        use crate::agent::{Agent, SessionId};
+        let name = SessionId::from(sid.to_string()).window_name();
+        agent.windows().iter().filter(|w| w.name == name).count()
+    }
+
+    /// Resuming reuses the session id, so the `session_end` of the process it replaced can arrive
+    /// after the new one is in the pool and drop it, window and all still running. The next sweep
+    /// must take that window back, not start the same session beside it: two windows under one name
+    /// made every delivery fail with "can't find window" (2026-11-30, all four pools after a sign-out).
+    #[tokio::test]
+    async fn a_pool_agent_dropped_by_a_stale_session_end_is_taken_back_not_started_twice() {
+        let (d, _slack, agent, _clock) = flow_deps("pool-stale-end");
+        agent.histories.lock().unwrap().push("kept-sid".to_string());
+        let (mut b, _fx) = Bridge::for_test(d);
+        let home = Host::home();
+        warm_home(&mut b);
+        b.pools.nominate(&home, "kept-sid");
+        b.start_missing_pool_workers(&LogCtx::default());
+        assert_eq!(agent.spawned.lock().unwrap().len(), 1);
+        b.workers.drop_pool_of_session("kept-sid"); // the stale session_end
+        b.start_missing_pool_workers(&LogCtx::default());
+        assert_eq!(agent.spawned.lock().unwrap().len(), 1, "no second start");
+        assert_eq!(windows_named(&agent, "kept-sid"), 1);
+        assert!(b.workers.has_pool(&bridge::PoolKey::of_cwd(&home)), "back in the pool");
+        assert_eq!(b.workers.window_of("kept-sid").as_deref(), Some("@0"));
+    }
+
+    /// Two windows under one pool agent's name are not inherited: both close, and the session is
+    /// started again once.
+    #[tokio::test]
+    async fn a_pool_agent_with_two_windows_is_not_inherited() {
+        let (d, _slack, agent, _clock) = flow_deps("pool-dup-restore");
+        agent.histories.lock().unwrap().push("kept-sid".to_string());
+        let (mut b, _fx) = Bridge::for_test(d);
+        let home = Host::home();
+        warm_home(&mut b);
+        b.pools.nominate(&home, "kept-sid");
+        window_for(&agent, "kept-sid");
+        window_for(&agent, "kept-sid");
+        b.restore_pools(&LogCtx::default()).await;
+        assert!(!b.workers.has_pool(&bridge::PoolKey::of_cwd(&home)), "not inherited");
+        assert_eq!(windows_named(&agent, "kept-sid"), 0, "both closed");
+        b.start_missing_pool_workers(&LogCtx::default());
+        let spawned = agent.spawned.lock().unwrap();
+        assert_eq!(spawned.len(), 3, "two left behind, one started again");
+        assert_eq!(spawned[2].resume_from.as_ref().map(|s| s.as_str()), Some("kept-sid"));
+        drop(spawned);
+        assert_eq!(windows_named(&agent, "kept-sid"), 1);
+    }
+
+    /// A pool agent left at the sign-in screen is alive but can do nothing: not inherited.
+    #[tokio::test]
+    async fn a_pool_agent_at_the_sign_in_screen_is_not_inherited() {
+        let (d, _slack, agent, _clock) = flow_deps("pool-login-restore");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let home = Host::home();
+        warm_home(&mut b);
+        b.pools.nominate(&home, "kept-sid");
+        window_for(&agent, "kept-sid");
+        agent.login_screen.store(true, std::sync::atomic::Ordering::SeqCst);
+        b.restore_pools(&LogCtx::default()).await;
+        assert!(!b.workers.has_pool(&bridge::PoolKey::of_cwd(&home)));
+        assert_eq!(windows_named(&agent, "kept-sid"), 0);
+    }
+
+    /// A warm agent that comes up at the sign-in screen leaves the pool, its window closes, and the
+    /// slot waits for the next sign-in instead of being started into the same screen every sweep.
+    #[tokio::test]
+    async fn a_pool_agent_at_the_sign_in_screen_is_dropped_until_the_next_login() {
+        use crate::agent::SpawnOutcome;
+        let (d, _slack, agent, _clock) = flow_deps("pool-login-spawn");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let home = Host::home();
+        warm_home(&mut b);
+        b.start_missing_pool_workers(&LogCtx::default());
+        let sid = agent.spawned.lock().unwrap()[0].session_id.as_str().to_string();
+        b.on_cmd_fx(CmdFx::SpawnScreen {
+            outcome: SpawnOutcome::LoginRequired,
+            what: format!("pool session={sid}"),
+            key: None,
+            session_id: sid.clone(),
+        })
+        .await;
+        let key = bridge::PoolKey::of_cwd(&home);
+        assert!(!b.workers.has_pool(&key));
+        assert!(b.workers.gave_up_on(&key));
+        assert_eq!(windows_named(&agent, &sid), 0);
+        b.start_missing_pool_workers(&LogCtx::default());
+        assert_eq!(agent.spawned.lock().unwrap().len(), 1, "not refilled before sign-in");
+    }
+
+    /// A delivery refused with "can't find window" while two windows share the agent's name is not
+    /// retried every 30 seconds forever (2026-11-30: 50 minutes): the windows close and the
+    /// conversation is started again with the message it was handed.
+    #[tokio::test]
+    async fn a_delivery_to_a_duplicated_window_starts_the_conversation_again() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (d, slack, agent, _clock) = flow_deps("deliver-lost-window");
+        let ((mut b, _fx), mut deliv) = Bridge::for_test_with_deliveries(d);
+        let sid = running_thread(&mut b, &agent).await;
+        settle_deliveries(&mut b, &mut deliv).await;
+        agent.histories.lock().unwrap().push(sid.clone());
+        window_for(&agent, &sid); // a second window under the same name
+        agent.lose_window.store(true, SeqCst);
+        b.on_inbound(&in_thread("1782000000.000200", "are you there?")).await;
+        settle_deliveries(&mut b, &mut deliv).await;
+        let spawned = agent.spawned.lock().unwrap();
+        let last = spawned.last().unwrap();
+        assert_eq!(spawned.len(), 3, "the original, the duplicate, and the restart");
+        assert_eq!(last.resume_from.as_ref().map(|s| s.as_str()), Some(sid.as_str()));
+        assert!(last.prompt.as_deref().is_some_and(|p| p.contains("are you there?")), "{:?}", last.prompt);
+        drop(spawned);
+        assert_eq!(windows_named(&agent, &sid), 1, "only the new window");
+        assert!(b.pending.get(ROOT).is_none(), "the message rides in the restart, not the queue");
+        settle().await;
+        assert!(slack.calls().iter().any(|c| c.contains("could not be reached")), "{:?}", slack.calls());
+    }
+
     /// At the usage limit Claude Code retries the turn about once a minute, and every retry fails
     /// again. The thread hears about the limit once per reset time (seen 2026-11-29: 45 notices in
     /// one thread in 45 minutes). A person who writes while the limit holds still gets the notice

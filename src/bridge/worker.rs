@@ -667,6 +667,21 @@ impl Bridge {
         }
     }
 
+    /// The windows that carry `name`. Normally one; more means something started the same session
+    /// twice, and then no keystroke by name reaches either (tmux refuses an ambiguous name).
+    pub(super) fn windows_named(&self, name: &str) -> Vec<WindowRow> {
+        self.deps.agent.windows().into_iter().filter(|w| w.name == name).collect()
+    }
+
+    /// Closes each of `windows` by its id (a name may be shared).
+    pub(super) fn close_windows(&self, windows: &[WindowRow], ctx: &LogCtx) {
+        for w in windows {
+            if let Err(e) = self.deps.agent.terminate(&Window::of(&w.id)) {
+                ctx.error("bridge", &format!("could not close window {}: {e}", w.id));
+            }
+        }
+    }
+
     /// Re-adopts the pool the previous Bridge left behind (once at startup). restart exits without
     /// tearing down the pool, so warm processes are still in tmux. This revives them as the pool.
     ///
@@ -682,14 +697,36 @@ impl Bridge {
         let mut dirty = false;
         for (cwd, sid) in self.pools.rows() {
             let name = SessionId::from(sid.clone()).window_name();
-            // Like inherited agents it does not remember window_id — look up by window name (automatic-rename
-            // is turned off right after spawn, so the name stays)
-            let alive = self.deps.agent.pid_of(None, &name).is_some();
             let key = bridge::PoolKey::of_cwd(&cwd);
             let ctx = LogCtx {
                 session_id: Some(sid.clone()),
                 thread_key: None,
             };
+            // Like inherited agents it does not remember window_id — look up by window name (automatic-rename
+            // is turned off right after spawn, so the name stays). **A name alone is not proof of a usable
+            // agent**: two windows under one name make every keystroke by name fail ("can't find window"),
+            // and an agent at the sign-in screen is alive but can do nothing. Either one was adopted and
+            // then handed a person's message, which went nowhere for 50 minutes (2026-11-30)
+            let windows = self.windows_named(&name);
+            let unusable = match windows.as_slice() {
+                [] => None,
+                [one] if self.deps.agent.login_required(&Window::of(&one.id)) => {
+                    Some("is at the sign-in screen")
+                }
+                [_] => None,
+                _ => Some("has more than one window under its name"),
+            };
+            if let Some(why) = unusable {
+                ctx.error(
+                    "bridge",
+                    &format!(
+                        "pool: session={sid} {why} — closing {} window(s) instead of inheriting it (key={key})",
+                        windows.len()
+                    ),
+                );
+                self.close_windows(&windows, &ctx);
+            }
+            let alive = unusable.is_none() && !windows.is_empty();
             match bridge::PoolRestore::decide(targets.contains(&cwd), alive) {
                 // A cwd no longer in the pool targets (settings changed). Keeping it leaves a pool entry nobody claims
                 bridge::PoolRestore::Discard => {
@@ -718,8 +755,11 @@ impl Bridge {
                 ),
             );
             // An agent fully started by the previous generation = not put in the latch (claimable as is).
-            // Only MCP gets its marker back — initialize happened under the previous process and will not come again
-            self.workers.warm_mut(&sid).mcp_ready = true;
+            // Only MCP gets its marker back — initialize happened under the previous process and will not come again.
+            // The window id is known now too: deliveries go to it rather than to the name
+            let h = self.workers.warm_mut(&sid);
+            h.mcp_ready = true;
+            h.window_id = windows.first().map(|w| w.id.clone());
             self.workers.insert_pool(
                 key,
                 worker::PoolWorker {
@@ -815,6 +855,47 @@ impl Bridge {
             let sid = nominated
                 .clone()
                 .unwrap_or_else(|| SessionId::new().as_str().to_string());
+            // **Never a second window under the same name.** Resuming reuses the session id, so a stale
+            // `session_end` from the process just replaced drops the new pool entry while its window
+            // lives on — and the next sweep started the session again beside it. Two windows under one
+            // name: every delivery by name failed with "can't find window" (2026-11-30, all four pools
+            // after a sign-out). A window already there is taken back; one that can do nothing is closed
+            let existing = self.windows_named(&SessionId::from(sid.clone()).window_name());
+            match existing.as_slice() {
+                [] => {}
+                [one] if !self.deps.agent.login_required(&Window::of(&one.id)) => {
+                    ctx.info(
+                        "bridge",
+                        &format!(
+                            "pool: session={sid} already has window {} — taking it back instead of \
+                             starting it again (key={key})",
+                            one.id
+                        ),
+                    );
+                    self.workers.warm_mut(&sid).window_id = Some(one.id.clone());
+                    self.workers.insert_pool(
+                        key,
+                        worker::PoolWorker {
+                            session_id: sid,
+                            spawned_at_ms: self.deps.clock.now_ms(),
+                            cwd,
+                            resumed: nominated.is_some(),
+                        },
+                    );
+                    continue;
+                }
+                _ => {
+                    ctx.error(
+                        "bridge",
+                        &format!(
+                            "pool: session={sid} has {} unusable window(s) (duplicated or at the sign-in \
+                             screen) — closing them before starting it (key={key})",
+                            existing.len()
+                        ),
+                    );
+                    self.close_windows(&existing, ctx);
+                }
+            }
             let how = if nominated.is_some() {
                 "resuming"
             } else {

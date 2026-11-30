@@ -1418,6 +1418,26 @@ impl Bridge {
                                  (no auth-status confirmation here yet); telling the Owner"
                             ),
                         );
+                        // **A warm agent at the sign-in screen leaves the pool and its window closes.**
+                        // Kept, it looked ready (its hooks fire) and the next new thread was handed to an
+                        // agent that can do nothing. The slot is given up rather than refilled every
+                        // sweep into the same screen; a successful `login` refills it
+                        if key.is_none()
+                            && let Some(pool_key) = self.workers.drop_pool_of_session(&session_id)
+                        {
+                            let name = crate::agent::SessionId::from(session_id.clone()).window_name();
+                            let windows = self.windows_named(&name);
+                            self.close_windows(&windows, &ctx);
+                            self.workers.forget(&session_id);
+                            self.workers.mark_gave_up(pool_key.clone());
+                            ctx.info(
+                                "bridge",
+                                &format!(
+                                    "pool: gave up on {pool_key} until the next sign-in — its agent \
+                                     session={session_id} is at the sign-in screen"
+                                ),
+                            );
+                        }
                         self.post_notice(
                             &crate::t!(
                                 "⚠️ An agent stopped at Claude's sign-in screen. Send `login` to sign in again.",

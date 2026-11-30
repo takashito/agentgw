@@ -37,6 +37,15 @@ const DELIVERY_STUCK_MS: u64 = 30_000;
 /// instead of a column of them, short enough that a passing modal costs one wait.
 const DELIVERY_RETRY_WAIT_MS: u64 = 30_000;
 
+/// Why a thread's agent was cut off from its work — only the words said about it differ.
+#[derive(Clone, Copy)]
+enum CutOff {
+    /// The machine restarted and the agent's window went with it.
+    Restart,
+    /// A delivery found no usable window (gone, duplicated, or at the sign-in screen).
+    WindowLost,
+}
+
 /// How long a delivered body may go unproven before the person is told. **Generous on purpose**: a body
 /// taken as mid-turn steering is only recorded when the turn reaches it, which is as long as the tool
 /// call it lands in. Short enough and a long build would produce a warning about a message that arrives
@@ -1415,10 +1424,10 @@ impl Bridge {
                 session_id: None,
                 thread_key: Some(key.clone()),
             };
-            if self.resume_cut_off(key, &tctx) {
+            if self.resume_cut_off(key, CutOff::Restart, &tctx) {
                 resumed.push(key.clone());
             } else {
-                self.tell_cut_off(key, &tctx);
+                self.tell_cut_off(key, CutOff::Restart, &tctx);
             }
         }
         let keep: Vec<ThreadKey> = alive.iter().chain(&resumed).cloned().collect();
@@ -1460,7 +1469,7 @@ impl Bridge {
     ///
     /// Only once per message: the turn-failure re-send budget is spent here, so a request that keeps
     /// killing its agent across restarts is not woken again and again.
-    fn resume_cut_off(&mut self, key: &ThreadKey, ctx: &LogCtx) -> bool {
+    fn resume_cut_off(&mut self, key: &ThreadKey, why: CutOff, ctx: &LogCtx) -> bool {
         let (channel, root) = key.split();
         let Some(root_ts) = root else { return false };
         let Some(sid) = self.threads.get(&root_ts).and_then(|e| e.agent_id.clone()) else {
@@ -1543,21 +1552,23 @@ impl Bridge {
             ),
         );
         let machine = &self.machine_name;
-        self.post(
-            &channel,
-            &root_ts,
-            crate::t!(
+        let text = match why {
+            CutOff::Restart => crate::t!(
                 "*{machine}* restarted while working on this. Picking up where it left off.",
                 "*{machine}* が作業の途中で再起動しました。続きから再開します。"
             ),
-            key,
-        );
+            CutOff::WindowLost => crate::t!(
+                "The agent on *{machine}* could not be reached, so it was started again. Picking up where it left off.",
+                "*{machine}* のエージェントに渡せなくなったため、起動し直しました。続きから再開します。"
+            ),
+        };
+        self.post(&channel, &root_ts, text, key);
         true
     }
 
     /// The work in `key` was cut off and could not be resumed: say so in the thread, and to the agent
     /// that asked for it, so nobody waits for an answer that will never come.
-    fn tell_cut_off(&mut self, key: &ThreadKey, ctx: &LogCtx) {
+    fn tell_cut_off(&mut self, key: &ThreadKey, why: CutOff, ctx: &LogCtx) {
         // Only replies coming back from agents this thread asked = nobody is waiting on this thread
         let returns = self.ledger.agent_return_ids(key);
         let root_ts = key.split().1.unwrap_or_default();
@@ -1573,13 +1584,13 @@ impl Bridge {
                 ctx.error("bridge", &format!("threads.json save failed: {err}"));
             }
         }
-        self.tell_asker(
-            key,
-            "failed",
-            "the machine restarted while working on it and the work could not be resumed; \
-             send the request again"
-                .into(),
-        );
+        let asker = match why {
+            CutOff::Restart => "the machine restarted while working on it and the work could not be resumed; \
+                                send the request again",
+            CutOff::WindowLost => "the agent could not be reached and could not be started again; \
+                                   send the request again",
+        };
+        self.tell_asker(key, "failed", asker.into());
         let (channel, root) = key.split();
         let Some(root_ts) = root else { return };
         if !waited_on {
@@ -1587,14 +1598,69 @@ impl Bridge {
         }
         ctx.info("bridge", &format!("cut off: telling {key} to send it again"));
         let machine = &self.machine_name;
-        self.post_error_frame(
-            channel,
-            root_ts,
-            crate::t!(
+        let text = match why {
+            CutOff::Restart => crate::t!(
                 "*{machine}* restarted while working on this, and the work could not be resumed. Send it again to continue.",
                 "*{machine}* が作業の途中で再起動し、続きから再開できませんでした。続けるにはもう一度送ってください。"
             ),
+            CutOff::WindowLost => crate::t!(
+                "The agent on *{machine}* could not be reached and could not be started again. Send it again to continue.",
+                "*{machine}* のエージェントに渡せず、起動し直すこともできませんでした。続けるにはもう一度送ってください。"
+            ),
+        };
+        self.post_error_frame(channel, root_ts, text);
+    }
+
+    /// A delivery was refused with "can't find window". Either the window moved to a new id (take
+    /// the one that is there), or **no single usable window holds the agent** — it is gone, it shares
+    /// its name with another (tmux will not pick between them), or it sits at the sign-in screen.
+    /// Retrying the same target never mends that: on 2026-11-30 a person's question was refused
+    /// every 30 seconds for 50 minutes. So close what is there and start the conversation again
+    /// with what it was handed, the way a restart does; when that cannot be done, say so in the
+    /// thread and to the agent that asked. True = handled here (no ordinary retry).
+    fn recover_lost_window(&mut self, done: &crate::bridge::DeliveryDone, root_ts: &str, ctx: &LogCtx) -> bool {
+        let Some(sid) = self.threads.get(root_ts).and_then(|e| e.agent_id.clone()) else {
+            return false;
+        };
+        let windows = self.windows_named(&SessionId::from(sid.clone()).window_name());
+        if let [one] = windows.as_slice()
+            && !self.deps.agent.login_required(&Window::of(&one.id))
+        {
+            if one.id == done.window {
+                return false; // the window is right there — ordinary trouble, retried as usual
+            }
+            ctx.info(
+                "bridge",
+                &format!("{} is not there; session={sid} is in window {} — delivering there", done.window, one.id),
+            );
+            self.workers.warm_mut(&sid).window_id = Some(one.id.clone());
+            self.delivery_trouble.remove(&done.window);
+            self.start_delivery(&one.id.clone(), &done.key, root_ts, ctx);
+            return true;
+        }
+        ctx.error(
+            "bridge",
+            &format!(
+                "delivery to session={sid} found {} window(s) it could use none of (gone, duplicated or at \
+                 the sign-in screen) — closing them and starting the conversation again",
+                windows.len()
+            ),
         );
+        self.close_windows(&windows, ctx);
+        self.workers.forget(&sid);
+        self.delivery_trouble.remove(&done.window);
+        // The queued messages ride in the resume prompt (the ledger holds every one of them), so the
+        // queue goes — kept, the new agent's first turn would be handed them a second time
+        if let Some(q) = self.pending.remove(root_ts) {
+            for m in q {
+                self.pending_envelopes.remove(&m.ts);
+            }
+        }
+        if !self.resume_cut_off(&done.key, CutOff::WindowLost, ctx) {
+            self.tell_cut_off(&done.key, CutOff::WindowLost, ctx);
+            self.settle_told(&done.key);
+        }
+        true
     }
 
     /// **Await** adding the ack. Fire-and-forget lets the flip on receipt (👀 remove → 🤖 add)
@@ -1902,6 +1968,10 @@ impl Bridge {
             // alone leaves 👀 on it in silence (2026-08-18: two threads behind a modal were silent for
             // 18 minutes that way), so tell the person waiting
             Err(e) => {
+                if e.contains("can't find window") && self.recover_lost_window(&done, &root_ts, &ctx) {
+                    ctx.error("bridge", &format!("delivery failed: {e}"));
+                    return;
+                }
                 ctx.error(
                     "bridge",
                     &format!("delivery failed: {e} — left queued for retry"),

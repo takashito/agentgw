@@ -1559,6 +1559,12 @@ impl crate::agent::Agent for Claude {
         Claude::dialog(self, w)
     }
 
+    fn login_required(&self, w: &Window) -> bool {
+        self.tmux
+            .capture(w)
+            .is_ok_and(|pane| Pane::new(&pane).spawn_screen() == SpawnScreen::LoginRequired)
+    }
+
     fn input_left(&self, w: &Window) -> bool {
         self.tmux.capture(w).is_ok_and(|pane| {
             Self::not_accepting_keys(&pane).is_none() && !Pane::new(&pane).input_box_empty()
