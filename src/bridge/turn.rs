@@ -3154,8 +3154,8 @@ impl Bridge {
     /// characters Slack rejects are dropped by `session_title` first. A thread whose session Slack
     /// has not made yet (its parent is a bot's post, so no status ever went out for it) answers
     /// `not_authorized`: setting its status makes the session, and the rename is tried once more.
-    async fn rename_thread(&mut self, key: &ThreadKey, ask: bridge::TitleAsk, ctx: &LogCtx) {
-        let bridge::TitleAsk { name: asked, answer } = ask;
+    pub(super) async fn rename_thread(&mut self, key: &ThreadKey, ask: bridge::TitleAsk, ctx: &LogCtx) {
+        let bridge::TitleAsk { name: asked, answer, auto } = ask;
         let (channel, Some(root)) = key.split() else {
             answer.send("not renamed: no thread to rename".into());
             return;
@@ -3169,6 +3169,18 @@ impl Bridge {
             ctx.info("bridge", "rename skipped — a person named this thread");
             answer.send("not renamed: a person named this thread by hand, and their name stands".into());
             return;
+        }
+        // **A name from a request's title goes only to a thread with none yet**: the name an agent
+        // or a person gave stays, and so does an earlier request's name on a follow-up
+        if let Some(apply) = auto {
+            if let Some(has) = self.thread_title(&root) {
+                ctx.info("bridge", &format!("auto title \"{asked}\" skipped — the thread is named \"{has}\" already"));
+                return;
+            }
+            if !apply {
+                ctx.info("bridge", &format!("auto title (observe): would name this thread \"{asked}\""));
+                return;
+            }
         }
         let Some(title) = slack::session_title(&asked) else {
             ctx.info("bridge", &format!("rename skipped — nothing usable in \"{asked}\""));
@@ -3736,6 +3748,25 @@ pub async fn execute_ask_tool(
         thread_key: Some(ThreadKey::new(&from_channel, &from_thread)),
     };
     c.info("bridge", &format!("disposition=ask covers=[{}]", ids.join(",")));
+    // The gateway names this thread from the request too, if it has no name yet. Taken out of the
+    // answer: it is for this Bridge, not the agent
+    let mut out = out;
+    let auto = out
+        .as_object_mut()
+        .and_then(|o| o.remove("auto_title"))
+        .and_then(|v| serde_json::from_value::<crate::chat::AutoTitle>(v).ok());
+    if let Some(t) = auto {
+        let d = Disposition {
+            kind: "title",
+            channel_id: from_channel.clone(),
+            thread_ts: Some(from_thread.clone()),
+            message_ids: Vec::new(),
+            session_id: session_id.to_string(),
+            title: Some(bridge::TitleAsk::auto(&t)),
+            body: None,
+        };
+        notify(dispo, d, &c).await;
+    }
     // Posted: the ask answers the messages it was given, like a reply. Without ids it answers nothing
     // (an ask is not the end of the conversation the way a bare reply is)
     if !ids.is_empty() {
@@ -4125,7 +4156,7 @@ pub async fn execute_tool(
                 thread_ts: thread,
                 message_ids: Vec::new(),
                 session_id: session_id.to_string(),
-                title: Some(bridge::TitleAsk { name: title, answer }),
+                title: Some(bridge::TitleAsk { name: title, answer, auto: None }),
                 body: None,
             };
             notify(dispo, d, &c).await;

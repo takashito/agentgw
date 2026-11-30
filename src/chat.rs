@@ -76,6 +76,17 @@ pub struct AgentOrigin {
     pub needs_human: bool,
     /// The Owner's own posts the request linked to, as the gateway fetched them from Slack.
     pub quotes: OwnerQuotes,
+    /// The name the gateway gives the asked thread from the request's title, when that is on.
+    pub auto_title: Option<AutoTitle>,
+}
+
+/// A thread name the gateway made from a request's title (`ask_channel`), for the machine to give
+/// the thread **only if it has no name yet** and no person named it. `apply: false` is the
+/// "observe" setting: the machine only logs the name it would have given.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AutoTitle {
+    pub name: String,
+    pub apply: bool,
 }
 
 /// The Owner's posts a request between agents linked to, fetched from Slack and author-checked by

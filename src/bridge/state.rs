@@ -2094,12 +2094,20 @@ pub struct Disposition {
 pub struct TitleAsk {
     pub name: String,
     pub answer: TitleAnswer,
+    /// `Some` = a name made from a request's title, not the agent's own ask: given only to a thread
+    /// with **no name yet**. `Some(false)` only logs the name it would have given (`observe`).
+    pub auto: Option<bool>,
 }
 
 impl TitleAsk {
     /// A rename with no one waiting on its outcome.
     pub fn unanswered(name: &str) -> Self {
-        Self { name: name.to_string(), answer: TitleAnswer::default() }
+        Self { name: name.to_string(), answer: TitleAnswer::default(), auto: None }
+    }
+
+    /// A name from a request's title ([`crate::chat::AutoTitle`]).
+    pub fn auto(t: &crate::chat::AutoTitle) -> Self {
+        Self { name: t.name.clone(), answer: TitleAnswer::default(), auto: Some(t.apply) }
     }
 }
 
