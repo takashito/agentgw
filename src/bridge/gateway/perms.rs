@@ -252,17 +252,8 @@ impl Fleet {
         };
         self.perms.lock().unwrap_or_else(|e| e.into_inner()).insert(conf_id.clone(), p.clone());
         self.save_perms();
-        let link = self.prompt_link(&channel, &thread_ts, &ts).await;
-        let name = self.channel_label(&channel).await;
-        let shown = p.shown.clone();
         match class {
             Class::Lead => {
-                let lang = crate::bridge::thread_lang::of(&asker_ch, &asker_th, None).await;
-                let who = crate::i18n::scoped(lang, self.worker_name(&asker_ch)).await;
-                let shown_line = crate::i18n::with(lang, || crate::t!(
-                    ":closed_lock_with_key: **The Claude in {name} is waiting for permission to go on, and {who} decides**: `{shown}`\nWhy {who} may decide: {why} · confirmation `{conf_id}` · [Open it]({link})",
-                    ":closed_lock_with_key: **{name} の Claude が、続けてよいかの許可を待っています。決めるのは {who} です**: `{shown}`\n{who}が決めてよい理由: {why} · 確認ID `{conf_id}` · [開く]({link})"
-                ));
                 let for_agent = format!(
                     "A permission prompt is waiting in the thread you asked ({channel}, thread {thread_ts}), and it is yours to decide.\n\
                      Tool: {}\nWhat it runs: {}\nWhy it is yours: {why}\nconfirmation_id: {conf_id}\n\
@@ -271,21 +262,19 @@ impl Fleet {
                      If nobody answers within 3 minutes the Owner is asked too; your answer still counts until someone answers.",
                     p.tool, p.shown
                 );
-                self.tell_origin(&asker_ch, &asker_th, &shown_line, &for_agent).await;
+                // For the asking agent only: it is the one to answer (the Owner has a notice of its own)
+                self.tell_origin(&asker_ch, &asker_th, None, &for_agent).await;
             }
             Class::Owner => {
                 self.ask_owner(&conf_id, false).await;
-                let shown_line = crate::i18n::with(crate::bridge::thread_lang::of(&asker_ch, &asker_th, None).await, || crate::t!(
-                    ":closed_lock_with_key: The Claude in {name} is waiting for permission that only the Owner can give, so the Owner was asked: `{shown}` ({why})",
-                    ":closed_lock_with_key: {name} の Claude が許可を待っています。Owner だけが許可できる物なので、Owner に聞きました: `{shown}`({why})"
-                ));
                 let for_agent = format!(
                     "A permission prompt in the thread you asked ({channel}, thread {thread_ts}) is the Owner's to allow, and the Owner was asked.\n\
                      What it runs: {}\nWhy: {why}\nconfirmation_id: {conf_id}\n\
                      Nothing to do unless it should not run: then deny it with answer_permission (decision deny, reason). You cannot allow it.",
                     p.shown
                 );
-                self.tell_origin(&asker_ch, &asker_th, &shown_line, &for_agent).await;
+                // For the asking agent only: it is the one to answer (the Owner has a notice of its own)
+                self.tell_origin(&asker_ch, &asker_th, None, &for_agent).await;
             }
         }
     }
@@ -607,7 +596,7 @@ impl Fleet {
                     "The permission prompt {conf_id} in the thread you asked ({}, thread {}) is settled: {line}. Nothing to do about it.",
                     p.channel, p.thread_ts
                 );
-                self.tell_origin(ach, ath, &shown, &for_agent).await;
+                self.tell_origin(ach, ath, None, &for_agent).await;
             }
         }
     }

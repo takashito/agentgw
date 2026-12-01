@@ -229,13 +229,6 @@ impl Fleet {
                 self.nudge_log("would_nudge", line);
                 continue;
             }
-            // Who has not posted, and what it was asked to do, in words the reader knows
-            let lang = crate::bridge::thread_lang::of(&ch, &th, None).await;
-            let who = crate::i18n::scoped(lang, self.worker_name(&ch)).await;
-            let shown = crate::i18n::with(lang, || crate::t!(
-                ":alarm_clock: {open} request(s) from this thread are under way, but {who} has not posted their progress here for {m} minutes. {who} was asked to post where things stand now.",
-                ":alarm_clock: このスレッドから出した依頼が {open} 件動いていますが、{who}が {m} 分、このスレッドに進み具合を書いていません。{who}に、今の進み具合を書くよう促しました。"
-            ));
             let for_agent = format!(
                 "agentgw: it is time for the list. The Owner is following this thread (last post {} minutes ago), \
                  {open} ask(s) you made are open, and you last posted or worked here {quiet}. Post the list now — what is \
@@ -245,7 +238,9 @@ impl Fleet {
                 now.saturating_sub(owner_ms) / 60_000
             );
             rlog("info", &format!("nudge: telling {ch}:{th} it is time for the list"));
-            let delivered = self.tell_origin_about(&ch, &th, &shown, &for_agent, None).await;
+            // **The agent only** (Owner's decision): people in the thread see the list it then posts,
+            // not a line about the agent being reminded
+            let delivered = self.tell_origin_about(&ch, &th, None, &for_agent, None).await;
             let mut line = line;
             line["delivered"] = delivered.into();
             self.nudge_log("nudged", line);

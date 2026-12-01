@@ -6141,27 +6141,10 @@ impl Fleet {
         self.api.channel_display_name(channel).await.unwrap_or_else(|| format!("#{channel}"))
     }
 
-    /// Who works in `channel`, for a line people read, in the current language: the role its topic names
-    /// (`role=cos` → CoS, `role=lead` → Lead), else the Claude of that channel.
-    pub(crate) async fn worker_name(&self, channel: &str) -> String {
-        let topic = self.api.channel_info(channel).await.map(|(_, t, _)| t).unwrap_or_default();
-        let role = topic
-            .split_whitespace()
-            .find_map(|w| w.strip_prefix("role=").or_else(|| w.strip_prefix("ROLE=")))
-            .map(str::to_ascii_lowercase);
-        match role.as_deref() {
-            Some("cos") => "CoS".to_string(),
-            Some("lead") => "Lead".to_string(),
-            _ => {
-                let label = self.channel_label(channel).await;
-                crate::t!("the Claude in {label}", "{label} の Claude")
-            }
-        }
-    }
-
-    /// Post a short line in the asking thread and hand the asking agent `for_agent` with it.
-    /// Every delivery between agents rides on a real post, so the ledger and reactions have a message.
-    async fn tell_origin(&self, channel: &str, thread: &str, shown: &str, for_agent: &str) -> bool {
+    /// Post a short line in the asking thread (`shown`) and hand the asking agent `for_agent` with it.
+    /// Every delivery rides on a message id: the post's, or one of its own when `shown` is `None`
+    /// (for the agent only — nothing is posted).
+    async fn tell_origin(&self, channel: &str, thread: &str, shown: Option<&str>, for_agent: &str) -> bool {
         self.tell_origin_about(channel, thread, shown, for_agent, None).await
     }
 
@@ -6171,13 +6154,21 @@ impl Fleet {
         &self,
         channel: &str,
         thread: &str,
-        shown: &str,
+        shown: Option<&str>,
         for_agent: &str,
         about: Option<(&str, &str)>,
     ) -> bool {
-        let Ok(ts) = self.api.post_markdown(channel, shown, Some(thread)).await else {
-            rlog("error", &format!("ask: could not post to {channel}:{thread}"));
-            return false;
+        // **`None` = for the agent only**: nothing is posted in the thread (a notice people there would
+        // only have to read past), and the delivery rides on an id of its own, as a quiet stop does
+        let ts = match shown {
+            Some(shown) => {
+                let Ok(ts) = self.api.post_markdown(channel, shown, Some(thread)).await else {
+                    rlog("error", &format!("ask: could not post to {channel}:{thread}"));
+                    return false;
+                };
+                ts
+            }
+            None => stop_ts(),
         };
         let d = crate::bridge::asks::AgentDelivery {
             channel: channel.to_string(),
@@ -6221,7 +6212,7 @@ impl Fleet {
                     "agentgw: {from_channel} sent a follow-up straight to {to_channel} ({link}), a thread this thread asked. \
                      Its answer still comes to you. Nothing to do unless you need to step in."
                 );
-                self.tell_origin(ch, th, &shown, &for_agent).await;
+                self.tell_origin(ch, th, Some(&shown), &for_agent).await;
             }
         }
     }
@@ -7012,15 +7003,12 @@ impl Fleet {
             if !self.thread_online(&origin, &origin_thread).await {
                 continue;
             }
-            let shown = crate::i18n::with(crate::bridge::thread_lang::of(&origin, &origin_thread, None).await, || crate::t!(
-                ":information_source: {n} replies from <#{ch}> arrived while this thread's machine was away.",
-                ":information_source: このスレッドのマシンが離れている間に、<#{ch}> から返事が {n} 件届きました。"
-            ));
+            // For the agent only: the replies themselves are already posted in its thread
             let for_agent = format!(
                 "{n} replies from the other agent arrived while you were offline. Read them with \
                  fetch_messages (channel {ch}, thread_ts {ts})."
             );
-            if self.tell_origin(&origin, &origin_thread, &shown, &for_agent).await {
+            if self.tell_origin(&origin, &origin_thread, None, &for_agent).await {
                 self.edit_ask(&ch, &ts, |r| r.missed = 0).await;
             }
         }
@@ -7064,7 +7052,7 @@ impl Fleet {
                 ":information_source: The machine for <#{ch}> went offline while working on this request.",
                 ":information_source: 依頼の処理中に <#{ch}> のマシンがオフラインになりました。"
             ));
-            self.tell_origin(&origin, &origin_thread, &shown, crate::bridge::asks::OFFLINE_LINE).await;
+            self.tell_origin(&origin, &origin_thread, Some(&shown), crate::bridge::asks::OFFLINE_LINE).await;
         }
     }
 
@@ -13177,8 +13165,7 @@ mod ask_tests {
         let before = calls(&r.api).len();
         r.fleet.on_machine_frame("parent", perm_ask(&thread, "c1", "touch /tmp/claude-1000/wk/ok", crate::bridge::perm_class::Class::Lead)).await;
         let said = calls(&r.api)[before..].to_vec();
-        let told = said.iter().find(|c| c.starts_with("post_md C1 1.1 ")).expect("a line in the asker's thread");
-        assert!(told.contains("and the Claude in #C1 decides") && told.contains("`c1`"), "{told}");
+        assert!(!said.iter().any(|c| c.starts_with("post_md C1 1.1 ")), "for the asking agent only: {said:?}");
         assert!(!said.iter().any(|c| c.starts_with("post_blocks")), "the Owner is not asked yet: {said:?}");
         // The asking agent hears of it, with the id to answer
         let delivered = r.msgs.try_recv().expect("delivered to the asker");
@@ -13256,7 +13243,7 @@ mod ask_tests {
 
     #[tokio::test]
     async fn the_owners_buttons_count_only_for_the_owner() {
-        let (r, thread, seen) = perm_rig("owner", "on", Ok("allowed".into())).await;
+        let (mut r, thread, seen) = perm_rig("owner", "on", Ok("allowed".into())).await;
         r.fleet.on_machine_frame("parent", perm_ask(&thread, "o1", "git push", crate::bridge::perm_class::Class::Owner)).await;
         let press = |by: &str| PermClick {
             req_id: "o1".into(),
@@ -13280,9 +13267,10 @@ mod ask_tests {
         assert_eq!(order, ["opened", "owner_asked", "press_ignored", "pressed", "answered"]);
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen, vec![("o1".to_string(), true, false, "<@U_OWNER>".to_string())]);
-        // The asker hears the Owner answered
-        let told = calls(&r.api).into_iter().filter(|c| c.starts_with("post_md C1 1.1 ")).last().unwrap();
-        assert!(told.contains("allowed by <@U_OWNER>"), "{told}");
+        // The asking agent hears the Owner answered; nothing is posted for it in its thread
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("post_md C1 1.1 :closed_lock_with_key:")), "{:?}", calls(&r.api));
+        let heard: Vec<String> = std::iter::from_fn(|| r.msgs.try_recv().ok()).map(|m| m.text).collect();
+        assert!(heard.iter().any(|t| t.contains("allowed by <@U_OWNER>")), "{heard:?}");
     }
 
     #[tokio::test]
@@ -13361,7 +13349,7 @@ mod ask_tests {
         // The agent is told which thread stopped, under a notice's heading (not an answer's)
         assert_eq!((from.channel.as_deref(), from.thread_ts.as_deref()), (Some("C2"), Some(thread.as_str())));
         assert!(m.text.contains("ended its turn") && m.text.contains("cargo build"), "{}", m.text);
-        assert!(calls(&r.api).iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains("without answering")), "{:?}", calls(&r.api));
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("post_md C1 1.1 :pause_button:")), "for the agent only: nothing posted {:?}", calls(&r.api));
         assert!(r.fleet.asks.lock().await[&thread].1.outstanding, "the request is still owed");
         assert_eq!(stall_records(&r)[0]["event"], "told");
         // The answer that follows goes back as usual
@@ -13585,7 +13573,7 @@ mod ask_tests {
         let m = r.msgs.try_recv().expect("woken");
         assert_eq!((m.channel.as_str(), m.thread_ts.as_deref()), ("C1", Some("1.1")));
         assert!(m.text.contains("Finished since the last report: Read") && m.text.contains("▶ 2. Change") && m.text.contains("(1/3 done"), "{}", m.text);
-        assert!(calls(&r.api).iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains("1 of 3 items done; just finished: Read")), "{:?}", calls(&r.api));
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("post_md C1 1.1 :clipboard:")), "for the agent only: nothing posted {:?}", calls(&r.api));
         assert!(r.fleet.asks.lock().await[&thread].1.outstanding, "still owed");
         let log = std::fs::read_to_string(r.fleet.dir.path().join("plan-reports.jsonl")).unwrap();
         assert!(log.contains("\"would_tell\"") && log.contains("\"told\""), "{log}");
@@ -13634,9 +13622,8 @@ mod ask_tests {
             r.fleet.nudge_round(now).await;
             let m = next_delivery(&got).await.expect("nudged");
             assert!(m.text.contains("time for the list"), "the agent's words stay English: {}", m.text);
-            let shown = posts_in_asker(&r, from);
-            assert!(shown.len() == 1 && reads_as(lang, &shown[0], &["has not posted", "was asked"]), "{lang:?}: {shown:?}");
-            assert!(shown[0].contains("CoS"), "who has not posted is named: {}", shown[0]);
+            // The Owner's decision: the reminder is for the agent only, nothing is posted in the thread
+            assert!(posts_in_asker(&r, from).is_empty(), "{lang:?}: {:?}", posts_in_asker(&r, from));
         }
     }
 
@@ -13663,16 +13650,14 @@ mod ask_tests {
             assert!(m.text.contains("no activity for 3 minutes"), "the agent's words stay English: {}", m.text);
             r.fleet.stall_round(now + 2 * 60_000).await;
             assert!(next_delivery(&got).await.is_some(), "escalated");
+            // Only the escalation is posted (it asks a person to look); the first notice is for the agent
             let shown = posts_in_asker(&r, from);
-            assert_eq!(shown.len(), 2, "{shown:?}");
-            assert!(reads_as(lang, &shown[0], &["has not moved", "running", "since"]), "{lang:?}: {}", shown[0]);
-            assert!(shown[0].contains("sleep 999"), "the command itself is kept: {}", shown[0]);
-            assert!(reads_as(lang, &shown[1], &["was told", "has not moved"]), "{lang:?}: {}", shown[1]);
+            assert_eq!(shown.len(), 1, "{shown:?}");
+            assert!(reads_as(lang, &shown[0], &["has stopped", "was told", "take a look"]), "{lang:?}: {}", shown[0]);
             // A turn ending without an answer
             let from = calls(&r.api).len();
             r.fleet.on_machine_frame("parent", reply_frame(&thread, "quiet_end", "Bash: cargo build")).await;
-            let shown = posts_in_asker(&r, from);
-            assert!(shown.len() == 1 && reads_as(lang, &shown[0], &["stopped working", "without answering", "was told"]), "{lang:?}: {shown:?}");
+            assert!(posts_in_asker(&r, from).is_empty(), "for the agent only: {:?}", posts_in_asker(&r, from));
         }
     }
 
@@ -13685,10 +13670,8 @@ mod ask_tests {
             let from = calls(&r.api).len();
             r.fleet.on_machine_frame("parent", perm_ask(&thread, "c1", "ls", Class::Lead)).await;
             r.fleet.on_machine_frame("parent", perm_ask(&thread, "c2", "rm -rf build", Class::Owner)).await;
-            let shown: Vec<String> = posts_in_asker(&r, from).into_iter().filter(|c| c.contains(":closed_lock_with_key:")).collect();
-            assert_eq!(shown.len(), 2, "{shown:?}");
-            assert!(reads_as(lang, &shown[0], &["is waiting for permission", "decides", "Open it"]), "{lang:?}: {}", shown[0]);
-            assert!(reads_as(lang, &shown[1], &["only the Owner can give", "was asked"]), "{lang:?}: {}", shown[1]);
+            // For the asking agent only: it answers (the Owner gets a notice of its own)
+            assert!(posts_in_asker(&r, from).is_empty(), "{lang:?}: {:?}", posts_in_asker(&r, from));
         }
     }
 
@@ -13705,8 +13688,7 @@ mod ask_tests {
             ] {
                 let from = calls(&r.api).len();
                 r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", report)).await;
-                let shown = posts_in_asker(&r, from);
-                assert!(shown.len() == 1 && reads_as(lang, &shown[0], &["plan was set", "items done", "Progress of"]), "{lang:?}: {shown:?}");
+                assert!(posts_in_asker(&r, from).is_empty(), "for the agent only: {lang:?}");
             }
         }
     }

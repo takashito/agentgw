@@ -82,27 +82,6 @@ pub fn judge(snap: &serde_json::Value, outstanding: bool, limit_ms: u64) -> Opti
     })
 }
 
-/// What a thread's activity `snap` shows, in words for people in the current language. `summary` (the
-/// activity's own, written for agents) stands in for a state this does not know.
-fn for_people(snap: &serde_json::Value, summary: &str) -> String {
-    match snap["state"].as_str().unwrap_or_default() {
-        "running_tool" => {
-            let r = &snap["running"][0];
-            let (tool, secs) = (r["tool"].as_str().unwrap_or_default(), r["seconds"].as_u64().unwrap_or(0));
-            let detail = r["detail"].as_str().unwrap_or_default().lines().next().unwrap_or_default();
-            let what = if detail.is_empty() { String::new() } else { format!(": {detail}") };
-            if tool.is_empty() {
-                return summary.to_string();
-            }
-            crate::t!("running {tool} for {secs}s{what}", "{tool} を {secs} 秒実行中{what}")
-        }
-        "thinking" => crate::t!("thinking", "考え中"),
-        "turn_failed" => crate::t!("its last turn failed", "最後の作業が失敗"),
-        "turn_ended" | "idle" => crate::t!("it stopped without answering", "返事をせずに止まった"),
-        _ => summary.to_string(),
-    }
-}
-
 /// The thread that asked `thread` and the one above, for an escalation from `thread`: one step up,
 /// or `None` at the top (where the Owner is told instead).
 fn one_up(rows: &HashMap<String, (String, AskedFrom)>, channel: &str, thread: &str) -> Option<(String, String)> {
@@ -237,25 +216,14 @@ impl Fleet {
             if let Some(still) = judge(&snap, outstanding, limit) {
                 let since = now.saturating_sub(still.quiet_ms);
                 let name = self.channel_label(&ch).await;
-                let link = self.api.get_permalink(&ch, &th).await.unwrap_or_default();
                 let (m, t) = (minutes(still.quiet_ms), when(since));
-                // In the language of the thread that is told (the one that asked)
-                let (lc, lt) = one_up(&*self.asks.lock().await, &ch, &th).unwrap_or_else(|| (ch.clone(), th.clone()));
-                let _lang = crate::bridge::thread_lang::of(&lc, &lt, None).await;
-                let who = crate::i18n::scoped(_lang, self.worker_name(&lc)).await;
-                // What it was doing, in the same language (the activity's own summary is for agents)
                 let summary = still.summary.clone();
-                let doing = crate::i18n::with(_lang, || for_people(&snap, &summary));
-                let shown = crate::i18n::with(_lang, || crate::t!(
-                    ":hourglass_flowing_sand: The work asked of [{name}]({link}) has not moved for {m} minutes (since {t}; last seen {doing}). {who} was told, to check on it.",
-                    ":hourglass_flowing_sand: [{name}]({link}) に頼んだ作業が、{t} から {m} 分動いていません(最後の様子: {doing})。{who}に、様子を見るよう知らせました。"
-                ));
                 let for_agent = format!(
                     "The agent you asked in {name} (channel {ch}, thread {th}) has shown no activity for {m} minutes \
                      (since {t}): {summary}\nIt may be stuck. Look with thread_activity, and follow up (ask_channel with \
                      its thread_ts) or tell your person if it needs one."
                 );
-                self.tell_stall(mode, "no_movement", &ch, &th, &shown, &for_agent, now, serde_json::json!({"quiet_minutes": m, "summary": summary}))
+                self.tell_stall(mode, "no_movement", &ch, &th, &for_agent, now, serde_json::json!({"quiet_minutes": m, "summary": summary}))
                     .await;
             }
         }
@@ -279,24 +247,14 @@ impl Fleet {
         }
         let now = now_ms();
         let name = self.channel_label(channel).await;
-        let link = self.api.get_permalink(channel, thread).await.unwrap_or_default();
         let t = when(now);
-        let (lc, lt) = one_up(&*self.asks.lock().await, channel, thread)
-            .unwrap_or_else(|| (channel.to_string(), thread.to_string()));
-        let lang = crate::bridge::thread_lang::of(&lc, &lt, None).await;
-        let who = crate::i18n::scoped(lang, self.worker_name(&lc)).await;
-        let last_shown = if last.is_empty() { String::new() } else { crate::i18n::with(lang, || crate::t!(" The last thing it did: `{last}`.", "最後にしたこと: `{last}`。")) };
-        let shown = crate::i18n::with(lang, || crate::t!(
-            ":pause_button: [{name}]({link}) stopped working at {t} without answering the request.{last_shown} {who} was told.",
-            ":pause_button: [{name}]({link}) が、依頼に返事をしないまま {t} に作業を止めました。{last_shown}{who}に知らせました。"
-        ));
         let last_for_agent = if last.is_empty() { "nothing recorded".to_string() } else { last.to_string() };
         let for_agent = format!(
             "The agent you asked in {name} (channel {channel}, thread {thread}) ended its turn at {t} without replying. \
              Last it ran: {last_for_agent}.\nIt may be waiting for work it started in the background, or it stopped. \
              Look with thread_activity, and follow up (ask_channel with its thread_ts) if it should go on."
         );
-        self.tell_stall(mode, "quiet_end", channel, thread, &shown, &for_agent, now, serde_json::json!({"last": last}))
+        self.tell_stall(mode, "quiet_end", channel, thread, &for_agent, now, serde_json::json!({"last": last}))
             .await;
     }
 
@@ -309,7 +267,6 @@ impl Fleet {
         kind: &str,
         channel: &str,
         thread: &str,
-        shown: &str,
         for_agent: &str,
         now: u64,
         extra: serde_json::Value,
@@ -337,7 +294,9 @@ impl Fleet {
             return;
         }
         rlog("info", &format!("stall: {kind} in {channel}:{thread}; telling {asker_ch}:{asker_th}"));
-        let told = self.tell_origin_about(&asker_ch, &asker_th, shown, for_agent, Some((channel, thread))).await;
+        // **For the asking agent only**: it looks and tells its person; a line here would be one more
+        // notice people in that thread read past. A stop nobody acts on goes up with a post (escalation)
+        let told = self.tell_origin_about(&asker_ch, &asker_th, None, for_agent, Some((channel, thread))).await;
         line["delivered"] = told.into();
         self.stall_log("told", line);
         self.stall_book().watching.push(Watch {
@@ -387,7 +346,7 @@ impl Fleet {
                 w.channel, w.thread_ts, w.stuck.0, w.stuck.1
             );
             rlog("info", &format!("stall: {}:{} did not move after being told; telling {to_ch}:{to_th}", w.channel, w.thread_ts));
-            let delivered = self.tell_origin_about(&to_ch, &to_th, &shown, &for_agent, Some((&w.channel, &w.thread_ts))).await;
+            let delivered = self.tell_origin_about(&to_ch, &to_th, Some(&shown), &for_agent, Some((&w.channel, &w.thread_ts))).await;
             self.stall_log(
                 "escalated",
                 serde_json::json!({

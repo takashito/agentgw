@@ -42,18 +42,6 @@ pub fn is_repo(topic: &str) -> bool {
     topic.split_whitespace().any(|w| w.eq_ignore_ascii_case("role=repo"))
 }
 
-/// What is new, in a few words for the line in the asking thread: the items finished, or that the
-/// plan changed.
-fn news(r: &StepReport) -> String {
-    let (done, total) = (r.done, r.total);
-    let finished = r.finished.iter().map(|f| crate::bridge::mirror::clip_progress(f).replace('\n', " ")).collect::<Vec<_>>().join(", ");
-    match (finished.is_empty(), r.changed) {
-        (false, _) => crate::t!("{done} of {total} items done; just finished: {finished}", "{total} 項目のうち {done} 項目が終わりました。いま終わった項目: {finished}"),
-        (true, true) => crate::t!("the plan was set or changed ({done} of {total} items done)", "作業の計画が新しくなりました({total} 項目のうち {done} 項目が終了)"),
-        (true, false) => crate::t!("{done} of {total} items done", "{total} 項目のうち {done} 項目が終了"),
-    }
-}
-
 impl Fleet {
     fn plan_log(&self, event: &str, line: serde_json::Value) {
         let mut out = serde_json::json!({"at": crate::clock::iso8601(now_ms()), "event": event});
@@ -101,14 +89,6 @@ impl Fleet {
             return;
         }
         let name = self.channel_label(channel).await;
-        let link = self.api.get_permalink(channel, thread).await.unwrap_or_default();
-        let about = row.title.as_deref().filter(|t| !t.is_empty()).map(|t| format!(" — {t}")).unwrap_or_default();
-        // The whole line in the asking thread's language, the step's words included
-        let lang = crate::bridge::thread_lang::of(&row.channel, &row.thread_ts, None).await;
-        let shown = crate::i18n::with(lang, || {
-            let n = news(&r);
-            crate::t!(":clipboard: Progress of the work in [{name}]({link}){about}: {n}", ":clipboard: [{name}]({link}) の作業の進み具合{about}: {n}")
-        });
         let finished = if r.finished.is_empty() { "nothing new".to_string() } else { r.finished.join("; ") };
         let what = if r.changed { " The plan was set or changed since the last report." } else { "" };
         let for_agent = format!(
@@ -121,7 +101,8 @@ impl Fleet {
             r.done, r.total, r.plan
         );
         rlog("info", &format!("plan: a step in {channel}:{thread}; telling {}:{}", row.channel, row.thread_ts));
-        let told = self.tell_origin_about(&row.channel, &row.thread_ts, &shown, &for_agent, Some((channel, thread))).await;
+        // **For the asking agent only**: people follow the work in the progress copy, which shows the same list
+        let told = self.tell_origin_about(&row.channel, &row.thread_ts, None, &for_agent, Some((channel, thread))).await;
         let mut line = line;
         line["delivered"] = told.into();
         self.plan_log("told", line);
@@ -131,14 +112,6 @@ impl Fleet {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_line_says_what_is_new() {
-        let r = StepReport { plan: "x".into(), done: 1, total: 3, finished: vec!["Read the code".into()], changed: false };
-        assert_eq!(news(&r), "1 of 3 items done; just finished: Read the code");
-        let r = StepReport { done: 0, total: 3, changed: true, ..Default::default() };
-        assert_eq!(news(&r), "the plan was set or changed (0 of 3 items done)");
-    }
 
     #[test]
     fn only_the_role_tag_makes_a_repo() {
