@@ -5,20 +5,22 @@
 //! - the Owner posted in it within the last `AGENTGW_LIST_NUDGE_OWNER_MINUTES` (default 30): someone
 //!   is following it;
 //! - it has an ask of its own still open below (`Approved`): there is work elsewhere to report on;
-//! - its agent has not posted in it (`reply` / `edit_message`) for `AGENTGW_LIST_NUDGE_MINUTES`
-//!   (default 15), counted from its last post, the end of its last turn or the last nudge, whichever
-//!   is latest;
-//! - its agent is not in the middle of a turn there. One answering the Owner's post is about to post
-//!   anyway: a nudge then is a second line for nothing. Counting from the end of the turn, not from
-//!   the Owner's post, keeps an Owner who writes every ten minutes from holding the nudge off for ever.
-//!   For a minute after the Owner's post the agent counts as answering too: the post takes a moment
-//!   to reach it and start the turn.
+//! - **no progress showed in it** for `AGENTGW_LIST_NUDGE_MINUTES` (default 10). Progress is what the
+//!   Owner sees there: a post of its agent's (`reply` / `edit_message`), or a change to the progress
+//!   copy of an ask it made (the asked agent's progress report, a change of its plan, its answer).
+//!   The time counts from the latest of these or the last nudge. **The agent working without
+//!   posting does not count** (the Owner sees nothing of it), nor does the ask board being drawn
+//!   again (the gateway redraws it on every change of state; a thread that went still is exactly
+//!   when the agent's word is wanted);
+//! - the Owner did not post in the last minute: the post takes a moment to reach the agent and
+//!   start the turn that answers it.
 //!
-//! The gateway sees every post, so the Owner's are noted as they arrive. The agent's last post and
-//! the end of its last turn are read from the machine running it (`thread_activity`) and kept as the
-//! latest seen. **All these times are kept in `list-nudges-state.json`** and read back at start, so a
-//! restart (of the gateway, or of the machine that forgets what its agent did) does not move or drop
-//! the next nudge. Only a thread with nothing known of its agent counts from when it was first seen due.
+//! The gateway sees every post, so the Owner's are noted as they arrive, and every answer and step
+//! report of an asked thread passes through it. The agent's last post is read from the machine
+//! running it (`thread_activity`) and kept as the latest seen. **All these times are kept in
+//! `list-nudges-state.json`** and read back at start, so a restart (of the gateway, or of the machine
+//! that forgets what its agent did) does not move or drop the next nudge. Only a thread with nothing
+//! known counts from when it was first seen due.
 //!
 //! Switched by `AGENTGW_LIST_NUDGES` in the gateway's `.env`: `off` (the default), `observe` (the
 //! nudge goes to the log and `list-nudges.jsonl` only), `on`. All three are read at each round.
@@ -30,7 +32,7 @@ use crate::bridge::state::AskState;
 const MODE_KEY: [&str; 1] = ["AGENTGW_LIST_NUDGES"];
 const MINUTES_KEY: [&str; 1] = ["AGENTGW_LIST_NUDGE_MINUTES"];
 const OWNER_MINUTES_KEY: [&str; 1] = ["AGENTGW_LIST_NUDGE_OWNER_MINUTES"];
-pub const DEFAULT_MINUTES: u64 = 15;
+pub const DEFAULT_MINUTES: u64 = 10;
 pub const DEFAULT_OWNER_MINUTES: u64 = 30;
 const LOG_FILE: &str = "list-nudges.jsonl";
 /// The Owner's post takes a moment to reach the agent and start its turn: within this long of it the
@@ -46,9 +48,13 @@ pub struct Times {
     pub thread_ts: String,
     /// When the Owner last posted there.
     pub owner_ms: u64,
-    /// The latest the agent was seen to post or end a turn there.
+    /// The latest the agent was seen to post there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_ms: Option<u64>,
+    /// The latest change to the progress copy of an ask made there (a progress report, a step of
+    /// the plan or an answer from the asked thread).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_ms: Option<u64>,
     /// The last nudge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nudged_ms: Option<u64>,
@@ -65,23 +71,15 @@ pub struct NudgeBook {
     loaded: bool,
 }
 
-/// What the agent was last seen doing, as of a read of its thread (ms since the epoch).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Seen {
-    pub post_ms: Option<u64>,
-    pub turn_ended_ms: Option<u64>,
-    pub in_turn: bool,
-}
-
-/// Whether a thread is due a nudge at `now`: the Owner posted within `recent_ms`, the agent is not
-/// mid-turn, and nothing (its last post, the end of its last turn, the last nudge, or — knowing none
-/// — the time it was first seen) is newer than `every_ms`. All times are ms since the epoch.
-pub fn due(now: u64, owner_ms: Option<u64>, seen: Seen, nudged_ms: Option<u64>, first_seen_ms: u64, every_ms: u64, recent_ms: u64) -> bool {
+/// Whether a thread is due a nudge at `now`: the Owner posted within `recent_ms` (and not within
+/// the last minute), and nothing — the last progress shown there, the last nudge, or, knowing
+/// neither, the time it was first seen due — is newer than `every_ms`. Ms since the epoch.
+pub fn due(now: u64, owner_ms: Option<u64>, progress_ms: Option<u64>, nudged_ms: Option<u64>, first_seen_ms: u64, every_ms: u64, recent_ms: u64) -> bool {
     let Some(owner) = owner_ms else { return false };
-    if now.saturating_sub(owner) > recent_ms || now.saturating_sub(owner) < OWNER_GRACE_MS || seen.in_turn {
+    if now.saturating_sub(owner) > recent_ms || now.saturating_sub(owner) < OWNER_GRACE_MS {
         return false;
     }
-    let since = [seen.post_ms, seen.turn_ended_ms, nudged_ms].into_iter().flatten().max().unwrap_or(first_seen_ms);
+    let since = [progress_ms, nudged_ms].into_iter().flatten().max().unwrap_or(first_seen_ms);
     now.saturating_sub(since) >= every_ms
 }
 
@@ -127,6 +125,16 @@ impl Fleet {
         });
         row.owner_ms = row.owner_ms.max(at_ms);
         self.save_nudges(&book);
+    }
+
+    /// The progress copy of an ask made from `channel`/`thread` changed (the asked thread sent a
+    /// progress report, a step of its plan or its answer). Counts only where the Owner is followed.
+    pub(super) fn note_copy_progress(&self, channel: &str, thread: &str, at_ms: u64) {
+        let mut book = self.nudge_book();
+        if let Some(row) = book.rows.get_mut(&(channel.to_string(), thread.to_string())) {
+            row.copy_ms = [row.copy_ms, Some(at_ms)].into_iter().flatten().max();
+            self.save_nudges(&book);
+        }
     }
 
     fn nudge_log(&self, event: &str, line: serde_json::Value) {
@@ -184,29 +192,26 @@ impl Fleet {
                 continue;
             }
             let ago = |v: &serde_json::Value| v.as_u64().map(|s| now.saturating_sub(s * 1000));
+            // Only what the Owner sees: the agent's posts. Its turns (working, ending) are not
             let read_post = ago(&snap["last_report"]["seconds_ago"]);
-            let read_turn = ago(&snap["turn_ended_seconds_ago"]);
-            let in_turn = !snap["turn_started_seconds_ago"].is_null();
             let key = (ch.clone(), th.clone());
             // What was read joins what is kept: a machine that restarted knows nothing of before
-            let (agent_ms, nudged, first) = {
+            let (agent_ms, copy_ms, nudged, first) = {
                 let mut book = self.nudge_book();
                 let Some(r) = book.rows.get_mut(&key) else { continue };
                 let before = r.clone();
-                let read = [read_post, read_turn, if in_turn { Some(now) } else { None }].into_iter().flatten().max();
-                r.agent_ms = [r.agent_ms, read].into_iter().flatten().max();
-                if r.agent_ms.is_none() && r.first_due_ms.is_none() {
+                r.agent_ms = [r.agent_ms, read_post].into_iter().flatten().max();
+                if r.agent_ms.is_none() && r.copy_ms.is_none() && r.first_due_ms.is_none() {
                     r.first_due_ms = Some(now);
                 }
-                let out = (r.agent_ms, r.nudged_ms, r.first_due_ms.unwrap_or(now));
+                let out = (r.agent_ms, r.copy_ms, r.nudged_ms, r.first_due_ms.unwrap_or(now));
                 if *r != before {
                     self.save_nudges(&book);
                 }
                 out
             };
-            let agent_post = agent_ms;
-            let seen = Seen { post_ms: agent_ms, turn_ended_ms: None, in_turn };
-            if !due(now, Some(owner_ms), seen, nudged, first, every, recent) {
+            let progress = [agent_ms, copy_ms].into_iter().flatten().max();
+            if !due(now, Some(owner_ms), progress, nudged, first, every, recent) {
                 continue;
             }
             {
@@ -217,11 +222,12 @@ impl Fleet {
                 self.save_nudges(&book);
             }
             let m = every / 60_000;
-            let quiet = agent_post.map(|p| format!("{} minutes ago", now.saturating_sub(p) / 60_000)).unwrap_or_else(|| "not since agentgw began following this thread".into());
+            let quiet = progress.map(|p| format!("{} minutes ago", now.saturating_sub(p) / 60_000)).unwrap_or_else(|| "not since agentgw began following this thread".into());
             let line = serde_json::json!({
                 "channel": ch, "thread_ts": th, "open_asks": open,
                 "owner_posted_minutes_ago": now.saturating_sub(owner_ms) / 60_000,
-                "agent_posted": agent_post.map(|p| now.saturating_sub(p) / 60_000),
+                "agent_posted": agent_ms.map(|p| now.saturating_sub(p) / 60_000),
+                "copy_updated": copy_ms.map(|p| now.saturating_sub(p) / 60_000),
                 "mode": if mode == NudgeMode::On { "on" } else { "observe" },
             });
             if mode != NudgeMode::On {
@@ -231,10 +237,11 @@ impl Fleet {
             }
             let for_agent = format!(
                 "agentgw: it is time for the list. The Owner is following this thread (last post {} minutes ago), \
-                 {open} ask(s) you made are open, and you last posted or worked here {quiet}. Post the list now — what is \
+                 {open} ask(s) you made are open, and the last progress the Owner saw here (your post, or the progress copy \
+                 of an ask) was {quiet}. Post the list now — what is \
                  running, done, stopped, and waiting for an answer — reading each open ask with thread_activity. \
-                 If nothing changed, say so in one line. This comes every {m} minutes while the Owner is following \
-                 and asks are open.",
+                 If nothing changed, say so in one line. This comes after {m} minutes without progress shown here \
+                 while the Owner is following and asks are open.",
                 now.saturating_sub(owner_ms) / 60_000
             );
             rlog("info", &format!("nudge: telling {ch}:{th} it is time for the list"));
@@ -253,55 +260,42 @@ mod tests {
     use super::*;
 
     const MIN: u64 = 60_000;
-    const EVERY: u64 = 15 * MIN;
+    const EVERY: u64 = 10 * MIN;
     const RECENT: u64 = 30 * MIN;
-
-    fn posted(at: u64) -> Seen {
-        Seen { post_ms: Some(at), ..Default::default() }
-    }
 
     #[test]
     fn quiet_for_the_time_while_the_owner_follows_is_due() {
         let now = 100 * MIN;
-        assert!(due(now, Some(now - 5 * MIN), posted(now - 15 * MIN), None, now, EVERY, RECENT));
-        assert!(!due(now, Some(now - 5 * MIN), posted(now - 14 * MIN), None, now, EVERY, RECENT), "posted lately");
+        assert!(due(now, Some(now - 5 * MIN), Some(now - 10 * MIN), None, now, EVERY, RECENT));
+        assert!(!due(now, Some(now - 5 * MIN), Some(now - 9 * MIN), None, now, EVERY, RECENT), "progress lately");
     }
 
     #[test]
     fn nobody_following_is_never_due() {
         let now = 100 * MIN;
-        assert!(!due(now, None, posted(now - 60 * MIN), None, now, EVERY, RECENT));
-        assert!(!due(now, Some(now - 31 * MIN), posted(now - 60 * MIN), None, now, EVERY, RECENT), "the Owner left");
+        assert!(!due(now, None, Some(now - 60 * MIN), None, now, EVERY, RECENT));
+        assert!(!due(now, Some(now - 31 * MIN), Some(now - 60 * MIN), None, now, EVERY, RECENT), "the Owner left");
     }
 
     #[test]
-    fn a_nudge_counts_like_a_post() {
+    fn a_nudge_counts_like_progress() {
         let now = 100 * MIN;
-        assert!(!due(now, Some(now - MIN), posted(now - 40 * MIN), Some(now - 10 * MIN), now, EVERY, RECENT));
-        assert!(due(now, Some(now - MIN), posted(now - 40 * MIN), Some(now - 15 * MIN), now, EVERY, RECENT));
+        assert!(!due(now, Some(now - 2 * MIN), Some(now - 40 * MIN), Some(now - 9 * MIN), now, EVERY, RECENT));
+        assert!(due(now, Some(now - 2 * MIN), Some(now - 40 * MIN), Some(now - 10 * MIN), now, EVERY, RECENT));
     }
 
     #[test]
-    fn without_a_known_post_it_counts_from_first_seen() {
+    fn without_known_progress_it_counts_from_first_seen() {
         let now = 100 * MIN;
-        assert!(!due(now, Some(now - MIN), Seen::default(), None, now - 10 * MIN, EVERY, RECENT));
-        assert!(due(now, Some(now - MIN), Seen::default(), None, now - 15 * MIN, EVERY, RECENT));
+        assert!(!due(now, Some(now - 2 * MIN), None, None, now - 9 * MIN, EVERY, RECENT));
+        assert!(due(now, Some(now - 2 * MIN), None, None, now - 10 * MIN, EVERY, RECENT));
     }
 
     #[test]
-    fn an_agent_mid_turn_is_left_alone_and_counted_from_the_turn_end() {
+    fn the_owner_post_just_now_waits_a_minute_but_writing_again_and_again_does_not_hold_it_off() {
         let now = 100 * MIN;
-        let busy = Seen { post_ms: Some(now - 25 * MIN), turn_ended_ms: None, in_turn: true };
-        assert!(!due(now, Some(now - 2 * MIN), busy, None, now, EVERY, RECENT), "answering the Owner's post");
-        let idle = Seen { in_turn: false, ..busy };
-        assert!(!due(now, Some(now - 30_000), idle, None, now, EVERY, RECENT), "the post has not reached it yet");
-        assert!(due(now, Some(now - 2 * MIN), idle, None, now, EVERY, RECENT));
-        let ended = Seen { post_ms: Some(now - 25 * MIN), turn_ended_ms: Some(now - 5 * MIN), in_turn: false };
-        assert!(!due(now, Some(now - 6 * MIN), ended, None, now, EVERY, RECENT), "the turn ended 5 min ago");
-        let ended = Seen { turn_ended_ms: Some(now - 15 * MIN), ..ended };
-        assert!(due(now, Some(now - 6 * MIN), ended, None, now, EVERY, RECENT));
-        // The Owner writing again and again does not hold it off
-        assert!(due(now, Some(now - 2 * MIN), ended, None, now, EVERY, RECENT));
+        assert!(!due(now, Some(now - 30_000), Some(now - 25 * MIN), None, now, EVERY, RECENT), "the post has not reached it yet");
+        assert!(due(now, Some(now - 2 * MIN), Some(now - 25 * MIN), None, now, EVERY, RECENT));
     }
 
     #[test]

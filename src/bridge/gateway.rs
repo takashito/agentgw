@@ -6373,6 +6373,11 @@ impl Fleet {
             self.on_quiet_end(channel, thread, &row, &text).await;
             return;
         }
+        // The asked Bridge redraws the progress copy in the asking thread for a progress report, a
+        // step of the plan and the answer: progress the Owner sees there, which the list nudge counts
+        if matches!(outcome, "plan" | "reply") {
+            self.note_copy_progress(&row.channel, &row.thread_ts, now_ms());
+        }
         // A step of the asked agent's plan ends nothing either: the setting decides whether the asker hears
         if outcome == "plan" {
             self.on_plan_report(channel, thread, &row, &text).await;
@@ -13453,39 +13458,51 @@ mod ask_tests {
     #[tokio::test]
     async fn a_thread_the_owner_follows_is_nudged_for_the_list_while_its_asks_are_open() {
         let (r, thread) = approved("nudge").await;
-        stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=2\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=10\n");
+        stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=2\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=10\nAGENTGW_REPLY_KINDS=on\n");
         let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
         let got = stall_machine(&r, book.clone());
         r.fleet.thread_routes.lock().await.insert("1.1".into(), "pve".into());
         let posted = |s: u64| serde_json::json!({"state": "turn_ended", "summary": "x", "last_activity_seconds_ago": s, "last_report": {"seconds_ago": s}});
         book.lock().unwrap().insert("1.1".into(), posted(180));
-        let now = now_ms();
+        // A little ahead: the copy is noted at the real time, which is then just behind
+        let now = now_ms() + 10_000;
         r.fleet.nudge_round(now).await;
         assert!(next_delivery(&got).await.is_none(), "nobody is following");
         r.fleet.note_owner_post("C1", "1.1", now - 60_000);
         book.lock().unwrap().insert("1.1".into(), posted(60));
         r.fleet.nudge_round(now).await;
         assert!(next_delivery(&got).await.is_none(), "posted a minute ago");
-        // Answering the Owner's post: no nudge on top of the answer
-        book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "thinking", "summary": "x", "last_activity_seconds_ago": 5, "last_report": {"seconds_ago": 1500}, "turn_started_seconds_ago": 20}));
+        // The progress copy of the ask changing is progress too: a progress report of the asked thread
+        book.lock().unwrap().insert("1.1".into(), posted(180));
+        r.fleet.on_machine_frame("parent", kind_frame(&thread, "progress")).await;
         r.fleet.nudge_round(now).await;
-        assert!(next_delivery(&got).await.is_none(), "mid-turn");
-        // The turn ended (with no post) just after: counted from there
-        book.lock().unwrap().insert("1.1".into(), posted(300));
-        r.fleet.nudge_round(now + 60_000).await;
-        assert!(next_delivery(&got).await.is_none(), "a minute after the turn");
+        assert!(next_delivery(&got).await.is_none(), "the copy changed just now");
         r.fleet.nudge_round(now + 2 * 60_000).await;
-        let m = next_delivery(&got).await.expect("nudged");
+        let m = next_delivery(&got).await.expect("two minutes since the copy changed");
         assert_eq!((m.channel.as_str(), m.thread_ts.as_str()), ("C1", "1.1"));
         assert!(m.text.contains("time for the list") && m.text.contains("1 ask(s)"), "{}", m.text);
         r.fleet.nudge_round(now + 3 * 60_000).await;
         assert!(next_delivery(&got).await.is_none(), "not again within the time");
+        // Working without posting is not progress: mid-turn, or a turn that just ended, it is told all the same
+        book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "thinking", "summary": "x", "last_activity_seconds_ago": 5, "last_report": {"seconds_ago": 180}, "turn_started_seconds_ago": 900}));
         r.fleet.nudge_round(now + 4 * 60_000).await;
-        assert!(next_delivery(&got).await.is_some(), "again once the time is up");
+        assert!(next_delivery(&got).await.is_some(), "mid-turn, no progress shown");
+        book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "turn_ended", "summary": "x", "last_activity_seconds_ago": 1, "last_report": {"seconds_ago": 300}, "turn_ended_seconds_ago": 1}));
+        r.fleet.nudge_round(now + 6 * 60_000).await;
+        assert!(next_delivery(&got).await.is_some(), "a turn ended without a post");
+        // Nor is the ask board drawn again
+        stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=2\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=10\nAGENTGW_REPLY_KINDS=on\nAGENTGW_ASK_BOARD=on\n");
+        r.fleet.board_round(now + 7 * 60_000).await;
+        r.fleet.nudge_round(now + 8 * 60_000).await;
+        assert!(next_delivery(&got).await.is_some(), "the board is not progress");
+        // A step of the plan is noted the same way
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", r#"{"plan":"x","done":1,"total":2,"finished":[],"changed":true}"#)).await;
+        let kept = std::fs::read_to_string(r.fleet.dir.path().join("list-nudges-state.json")).unwrap();
+        assert!(kept.contains("\"copy_ms\""), "{kept}");
         // The ask is closed: nothing to report on
         r.fleet.end_ask("C1", "1.1", "C2", &thread, false).await.unwrap();
         while next_delivery(&got).await.is_some() {}
-        r.fleet.nudge_round(now + 7 * 60_000).await;
+        r.fleet.nudge_round(now + 9 * 60_000).await;
         assert!(next_delivery(&got).await.is_none(), "no open asks");
     }
 

@@ -403,6 +403,12 @@ An agent working on a request often keeps a task list (Claude Code's `TaskCreate
 
 This is off by default. Set `AGENTGW_PLAN_REPORTS` in the gateway's `.env`: `off`, `observe` (nothing is posted or delivered; each report is written to `~/.local/state/agentgw/plan-reports.jsonl`) or `on`. It is read for each report, so no restart is needed.
 
+### Reminders to report while the Owner is following
+
+When the Owner is following a thread — they posted in it within the last 30 minutes — and that thread has requests of its own still open, agentgw reminds the agent in it to post where the work stands if no progress has shown there for 10 minutes. Progress is what the Owner can see in the thread: a post by the agent, or a change to the progress copy of one of its requests (a progress reply, a step report or an answer from the asked thread). The 10 minutes start again at each of these. The agent working without posting does not restart them, nor does agentgw redrawing the list of requests. The reminder reaches the agent even in the middle of a turn, and nothing is posted in the thread. It does not come in the first minute after the Owner posts, while the agent is picking the post up.
+
+This is off by default. Set `AGENTGW_LIST_NUDGES` in the gateway's `.env`: `off`, `observe` (nothing is sent; each reminder that would have been sent is written to `~/.local/state/agentgw/list-nudges.jsonl`) or `on`. `AGENTGW_LIST_NUDGE_MINUTES` sets the time (default 10) and `AGENTGW_LIST_NUDGE_OWNER_MINUTES` how recent the Owner's post must be (default 30). All are read at each check, so no restart is needed.
+
 ### Notices straight to the top of a chain of asks
 
 A program on the gateway's host — a sign-in callback that an agent started, say — can tell the person at the top of a chain of asks that something happened, without waking any agent on the way:
