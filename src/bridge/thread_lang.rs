@@ -247,7 +247,16 @@ pub async fn scoped<F: std::future::Future>(channel: &str, thread_ts: &str, f: F
 pub async fn scoped_inbound<F: std::future::Future>(msg: &crate::chat::InboundMsg, f: F) -> F::Output {
     let thread = msg.thread_ts.as_deref().unwrap_or(&msg.ts);
     let said = msg.reaction.is_none() && msg.deleted_ts.is_none() && msg.edited.is_none();
-    if said && (!msg.is_bot || msg.from_agent.is_some()) {
+    // Of what agents send, only a request says what the thread is in: answers, notices and step
+    // reports are agentgw's or another agent's words for this agent (the notices in English), and the
+    // thread's people do not write them
+    use crate::chat::DeliveryKind;
+    let request = |o: &crate::chat::AgentOrigin| matches!(o.kind, DeliveryKind::Ask | DeliveryKind::Task);
+    let says = match &msg.from_agent {
+        Some(o) => request(o),
+        None => !msg.is_bot,
+    };
+    if said && says {
         note(&msg.channel, thread, &msg.text);
     }
     let parent = msg.from_agent.as_ref().and_then(|o| Some((o.channel.as_deref()?, o.thread_ts.as_deref()?)));
@@ -395,5 +404,37 @@ mod tests {
         let english = ":robot_face: request from <#C1> ([link](https://x))\n\nPlease check the deploy script for errors";
         assert_eq!(from_posts(&[post("1.0", "U_BOT", english)], Some("U_BOT")), Some(Lang::En));
         assert_eq!(from_posts(&[post("1.0", "U_BOT", "Working on it, will report back")], Some("U_BOT")), None);
+    }
+
+    fn delivered(channel: &str, kind: crate::chat::DeliveryKind, text: &str) -> crate::chat::InboundMsg {
+        crate::bridge::asks::AgentDelivery {
+            channel: channel.into(),
+            thread_ts: "1.1".into(),
+            ts: "1.2".into(),
+            text: text.into(),
+            origin_channel: None,
+            origin_thread: None,
+            kind,
+            needs_human: false,
+            quotes: Default::default(),
+            auto_title: None,
+        }
+        .into()
+    }
+
+    /// A reminder for the agent (English) once turned a Japanese thread English: the list that
+    /// followed came out in English. Only a request says what a thread is in.
+    #[tokio::test]
+    async fn only_a_request_from_an_agent_says_the_threads_language() {
+        use crate::chat::DeliveryKind;
+        let english = "agentgw: it is time for the list. The Owner is following this thread";
+        for (ch, kind) in [("C_TL_NOTICE", DeliveryKind::Notice), ("C_TL_REPLY", DeliveryKind::Reply)] {
+            set(ch, "1.1", Lang::Ja);
+            scoped_inbound(&delivered(ch, kind, english), async {}).await;
+            assert_eq!(recorded(ch, "1.1"), Some(Lang::Ja), "{kind:?}");
+        }
+        set("C_TL_ASK", "1.1", Lang::Ja);
+        scoped_inbound(&delivered("C_TL_ASK", DeliveryKind::Ask, "Please check the deploy script for errors"), async {}).await;
+        assert_eq!(recorded("C_TL_ASK", "1.1"), Some(Lang::En), "a request does");
     }
 }
