@@ -49,7 +49,7 @@ fn news(r: &StepReport) -> String {
     let finished = r.finished.iter().map(|f| crate::bridge::mirror::clip_progress(f).replace('\n', " ")).collect::<Vec<_>>().join(", ");
     match (finished.is_empty(), r.changed) {
         (false, _) => crate::t!("{done} of {total} items done; just finished: {finished}", "{total} 項目のうち {done} 項目が終わりました。いま終わった項目: {finished}"),
-        (true, true) => crate::t!("the plan was set or changed ({done} of {total} items done)", "作業の計画を作りました・変えました({total} 項目のうち {done} 項目が終了)"),
+        (true, true) => crate::t!("the plan was set or changed ({done} of {total} items done)", "作業の計画が新しくなりました({total} 項目のうち {done} 項目が終了)"),
         (true, false) => crate::t!("{done} of {total} items done", "{total} 項目のうち {done} 項目が終了"),
     }
 }
