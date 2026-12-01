@@ -82,6 +82,27 @@ pub fn judge(snap: &serde_json::Value, outstanding: bool, limit_ms: u64) -> Opti
     })
 }
 
+/// What a thread's activity `snap` shows, in words for people in the current language. `summary` (the
+/// activity's own, written for agents) stands in for a state this does not know.
+fn for_people(snap: &serde_json::Value, summary: &str) -> String {
+    match snap["state"].as_str().unwrap_or_default() {
+        "running_tool" => {
+            let r = &snap["running"][0];
+            let (tool, secs) = (r["tool"].as_str().unwrap_or_default(), r["seconds"].as_u64().unwrap_or(0));
+            let detail = r["detail"].as_str().unwrap_or_default().lines().next().unwrap_or_default();
+            let what = if detail.is_empty() { String::new() } else { format!(": {detail}") };
+            if tool.is_empty() {
+                return summary.to_string();
+            }
+            crate::t!("running {tool} for {secs}s{what}", "{tool} を {secs} 秒実行中{what}")
+        }
+        "thinking" => crate::t!("thinking", "考え中"),
+        "turn_failed" => crate::t!("its last turn failed", "最後の作業が失敗"),
+        "turn_ended" | "idle" => crate::t!("its turn ended without an answer", "返事をせずに作業を終えた"),
+        _ => summary.to_string(),
+    }
+}
+
 /// The thread that asked `thread` and the one above, for an escalation from `thread`: one step up,
 /// or `None` at the top (where the Owner is told instead).
 fn one_up(rows: &HashMap<String, (String, AskedFrom)>, channel: &str, thread: &str) -> Option<(String, String)> {
@@ -217,13 +238,16 @@ impl Fleet {
                 let since = now.saturating_sub(still.quiet_ms);
                 let name = self.channel_label(&ch).await;
                 let link = self.api.get_permalink(&ch, &th).await.unwrap_or_default();
-                let (m, t, summary) = (minutes(still.quiet_ms), when(since), still.summary.clone());
+                let (m, t) = (minutes(still.quiet_ms), when(since));
                 // In the language of the thread that is told (the one that asked)
                 let (lc, lt) = one_up(&*self.asks.lock().await, &ch, &th).unwrap_or_else(|| (ch.clone(), th.clone()));
                 let _lang = crate::bridge::thread_lang::of(&lc, &lt, None).await;
+                // What it was doing, in the same language (the activity's own summary is for agents)
+                let summary = still.summary.clone();
+                let doing = crate::i18n::with(_lang, || for_people(&snap, &summary));
                 let shown = crate::i18n::with(_lang, || crate::t!(
-                    ":hourglass_flowing_sand: [{name} has not moved for {m} min]({link}) (since {t}): {summary}",
-                    ":hourglass_flowing_sand: [{name} が {m} 分動いていません]({link})({t} から): {summary}"
+                    ":hourglass_flowing_sand: [{name} has not moved for {m} min]({link}) (since {t}): {doing}",
+                    ":hourglass_flowing_sand: [{name} が {m} 分動いていません]({link})({t} から): {doing}"
                 ));
                 let for_agent = format!(
                     "The agent you asked in {name} (channel {ch}, thread {th}) has shown no activity for {m} minutes \

@@ -13568,6 +13568,117 @@ mod ask_tests {
         assert!(r.msgs.try_recv().is_err(), "not a repo channel");
     }
 
+    // ── Notices in the asking thread's language (OPS-78) ─────────────────────────────────────
+
+    use crate::i18n::Lang;
+
+    /// The posts the gateway made into the asking thread C1:1.1 since `from`.
+    fn posts_in_asker(r: &Rig, from: usize) -> Vec<String> {
+        calls(&r.api)[from..].iter().filter(|c| c.starts_with("post_md C1 1.1 ")).cloned().collect()
+    }
+
+    /// A Japanese line has Japanese letters and none of the English words; an English one the reverse.
+    fn reads_as(lang: Lang, text: &str, english_words: &[&str]) -> bool {
+        let japanese = crate::bridge::thread_lang::detect(text) == Some(Lang::Ja);
+        let english = english_words.iter().any(|w| text.contains(w));
+        match lang {
+            Lang::Ja => japanese && !english,
+            Lang::En => !japanese && english,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_list_nudge_is_in_the_asking_threads_language() {
+        for lang in [Lang::Ja, Lang::En] {
+            let (r, _thread) = approved(&format!("nudge-lang-{lang:?}")).await;
+            crate::bridge::thread_lang::set("C1", "1.1", lang);
+            stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=2\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=10\n");
+            let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
+            let got = stall_machine(&r, book.clone());
+            r.fleet.thread_routes.lock().await.insert("1.1".into(), "pve".into());
+            book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "turn_ended", "summary": "x", "last_activity_seconds_ago": 300, "last_report": {"seconds_ago": 300}}));
+            let now = now_ms();
+            r.fleet.note_owner_post("C1", "1.1", now - 60_000);
+            let from = calls(&r.api).len();
+            r.fleet.nudge_round(now).await;
+            let m = next_delivery(&got).await.expect("nudged");
+            assert!(m.text.contains("time for the list"), "the agent's words stay English: {}", m.text);
+            let shown = posts_in_asker(&r, from);
+            assert!(shown.len() == 1 && reads_as(lang, &shown[0], &["min without an update", "asked the agent"]), "{lang:?}: {shown:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stall_notices_are_in_the_asking_threads_language() {
+        for lang in [Lang::Ja, Lang::En] {
+            // Still for the time, then nobody moves after being told
+            let (r, thread) = approved(&format!("stall-lang-{lang:?}")).await;
+            crate::bridge::thread_lang::set("C1", "1.1", lang);
+            stall_env(&r, "AGENTGW_STALL_NOTICES=on\nAGENTGW_STALL_NOTICE_MINUTES=2\n");
+            let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
+            let got = stall_machine(&r, book.clone());
+            r.fleet.thread_routes.lock().await.insert(thread.clone(), "pve".into());
+            r.fleet.thread_routes.lock().await.insert("1.1".into(), "pve".into());
+            book.lock().unwrap().insert(
+                thread.clone(),
+                serde_json::json!({"state": "running_tool", "summary": "Running Bash for 180s: sleep 999", "running": [{"tool": "Bash", "detail": "sleep 999", "seconds": 180}], "last_activity_seconds_ago": 180}),
+            );
+            book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "turn_ended", "summary": "x", "last_activity_seconds_ago": 900}));
+            let now = now_ms();
+            let from = calls(&r.api).len();
+            r.fleet.stall_round(now).await;
+            let m = next_delivery(&got).await.expect("told");
+            assert!(m.text.contains("no activity for 3 minutes"), "the agent's words stay English: {}", m.text);
+            r.fleet.stall_round(now + 2 * 60_000).await;
+            assert!(next_delivery(&got).await.is_some(), "escalated");
+            let shown = posts_in_asker(&r, from);
+            assert_eq!(shown.len(), 2, "{shown:?}");
+            assert!(reads_as(lang, &shown[0], &["has not moved", "running", "since"]), "{lang:?}: {}", shown[0]);
+            assert!(shown[0].contains("sleep 999"), "the command itself is kept: {}", shown[0]);
+            assert!(reads_as(lang, &shown[1], &["was told", "has not moved"]), "{lang:?}: {}", shown[1]);
+            // A turn ending without an answer
+            let from = calls(&r.api).len();
+            r.fleet.on_machine_frame("parent", reply_frame(&thread, "quiet_end", "Bash: cargo build")).await;
+            let shown = posts_in_asker(&r, from);
+            assert!(shown.len() == 1 && reads_as(lang, &shown[0], &["ended its turn", "without replying", "Last:"]), "{lang:?}: {shown:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_notices_are_in_the_asking_threads_language() {
+        use crate::bridge::perm_class::Class;
+        for lang in [Lang::Ja, Lang::En] {
+            let (r, thread, _) = perm_rig(&format!("perm-lang-{lang:?}"), "on", Ok("x".into())).await;
+            crate::bridge::thread_lang::set("C1", "1.1", lang);
+            let from = calls(&r.api).len();
+            r.fleet.on_machine_frame("parent", perm_ask(&thread, "c1", "ls", Class::Lead)).await;
+            r.fleet.on_machine_frame("parent", perm_ask(&thread, "c2", "rm -rf build", Class::Owner)).await;
+            let shown: Vec<String> = posts_in_asker(&r, from).into_iter().filter(|c| c.contains(":closed_lock_with_key:")).collect();
+            assert_eq!(shown.len(), 2, "{shown:?}");
+            assert!(reads_as(lang, &shown[0], &["is waiting for permission", "decides", "Open it"]), "{lang:?}: {}", shown[0]);
+            assert!(reads_as(lang, &shown[1], &["only the Owner can allow", "was asked"]), "{lang:?}: {}", shown[1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_report_is_wholly_in_the_asking_threads_language() {
+        for lang in [Lang::Ja, Lang::En] {
+            let (r, thread) = approved(&format!("plan-lang-{lang:?}")).await;
+            crate::bridge::thread_lang::set("C1", "1.1", lang);
+            r.fleet.set_channel_info("C2", Some("role=repo team=ops"), None).await.unwrap();
+            stall_env(&r, "AGENTGW_PLAN_REPORTS=on\n");
+            for report in [
+                r#"{"plan":"○ 1. a","done":7,"total":11,"finished":[],"changed":true}"#,
+                r#"{"plan":"✓ 1. a","done":1,"total":3,"finished":["Read"],"changed":false}"#,
+            ] {
+                let from = calls(&r.api).len();
+                r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", report)).await;
+                let shown = posts_in_asker(&r, from);
+                assert!(shown.len() == 1 && reads_as(lang, &shown[0], &["plan set or changed", "done", "Step in"]), "{lang:?}: {shown:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_asker_that_takes_the_news_in_is_not_gone_over() {
         let (r, thread) = approved("tookit").await;

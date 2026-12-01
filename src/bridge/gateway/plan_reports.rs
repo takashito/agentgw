@@ -103,11 +103,12 @@ impl Fleet {
         let name = self.channel_label(channel).await;
         let link = self.api.get_permalink(channel, thread).await.unwrap_or_default();
         let about = row.title.as_deref().filter(|t| !t.is_empty()).map(|t| format!(" — {t}")).unwrap_or_default();
-        let n = news(&r);
-        let shown = crate::i18n::with(crate::bridge::thread_lang::of(&row.channel, &row.thread_ts, None).await, || crate::t!(
-            ":clipboard: [Step in {name}]({link}){about}: {n}",
-            ":clipboard: [{name} の区切り]({link}){about}: {n}"
-        ));
+        // The whole line in the asking thread's language, the step's words included
+        let lang = crate::bridge::thread_lang::of(&row.channel, &row.thread_ts, None).await;
+        let shown = crate::i18n::with(lang, || {
+            let n = news(&r);
+            crate::t!(":clipboard: [Step in {name}]({link}){about}: {n}", ":clipboard: [{name} の区切り]({link}){about}: {n}")
+        });
         let finished = if r.finished.is_empty() { "nothing new".to_string() } else { r.finished.join("; ") };
         let what = if r.changed { " The plan was set or changed since the last report." } else { "" };
         let for_agent = format!(
