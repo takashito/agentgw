@@ -3278,8 +3278,12 @@ impl Fleet {
                 let ev = Event::new(&name, &event);
                 let at = ev.channel().zip(ev.thread().or_else(|| ev.str_at("ts"))).map(|(c, t)| (c.to_string(), t.to_string()));
                 self.note_language(&ev);
+                // Only a person's post may read Slack for the thread's language: our own posts come back
+                // as events too, one per post, and say nothing new
+                let person = ev.name == "message" && !ev.speaks_as_a_bot(self.owner().as_deref());
                 match at.filter(|_| ev.reacted_ts().is_none()) {
-                    Some((c, t)) => crate::bridge::thread_lang::scoped(&c, &t, self.on_event(&name, &event)).await,
+                    Some((c, t)) if person => crate::bridge::thread_lang::scoped(&c, &t, self.on_event(&name, &event)).await,
+                    Some((c, t)) => crate::bridge::thread_lang::scoped_known(&c, &t, self.on_event(&name, &event)).await,
                     None => self.on_event(&name, &event).await,
                 }
             }

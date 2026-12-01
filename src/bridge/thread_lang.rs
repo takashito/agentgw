@@ -192,7 +192,7 @@ fn put(channel: &str, thread_ts: &str, lang: Lang, read: bool) {
 /// A post was written in the thread: a person's, or a request from another channel's agent. Changes
 /// the thread's language when the post says which.
 pub fn note(channel: &str, thread_ts: &str, text: &str) {
-    if let Some(l) = detect(&request_body(text)) {
+    if let Some(l) = detect(text) {
         set(channel, thread_ts, l);
     }
 }
@@ -255,6 +255,12 @@ pub async fn scoped_inbound<F: std::future::Future>(msg: &crate::chat::InboundMs
     crate::i18n::scoped(l, f).await
 }
 
+/// Run `f` in what is on record for the thread (English for nothing), without reading Slack: for
+/// events that are not a person's post, such as our own posts coming back, which say nothing new.
+pub async fn scoped_known<F: std::future::Future>(channel: &str, thread_ts: &str, f: F) -> F::Output {
+    crate::i18n::scoped(recorded(channel, thread_ts).unwrap_or(Lang::En), f).await
+}
+
 /// [`scoped`] for a thread key (`channel:thread_ts`); `None` runs `f` as is.
 pub async fn scoped_key<F: std::future::Future>(key: Option<&crate::chat::ThreadKey>, f: F) -> F::Output {
     match key.map(|k| k.split()) {
@@ -281,20 +287,8 @@ pub fn from_posts(posts: &[FetchedMsg], bot_user_id: Option<&str>) -> Option<Lan
         rows.iter()
             .rev()
             .filter(|m| ours(m) && m.text.trim_start().starts_with(crate::bridge::asks::REQUEST_MARK))
-            .find_map(|m| detect(&request_body(&m.text)))
+            .find_map(|m| detect(&m.text))
     })
-}
-
-/// A posted request without the lines the gateway adds (its heading and the Owner's-post lines, which are
-/// in the language of the thread that asked).
-fn request_body(text: &str) -> String {
-    text.lines()
-        .filter(|l| {
-            let l = l.trim_start();
-            !l.starts_with(crate::bridge::asks::REQUEST_MARK) && !l.starts_with(crate::bridge::asks::OWNER_POST_MARK)
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Which language `text` is written in: Japanese for any Japanese letter, English for three English words
@@ -396,8 +390,10 @@ mod tests {
                        :bust_in_silhouette: Owner's post, checked by agentgw: https://x\n\n\
                        [OPS-78](https://linear.app/x) Slack の投稿を日本語に";
         assert_eq!(from_posts(&[post("1.0", "U_BOT", request)], Some("U_BOT")), Some(Lang::Ja));
-        let english = ":robot_face: <#C1> からの依頼([リンク](https://x))\n\nPlease check the deploy script for errors";
-        assert_eq!(from_posts(&[post("1.0", "U_BOT", english)], Some("U_BOT")), Some(Lang::En), "the heading is not the body");
+        let one_line = ":robot_face: request from <#C1> ([link](https://x)) [OPS-78](https://l) 投稿を日本語に";
+        assert_eq!(from_posts(&[post("1.0", "U_BOT", one_line)], Some("U_BOT")), Some(Lang::Ja), "Slack may give it as one line");
+        let english = ":robot_face: request from <#C1> ([link](https://x))\n\nPlease check the deploy script for errors";
+        assert_eq!(from_posts(&[post("1.0", "U_BOT", english)], Some("U_BOT")), Some(Lang::En));
         assert_eq!(from_posts(&[post("1.0", "U_BOT", "Working on it, will report back")], Some("U_BOT")), None);
     }
 }
