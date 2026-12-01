@@ -229,9 +229,12 @@ impl Fleet {
                 self.nudge_log("would_nudge", line);
                 continue;
             }
-            let shown = crate::i18n::with(crate::bridge::thread_lang::of(&ch, &th, None).await, || crate::t!(
-                ":alarm_clock: {m} min without an update here while {open} ask(s) are open — asked the agent for the list.",
-                ":alarm_clock: 依頼が {open} 件動いている間に {m} 分更新が無かったので、一覧を出すよう Agent に知らせました。"
+            // Who has not posted, and what it was asked to do, in words the reader knows
+            let lang = crate::bridge::thread_lang::of(&ch, &th, None).await;
+            let who = crate::i18n::scoped(lang, self.worker_name(&ch)).await;
+            let shown = crate::i18n::with(lang, || crate::t!(
+                ":alarm_clock: {open} request(s) from this thread are under way, but {who} has not posted their progress here for {m} minutes. {who} was asked to post where things stand now.",
+                ":alarm_clock: このスレッドから出した依頼が {open} 件動いていますが、{who}が {m} 分、このスレッドに進み具合を書いていません。{who}に、今の進み具合を書くよう促しました。"
             ));
             let for_agent = format!(
                 "agentgw: it is time for the list. The Owner is following this thread (last post {} minutes ago), \

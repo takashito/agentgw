@@ -5881,19 +5881,28 @@ impl Fleet {
             let lang = crate::bridge::thread_lang::of(&s.channel, &s.thread, None).await;
             let said = crate::i18n::with(lang, || match s.canceled {
                 _ if s.cascaded && s.asker_exited => crate::t!(
-                    "Session exited because the thread in <#{from_channel}> that asked for this was exited.",
-                    "依頼元の <#{from_channel}> のスレッドのセッションが終わったので、このセッションも終えました。"
+                    "The thread in <#{from_channel}> that asked for this was ended, so the Claude here has stopped too.",
+                    "依頼元の <#{from_channel}> のスレッドが終わったので、ここの Claude の作業も止めました。"
                 ),
                 _ if s.cascaded => crate::t!(
-                    "Session exited because the thread in <#{from_channel}> that asked for this was closed.",
-                    "依頼元の <#{from_channel}> のスレッドが閉じたので、このセッションも終えました。"
+                    "The thread in <#{from_channel}> that asked for this was closed, so the Claude here has stopped too.",
+                    "依頼元の <#{from_channel}> のスレッドが閉じられたので、ここの Claude の作業も止めました。"
                 ),
-                false => crate::t!("Thread done and session exited by <#{from_channel}>.", "<#{from_channel}> がこのスレッドを完了にして、セッションを終えました。"),
-                true => crate::t!("Session exited by <#{from_channel}>.", "<#{from_channel}> がセッションを終えました。"),
+                false => crate::t!(
+                    "<#{from_channel}> marked this request done, so the Claude here has stopped.",
+                    "<#{from_channel}> がこの依頼を完了にしたので、ここの Claude の作業を終えました。"
+                ),
+                true => crate::t!(
+                    "<#{from_channel}> withdrew this request, so the Claude here has stopped.",
+                    "<#{from_channel}> がこの依頼を取り下げたので、ここの Claude の作業を止めました。"
+                ),
             });
             let said = if self.reopen_on() && (s.canceled || s.cascaded) {
                 let more = crate::i18n::with(lang, || {
-                    crate::t!("It resumes when <#{from_channel}> sends a follow-up.", "<#{from_channel}> から続きが届けば再開します。")
+                    crate::t!(
+                        "It picks up where it stopped when <#{from_channel}> sends a follow-up.",
+                        "<#{from_channel}> から続きが届けば、止まったところから再開します。"
+                    )
                 });
                 format!("{said} {more}")
             } else {
@@ -6130,6 +6139,24 @@ impl Fleet {
     /// `#name` for a channel, as plain words (a `<#C…>` would be a second link beside the one that matters).
     async fn channel_label(&self, channel: &str) -> String {
         self.api.channel_display_name(channel).await.unwrap_or_else(|| format!("#{channel}"))
+    }
+
+    /// Who works in `channel`, for a line people read, in the current language: the role its topic names
+    /// (`role=cos` → CoS, `role=lead` → Lead), else the Claude of that channel.
+    pub(crate) async fn worker_name(&self, channel: &str) -> String {
+        let topic = self.api.channel_info(channel).await.map(|(_, t, _)| t).unwrap_or_default();
+        let role = topic
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("role=").or_else(|| w.strip_prefix("ROLE=")))
+            .map(str::to_ascii_lowercase);
+        match role.as_deref() {
+            Some("cos") => "CoS".to_string(),
+            Some("lead") => "Lead".to_string(),
+            _ => {
+                let label = self.channel_label(channel).await;
+                crate::t!("the Claude in {label}", "{label} の Claude")
+            }
+        }
     }
 
     /// Post a short line in the asking thread and hand the asking agent `for_agent` with it.
@@ -12158,7 +12185,7 @@ mod ask_tests {
         assert_eq!((m.channel.as_str(), m.thread_ts.as_deref(), m.text.as_str()), ("C2", Some(thread.as_str()), crate::chat::END_CANCELED));
         assert_eq!(m.from_agent.unwrap().kind, DeliveryKind::End);
         assert!(
-            calls(&r.api)[before..].iter().any(|c| c.starts_with(&format!("post_md C2 {thread} ")) && c.contains("Session exited because the thread in <#C1> that asked for this was exited.")),
+            calls(&r.api)[before..].iter().any(|c| c.starts_with(&format!("post_md C2 {thread} ")) && c.contains("The thread in <#C1> that asked for this was ended, so the Claude here has stopped too.")),
             "{:?}",
             &calls(&r.api)[before..]
         );
@@ -12210,7 +12237,7 @@ mod ask_tests {
             assert!(!r.fleet.asks.lock().await[&t].1.reopenable, "closed by its own thread: not marked");
             while r.msgs.try_recv().is_ok() {}
             // Done is finished: nothing says when it resumes, whatever the setting
-            let closed_line = calls(&r.api).into_iter().find(|c| c.starts_with(&format!("post_md C2 {t} ")) && c.contains("Thread done and session exited by <#C1>.")).unwrap();
+            let closed_line = calls(&r.api).into_iter().find(|c| c.starts_with(&format!("post_md C2 {t} ")) && c.contains("<#C1> marked this request done, so the Claude here has stopped.")).unwrap();
             assert!(!closed_line.contains("It resumes"), "{setting}: {closed_line}");
             assert!(r.fleet.ask("C9", "9.9", "C2", Some(&t), "me too", None, &[]).await.is_err(), "{setting}: another channel");
             let out = r.fleet.ask("C1", "1.1", "C2", Some(&t), "one more thing", None, &[]).await;
@@ -12432,8 +12459,8 @@ mod ask_tests {
         assert_eq!(ends, vec![("C4".into(), deeper.clone()), ("C3".into(), repo.clone()), ("C2".into(), lead.clone())]);
         assert!(asks.values().all(|(_, r)| r.stop_owed.is_none()), "every stop got through");
         let said = &calls(&r.api)[before..];
-        assert!(said.iter().any(|c| c.starts_with(&format!("post_md C3 {repo} ")) && c.contains("Session exited because the thread in <#C2> that asked for this was closed.")), "{said:?}");
-        assert!(said.iter().any(|c| c.starts_with(&format!("post_md C4 {deeper} ")) && c.contains("Session exited because the thread in <#C3> that asked for this was closed.")), "{said:?}");
+        assert!(said.iter().any(|c| c.starts_with(&format!("post_md C3 {repo} ")) && c.contains("The thread in <#C2> that asked for this was closed, so the Claude here has stopped too.")), "{said:?}");
+        assert!(said.iter().any(|c| c.starts_with(&format!("post_md C4 {deeper} ")) && c.contains("The thread in <#C3> that asked for this was closed, so the Claude here has stopped too.")), "{said:?}");
         // The leaf's answer comes after: not handed to the closed Middle
         let mut f = reply_frame(&repo, "reply", "found it");
         if let link::LinkFrame::AgentReply { channel, .. } = &mut f {
@@ -12960,7 +12987,7 @@ mod ask_tests {
         // A line in the asked thread says who ended it, and its agent is told to end
         let said = &calls(&r.api)[before..];
         assert!(
-            said.iter().any(|c| c.starts_with(&format!("post_md C2 {thread} ")) && c.contains("Thread done and session exited by <#C1>.")),
+            said.iter().any(|c| c.starts_with(&format!("post_md C2 {thread} ")) && c.contains("<#C1> marked this request done, so the Claude here has stopped.")),
             "{said:?}"
         );
         assert!(!said.iter().any(|c| c.contains("Thanks for your work")), "{said:?}");
@@ -12984,7 +13011,7 @@ mod ask_tests {
         let out = r.fleet.end_ask("C1", "1.1", "C2", &thread, true).await.unwrap();
         assert_eq!((out["status"].as_str(), out["outcome"].as_str()), (Some("ended"), Some("canceled")));
         let said = &calls(&r.api)[before..];
-        assert!(said.iter().any(|c| c.contains("Session exited by <#C1>.")), "{said:?}");
+        assert!(said.iter().any(|c| c.contains("<#C1> withdrew this request, so the Claude here has stopped.")), "{said:?}");
         let m = r.msgs.try_recv().expect("handed to the asked thread");
         assert_eq!(m.text, crate::chat::END_CANCELED);
         assert_eq!(m.from_agent.unwrap().kind, DeliveryKind::End);
@@ -13151,7 +13178,7 @@ mod ask_tests {
         r.fleet.on_machine_frame("parent", perm_ask(&thread, "c1", "touch /tmp/claude-1000/wk/ok", crate::bridge::perm_class::Class::Lead)).await;
         let said = calls(&r.api)[before..].to_vec();
         let told = said.iter().find(|c| c.starts_with("post_md C1 1.1 ")).expect("a line in the asker's thread");
-        assert!(told.contains("and <#C1> decides") && !told.contains("Lead") && told.contains("`c1`"), "{told}");
+        assert!(told.contains("and the Claude in #C1 decides") && told.contains("`c1`"), "{told}");
         assert!(!said.iter().any(|c| c.starts_with("post_blocks")), "the Owner is not asked yet: {said:?}");
         // The asking agent hears of it, with the id to answer
         let delivered = r.msgs.try_recv().expect("delivered to the asker");
@@ -13334,7 +13361,7 @@ mod ask_tests {
         // The agent is told which thread stopped, under a notice's heading (not an answer's)
         assert_eq!((from.channel.as_deref(), from.thread_ts.as_deref()), (Some("C2"), Some(thread.as_str())));
         assert!(m.text.contains("ended its turn") && m.text.contains("cargo build"), "{}", m.text);
-        assert!(calls(&r.api).iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains("without replying")), "{:?}", calls(&r.api));
+        assert!(calls(&r.api).iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains("without answering")), "{:?}", calls(&r.api));
         assert!(r.fleet.asks.lock().await[&thread].1.outstanding, "the request is still owed");
         assert_eq!(stall_records(&r)[0]["event"], "told");
         // The answer that follows goes back as usual
@@ -13558,7 +13585,7 @@ mod ask_tests {
         let m = r.msgs.try_recv().expect("woken");
         assert_eq!((m.channel.as_str(), m.thread_ts.as_deref()), ("C1", Some("1.1")));
         assert!(m.text.contains("Finished since the last report: Read") && m.text.contains("▶ 2. Change") && m.text.contains("(1/3 done"), "{}", m.text);
-        assert!(calls(&r.api).iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains("1/3 done — finished: Read")), "{:?}", calls(&r.api));
+        assert!(calls(&r.api).iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains("1 of 3 items done; just finished: Read")), "{:?}", calls(&r.api));
         assert!(r.fleet.asks.lock().await[&thread].1.outstanding, "still owed");
         let log = std::fs::read_to_string(r.fleet.dir.path().join("plan-reports.jsonl")).unwrap();
         assert!(log.contains("\"would_tell\"") && log.contains("\"told\""), "{log}");
@@ -13590,8 +13617,12 @@ mod ask_tests {
     #[tokio::test]
     async fn the_list_nudge_is_in_the_asking_threads_language() {
         for lang in [Lang::Ja, Lang::En] {
-            let (r, _thread) = approved(&format!("nudge-lang-{lang:?}")).await;
+            let mut r = rig(&format!("nudge-lang-{lang:?}"), FakeChat::in_channels(&[("C1", "cos-hq"), ("C2", "lead")]));
+            r.fleet.ask("C1", "1.1", "C2", None, "plan", None, &[]).await.unwrap();
+            let _ = r.msgs.try_recv();
             crate::bridge::thread_lang::set("C1", "1.1", lang);
+            // The asking channel is the CoS's: the line names it
+            r.fleet.set_channel_info("C1", Some("role=cos team=hq"), None).await.unwrap();
             stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=2\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=10\n");
             let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
             let got = stall_machine(&r, book.clone());
@@ -13604,7 +13635,8 @@ mod ask_tests {
             let m = next_delivery(&got).await.expect("nudged");
             assert!(m.text.contains("time for the list"), "the agent's words stay English: {}", m.text);
             let shown = posts_in_asker(&r, from);
-            assert!(shown.len() == 1 && reads_as(lang, &shown[0], &["min without an update", "asked the agent"]), "{lang:?}: {shown:?}");
+            assert!(shown.len() == 1 && reads_as(lang, &shown[0], &["has not posted", "was asked"]), "{lang:?}: {shown:?}");
+            assert!(shown[0].contains("CoS"), "who has not posted is named: {}", shown[0]);
         }
     }
 
@@ -13640,7 +13672,7 @@ mod ask_tests {
             let from = calls(&r.api).len();
             r.fleet.on_machine_frame("parent", reply_frame(&thread, "quiet_end", "Bash: cargo build")).await;
             let shown = posts_in_asker(&r, from);
-            assert!(shown.len() == 1 && reads_as(lang, &shown[0], &["ended its turn", "without replying", "Last:"]), "{lang:?}: {shown:?}");
+            assert!(shown.len() == 1 && reads_as(lang, &shown[0], &["stopped working", "without answering", "was told"]), "{lang:?}: {shown:?}");
         }
     }
 
@@ -13656,7 +13688,7 @@ mod ask_tests {
             let shown: Vec<String> = posts_in_asker(&r, from).into_iter().filter(|c| c.contains(":closed_lock_with_key:")).collect();
             assert_eq!(shown.len(), 2, "{shown:?}");
             assert!(reads_as(lang, &shown[0], &["is waiting for permission", "decides", "Open it"]), "{lang:?}: {}", shown[0]);
-            assert!(reads_as(lang, &shown[1], &["only the Owner can allow", "was asked"]), "{lang:?}: {}", shown[1]);
+            assert!(reads_as(lang, &shown[1], &["only the Owner can give", "was asked"]), "{lang:?}: {}", shown[1]);
         }
     }
 
@@ -13674,7 +13706,7 @@ mod ask_tests {
                 let from = calls(&r.api).len();
                 r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", report)).await;
                 let shown = posts_in_asker(&r, from);
-                assert!(shown.len() == 1 && reads_as(lang, &shown[0], &["plan set or changed", "done", "Step in"]), "{lang:?}: {shown:?}");
+                assert!(shown.len() == 1 && reads_as(lang, &shown[0], &["plan was set", "items done", "Progress of"]), "{lang:?}: {shown:?}");
             }
         }
     }
@@ -13893,8 +13925,8 @@ mod ask_tests {
         r.fleet.end_ask("C1", "1.1", "C2", &ja, false).await.unwrap();
         r.fleet.end_ask("C1", "1.1", "C3", &en, false).await.unwrap();
         let c = calls(&r.api);
-        assert!(c.iter().any(|c| c.starts_with(&format!("post_md C2 {ja} ")) && c.contains("がこのスレッドを完了にして")), "{c:?}");
-        assert!(c.iter().any(|c| c.starts_with(&format!("post_md C3 {en} ")) && c.contains("Thread done and session exited by")), "{c:?}");
+        assert!(c.iter().any(|c| c.starts_with(&format!("post_md C2 {ja} ")) && c.contains("がこの依頼を完了にしたので")), "{c:?}");
+        assert!(c.iter().any(|c| c.starts_with(&format!("post_md C3 {en} ")) && c.contains("marked this request done")), "{c:?}");
     }
 
     /// A thread with nothing on record (it predates this) is read from Slack once: the last post a

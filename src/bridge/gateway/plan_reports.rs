@@ -48,9 +48,9 @@ fn news(r: &StepReport) -> String {
     let (done, total) = (r.done, r.total);
     let finished = r.finished.iter().map(|f| crate::bridge::mirror::clip_progress(f).replace('\n', " ")).collect::<Vec<_>>().join(", ");
     match (finished.is_empty(), r.changed) {
-        (false, _) => crate::t!("{done}/{total} done — finished: {finished}", "{done}/{total} 終了 — 終わった: {finished}"),
-        (true, true) => crate::t!("plan set or changed ({total} items, {done} done)", "計画を作った・変えた({total} 項目、{done} 終了)"),
-        (true, false) => crate::t!("{done}/{total} done", "{done}/{total} 終了"),
+        (false, _) => crate::t!("{done} of {total} items done; just finished: {finished}", "{total} 項目のうち {done} 項目が終わりました。いま終わった項目: {finished}"),
+        (true, true) => crate::t!("the plan was set or changed ({done} of {total} items done)", "作業の計画を作りました・変えました({total} 項目のうち {done} 項目が終了)"),
+        (true, false) => crate::t!("{done} of {total} items done", "{total} 項目のうち {done} 項目が終了"),
     }
 }
 
@@ -107,7 +107,7 @@ impl Fleet {
         let lang = crate::bridge::thread_lang::of(&row.channel, &row.thread_ts, None).await;
         let shown = crate::i18n::with(lang, || {
             let n = news(&r);
-            crate::t!(":clipboard: [Step in {name}]({link}){about}: {n}", ":clipboard: [{name} の区切り]({link}){about}: {n}")
+            crate::t!(":clipboard: Progress of the work in [{name}]({link}){about}: {n}", ":clipboard: [{name}]({link}) の作業の進み具合{about}: {n}")
         });
         let finished = if r.finished.is_empty() { "nothing new".to_string() } else { r.finished.join("; ") };
         let what = if r.changed { " The plan was set or changed since the last report." } else { "" };
@@ -135,9 +135,9 @@ mod tests {
     #[test]
     fn the_line_says_what_is_new() {
         let r = StepReport { plan: "x".into(), done: 1, total: 3, finished: vec!["Read the code".into()], changed: false };
-        assert_eq!(news(&r), "1/3 done — finished: Read the code");
+        assert_eq!(news(&r), "1 of 3 items done; just finished: Read the code");
         let r = StepReport { done: 0, total: 3, changed: true, ..Default::default() };
-        assert_eq!(news(&r), "plan set or changed (3 items, 0 done)");
+        assert_eq!(news(&r), "the plan was set or changed (0 of 3 items done)");
     }
 
     #[test]

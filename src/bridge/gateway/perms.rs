@@ -257,9 +257,11 @@ impl Fleet {
         let shown = p.shown.clone();
         match class {
             Class::Lead => {
-                let shown_line = crate::i18n::with(crate::bridge::thread_lang::of(&asker_ch, &asker_th, None).await, || crate::t!(
-                    ":closed_lock_with_key: **{name}: the agent is waiting for permission, and <#{asker_ch}> decides**: `{shown}`\nWhy <#{asker_ch}> may decide: {why} · confirmation `{conf_id}` · [Open it]({link})",
-                    ":closed_lock_with_key: **{name} のエージェントが許可を待っています(<#{asker_ch}> が決める確認)**: `{shown}`\n<#{asker_ch}> が決められる理由: {why} · 確認ID `{conf_id}` · [開く]({link})"
+                let lang = crate::bridge::thread_lang::of(&asker_ch, &asker_th, None).await;
+                let who = crate::i18n::scoped(lang, self.worker_name(&asker_ch)).await;
+                let shown_line = crate::i18n::with(lang, || crate::t!(
+                    ":closed_lock_with_key: **The Claude in {name} is waiting for permission to go on, and {who} decides**: `{shown}`\nWhy {who} may decide: {why} · confirmation `{conf_id}` · [Open it]({link})",
+                    ":closed_lock_with_key: **{name} の Claude が、続けてよいかの許可を待っています。決めるのは {who} です**: `{shown}`\n{who}が決めてよい理由: {why} · 確認ID `{conf_id}` · [開く]({link})"
                 ));
                 let for_agent = format!(
                     "A permission prompt is waiting in the thread you asked ({channel}, thread {thread_ts}), and it is yours to decide.\n\
@@ -274,8 +276,8 @@ impl Fleet {
             Class::Owner => {
                 self.ask_owner(&conf_id, false).await;
                 let shown_line = crate::i18n::with(crate::bridge::thread_lang::of(&asker_ch, &asker_th, None).await, || crate::t!(
-                    ":closed_lock_with_key: {name}: a confirmation only the Owner can allow — the Owner was asked. `{shown}` ({why})",
-                    ":closed_lock_with_key: {name}: Owner だけが許可できる確認です。Owner に聞きました。`{shown}`({why})"
+                    ":closed_lock_with_key: The Claude in {name} is waiting for permission that only the Owner can give, so the Owner was asked: `{shown}` ({why})",
+                    ":closed_lock_with_key: {name} の Claude が許可を待っています。Owner だけが許可できる物なので、Owner に聞きました: `{shown}`({why})"
                 ));
                 let for_agent = format!(
                     "A permission prompt in the thread you asked ({channel}, thread {thread_ts}) is the Owner's to allow, and the Owner was asked.\n\

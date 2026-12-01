@@ -959,8 +959,15 @@ pub fn is_gateway_notice(text: &str) -> bool {
         "⏹ 依頼先のスレッドの途中経過",
         "⏳ 依頼先のスレッドの途中経過",
         "Thread done and session exited",
+        ":clipboard: Progress of the work in ",
     ];
-    const HAS: &[&str] = &["の途中経過*", "がこのスレッドを完了にして、セッションを終えました"];
+    const HAS: &[&str] = &[
+        "の途中経過*",
+        "がこのスレッドを完了にして、セッションを終えました",
+        "so the Claude here has stopped",
+        "ここの Claude の作業",
+        "の作業の進み具合",
+    ];
     let t = text.trim_start();
     STARTS.iter().any(|p| t.starts_with(p)) || HAS.iter().any(|h| t.contains(h))
 }

@@ -98,7 +98,7 @@ fn for_people(snap: &serde_json::Value, summary: &str) -> String {
         }
         "thinking" => crate::t!("thinking", "考え中"),
         "turn_failed" => crate::t!("its last turn failed", "最後の作業が失敗"),
-        "turn_ended" | "idle" => crate::t!("its turn ended without an answer", "返事をせずに作業を終えた"),
+        "turn_ended" | "idle" => crate::t!("it stopped without answering", "返事をせずに止まった"),
         _ => summary.to_string(),
     }
 }
@@ -242,12 +242,13 @@ impl Fleet {
                 // In the language of the thread that is told (the one that asked)
                 let (lc, lt) = one_up(&*self.asks.lock().await, &ch, &th).unwrap_or_else(|| (ch.clone(), th.clone()));
                 let _lang = crate::bridge::thread_lang::of(&lc, &lt, None).await;
+                let who = crate::i18n::scoped(_lang, self.worker_name(&lc)).await;
                 // What it was doing, in the same language (the activity's own summary is for agents)
                 let summary = still.summary.clone();
                 let doing = crate::i18n::with(_lang, || for_people(&snap, &summary));
                 let shown = crate::i18n::with(_lang, || crate::t!(
-                    ":hourglass_flowing_sand: [{name} has not moved for {m} min]({link}) (since {t}): {doing}",
-                    ":hourglass_flowing_sand: [{name} が {m} 分動いていません]({link})({t} から): {doing}"
+                    ":hourglass_flowing_sand: The work asked of [{name}]({link}) has not moved for {m} minutes (since {t}; last seen {doing}). {who} was told, to check on it.",
+                    ":hourglass_flowing_sand: [{name}]({link}) に頼んだ作業が、{t} から {m} 分動いていません(最後の様子: {doing})。{who}に、様子を見るよう知らせました。"
                 ));
                 let for_agent = format!(
                     "The agent you asked in {name} (channel {ch}, thread {th}) has shown no activity for {m} minutes \
@@ -283,10 +284,11 @@ impl Fleet {
         let (lc, lt) = one_up(&*self.asks.lock().await, channel, thread)
             .unwrap_or_else(|| (channel.to_string(), thread.to_string()));
         let lang = crate::bridge::thread_lang::of(&lc, &lt, None).await;
-        let last_shown = if last.is_empty() { String::new() } else { crate::i18n::with(lang, || crate::t!(" Last: `{last}`", " 最後にしたこと: `{last}`")) };
+        let who = crate::i18n::scoped(lang, self.worker_name(&lc)).await;
+        let last_shown = if last.is_empty() { String::new() } else { crate::i18n::with(lang, || crate::t!(" The last thing it did: `{last}`.", "最後にしたこと: `{last}`。")) };
         let shown = crate::i18n::with(lang, || crate::t!(
-            ":pause_button: [{name} ended its turn without replying]({link}) ({t}).{last_shown}",
-            ":pause_button: [{name} が返事をせずにターンを終えました]({link})({t})。{last_shown}"
+            ":pause_button: [{name}]({link}) stopped working at {t} without answering the request.{last_shown} {who} was told.",
+            ":pause_button: [{name}]({link}) が、依頼に返事をしないまま {t} に作業を止めました。{last_shown}{who}に知らせました。"
         ));
         let last_for_agent = if last.is_empty() { "nothing recorded".to_string() } else { last.to_string() };
         let for_agent = format!(
@@ -375,8 +377,8 @@ impl Fleet {
             let (stuck_name, stuck_link) = (self.channel_label(&w.stuck.0).await, self.api.get_permalink(&w.stuck.0, &w.stuck.1).await.unwrap_or_default());
             let (t, m) = (when(w.at_ms), minutes(now.saturating_sub(w.at_ms)));
             let shown = crate::i18n::with(crate::bridge::thread_lang::of(&to_ch, &to_th, None).await, || crate::t!(
-                "{mention}:arrow_up: [{told_name}]({told_link}) was told at {t} that [{stuck_name}]({stuck_link}) stopped, and has not moved for {m} min.",
-                "{mention}:arrow_up: [{told_name}]({told_link}) は {t} に [{stuck_name}]({stuck_link}) が止まったと知らされましたが、{m} 分動いていません。"
+                "{mention}:arrow_up: The work in [{stuck_name}]({stuck_link}) has stopped. [{told_name}]({told_link}) was told at {t}, but nothing has happened there for {m} minutes. Please take a look.",
+                "{mention}:arrow_up: [{stuck_name}]({stuck_link}) の作業が止まっています。{t} に [{told_name}]({told_link}) に知らせましたが、{m} 分たっても動きがありません。確認してください。"
             ));
             let for_agent = format!(
                 "The thread {told_name} (channel {}, thread {}) was told at {t} that the agent it asked in {stuck_name} \
