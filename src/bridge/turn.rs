@@ -1604,16 +1604,17 @@ impl Bridge {
                 let same = on_screen.as_ref().is_some_and(|d| still_asking(&asked, d));
                 if same {
                     if self.dialog_abandoned(&req_id, now) {
-                        self.give_up_dialog(&req_id, &key, &session, &ctx).await;
+                        crate::bridge::thread_lang::scoped(&channel, &thread_ts, self.give_up_dialog(&req_id, &key, &session, &ctx)).await;
                     }
                     continue; // the same question, still waiting for a person
                 }
-                self.retire_dialog_prompt(&req_id, &ctx).await;
+                crate::bridge::thread_lang::scoped(&channel, &thread_ts, self.retire_dialog_prompt(&req_id, &ctx)).await;
             }
             let Some(d) = on_screen else {
                 continue;
             };
-            if self.put_dialog(&window, d, Vec::new(), &channel, &thread_ts, &ctx).await {
+            let put = self.put_dialog(&window, d, Vec::new(), &channel, &thread_ts, &ctx);
+            if crate::bridge::thread_lang::scoped(&channel, &thread_ts, put).await {
                 // Waiting for a person on purpose now; the prompt is the thread's answer
                 self.suspend_stall_for_perm(&key);
             }
@@ -1865,7 +1866,7 @@ impl Bridge {
         });
     }
 
-    fn key_of_session(&self, session_id: &str) -> Option<ThreadKey> {
+    pub(super) fn key_of_session(&self, session_id: &str) -> Option<ThreadKey> {
         self.threads
             .find_by_session(session_id)
             .and_then(|(ts, e)| e.channel_id.as_ref().map(|ch| ThreadKey::new(ch, ts)))
@@ -2344,6 +2345,14 @@ impl Bridge {
     /// **Only the Owner's presses count** on a permission prompt or a screen confirmation: the
     /// buttons stand for the Owner's own say. The gateway's answers (the Lead's, or the Owner's on
     /// the gateway's notice) come this way too, under an action no button carries.
+    /// The thread a button press is about, when its prompt is still pending.
+    pub(super) fn key_of_click(&self, click: &slack::PermClick) -> Option<ThreadKey> {
+        self.dialog_pending
+            .get(&click.req_id)
+            .map(|p| ThreadKey::new(&p.channel, &p.thread_ts))
+            .or_else(|| self.perm_pending.get(&click.req_id).map(|p| ThreadKey::new(&p.channel, &p.thread_ts)))
+    }
+
     pub(super) async fn on_perm_click(&mut self, click: slack::PermClick) {
         if click.action == slack::FOLDER_YES || click.action == slack::FOLDER_NO {
             self.on_folder_answer(click).await;
@@ -2844,10 +2853,13 @@ impl Bridge {
                 "bridge",
                 &format!("folding a permission prompt left waiting in {channel} ts={prompt_ts}"),
             );
-            let text = crate::t!(
-                "⚠️ The Bridge restarted while this was waiting, so nothing was approved. Ask again.",
-                "⚠️ 待っている間に Bridge が再起動したので、何も許可されていません。もう一度依頼してください。"
-            );
+            let lang = crate::bridge::thread_lang::of(&channel, &thread_ts, None).await;
+            let text = crate::i18n::with(lang, || {
+                crate::t!(
+                    "⚠️ The Bridge restarted while this was waiting, so nothing was approved. Ask again.",
+                    "⚠️ 待っている間に Bridge が再起動したので、何も許可されていません。もう一度依頼してください。"
+                )
+            });
             if let Err(e) = self.deps.slack.update_message(&channel, &prompt_ts, &text).await {
                 ctx.debug("bridge", &format!("stale perm prompt {prompt_ts}: {e}"));
             }
@@ -3346,7 +3358,8 @@ impl Bridge {
 
     pub(super) async fn flush_stickies(&mut self) {
         for (key, posted, body) in self.sticky.take_dirty(self.deps.clock.now_ms()) {
-            self.flush_sticky(&key, posted, body).await;
+            let k = key.clone();
+            crate::bridge::thread_lang::scoped_key(Some(&k), self.flush_sticky(&key, posted, body)).await;
         }
     }
 

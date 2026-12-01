@@ -291,12 +291,15 @@ impl MirrorBook {
             m.dirty = false;
             m.posting = m.ts.is_none() || relocate;
             m.last_flush_ms = Some(now_ms);
+            // In the language of the thread it is copied into
+            let lang = crate::bridge::thread_lang::current(&m.to.channel, &m.to.thread_ts);
+            let (blocks, text) = crate::i18n::with(lang, || (render(m), fallback(m)));
             out.push(Flush {
                 key: key.clone(),
                 to: m.to.clone(),
                 ts: m.ts.clone(),
-                blocks: render(m),
-                text: fallback(m),
+                blocks,
+                text,
                 end: m.end,
                 relocate,
             });

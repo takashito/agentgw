@@ -11,7 +11,7 @@
 //! **Kept near the bottom.** A post rewritten in place sinks out of sight as the thread goes on. When
 //! what the board says changes and posts came after it, it is posted again at the bottom and the old
 //! post deleted, at most every five minutes (each move is a new reply people following the thread see).
-//! Written in `AGENTGW_BOARD_LANG` (`ja` / `en`, English by default).
+//! Written in the language of the thread it is posted in (`bridge::thread_lang`).
 //!
 //! What each thread shows, in words a person reads: working, waiting (on a person, on its own ask
 //! below, or for the next instruction after answering), stopped (still for the stall time, its turn
@@ -33,9 +33,6 @@ use crate::bridge::state::{AskState, AskedFrom};
 use crate::i18n::Lang;
 
 const MODE_KEY: [&str; 1] = ["AGENTGW_ASK_BOARD"];
-/// The language the board is written in (`ja` / `en`, default English). Everything else the gateway posts
-/// is English; the board is read by the person who asked, at a glance, so it may be in their language.
-const LANG_KEY: [&str; 1] = ["AGENTGW_BOARD_LANG"];
 const LOG_FILE: &str = "ask-board.jsonl";
 const FILE: &str = "ask-boards.json";
 const ROUND: std::time::Duration = std::time::Duration::from_secs(60);
@@ -559,7 +556,6 @@ impl Fleet {
             return;
         }
         let on_since = self.on_since(now);
-        let lang = Lang::parse(self.setting(&LANG_KEY).as_deref());
         let limit = self.stall_limit_ms();
         let rows = self.asks.lock().await.clone();
         // The threads that asked something still open since the board went on may get a board; a
@@ -579,6 +575,8 @@ impl Fleet {
             let Some((channel, thread)) = key.split_once(':').map(|(c, t)| (c.to_string(), t.to_string())) else {
                 continue;
             };
+            // Written in the language of the thread it is posted in
+            let lang = crate::bridge::thread_lang::of(&channel, &thread, None).await;
             let mut board = self.board_book().boards.get(&key).cloned().unwrap_or_default();
             let all = tree(&rows, &channel, &thread);
             // Reads each open thread made since the board went on, once a round

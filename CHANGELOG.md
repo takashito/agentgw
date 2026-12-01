@@ -13,7 +13,7 @@ in [README.md](README.md#release-notes).
 
 ### Changed
 - The list of threads working for a request (`AGENTGW_ASK_BOARD`) no longer sinks out of sight: when what it says changes and the conversation has moved on, it is posted again at the bottom of the thread and the old copy removed (at most every five minutes). It no longer shows the command each thread is running, and its wording says plainly which requests are working, waiting on requests of their own that are still moving, stopped without answering, finished and waiting to be closed, or closed.
-- `AGENTGW_BOARD_LANG=ja` (in the gateway's `.env`) writes that list in Japanese. Everything else agentgw posts stays in English.
+- What agentgw posts in a Slack thread (progress, the "working" status, reminders, stall notices, request lines, the list of requests, closing lines) is now written in the language people use in that thread, Japanese or English, and follows when they switch. Notices outside a thread stay in English. No setting is needed.
 - A request a thread makes into its own channel now starts an independent task instead of a linked request. Its replies stay in its own thread, and closing either thread no longer stops the other. Links of this kind made by earlier versions are removed on restart.
 
 ### Fixed

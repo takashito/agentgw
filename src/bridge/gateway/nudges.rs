@@ -229,10 +229,10 @@ impl Fleet {
                 self.nudge_log("would_nudge", line);
                 continue;
             }
-            let shown = crate::t!(
+            let shown = crate::i18n::with(crate::bridge::thread_lang::of(&ch, &th, None).await, || crate::t!(
                 ":alarm_clock: {m} min without an update here while {open} ask(s) are open — asked the agent for the list.",
                 ":alarm_clock: 依頼が {open} 件動いている間に {m} 分更新が無かったので、一覧を出すよう Agent に知らせました。"
-            );
+            ));
             let for_agent = format!(
                 "agentgw: it is time for the list. The Owner is following this thread (last post {} minutes ago), \
                  {open} ask(s) you made are open, and you last posted or worked here {quiet}. Post the list now — what is \

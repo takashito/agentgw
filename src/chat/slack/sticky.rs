@@ -593,10 +593,12 @@ impl StickyBoard {
             s.dirty = false;
             s.posting = s.posted_ts.is_none();
             s.last_flush_ms = Some(now_ms);
+            // In the language of the thread it is posted in
+            let lang = crate::bridge::thread_lang::current_key(key);
             out.push((
                 key.clone(),
                 s.posted_ts.clone(),
-                Self::capped(Self::blocks_of(&s.items, s.perm_timed_out)),
+                crate::i18n::with(lang, || Self::capped(Self::blocks_of(&s.items, s.perm_timed_out))),
             ));
         }
         out
@@ -623,9 +625,10 @@ impl StickyBoard {
         s.dirty = false;
         // Like `take_dirty`: a first post is out from here, so a take-down waits for its ts
         s.posting = s.posted_ts.is_none();
+        let lang = crate::bridge::thread_lang::current_key(key);
         Some((
             s.posted_ts.clone(),
-            Self::capped(Self::blocks_of(&s.items, s.perm_timed_out)),
+            crate::i18n::with(lang, || Self::capped(Self::blocks_of(&s.items, s.perm_timed_out))),
         ))
     }
 

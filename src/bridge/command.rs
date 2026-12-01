@@ -630,6 +630,17 @@ pub(super) enum CmdFx {
     ThreadTitled { root_ts: String, title: String },
 }
 
+impl CmdFx {
+    /// The thread this outcome is posted into, when it has one.
+    pub(super) fn thread_key(&self) -> Option<ThreadKey> {
+        match self {
+            CmdFx::LogoutFinished { channel, thread_ts, .. } => Some(ThreadKey::new(channel, thread_ts)),
+            CmdFx::SpawnScreen { key, .. } => key.clone(),
+            CmdFx::LoginFinished { .. } | CmdFx::ThreadTitled { .. } => None,
+        }
+    }
+}
+
 impl Bridge {
     /// Hand a command to the gateway, which answers in the thread itself. `false` = there is no gateway
     /// (a Bridge on its own), so the caller says what it can.

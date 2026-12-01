@@ -218,10 +218,13 @@ impl Fleet {
                 let name = self.channel_label(&ch).await;
                 let link = self.api.get_permalink(&ch, &th).await.unwrap_or_default();
                 let (m, t, summary) = (minutes(still.quiet_ms), when(since), still.summary.clone());
-                let shown = crate::t!(
+                // In the language of the thread that is told (the one that asked)
+                let (lc, lt) = one_up(&*self.asks.lock().await, &ch, &th).unwrap_or_else(|| (ch.clone(), th.clone()));
+                let _lang = crate::bridge::thread_lang::of(&lc, &lt, None).await;
+                let shown = crate::i18n::with(_lang, || crate::t!(
                     ":hourglass_flowing_sand: [{name} has not moved for {m} min]({link}) (since {t}): {summary}",
                     ":hourglass_flowing_sand: [{name} が {m} 分動いていません]({link})({t} から): {summary}"
-                );
+                ));
                 let for_agent = format!(
                     "The agent you asked in {name} (channel {ch}, thread {th}) has shown no activity for {m} minutes \
                      (since {t}): {summary}\nIt may be stuck. Look with thread_activity, and follow up (ask_channel with \
@@ -253,11 +256,14 @@ impl Fleet {
         let name = self.channel_label(channel).await;
         let link = self.api.get_permalink(channel, thread).await.unwrap_or_default();
         let t = when(now);
-        let last_shown = if last.is_empty() { String::new() } else { crate::t!(" Last: `{last}`", " 最後にしたこと: `{last}`") };
-        let shown = crate::t!(
+        let (lc, lt) = one_up(&*self.asks.lock().await, channel, thread)
+            .unwrap_or_else(|| (channel.to_string(), thread.to_string()));
+        let lang = crate::bridge::thread_lang::of(&lc, &lt, None).await;
+        let last_shown = if last.is_empty() { String::new() } else { crate::i18n::with(lang, || crate::t!(" Last: `{last}`", " 最後にしたこと: `{last}`")) };
+        let shown = crate::i18n::with(lang, || crate::t!(
             ":pause_button: [{name} ended its turn without replying]({link}) ({t}).{last_shown}",
             ":pause_button: [{name} が返事をせずにターンを終えました]({link})({t})。{last_shown}"
-        );
+        ));
         let last_for_agent = if last.is_empty() { "nothing recorded".to_string() } else { last.to_string() };
         let for_agent = format!(
             "The agent you asked in {name} (channel {channel}, thread {thread}) ended its turn at {t} without replying. \
@@ -344,10 +350,10 @@ impl Fleet {
             let (told_name, told_link) = (self.channel_label(&w.channel).await, self.api.get_permalink(&w.channel, &w.thread_ts).await.unwrap_or_default());
             let (stuck_name, stuck_link) = (self.channel_label(&w.stuck.0).await, self.api.get_permalink(&w.stuck.0, &w.stuck.1).await.unwrap_or_default());
             let (t, m) = (when(w.at_ms), minutes(now.saturating_sub(w.at_ms)));
-            let shown = crate::t!(
+            let shown = crate::i18n::with(crate::bridge::thread_lang::of(&to_ch, &to_th, None).await, || crate::t!(
                 "{mention}:arrow_up: [{told_name}]({told_link}) was told at {t} that [{stuck_name}]({stuck_link}) stopped, and has not moved for {m} min.",
                 "{mention}:arrow_up: [{told_name}]({told_link}) は {t} に [{stuck_name}]({stuck_link}) が止まったと知らされましたが、{m} 分動いていません。"
-            );
+            ));
             let for_agent = format!(
                 "The thread {told_name} (channel {}, thread {}) was told at {t} that the agent it asked in {stuck_name} \
                  (channel {}, thread {}) stopped, and it has not moved for {m} minutes. Look at both with thread_activity \

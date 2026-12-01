@@ -520,6 +520,25 @@ impl Api {
         message_at_of(&page, ts)
     }
 
+    /// Every post of a thread, following the cursor to its end (at most 20 pages of 200).
+    pub async fn thread_posts(&self, channel: &str, thread_ts: &str) -> Result<Vec<FetchedMsg>, String> {
+        let mut out = Vec::new();
+        let mut cursor = String::new();
+        for _ in 0..20 {
+            let mut params = vec![("channel", channel), ("ts", thread_ts), ("limit", "200")];
+            if !cursor.is_empty() {
+                params.push(("cursor", cursor.as_str()));
+            }
+            let page = self.get_json("conversations.replies", &params).await?;
+            out.extend(messages_of(&page).map(fetched_msg));
+            cursor = page["response_metadata"]["next_cursor"].as_str().unwrap_or_default().to_string();
+            if cursor.is_empty() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn replies(
         &self,
         channel: &str,
@@ -1275,6 +1294,9 @@ impl crate::chat::Chat for Api {
         Ok(messages_of(&page)
             .filter(|m| str_of(m, "ts").and_then(|t| t.parse::<f64>().ok()).is_some_and(|t| t > after))
             .count())
+    }
+    async fn thread_posts(&self, channel: &str, thread_ts: &str) -> Result<Vec<FetchedMsg>, String> {
+        Api::thread_posts(self, channel, thread_ts).await
     }
     async fn parent_thread_of(&self, channel: &str, ts: &str) -> Option<String> {
         Api::parent_thread_of(self, channel, ts).await

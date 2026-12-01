@@ -1502,6 +1502,12 @@ impl Bridge {
     /// Only once per message: the turn-failure re-send budget is spent here, so a request that keeps
     /// killing its agent across restarts is not woken again and again.
     fn resume_cut_off(&mut self, key: &ThreadKey, why: CutOff, ctx: &LogCtx) -> bool {
+        // What it posts is in the thread's language
+        let lang = crate::bridge::thread_lang::current_key(key);
+        crate::i18n::with(lang, || self.resume_cut_off_here(key, why, ctx))
+    }
+
+    fn resume_cut_off_here(&mut self, key: &ThreadKey, why: CutOff, ctx: &LogCtx) -> bool {
         let (channel, root) = key.split();
         let Some(root_ts) = root else { return false };
         let Some(sid) = self.threads.get(&root_ts).and_then(|e| e.agent_id.clone()) else {
@@ -2181,6 +2187,8 @@ impl Bridge {
             let (channel, Some(thread_ts)) = key.split() else {
                 continue;
             };
+            let lang = crate::bridge::thread_lang::current(&channel, &thread_ts);
+            let _speak = crate::i18n::pin(lang);
             self.post_error_frame(
                 channel,
                 thread_ts,

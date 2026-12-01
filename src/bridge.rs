@@ -20,6 +20,7 @@ pub mod activity;
 pub mod mirror;
 pub mod plan;
 pub mod perm_class;
+pub mod thread_lang;
 
 use crate::agent::claude::HookIntake;
 use crate::agent::claude::Claude;
@@ -1534,6 +1535,8 @@ impl Bridge {
                 (None, None)
             }
         };
+        // Each thread's language, kept across restarts (shared with the gateway in this process)
+        thread_lang::open(Some(dir.path().to_path_buf()), api.clone(), bot_user_id.clone());
         // Fleet command checks need the same id (`@bot route …`)
         if let Some(fleet) = &fleet {
             *fleet.bot_user_id.lock().await = bot_user_id.clone();
@@ -1638,23 +1641,42 @@ impl Bridge {
 
         loop {
             tokio::select! {
-                Some(msg) = msg_rx.recv() => b.on_inbound(&msg).await,
-                Some(ev) = hook_rx.recv() => b.on_hook(ev).await,
+                // **Each step speaks the language of the thread it is about** (`thread_lang`)
+                Some(msg) = msg_rx.recv() => thread_lang::scoped_inbound(&msg, b.on_inbound(&msg)).await,
+                Some(ev) = hook_rx.recv() => {
+                    let key = b.key_of_session(&ev.session_id);
+                    thread_lang::scoped_key(key.as_ref(), b.on_hook(ev)).await
+                }
                 // If this clogs, agents freeze on every MCP tool call — always take it
-                Some(d) = dispo_rx.recv() => b.on_disposition(d).await,
-                Some(fx) = cmd_rx.recv() => b.on_cmd_fx(fx).await,
+                Some(d) = dispo_rx.recv() => {
+                    let key = d.thread_ts.as_deref().map(|t| ThreadKey::new(&d.channel_id, t));
+                    thread_lang::scoped_key(key.as_ref(), b.on_disposition(d)).await
+                }
+                Some(fx) = cmd_rx.recv() => {
+                    let key = fx.thread_key();
+                    thread_lang::scoped_key(key.as_ref(), b.on_cmd_fx(fx)).await
+                }
                 // A delivery finished off the loop. Everything that used to follow the call happens here
-                Some(d) = deliv_rx.recv() => b.on_delivery_done(d).await,
+                Some(d) = deliv_rx.recv() => {
+                    let key = d.key.clone();
+                    thread_lang::scoped_key(Some(&key), b.on_delivery_done(d)).await
+                }
                 // A round of screen readings came back from off the loop
                 Some(scan) = dialog_rx.recv() => b.decide_dialogs(scan).await,
                 // A probe that ran off the loop came back
                 // A progress message's first post came back with its ts
-                Some(done) = sticky_rx.recv() => b.on_sticky_posted(done).await,
+                Some(done) = sticky_rx.recv() => {
+                    let key = done.key.clone();
+                    thread_lang::scoped_key(Some(&key), b.on_sticky_posted(done)).await
+                }
                 Some(p) = probe_rx.recv() => match p {
                     ProbeDone::Usage(out) => b.on_usage_probe(out).await,
                     ProbeDone::SignIn(v) => b.on_sign_in_probe(v).await,
                 },
-                Some(c) = click_rx.recv() => b.on_perm_click(c).await,
+                Some(c) = click_rx.recv() => {
+                    let key = b.key_of_click(&c);
+                    thread_lang::scoped_key(key.as_ref(), b.on_perm_click(c)).await
+                }
                 _ = flush.tick() => {
                     // **Every branch of this loop is one task.** While a step here runs, inbound
                     // messages, hooks and dispositions all wait — and most steps log nothing when

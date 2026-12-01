@@ -3,9 +3,11 @@
 //! English by default; `AGENTGW_LANG=ja` switches to Japanese. The setting is read from
 //! the process environment first, then from the state directory's `.env`, once per process.
 //!
-//! **What agentgw posts to Slack is always English** ([`english_only`], called before `serve`
-//! starts): a fleet whose machines are set differently would otherwise post in two languages
-//! side by side. The setting reaches the command line and the installer only.
+//! **What agentgw posts into a Slack thread is in that thread's language** ([`scoped`], decided by
+//! `bridge::thread_lang` from what people write there). Outside a thread scope `serve` speaks English
+//! ([`english_only`], called before it starts): a fleet whose machines are set differently would
+//! otherwise post its notices in two languages side by side. `AGENTGW_LANG` reaches the command line
+//! and the installer only.
 //!
 //! Logs are **not** translated — they stay English so they can be searched and compared.
 //!
@@ -40,13 +42,21 @@ impl Lang {
 static LANG: OnceLock<Lang> = OnceLock::new();
 
 thread_local! {
-    /// Tests pin the language per thread (they run in parallel in one process).
+    /// Tests pin the language per thread (they run in parallel in one process); [`with`] too.
     static OVERRIDE: Cell<Option<Lang>> = const { Cell::new(None) };
+}
+
+tokio::task_local! {
+    /// The language of the Slack thread the running task is posting into ([`scoped`]).
+    static SCOPE: Lang;
 }
 
 /// The language to speak in.
 pub fn lang() -> Lang {
     if let Some(l) = OVERRIDE.with(Cell::get) {
+        return l;
+    }
+    if let Ok(l) = SCOPE.try_with(|l| *l) {
         return l;
     }
     // Tests never read the machine's settings: English unless a test pins a language.
@@ -73,7 +83,19 @@ pub fn english_only() {
     let _ = LANG.set(Lang::En);
 }
 
-/// Speak `l` on this thread until the guard is dropped (tests only).
+/// Run `f` speaking `l` (in every `t!` it reaches, across its awaits). For what is posted into one
+/// Slack thread, in that thread's language. Tasks it spawns do not inherit it.
+pub async fn scoped<F: std::future::Future>(l: Lang, f: F) -> F::Output {
+    SCOPE.scope(l, f).await
+}
+
+/// Run the synchronous `f` speaking `l`.
+pub fn with<R>(l: Lang, f: impl FnOnce() -> R) -> R {
+    let _p = pin(l);
+    f()
+}
+
+/// Speak `l` on this thread until the guard is dropped (tests, and [`with`]).
 pub fn pin(l: Lang) -> Pin {
     let before = OVERRIDE.with(|o| o.replace(Some(l)));
     Pin(before)
@@ -129,5 +151,17 @@ mod tests {
             assert_eq!(t!("Linked {name} ({n})", "{name} をつなぎました({n})"), "laptop をつなぎました(3)");
             assert_eq!(t!("{} files", "{} ファイル", n), "3 ファイル");
         }
+    }
+
+    #[tokio::test]
+    async fn a_scope_speaks_its_language_across_awaits() {
+        let said = scoped(Lang::Ja, async {
+            tokio::task::yield_now().await;
+            t!("Working…", "処理中…")
+        })
+        .await;
+        assert_eq!(said, "処理中…");
+        assert_eq!(t!("Working…", "処理中…"), "Working…", "outside the scope: as before");
+        assert_eq!(with(Lang::Ja, || t!("a", "あ")), "あ");
     }
 }

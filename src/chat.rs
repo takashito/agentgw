@@ -442,6 +442,10 @@ pub trait Chat: Send + Sync + 'static {
     ) -> Result<Vec<FetchedMsg>, String>;
     /// How many posts in the thread `thread_ts` came after the one at `after_ts` (counted up to `limit`).
     async fn newer_in_thread(&self, channel: &str, thread_ts: &str, after_ts: &str, limit: u16) -> Result<usize, String>;
+    /// Every post of a thread, oldest first, to its end (one page of 1000 unless the chat pages further).
+    async fn thread_posts(&self, channel: &str, thread_ts: &str) -> Result<Vec<FetchedMsg>, String> {
+        self.replies(channel, thread_ts, 1000).await
+    }
     async fn parent_thread_of(&self, channel: &str, ts: &str) -> Option<String>;
     async fn message_at(&self, channel: &str, ts: &str) -> Option<MessageAt>;
     async fn thread_root_gone(&self, channel: &str, thread_ts: &str) -> bool;

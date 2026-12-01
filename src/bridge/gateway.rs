@@ -3272,9 +3272,24 @@ impl Fleet {
 
     /// Take one raw Slack event. **Only the gateway goes through here.**
     pub async fn on_fleet_event(self: &Arc<Self>, item: FleetEvent) {
+        // **Everything it answers is in the language of the thread it is about** (`thread_lang`)
         match item {
-            FleetEvent::Event { name, event } => self.on_event(&name, &event).await,
-            FleetEvent::Action { action, body } => self.on_click(action, body).await,
+            FleetEvent::Event { name, event } => {
+                let ev = Event::new(&name, &event);
+                let at = ev.channel().zip(ev.thread().or_else(|| ev.str_at("ts"))).map(|(c, t)| (c.to_string(), t.to_string()));
+                self.note_language(&ev);
+                match at.filter(|_| ev.reacted_ts().is_none()) {
+                    Some((c, t)) => crate::bridge::thread_lang::scoped(&c, &t, self.on_event(&name, &event)).await,
+                    None => self.on_event(&name, &event).await,
+                }
+            }
+            FleetEvent::Action { action, body } => {
+                let at = Click(&body).channel().zip(Click(&body).thread()).map(|(c, t)| (c.to_string(), t.to_string()));
+                match at {
+                    Some((c, t)) => crate::bridge::thread_lang::scoped(&c, &t, self.on_click(action, body)).await,
+                    None => self.on_click(action, body).await,
+                }
+            }
         }
     }
 
@@ -3295,9 +3310,22 @@ impl Fleet {
         }
     }
 
+    /// A person's new post says which language its thread is in (`thread_lang`).
+    fn note_language(&self, ev: &Event<'_>) {
+        if ev.name == "message"
+            && ev.str_at("subtype").is_none()
+            && !ev.speaks_as_a_bot(self.owner().as_deref())
+            && let Some(c) = ev.channel()
+            && let Some(t) = ev.thread().or_else(|| ev.str_at("ts"))
+        {
+            crate::bridge::thread_lang::note(c, t, ev.text().unwrap_or(""));
+        }
+    }
+
     async fn on_event(self: &Arc<Self>, name: &str, raw: &serde_json::Value) {
         let ev = Event::new(name, raw);
         let channel = ev.channel();
+        self.note_language(&ev);
         let bot_user_id = self.bot_user_id.lock().await.clone();
 
         // The bot was brought into a channel: the gateway decides who handles it. Nothing downstream
@@ -3974,6 +4002,25 @@ impl Fleet {
     }
 
     pub(crate) async fn on_machine_frame(self: &Arc<Self>, bridge_id: &str, frame: link::LinkFrame) {
+        // A command typed in a thread on a machine is answered there, in that thread's language
+        use link::LinkFrame as F;
+        let at = match &frame {
+            F::ProjectSet { channel, thread_ts, .. }
+            | F::Routes { channel, thread_ts }
+            | F::Machines { channel, thread_ts }
+            | F::SetHome { channel, thread_ts }
+            | F::PwdOn { channel, thread_ts, .. }
+            | F::StartUpdate { channel, thread_ts, .. }
+            | F::RenameMachine { channel, thread_ts, .. } => Some((channel.clone(), thread_ts.clone())),
+            _ => None,
+        };
+        match at {
+            Some((c, t)) => crate::bridge::thread_lang::scoped(&c, &t, self.on_machine_frame_here(bridge_id, frame)).await,
+            None => self.on_machine_frame_here(bridge_id, frame).await,
+        }
+    }
+
+    async fn on_machine_frame_here(self: &Arc<Self>, bridge_id: &str, frame: link::LinkFrame) {
         match frame {
             link::LinkFrame::ProjectSet {
                 channel,
@@ -5284,13 +5331,23 @@ impl Fleet {
             .await;
         // Shown under the heading: people see what the gateway checked, and the next hop finds it
         // there when its agent passes this request on
-        let named = owner_post_lines(&quotes);
+        // **Each line in the language of the thread it goes to**: the line saying it was asked in the
+        // asking thread's, the request in the asked thread's (a new one: the request's own language)
+        use crate::bridge::thread_lang;
+        let origin_lang = thread_lang::of(from_channel, from_thread, None).await;
+        let asked_lang = match to_thread {
+            Some(thread) => {
+                thread_lang::note(to_channel, thread, text);
+                thread_lang::of(to_channel, thread, Some((from_channel, from_thread))).await
+            }
+            None => thread_lang::detect(text).unwrap_or(origin_lang),
+        };
+        let named = crate::i18n::with(asked_lang, || owner_post_lines(&quotes));
         // Into the asking agent's own channel: a split, not an ask. The threads stay unlinked
         if to_channel == from_channel {
             let shown_title = given.map(str::to_string).or_else(|| (!title.is_empty()).then(|| title.clone()));
-            return self
-                .hand_over_task(from_channel, from_thread, to_thread, text, shown_title.as_deref(), &named, quotes, auto)
-                .await;
+            let hand = self.hand_over_task(from_channel, from_thread, to_thread, text, shown_title.as_deref(), &named, quotes, auto);
+            return crate::i18n::scoped(asked_lang, hand).await;
         }
         if let Some(thread) = to_thread {
             // The thread must be the one asked **in that channel** (a ts is only unique within a channel)
@@ -5349,11 +5406,13 @@ impl Fleet {
             if let Some(prev) = row.as_ref().filter(|r| crate::bridge::asks::takes_over(r, from_channel, from_thread)) {
                 self.take_over_ask(to_channel, thread, prev, from_thread).await;
             }
-            let (line, line_link) = self.post_asked_line(from_channel, from_thread, to_channel, &title, true).await?;
-            let shown = format!("{}{named}\n\n{text}", ask_heading(given, from_channel, &line_link, true));
+            let (line, line_link) =
+                crate::i18n::scoped(origin_lang, self.post_asked_line(from_channel, from_thread, to_channel, &title, true)).await?;
+            let heading = crate::i18n::with(asked_lang, || ask_heading(given, from_channel, &line_link, true));
+            let shown = format!("{heading}{named}\n\n{text}");
             let ts = crate::bridge::turn::post_chunked(self.api.as_ref(), self.dir.path(), to_channel, &shown, Some(thread), true).await?;
             let permalink = self.api.get_permalink(to_channel, &ts).await.unwrap_or_default();
-            self.finish_asked_line(from_channel, &line, to_channel, &title, &permalink, true).await;
+            crate::i18n::scoped(origin_lang, self.finish_asked_line(from_channel, &line, to_channel, &title, &permalink, true)).await;
             let text = match &middles {
                 Some(_) => format!("{DIRECT_NOTE}\n{text}"),
                 None => text.to_string(),
@@ -5391,15 +5450,18 @@ impl Fleet {
         // cannot happen, or the asker is told "failed" about a request that sits there anyway
         self.agent_route(to_channel, "").await?;
         // The line in the asking thread comes first, so the request can point at **where** it was asked
-        let (line, line_link) = self.post_asked_line(from_channel, from_thread, to_channel, &title, false).await?;
+        let (line, line_link) =
+            crate::i18n::scoped(origin_lang, self.post_asked_line(from_channel, from_thread, to_channel, &title, false)).await?;
         // **One message**: the heading and the request together start the thread (a request split from
         // its heading reads like a reply). Only what does not fit continues inside the thread
-        let shown = format!("{}{named}\n\n{text}", ask_heading(given, from_channel, &line_link, false));
+        let heading = crate::i18n::with(asked_lang, || ask_heading(given, from_channel, &line_link, false));
+        let shown = format!("{heading}{named}\n\n{text}");
         let mut parts = self.chunks(&shown).into_iter();
         let root = self
             .api
             .post_markdown(to_channel, &parts.next().unwrap_or_default(), None)
             .await?;
+        thread_lang::set(to_channel, &root, asked_lang);
         for part in parts {
             self.api.post_markdown(to_channel, &part, Some(&root)).await?;
         }
@@ -5421,7 +5483,7 @@ impl Fleet {
         self.put_ask(to_channel, &root, row).await;
         self.poke_boards();
         let permalink = self.api.get_permalink(to_channel, &root).await.unwrap_or_default();
-        self.finish_asked_line(from_channel, &line, to_channel, &title, &permalink, false).await;
+        crate::i18n::scoped(origin_lang, self.finish_asked_line(from_channel, &line, to_channel, &title, &permalink, false)).await;
         let delivered = self
             .deliver_agent(AgentDelivery {
                 channel: to_channel.to_string(),
@@ -5811,7 +5873,9 @@ impl Fleet {
             let from_channel = &s.from_channel;
             // Short, in the words `exit` / `done` use: exited = its session ended, done = the thread
             // is finished too. Whether and when it picks up again, only where it can
-            let said = match s.canceled {
+            // In the closed thread's language
+            let lang = crate::bridge::thread_lang::of(&s.channel, &s.thread, None).await;
+            let said = crate::i18n::with(lang, || match s.canceled {
                 _ if s.cascaded && s.asker_exited => crate::t!(
                     "Session exited because the thread in <#{from_channel}> that asked for this was exited.",
                     "依頼元の <#{from_channel}> のスレッドのセッションが終わったので、このセッションも終えました。"
@@ -5822,12 +5886,11 @@ impl Fleet {
                 ),
                 false => crate::t!("Thread done and session exited by <#{from_channel}>.", "<#{from_channel}> がこのスレッドを完了にして、セッションを終えました。"),
                 true => crate::t!("Session exited by <#{from_channel}>.", "<#{from_channel}> がセッションを終えました。"),
-            };
+            });
             let said = if self.reopen_on() && (s.canceled || s.cascaded) {
-                let more = crate::t!(
-                    "It resumes when <#{from_channel}> sends a follow-up.",
-                    "<#{from_channel}> から続きが届けば再開します。"
-                );
+                let more = crate::i18n::with(lang, || {
+                    crate::t!("It resumes when <#{from_channel}> sends a follow-up.", "<#{from_channel}> から続きが届けば再開します。")
+                });
                 format!("{said} {more}")
             } else {
                 said
@@ -6331,10 +6394,12 @@ impl Fleet {
         if row.origin_closed {
             // Said once per request: the next answer finds `outstanding` already down
             if row.outstanding {
-                let said = crate::t!(
-                    "The thread that asked has ended, so this reply was not passed on.",
-                    "依頼元のスレッドは終了しているので、この返事は届けていません。"
-                );
+                let said = crate::i18n::with(crate::bridge::thread_lang::of(channel, thread, None).await, || {
+                    crate::t!(
+                        "The thread that asked has ended, so this reply was not passed on.",
+                        "依頼元のスレッドは終了しているので、この返事は届けていません。"
+                    )
+                });
                 self.post(channel, Some(thread), &said).await;
             }
             return;
@@ -6359,8 +6424,10 @@ impl Fleet {
         } else {
             self.api.get_permalink(channel, ts).await.unwrap_or_default()
         };
-        let (shown, for_agent, kind) = if outcome == "reply" {
-            let name = self.channel_label(channel).await;
+        let name = self.channel_label(channel).await;
+        // In the asking thread's language
+        let lang = crate::bridge::thread_lang::of(&row.channel, &row.thread_ts, None).await;
+        let (shown, for_agent, kind) = crate::i18n::with(lang, || if outcome == "reply" {
             // Which request it answers: a bare "Reply from #x" link left the reader guessing when a
             // thread had several asks out to the same channel
             let about = row.title.as_deref().filter(|t| !t.is_empty()).map(|t| format!(" — {t}")).unwrap_or_default();
@@ -6368,14 +6435,13 @@ impl Fleet {
             (shown, text, crate::chat::DeliveryKind::Reply)
         } else {
             let line = crate::bridge::asks::dead_end_line(outcome, &text);
-            let name = self.channel_label(channel).await;
             let shown = match outcome {
                 "delayed" => crate::t!(":hourglass: [Not delivered to {name} yet]({link}): {line}", ":hourglass: [{name} にまだ届いていません]({link}): {line}"),
                 "undelivered" => crate::t!(":warning: [Not delivered to {name}]({link}): {line}", ":warning: [{name} に届きませんでした]({link}): {line}"),
                 _ => crate::t!(":information_source: [No reply from {name}]({link}): {line}", ":information_source: [{name} から返事がありません]({link}): {line}"),
             };
             (shown, line, crate::chat::DeliveryKind::Notice)
-        };
+        });
         let Ok(posted) = self.api.post_markdown(&row.channel, &shown, Some(&row.thread_ts)).await else {
             rlog("error", &format!("ask: could not post to {}:{}", row.channel, row.thread_ts));
             return;
@@ -6665,7 +6731,8 @@ impl Fleet {
                 (Some(o), true) => format!("<@{o}> "),
                 _ => String::new(),
             };
-            let text = needs_human_text(&mention, &name, &link, what, todo);
+            let lang = crate::bridge::thread_lang::of(&t.channel, &t.thread_ts, None).await;
+            let text = crate::i18n::with(lang, || needs_human_text(&mention, &name, &link, what, todo));
             if let Err(e) = self.api.post_markdown(&t.channel, &text, Some(&t.thread_ts)).await {
                 rlog("error", &format!("ask: could not post to {}: {e}", t.channel));
             }
@@ -6688,7 +6755,8 @@ impl Fleet {
     /// closed with it (held by [`Self::tell_what_closed_with`]), as one post.
     async fn on_farewell(&self, channel: &str, thread: &str, line: &str, done: bool) {
         let lines = self.closed_with.lock().unwrap_or_else(|e| e.into_inner()).remove(&(channel.to_string(), thread.to_string())).unwrap_or_default();
-        let text = farewell_text(line, &lines, done);
+        let lang = crate::bridge::thread_lang::of(channel, thread, None).await;
+        let text = crate::i18n::with(lang, || farewell_text(line, &lines, done));
         if let Err(e) = self.api.post_markdown(channel, &text, Some(thread)).await {
             rlog("error", &format!("could not post to {channel}: {e}"));
         }
@@ -6913,10 +6981,10 @@ impl Fleet {
             if !self.thread_online(&origin, &origin_thread).await {
                 continue;
             }
-            let shown = crate::t!(
+            let shown = crate::i18n::with(crate::bridge::thread_lang::of(&origin, &origin_thread, None).await, || crate::t!(
                 ":information_source: {n} replies from <#{ch}> arrived while this thread's machine was away.",
                 ":information_source: このスレッドのマシンが離れている間に、<#{ch}> から返事が {n} 件届きました。"
-            );
+            ));
             let for_agent = format!(
                 "{n} replies from the other agent arrived while you were offline. Read them with \
                  fetch_messages (channel {ch}, thread_ts {ts})."
@@ -6961,10 +7029,10 @@ impl Fleet {
             .collect();
         for (ch, ts, origin, origin_thread) in hit {
             self.edit_ask(&ch, &ts, |r| r.outstanding = false).await;
-            let shown = crate::t!(
+            let shown = crate::i18n::with(crate::bridge::thread_lang::of(&origin, &origin_thread, None).await, || crate::t!(
                 ":information_source: The machine for <#{ch}> went offline while working on this request.",
                 ":information_source: 依頼の処理中に <#{ch}> のマシンがオフラインになりました。"
-            );
+            ));
             self.tell_origin(&origin, &origin_thread, &shown, crate::bridge::asks::OFFLINE_LINE).await;
         }
     }
@@ -13686,12 +13754,59 @@ mod ask_tests {
         assert!(kept.placed_of("C1:1.1").is_some_and(|(g, at)| !g.is_empty() && at == now + 31 * 60_000));
     }
 
+    /// Each line of an ask is in the language of the thread it is posted in: the line saying it was
+    /// asked in the asking thread's, the request in its own language (OPS-78).
+    #[tokio::test]
+    async fn each_line_of_an_ask_is_in_its_threads_language() {
+        use crate::i18n::Lang;
+        let r = rig("ask-langs", FakeChat::in_channels(&[("C2", "lead"), ("C3", "repo")]));
+        let _got = stall_machine(&r, Default::default());
+        // The Owner writes in Japanese in the asking thread
+        let post = serde_json::json!({"channel": "C1", "user": "U_OWNER", "text": "進捗を日本語で見せて", "ts": "1.2", "thread_ts": "1.1"});
+        r.fleet.on_event("message", &post).await;
+        assert_eq!(crate::bridge::thread_lang::recorded("C1", "1.1"), Some(Lang::Ja));
+        let ja = r.fleet.ask("C1", "1.1", "C2", None, "作業を計画してください", Some("計画"), &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        let en = r.fleet.ask("C1", "1.1", "C3", None, "please build the release", Some("build"), &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        let c = calls(&r.api);
+        assert!(c.iter().any(|c| c.starts_with("post_md C2 ") && c.contains("<#C1> からの依頼")), "{c:?}");
+        assert!(c.iter().any(|c| c.starts_with("post_md C3 ") && c.contains("request from <#C1>")), "an English request reads as English: {c:?}");
+        assert!(c.iter().filter(|c| c.contains("C1") && c.contains(":outbox_tray:")).all(|c| c.contains("に依頼")), "{c:?}");
+        assert!(c.iter().any(|c| c.contains("C1") && c.contains(":outbox_tray:")), "{c:?}");
+        assert_eq!(crate::bridge::thread_lang::recorded("C2", &ja), Some(Lang::Ja));
+        assert_eq!(crate::bridge::thread_lang::recorded("C3", &en), Some(Lang::En));
+        // Closing them: each closing line in the closed thread's language
+        r.fleet.end_ask("C1", "1.1", "C2", &ja, false).await.unwrap();
+        r.fleet.end_ask("C1", "1.1", "C3", &en, false).await.unwrap();
+        let c = calls(&r.api);
+        assert!(c.iter().any(|c| c.starts_with(&format!("post_md C2 {ja} ")) && c.contains("がこのスレッドを完了にして")), "{c:?}");
+        assert!(c.iter().any(|c| c.starts_with(&format!("post_md C3 {en} ")) && c.contains("Thread done and session exited by")), "{c:?}");
+    }
+
+    /// A thread with nothing on record (it predates this) is read from Slack once: the last post a
+    /// person wrote there decides (OPS-78).
+    #[tokio::test]
+    async fn a_thread_with_nothing_on_record_is_read_once() {
+        use crate::i18n::Lang;
+        let mut chat = FakeChat::default();
+        chat.msgs = vec![
+            crate::chat::FetchedMsg { ts: "1.1".into(), user: "U_OWNER".into(), text: "これを直して".into(), thread_ts: Some("1.1".into()) },
+                crate::chat::FetchedMsg { ts: "1.2".into(), user: "U_BOT".into(), text: "Working on it, will report back".into(), thread_ts: Some("1.1".into()) },
+                crate::chat::FetchedMsg { ts: "1.3".into(), user: "U_OWNER".into(), text: "ok".into(), thread_ts: Some("1.1".into()) },
+        ];
+        assert_eq!(crate::bridge::thread_lang::recorded("C9", "1.1"), None);
+        crate::bridge::thread_lang::open(None, Arc::new(chat), Some("U_BOT".into()));
+        assert_eq!(crate::bridge::thread_lang::of("C9", "1.1", None).await, Lang::Ja, "the bot's English and a bare ok say nothing");
+        assert_eq!(crate::bridge::thread_lang::recorded("C9", "1.1"), Some(Lang::Ja), "kept: not read again before it is old");
+    }
+
     /// A thread owing an answer whose own asks below are not moving is stopped, not waiting; a result
     /// left open reads as finished and waiting to be closed (OPS-66).
     #[tokio::test]
     async fn the_board_tells_stopped_from_waiting_and_finished() {
         let mut r = rig("board-states", FakeChat::in_channels(&[("C2", "lead"), ("C3", "repo")]));
-        stall_env(&r, "AGENTGW_ASK_BOARD=on\nAGENTGW_BOARD_LANG=ja\nAGENTGW_REPLY_KINDS=on\n");
+        stall_env(&r, "AGENTGW_ASK_BOARD=on\nAGENTGW_REPLY_KINDS=on\n");
+        // The asking thread is a Japanese one: its board is written in Japanese
+        crate::bridge::thread_lang::set("C1", "1.1", crate::i18n::Lang::Ja);
         std::fs::write(r.fleet.dir.path().join("ask-board-on"), "0").unwrap();
         let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
         let _got = stall_machine(&r, book.clone());

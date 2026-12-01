@@ -534,6 +534,17 @@ impl Bridge {
         sid: Option<&str>,
         farewell: Option<Farewell>,
     ) {
+        // What it posts is in the thread's language
+        let key2 = key.clone();
+        crate::bridge::thread_lang::scoped_key(Some(&key2), self.terminate_here(key, sid, farewell)).await
+    }
+
+    async fn terminate_here(
+        &mut self,
+        key: &ThreadKey,
+        sid: Option<&str>,
+        farewell: Option<Farewell>,
+    ) {
         let ctx = LogCtx {
             session_id: sid.map(str::to_string),
             thread_key: Some(key.clone()),

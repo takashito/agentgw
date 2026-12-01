@@ -948,6 +948,7 @@ pub fn is_gateway_notice(text: &str) -> bool {
         ":outbox_tray:",
         ":clipboard: *Asks from this thread*",
         ":clipboard: *このスレッドからの依頼*",
+        ":clipboard: *このスレッドから出した依頼",
         ":white_check_mark: *Progress in ",
         ":black_square_for_stop: *Progress in ",
         ":hourglass_flowing_sand: *Progress in ",
