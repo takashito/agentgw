@@ -113,6 +113,8 @@ pub enum FromRelay {
         quiet_updates: bool,
         /// The gateway's Owner (`None` = none yet, or an older gateway).
         owner: Option<String>,
+        /// The text for the end of every agent's system prompt (`None` = the gateway has none).
+        system_prompt: Option<String>,
     },
     /// One Slack event.
     Event {
@@ -312,12 +314,14 @@ impl FromRelay {
                 gateway,
                 quiet_updates,
                 owner,
+                system_prompt,
             } => FromRelay::Ready {
                 bot_token,
                 home,
                 gateway,
                 quiet_updates,
                 owner,
+                system_prompt,
             },
             F::Event { name, event } => FromRelay::Event { name, event },
             F::Action { action, body } => FromRelay::Action { action, body },

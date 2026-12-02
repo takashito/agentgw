@@ -10,6 +10,7 @@ in [README.md](README.md#release-notes).
 
 ### Added
 - `AGENTGW_PLAN_REPORTS` (in the gateway's `.env`; `off` by default, `observe` or `on`): when the Claude doing a request keeps a task list, the thread that made the request is told each time an item is finished or the list changes, with the whole list and what is done. Unlike a progress report, this makes the Claude in that thread respond, so it can check the work step by step. The same list also shows in the progress copy in that thread. Only channels whose topic includes `role=repo` send these. Agents started by agentgw now have Claude Code's task-list tools, which current models do not get by default.
+- `AGENTGW_SYSTEM_PROMPT_FILE` (in the gateway's `.env`): a file whose text every Claude that agentgw starts gets at the end of its system prompt, on the gateway and on every machine. The gateway hands the text to each machine whenever it connects, so all of them use the same words. If there is no such file, agents start without it and the log says so.
 
 ### Changed
 - The list of threads working for a request (`AGENTGW_ASK_BOARD`) no longer sinks out of sight: when what it says changes and the conversation has moved on, it is posted again at the bottom of the thread and the old copy removed (at most every five minutes). It no longer shows the command each thread is running, and its wording says plainly which requests are working, waiting on requests of their own that are still moving, stopped without answering, finished and waiting to be closed, or closed.

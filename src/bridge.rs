@@ -1202,7 +1202,12 @@ impl Bridge {
         // Via Relay the bot token **comes in the handshake**, so the Api can only be built after it.
         // This is the only ordering difference from a direct connection.
         let (bot_token, link_home, gateway_name, relay_rx) = match &mode {
-            machine::Mode::Direct { bot_token, .. } => (bot_token.clone(), None, None, None),
+            machine::Mode::Direct { bot_token, .. } => {
+                // The gateway (or a Bridge on its own) reads the text for its agents' system prompt
+                // itself; machines take it from the handshake below
+                crate::system_prompt::load_source(&dir);
+                (bot_token.clone(), None, None, None)
+            }
             machine::Mode::Relay {
                 url,
                 api_token,
@@ -1217,8 +1222,9 @@ impl Bridge {
                 // Nothing can be written to Slack until the first Ready. **Wait**
                 let (token, home, gateway) = loop {
                     match rx.recv().await {
-                        Some(machine::FromRelay::Ready { bot_token, home, gateway, quiet_updates, owner }) => {
+                        Some(machine::FromRelay::Ready { bot_token, home, gateway, quiet_updates, owner, system_prompt }) => {
                             set_quiet_updates(quiet_updates);
+                            crate::system_prompt::adopt(&dir, system_prompt);
                             // Before the Bridge is built, so it starts with the gateway's Owner
                             adopt_owner(&dir, owner);
                             break (bot_token, home, gateway);
@@ -2106,8 +2112,9 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
         }
         // Comes with every handshake. Apply the home Relay holds to our current value
         // (a machine that missed a `set-home` catches up on reconnect)
-        machine::FromRelay::Ready { home, quiet_updates, owner, .. } => {
+        machine::FromRelay::Ready { home, quiet_updates, owner, system_prompt, .. } => {
             set_quiet_updates(quiet_updates);
+            crate::system_prompt::adopt(dir, system_prompt);
             if adopt_owner(dir, owner) | adopt_home(dir, home) {
                 let _ = reload.send(()).await;
             }

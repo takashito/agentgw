@@ -100,6 +100,11 @@ pub mod link {
             /// one itself. Missing = no Owner yet, or an older gateway (the machine keeps what it has).
             #[serde(default, skip_serializing_if = "Option::is_none")]
             owner: Option<String>,
+            /// The text every agent gets at the end of its system prompt (`system_prompt`), read by the
+            /// gateway from its one source on every handshake, so every machine starts its agents with
+            /// the same words. Missing = the gateway has none: the machine drops its copy too.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            system_prompt: Option<String>,
         },
         /// Forward one Slack event to the machine in charge of that channel.
         ///
@@ -715,6 +720,7 @@ pub mod link {
                     gateway: Some("hub".into()),
                     quiet_updates: true,
                     owner: Some("U_OWNER".into()),
+                    system_prompt: Some("# rules".into()),
                 },
                 LinkFrame::Ready {
                     bot_token: "xoxb-1".into(),
@@ -722,6 +728,7 @@ pub mod link {
                     gateway: None,
                     quiet_updates: false,
                     owner: None,
+                    system_prompt: None,
                 },
                 LinkFrame::Event {
                     name: "message".into(),
@@ -812,6 +819,7 @@ pub mod link {
                 gateway: None,
                 quiet_updates: false,
                 owner: None,
+                system_prompt: None,
             };
             assert_eq!(encode(&f), r#"{"t":"ready","bot_token":"xoxb-1"}"#);
         }
@@ -3179,6 +3187,7 @@ impl Fleet {
             gateway: Some(self.self_id.clone()),
             quiet_updates: crate::bridge::quiet_updates(),
             owner: self.owner(),
+            system_prompt: crate::system_prompt::load_source(&self.dir),
         });
         // Replies that waited for an asking machine to come back
         self.catch_up_asks().await;
@@ -8281,6 +8290,7 @@ mod tests {
             gateway: Some("vps".into()),
             quiet_updates: crate::bridge::quiet_updates(),
             owner: None,
+            system_prompt: None,
         }
     }
 

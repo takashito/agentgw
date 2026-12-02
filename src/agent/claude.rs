@@ -143,6 +143,7 @@ impl Claude {
         mode: &SessionMode,
         hooks_file: &str,
         mcp_config: &str,
+        system_prompt: Option<&str>,
         prompt: &str,
     ) -> String {
         format!(
@@ -151,8 +152,11 @@ impl Claude {
             // The folder's .mcp.json approval dialog is settled by `enableAllProjectMcpServers`
             // in the --settings file, so it never waits on screen.
             "AGENTGW_SESSION_ID={} claude --settings {hooks_file} --mcp-config {mcp_config} \
-             {} {}",
+             {}{} {}",
             mode.session_id(),
+            system_prompt
+                .map(|f| format!("--append-system-prompt-file {} ", Self::single_quote(f)))
+                .unwrap_or_default(),
             mode.flag(),
             Self::single_quote(prompt)
         )
@@ -174,15 +178,19 @@ impl Claude {
         mode: &SessionMode,
         hooks_file: &str,
         mcp_config: &str,
+        system_prompt: Option<&str>,
         prompt_file: &str,
     ) -> String {
         let q = Self::pwsh_quote;
         format!(
-            "$env:AGENTGW_SESSION_ID={}; & {} --settings {} --mcp-config {} {} (Get-Content -Raw -Encoding UTF8 -LiteralPath {})",
+            "$env:AGENTGW_SESSION_ID={}; & {} --settings {} --mcp-config {} {}{} (Get-Content -Raw -Encoding UTF8 -LiteralPath {})",
             q(mode.session_id()),
             q(claude),
             q(hooks_file),
             q(mcp_config),
+            system_prompt
+                .map(|f| format!("--append-system-prompt-file {} ", q(f)))
+                .unwrap_or_default(),
             mode.flag(),
             q(prompt_file),
         )
@@ -323,10 +331,12 @@ impl Claude {
             );
         }
         let tz = crate::clock::tz_env();
+        // The rules every agent writes by, at the end of its system prompt (`system_prompt`)
+        let system_prompt = crate::system_prompt::for_spawn();
         #[cfg(not(windows))]
         let line = Self::with_zone_sh(
             tz.as_deref(),
-            self.launch_line(&mode, &req.hooks_file, &req.mcp_config, &prompt),
+            self.launch_line(&mode, &req.hooks_file, &req.mcp_config, system_prompt.as_deref(), &prompt),
         );
         #[cfg(windows)]
         let line = Self::with_zone_pwsh(
@@ -336,6 +346,7 @@ impl Claude {
                 &mode,
                 &req.hooks_file,
                 &req.mcp_config,
+                system_prompt.as_deref(),
                 &Self::write_prompt_file(&req.hooks_file, mode.session_id(), &prompt)?,
             ),
         );
@@ -2426,6 +2437,7 @@ mod tests {
             &SessionMode::New("sid-1".into()),
             "/st/worker-hooks.json",
             "/st/mcp/sid-1.json",
+            None,
             "it's here",
         );
         assert_eq!(
@@ -2436,6 +2448,19 @@ mod tests {
         );
         // The worker reads the user's MCP setup like a plain `claude`: never isolate it again
         assert!(!line.contains("--strict-mcp-config"), "{line}");
+        // With the rules for the system prompt: before the session flag, quoted
+        let line = quiet().launch_line(
+            &SessionMode::Resume("sid-1".into()),
+            "/st/h.json",
+            "/st/m.json",
+            Some("/st/system-prompt.md"),
+            "x",
+        );
+        assert_eq!(
+            line,
+            "AGENTGW_SESSION_ID=sid-1 claude --settings /st/h.json --mcp-config /st/m.json \
+             --append-system-prompt-file '/st/system-prompt.md' --resume sid-1 'x'"
+        );
     }
 
     /// The launch line built from `SpawnReq` has the same shape as the string the old `src/worker.rs`
@@ -2449,14 +2474,28 @@ mod tests {
             &SessionMode::New("sid-1".into()),
             r"C:\rt\worker-hooks.json",
             r"C:\rt\mcp\sid-1.json",
+            None,
             r"C:\rt\prompts\sid-1.txt",
         );
         assert_eq!(
             line,
             r"$env:AGENTGW_SESSION_ID='sid-1'; & 'C:\Users\o''neil\.local\bin\claude.exe' --settings 'C:\rt\worker-hooks.json' --mcp-config 'C:\rt\mcp\sid-1.json' --session-id sid-1 (Get-Content -Raw -Encoding UTF8 -LiteralPath 'C:\rt\prompts\sid-1.txt')"
         );
-        let resume = Claude::launch_line_pwsh("claude.exe", &SessionMode::Resume("old".into()), "h", "m", "p");
+        let resume = Claude::launch_line_pwsh("claude.exe", &SessionMode::Resume("old".into()), "h", "m", None, "p");
         assert!(resume.contains(" --resume old "), "{resume}");
+        // The rules for the system prompt go before the session flag, quoted like every path
+        let with = Claude::launch_line_pwsh(
+            "claude.exe",
+            &SessionMode::New("s".into()),
+            "h",
+            "m",
+            Some(r"C:\Users\o'neil\AppData\Local\agentgw\system-prompt.md"),
+            "p",
+        );
+        assert!(
+            with.contains(r" --mcp-config 'm' --append-system-prompt-file 'C:\Users\o''neil\AppData\Local\agentgw\system-prompt.md' --session-id s "),
+            "{with}"
+        );
     }
 
     /// The Owner's zone rides in front of the launch line as `AGENTGW_TZ`, for hooks to read; with no
@@ -3477,6 +3516,7 @@ mod tests {
             &SessionMode::Resume("sid-2".into()),
             &r.hooks_file,
             &r.mcp_config,
+            None,
             &format!(
                 "{}\n\n{}",
                 Claude::moved_notice(r.moved_from.as_ref().unwrap(), &r.cwd),
@@ -3501,6 +3541,7 @@ mod tests {
             &SessionMode::New("sid-1".into()),
             &r.hooks_file,
             &r.mcp_config,
+            None,
             r.prompt.as_deref().unwrap(),
         );
         assert!(!line.contains("has been moved"), "{line}");
