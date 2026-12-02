@@ -3449,7 +3449,7 @@ impl Bridge {
         // **Drawn again in the language of the thread the copy is posted in**: the progress message
         // itself speaks the asked thread's language, and the copy is read in the asking thread
         let lang = crate::bridge::thread_lang::current(&to.channel, &to.thread_ts);
-        let foreign = |t: &str| crate::bridge::thread_lang::detect(t).is_some_and(|l| l != lang);
+        let foreign = |t: &str| crate::bridge::thread_lang::main_language(t).is_some_and(|l| l != lang);
         let (redrawn, left_out) = match self.sticky.blocks_in(key, lang, foreign) {
             Some((b, d)) => (Some(b), d),
             None => (None, false),

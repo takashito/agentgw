@@ -352,7 +352,14 @@ fn fallback(m: &Mirror) -> String {
         End::Closed => crate::t!("⏹ Progress in the asked thread{about} — closed", "⏹ 依頼先のスレッドの途中経過{about} — 閉じられました"),
         End::Open => crate::t!("⏳ Progress in the asked thread{about}", "⏳ 依頼先のスレッドの途中経過{about}"),
     };
-    let first = m.progress.as_deref().and_then(|p| p.trim().lines().next()).map(|l| clip_chars(l, 150));
+    // The agent's report only when it is in the language the copy is drawn in (as in `render`)
+    let lang = crate::i18n::lang();
+    let first = m
+        .progress
+        .as_deref()
+        .filter(|p| !crate::bridge::thread_lang::main_language(p).is_some_and(|l| l != lang))
+        .and_then(|p| p.trim().lines().next())
+        .map(|l| clip_chars(l, 150));
     let text = match first {
         Some(l) if !l.is_empty() => format!("{head}\n{l}"),
         _ => head,
@@ -434,7 +441,7 @@ fn render(m: &Mirror) -> Value {
     // **Only words in the language of the thread the copy is in**: the agent's own report in another
     // language is left out like its words between steps, with a line saying where they are
     let lang = crate::i18n::lang();
-    let foreign = |t: &str| crate::bridge::thread_lang::detect(t).is_some_and(|l| l != lang);
+    let foreign = |t: &str| crate::bridge::thread_lang::main_language(t).is_some_and(|l| l != lang);
     let mut left_out = m.left_out;
     if let Some(p) = m.progress.as_deref().filter(|p| !p.trim().is_empty()) {
         if foreign(p) {
@@ -503,6 +510,38 @@ mod tests {
         }
     }
 
+    /// The thread the copy is in switches Japanese → English → Japanese: each rewrite of the copy is
+    /// wholly in the language of the moment, frame and the agent's words alike (OPS-78, case 1).
+    #[test]
+    fn a_copy_rewritten_after_its_thread_switched_language_is_wholly_in_the_new_one() {
+        use crate::chat::slack::sticky::{AgentRef, StickyBoard, ToolStatus};
+        use crate::i18n::Lang;
+        let asked = ThreadKey::new("C2", "2.1");
+        let mut sticky = StickyBoard::default();
+        let none = serde_json::Value::Null;
+        sticky.upsert_tool(&asked, "t1", "Bash", "cargo test", ToolStatus::Done, &AgentRef::default(), &none);
+        sticky.push_narration(&asked, "結果を見て、スレッドに報告します");
+        sticky.push_narration(&asked, "Now I will look at the results and report back");
+        let mut book = MirrorBook::default();
+        let mut now = OPEN_AFTER_MS + 1;
+        for (lang, other) in [(Lang::Ja, Lang::En), (Lang::En, Lang::Ja), (Lang::Ja, Lang::En)] {
+            crate::bridge::thread_lang::set("C1", "1.1", lang);
+            let foreign = |t: &str| crate::bridge::thread_lang::main_language(t).is_some_and(|l| l != lang);
+            let (blocks, left) = sticky.blocks_in(&asked, lang, foreign).unwrap();
+            book.on_sticky(&asked, to(), &blocks, 0);
+            book.left_out(&asked, left);
+            book.on_progress(&asked, to(), "半分まで終わりました。試験は通っています。", 0);
+            let f = book.take_dirty(now).pop().unwrap_or_else(|| panic!("{lang:?}: nothing drawn"));
+            book.set_posted(&asked, Some("9.9".into()), Some("https://slack/C2/2.1".into()));
+            now += MIN_GAP_MS + 1;
+            let mut texts = vec![f.text.clone()];
+            all_texts(&f.blocks, &mut texts);
+            for t in &texts {
+                assert_ne!(crate::bridge::thread_lang::main_language(t), Some(other), "{lang:?}: {t}\n{:#}", f.blocks);
+            }
+        }
+    }
+
     /// The copy of an asked thread's progress, drawn for a Japanese and for an English asking thread,
     /// open and then closed: **every text in its blocks** is in that thread's language — the rows
     /// agentgw draws, the heading, the agent's report and the line that stands for what was left out
@@ -524,7 +563,7 @@ mod tests {
             (Lang::En, "Half way there; the tests pass so far.", Lang::Ja),
         ] {
             crate::bridge::thread_lang::set("C1", "1.1", lang);
-            let foreign = |t: &str| crate::bridge::thread_lang::detect(t).is_some_and(|l| l != lang);
+            let foreign = |t: &str| crate::bridge::thread_lang::main_language(t).is_some_and(|l| l != lang);
             let (blocks, left) = sticky.blocks_in(&asked, lang, foreign).unwrap();
             assert!(left, "the agent's words in the other language were left out");
             let mut book = MirrorBook::default();
@@ -546,7 +585,7 @@ mod tests {
                 let mut texts = vec![f.text.clone()];
                 all_texts(&f.blocks, &mut texts);
                 for t in &texts {
-                    assert_ne!(crate::bridge::thread_lang::detect(t), Some(other), "{lang:?} {when}: {t}\n{:#}", f.blocks);
+                    assert_ne!(crate::bridge::thread_lang::main_language(t), Some(other), "{lang:?} {when}: {t}\n{:#}", f.blocks);
                 }
                 let joined = texts.join("\n");
                 assert!(joined.contains("cargo test") || joined.contains("ls -la"), "commands stay: {joined}");

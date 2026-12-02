@@ -303,24 +303,50 @@ pub fn from_posts(posts: &[FetchedMsg], bot_user_id: Option<&str>) -> Option<Lan
 /// Which language `text` is written in: Japanese for any Japanese letter, English for three English words
 /// or more, `None` for neither. Code, links, mentions and emoji codes are not read.
 pub fn detect(text: &str) -> Option<Lang> {
-    let plain = strip(text);
-    let japanese = plain.chars().any(|c| {
-        matches!(c as u32,
-            0x3040..=0x30FF   // hiragana, katakana
-            | 0x31F0..=0x31FF // katakana extensions
-            | 0x4E00..=0x9FFF // kanji
-            | 0x3400..=0x4DBF
-            | 0xFF66..=0xFF9F // half-width katakana
-        )
-    });
-    if japanese {
+    let (japanese, words) = counts(text);
+    if japanese > 0 {
         return Some(Lang::Ja);
     }
+    (words >= 3).then_some(Lang::En)
+}
+
+/// The **main** language of a text an agent wrote, for leaving out of a post what is not in its thread's
+/// language. Unlike [`detect`] (a person's post: any Japanese letter makes it Japanese), a Japanese
+/// sentence with English terms in it is Japanese, and an English sentence with one Japanese name in it
+/// is English: Japanese when its Japanese letters are at least as many as its English words (a Japanese
+/// word takes two or three letters), English when there are fewer and at least three English words,
+/// `None` when it cannot be told (a command, a tool name, a short line). Code, links, mentions and
+/// emoji codes are not counted.
+pub fn main_language(text: &str) -> Option<Lang> {
+    let (japanese, words) = counts(text);
+    match (japanese, words) {
+        (0, w) => (w >= 3).then_some(Lang::En),
+        (j, w) if j >= w => Some(Lang::Ja),
+        (_, w) if w >= 3 => Some(Lang::En),
+        _ => Some(Lang::Ja),
+    }
+}
+
+/// Japanese letters and English words (two letters or more) in `text`, code and links aside.
+fn counts(text: &str) -> (usize, usize) {
+    let plain = strip(text);
+    let japanese = plain
+        .chars()
+        .filter(|c| {
+            matches!(*c as u32,
+                0x3040..=0x30FF   // hiragana, katakana
+                | 0x31F0..=0x31FF // katakana extensions
+                | 0x4E00..=0x9FFF // kanji
+                | 0x3400..=0x4DBF
+                | 0xFF66..=0xFF9F // half-width katakana
+            ) && *c != '・' && *c != 'ー'
+        })
+        .count();
     let words = plain
         .split(|c: char| !c.is_ascii_alphabetic() && c != '\'')
         .filter(|w| w.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2)
         .count();
-    (words >= 3).then_some(Lang::En)
+    (japanese, words)
 }
 
 /// `text` without code (fenced and inline), `<…>` links and mentions, bare URLs and `:emoji:` codes.
@@ -369,6 +395,26 @@ mod tests {
         assert_eq!(detect("デプロイして"), Some(Lang::Ja));
         assert_eq!(detect("please deploy it now"), Some(Lang::En));
         assert_eq!(detect("fix `cargo test` and https://x.example/a 確認"), Some(Lang::Ja));
+    }
+
+    /// A person's post with both languages makes the thread Japanese (any Japanese letter), but an
+    /// agent's sentence goes by its main language (OPS-78, cases 2 and 4).
+    #[test]
+    fn a_mixed_sentence_goes_by_its_main_language_and_a_mixed_post_by_any_japanese() {
+        // 2: a person's post
+        assert_eq!(detect("please check the 日本語 button again"), Some(Lang::Ja));
+        // 4: an agent's sentence
+        assert_eq!(main_language("PR を merge して CI の test を rerun する"), Some(Lang::Ja), "Japanese with English terms");
+        assert_eq!(main_language("WORK-366 の検収は、nucbox の usage limit で止まっています"), Some(Lang::Ja));
+        assert_eq!(
+            main_language("the only Japanese left is email subjects and the \"日本語\" button"),
+            Some(Lang::En),
+            "English with one Japanese name"
+        );
+        assert_eq!(main_language("Now I will look at the results"), Some(Lang::En));
+        assert_eq!(main_language("`cargo test --release`"), None, "a command says nothing");
+        assert_eq!(main_language("ok done"), None, "two words say nothing");
+        assert_eq!(main_language("結果を見ます"), Some(Lang::Ja));
     }
 
     #[test]

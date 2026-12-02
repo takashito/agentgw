@@ -596,12 +596,7 @@ impl StickyBoard {
             s.posting = s.posted_ts.is_none();
             s.last_flush_ms = Some(now_ms);
             // In the language of the thread it is posted in
-            let lang = crate::bridge::thread_lang::current_key(key);
-            out.push((
-                key.clone(),
-                s.posted_ts.clone(),
-                crate::i18n::with(lang, || Self::capped(Self::blocks_of(&s.items, s.perm_timed_out))),
-            ));
+            out.push((key.clone(), s.posted_ts.clone(), Self::draw_own(&s.items, s.perm_timed_out, key)));
         }
         out
     }
@@ -615,10 +610,43 @@ impl StickyBoard {
     /// no progress message.
     pub fn blocks_in(&self, key: &ThreadKey, lang: crate::i18n::Lang, foreign: impl Fn(&str) -> bool) -> Option<(serde_json::Value, bool)> {
         let s = self.stickies.get(key)?;
-        let kept: Vec<RenderItem> =
-            s.items.iter().filter(|it| !matches!(it, RenderItem::Narration { text } if foreign(text))).cloned().collect();
-        let dropped = kept.len() < s.items.len();
+        let (kept, dropped) = Self::without_foreign(&s.items, foreign);
         Some((crate::i18n::with(lang, || Self::capped(Self::blocks_of(&kept, s.perm_timed_out))), dropped))
+    }
+
+    /// `items` without the agent's words whose language `foreign` says is not the thread's; `true` when
+    /// some were left out.
+    fn without_foreign(items: &[RenderItem], foreign: impl Fn(&str) -> bool) -> (Vec<RenderItem>, bool) {
+        let kept: Vec<RenderItem> =
+            items.iter().filter(|it| !matches!(it, RenderItem::Narration { text } if foreign(text))).cloned().collect();
+        let dropped = kept.len() < items.len();
+        (kept, dropped)
+    }
+
+    /// The progress message for its own thread, drawn whole in `lang` each time: what the agent wrote
+    /// in another language (before the people there changed language, say) is left out, with a line
+    /// saying so, so **one post never mixes two languages**.
+    /// Only a thread whose language is on record has words left out: one nobody has said anything of
+    /// yet keeps all it has.
+    fn draw_own(items: &[RenderItem], perm_timed_out: bool, key: &ThreadKey) -> serde_json::Value {
+        let lang = crate::bridge::thread_lang::current_key(key);
+        let known = match key.split() {
+            (ch, Some(ts)) => crate::bridge::thread_lang::recorded(&ch, &ts).is_some(),
+            _ => false,
+        };
+        let (kept, dropped) = Self::without_foreign(items, |t| {
+            known && crate::bridge::thread_lang::main_language(t).is_some_and(|l| l != lang)
+        });
+        crate::i18n::with(lang, || {
+            let mut blocks = Self::blocks_of(&kept, perm_timed_out);
+            if dropped {
+                blocks.push(Self::markdown_block(&crate::t!(
+                    "(What was written here in another language is left out)",
+                    "(ほかの言語で書かれた文は省きました)"
+                )));
+            }
+            Self::capped(blocks)
+        })
     }
 
     pub fn take_final(&mut self, key: &ThreadKey) -> Option<(Option<String>, serde_json::Value)> {
@@ -640,11 +668,7 @@ impl StickyBoard {
         s.dirty = false;
         // Like `take_dirty`: a first post is out from here, so a take-down waits for its ts
         s.posting = s.posted_ts.is_none();
-        let lang = crate::bridge::thread_lang::current_key(key);
-        Some((
-            s.posted_ts.clone(),
-            crate::i18n::with(lang, || Self::capped(Self::blocks_of(&s.items, s.perm_timed_out))),
-        ))
+        Some((s.posted_ts.clone(), Self::draw_own(&s.items, s.perm_timed_out, key)))
     }
 
     /// Slack takes at most 50 blocks in one message. Finished rows fold into a card, so a turn
@@ -1716,6 +1740,53 @@ mod tests {
         assert!(body.contains("•  Read /a.rs"), "{body}");
         assert!(body.contains("×  Read /c.rs"), "{body}");
         assert!(body.contains("1 failed"), "{body}");
+    }
+
+    /// Every text a block carries (`text` and `title`, at any depth).
+    fn all_texts(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, x) in map {
+                    match x {
+                        serde_json::Value::String(s) if k == "text" || k == "title" => out.push(s.clone()),
+                        _ => all_texts(x, out),
+                    }
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| all_texts(x, out)),
+            _ => {}
+        }
+    }
+
+    /// The people in a thread switch Japanese → English → Japanese: each redraw of its progress message
+    /// is wholly in the language of the moment — agentgw's rows and the agent's words alike (what it
+    /// wrote in the other language is left out, with a line) — never the two mixed (OPS-78, case 1).
+    #[test]
+    fn a_thread_that_switches_language_gets_each_redraw_wholly_in_the_new_one() {
+        use crate::i18n::Lang;
+        let k = ThreadKey::new("C9", "9.1");
+        let mut b = StickyBoard::default();
+        b.tool_at(&k, "t1", "Read", "/src/a.rs", ToolStatus::Done);
+        b.push_narration(&k, "テストを走らせて、結果を見ます");
+        b.tool_at(&k, "t2", "Bash", "cargo test", ToolStatus::Done);
+        b.push_narration(&k, "Now I will look at the results and report back");
+        b.tool_at(&k, "t3", "Bash", "ls -la", ToolStatus::Pending);
+        for (lang, other, kept, line) in [
+            (Lang::Ja, Lang::En, "テストを走らせて", "ほかの言語で書かれた文は省きました"),
+            (Lang::En, Lang::Ja, "Now I will look", "another language is left out"),
+            (Lang::Ja, Lang::En, "テストを走らせて", "ほかの言語で書かれた文は省きました"),
+        ] {
+            crate::bridge::thread_lang::set("C9", "9.1", lang);
+            let blocks = StickyBoard::draw_own(&b.stickies[&k].items, false, &k);
+            let mut texts = Vec::new();
+            all_texts(&blocks, &mut texts);
+            for t in &texts {
+                assert_ne!(crate::bridge::thread_lang::main_language(t), Some(other), "{lang:?}: {t}\n{blocks:#}");
+            }
+            let joined = texts.join("\n");
+            assert!(joined.contains(kept) && joined.contains(line), "{lang:?}: {joined}");
+            assert!(joined.contains("ls -la"), "commands stay: {joined}");
+        }
     }
 
     #[test]
