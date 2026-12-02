@@ -84,6 +84,9 @@ struct Mirror {
     /// Some of what the agent wrote between steps was in another language than the thread the copy is
     /// in, and was left out of `sticky` (a line in the copy says where it is).
     left_out: bool,
+    /// The language `sticky` was drawn in. The whole copy is drawn in it, so a copy never mixes two
+    /// languages; when the thread's language changes, the rows are drawn again first.
+    drawn: Option<crate::i18n::Lang>,
 }
 
 /// One post to draw: a new one when `ts` is `None`.
@@ -140,6 +143,7 @@ impl MirrorBook {
             moved: (false, false),
             last_relocate_ms: None,
             left_out: false,
+            drawn: None,
         });
         m.to = to;
         m
@@ -147,6 +151,21 @@ impl MirrorBook {
 
     /// The asked thread drew its sticky: the copy follows.
     /// Whether the last progress message given ([`Self::on_sticky`]) had words of the agent left out.
+    /// The language the rows given last ([`Self::on_sticky`]) were drawn in.
+    pub fn drawn_in(&mut self, key: &ThreadKey, lang: crate::i18n::Lang) {
+        if let Some(m) = self.mirrors.get_mut(key)
+            && m.drawn != Some(lang)
+        {
+            m.drawn = Some(lang);
+            m.dirty = true;
+        }
+    }
+
+    /// Each copy with the thread it is posted in and the language its rows are drawn in.
+    pub fn languages(&self) -> Vec<(ThreadKey, Target, Option<crate::i18n::Lang>)> {
+        self.mirrors.iter().map(|(k, m)| (k.clone(), m.to.clone(), m.drawn)).collect()
+    }
+
     pub fn left_out(&mut self, key: &ThreadKey, yes: bool) {
         if let Some(m) = self.mirrors.get_mut(key)
             && m.left_out != yes
@@ -305,8 +324,9 @@ impl MirrorBook {
             m.dirty = false;
             m.posting = m.ts.is_none() || relocate;
             m.last_flush_ms = Some(now_ms);
-            // In the language of the thread it is copied into
-            let lang = crate::bridge::thread_lang::current(&m.to.channel, &m.to.thread_ts);
+            // In the language of the thread it is copied into: the one its rows were drawn in, so the
+            // heading and the rows never differ
+            let lang = m.drawn.unwrap_or_else(|| crate::bridge::thread_lang::current(&m.to.channel, &m.to.thread_ts));
             let (blocks, text) = crate::i18n::with(lang, || (render(m), fallback(m)));
             out.push(Flush {
                 key: key.clone(),
@@ -527,9 +547,21 @@ mod tests {
         for (lang, other) in [(Lang::Ja, Lang::En), (Lang::En, Lang::Ja), (Lang::Ja, Lang::En)] {
             crate::bridge::thread_lang::set("C1", "1.1", lang);
             let foreign = |t: &str| crate::bridge::thread_lang::main_language(t).is_some_and(|l| l != lang);
+            // First a rewrite before the rows are drawn again (the copy has not caught up with the
+            // switch yet): still one language, the one its rows are in
+            if now > OPEN_AFTER_MS + 1 {
+                book.touch(&asked);
+                let f = book.take_dirty(now).pop().unwrap_or_else(|| panic!("{lang:?}: nothing drawn"));
+                now += MIN_GAP_MS + 1;
+                let mut texts = vec![f.text.clone()];
+                all_texts(&f.blocks, &mut texts);
+                let langs: Vec<Lang> = texts.iter().filter_map(|t| crate::bridge::thread_lang::main_language(t)).collect();
+                assert!(langs.windows(2).all(|w| w[0] == w[1]), "{lang:?} before the rows are drawn again: {texts:?}");
+            }
             let (blocks, left) = sticky.blocks_in(&asked, lang, foreign).unwrap();
             book.on_sticky(&asked, to(), &blocks, 0);
             book.left_out(&asked, left);
+            book.drawn_in(&asked, lang);
             book.on_progress(&asked, to(), "半分まで終わりました。試験は通っています。", 0);
             let f = book.take_dirty(now).pop().unwrap_or_else(|| panic!("{lang:?}: nothing drawn"));
             book.set_posted(&asked, Some("9.9".into()), Some("https://slack/C2/2.1".into()));

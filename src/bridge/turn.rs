@@ -3457,6 +3457,9 @@ impl Bridge {
         if let Ok(mut m) = self.mirror.lock() {
             m.on_sticky(key, to, redrawn.as_ref().unwrap_or(blocks), now);
             m.left_out(key, left_out);
+            if redrawn.is_some() {
+                m.drawn_in(key, lang);
+            }
         }
     }
 
@@ -3506,6 +3509,20 @@ impl Bridge {
             for key in m.keys() {
                 if key.split().1.is_none_or(|root| self.mirror_target(&root).is_none()) {
                     m.close(&key);
+                }
+            }
+            // **The thread a copy is in changed language**: its rows are drawn again in the new one
+            // before anything is drawn, so the copy is rewritten whole in it (never half and half)
+            for (key, to, drawn) in m.languages() {
+                let lang = crate::bridge::thread_lang::current(&to.channel, &to.thread_ts);
+                if drawn.is_none_or(|d| d == lang) {
+                    continue;
+                }
+                let foreign = |t: &str| crate::bridge::thread_lang::main_language(t).is_some_and(|l| l != lang);
+                if let Some((blocks, left)) = self.sticky.blocks_in(&key, lang, foreign) {
+                    m.on_sticky(&key, to, &blocks, now);
+                    m.left_out(&key, left);
+                    m.drawn_in(&key, lang);
                 }
             }
             let flushes = m.take_dirty(now);
