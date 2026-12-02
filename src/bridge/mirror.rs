@@ -11,7 +11,9 @@
 //!
 //! What it promises:
 //! - **One post per ask round.** Each turn's sticky replaces the one before in the same post. A
-//!   final answer marks the post done and lets it go; work after that opens a new one below it.
+//!   final answer **deletes the post** (the answer itself is the news; a "done" copy left above it
+//!   only repeated it) and lets it go; work after that opens a new one below it. A close before an
+//!   answer leaves the post, drawn as stopped.
 //! - **No post for a quick answer.** The post opens with the first progress report, or once the
 //!   asked thread has been at work for [`OPEN_AFTER_MS`] — an ask answered in a minute adds nothing.
 //! - **Bounded.** Diffs are left out, at most [`MAX_STICKY_BLOCKS`] blocks of the sticky (the newest)
@@ -20,8 +22,9 @@
 //! - **Paced.** One rewrite per post every [`MIN_GAP_MS`] at most.
 //! - **Kept at the bottom.** A post rewritten in place sinks out of sight as the asking thread goes
 //!   on. When the copy changes and other posts have come after it, it is posted again at the bottom
-//!   and the old one deleted (so there is still one): at once for a new progress report, at most every
-//!   [`RELOCATE_GAP_MS`] for the rows of the sticky.
+//!   and the old one deleted (so there is still one) — **only for a new progress report or a change
+//!   of plan**. A change in the sticky's rows is written in place: each move is a new reply people
+//!   are told of, and rows change all the time.
 //! - **Masked.** Every text in the copy goes through [`crate::bridge::activity::redact`].
 //! - **The direct asker only.** A chain of asks shows each level's work one level up.
 
@@ -32,9 +35,6 @@ use std::collections::HashMap;
 /// A post is rewritten at most once in this long (ms). The sticky itself goes once a second; the
 /// copy is read by someone checking in, not watching every row.
 pub const MIN_GAP_MS: u64 = 3_000;
-/// A copy whose sticky rows changed is moved to the bottom at most this often (ms); a new progress
-/// report moves it at once.
-pub const RELOCATE_GAP_MS: u64 = 60_000;
 /// An ask with no progress report gets its post once its thread has been at work this long (ms).
 pub const OPEN_AFTER_MS: u64 = 120_000;
 /// The progress report is cut to this many lines…
@@ -78,9 +78,8 @@ struct Mirror {
     since_ms: u64,
     /// A progress report came: the post opens without waiting for [`OPEN_AFTER_MS`].
     open_now: bool,
-    /// The copy changed since it was last checked for being at the bottom; `.1` = by a new progress report.
-    moved: (bool, bool),
-    last_relocate_ms: Option<u64>,
+    /// A new progress report or a change of plan came since the copy was last put at the bottom.
+    moved: bool,
     /// Some of what the agent wrote between steps was in another language than the thread the copy is
     /// in, and was left out of `sticky` (a line in the copy says where it is).
     left_out: bool,
@@ -140,8 +139,7 @@ impl MirrorBook {
             last_flush_ms: None,
             since_ms: now_ms,
             open_now: false,
-            moved: (false, false),
-            last_relocate_ms: None,
+            moved: false,
             left_out: false,
             drawn: None,
         });
@@ -179,14 +177,13 @@ impl MirrorBook {
         let m = self.entry(key, to, now_ms);
         m.sticky = blocks.as_array().cloned().unwrap_or_default();
         m.dirty = true;
-        m.moved.0 = true;
     }
 
     /// The asked agent sent a progress report.
     pub fn on_progress(&mut self, key: &ThreadKey, to: Target, text: &str, now_ms: u64) {
         let m = self.entry(key, to, now_ms);
         if m.progress.as_deref() != Some(text) {
-            m.moved = (true, true);
+            m.moved = true;
         }
         m.progress = Some(text.to_string());
         m.open_now = true;
@@ -201,12 +198,12 @@ impl MirrorBook {
             return;
         }
         m.plan = Some(plan.to_string());
-        m.moved = (true, true);
+        m.moved = true;
         m.open_now = true;
         m.dirty = true;
     }
 
-    /// The ask was answered. A post that is up is drawn once more as done; one never posted is dropped.
+    /// The ask was answered. A post that is up is deleted on the next round; one never posted is dropped.
     pub fn on_done(&mut self, key: &ThreadKey) {
         let Some(m) = self.mirrors.get_mut(key) else { return };
         if m.ts.is_none() && !m.posting {
@@ -301,25 +298,34 @@ impl MirrorBook {
         self.mirrors.get(key).and_then(|m| m.link.clone())
     }
 
-    /// What to draw now. A post marked done is let go once it is drawn.
+    /// What to draw now. A post that ended is let go once it is drawn; one answered ([`End::Done`]) is
+    /// to be deleted, not drawn (its `blocks` and `text` are empty).
     pub fn take_dirty(&mut self, now_ms: u64) -> Vec<Flush> {
         let mut out = Vec::new();
         let mut finished = Vec::new();
         for (key, m) in self.mirrors.iter_mut() {
-            if !m.dirty || m.posting || m.last_flush_ms.is_some_and(|t| now_ms.saturating_sub(t) < MIN_GAP_MS) {
+            if !m.dirty || m.posting {
+                continue;
+            }
+            if m.end == End::Done {
+                // Answered: the post comes down at once (no pacing — nothing is drawn). A first post
+                // that failed has nothing to take down
+                if let Some(ts) = m.ts.clone() {
+                    out.push(Flush { key: key.clone(), to: m.to.clone(), ts: Some(ts), blocks: Value::Null, text: String::new(), end: End::Done, relocate: false });
+                }
+                finished.push(key.clone());
+                continue;
+            }
+            if m.last_flush_ms.is_some_and(|t| now_ms.saturating_sub(t) < MIN_GAP_MS) {
                 continue;
             }
             if m.ts.is_none() && !m.open_now && now_ms.saturating_sub(m.since_ms) < OPEN_AFTER_MS {
                 continue;
             }
-            let relocate = m.ts.is_some()
-                && m.end == End::Open
-                && m.moved.0
-                && (m.moved.1 || m.last_relocate_ms.is_none_or(|t| now_ms.saturating_sub(t) >= RELOCATE_GAP_MS));
+            let relocate = m.ts.is_some() && m.end == End::Open && m.moved;
             // A new post is at the bottom already
             if relocate || m.ts.is_none() {
-                m.moved = (false, false);
-                m.last_relocate_ms = Some(now_ms);
+                m.moved = false;
             }
             m.dirty = false;
             m.posting = m.ts.is_none() || relocate;
@@ -610,9 +616,10 @@ mod tests {
             book.on_plan(&asked, to(), plan, 0);
             let open = book.take_dirty(OPEN_AFTER_MS + 1);
             book.set_posted(&asked, Some("9.9".into()), Some("https://slack/C2/2.1".into()));
-            book.on_done(&asked);
-            let done = book.take_dirty(OPEN_AFTER_MS + MIN_GAP_MS + 2);
-            for (when, flush) in [("open", open), ("done", done)] {
+            // Closed (an answered copy is deleted, not drawn)
+            book.close(&asked);
+            let closed = book.take_dirty(OPEN_AFTER_MS + MIN_GAP_MS + 2);
+            for (when, flush) in [("open", open), ("closed", closed)] {
                 let f = flush.first().unwrap_or_else(|| panic!("{lang:?} {when}: nothing drawn"));
                 let mut texts = vec![f.text.clone()];
                 all_texts(&f.blocks, &mut texts);
@@ -694,12 +701,12 @@ mod tests {
         b.set_posted(&key(), Some("1.5".into()), None);
         b.on_done(&key());
         let f = b.take_dirty(MIN_GAP_MS).remove(0);
-        assert!(f.end == End::Done && f.text.contains("✅"), "{}", f.text);
+        assert_eq!((f.end, f.ts.as_deref()), (End::Done, Some("1.5")), "the post to delete");
     }
 
-    /// A copy kept across a restart goes on in the same post, and its answer marks that post done.
+    /// A copy kept across a restart goes on in the same post, and its answer deletes that post.
     #[test]
-    fn a_restored_copy_is_rewritten_in_place_and_marked_done() {
+    fn a_restored_copy_is_rewritten_in_place_and_deleted_once_answered() {
         let mut b = MirrorBook::default();
         b.on_progress(&key(), to(), "first report", 0);
         b.take_dirty(0);
@@ -714,8 +721,6 @@ mod tests {
         let f = b.take_dirty(20).remove(0);
         assert_eq!(f.ts.as_deref(), Some("1.5"), "the same post");
         assert_eq!(f.end, End::Done);
-        let s = f.blocks.to_string();
-        assert!(s.contains("first report") && s.contains("https://slack/C2/2.1") && s.contains("white_check_mark"), "{s}");
         assert_eq!(b.take_released(), vec![key()]);
         assert!(b.records().is_empty());
     }
@@ -739,32 +744,41 @@ mod tests {
         assert!(b.take_dirty(OPEN_AFTER_MS * 2).is_empty());
     }
 
+    /// **Only a new report or a change of plan moves the post to the bottom.** The sticky's rows
+    /// change all the time; each move is a new reply people are told of, so rows are written in place
+    /// however long it has been.
     #[test]
-    fn a_new_report_asks_to_move_the_post_down_at_once_and_rows_once_a_minute() {
+    fn only_a_new_report_or_plan_moves_the_post_down_and_rows_never_do() {
+        const HOUR: u64 = 3_600_000;
         let mut b = MirrorBook::default();
         b.on_progress(&key(), to(), "a", 0);
         assert!(!b.take_dirty(0)[0].relocate, "a first post is at the bottom");
         b.set_posted(&key(), Some("1.5".into()), None);
-        // The sticky's rows: within the minute after the post, rewritten in place
+        // The sticky's rows, right away and an hour on: rewritten in place both times
         b.on_sticky(&key(), to(), &json!([card(1)]), MIN_GAP_MS);
         let f = b.take_dirty(MIN_GAP_MS).remove(0);
-        assert!(!f.relocate);
-        b.on_sticky(&key(), to(), &json!([card(2)]), RELOCATE_GAP_MS);
-        let f = b.take_dirty(RELOCATE_GAP_MS).remove(0);
-        assert!(f.relocate, "a minute on, the rows may move it");
-        // Held until it is known where the post went
-        b.on_progress(&key(), to(), "b", RELOCATE_GAP_MS + 1);
-        assert!(b.take_dirty(RELOCATE_GAP_MS + MIN_GAP_MS).is_empty());
-        b.set_posted(&key(), Some("1.9".into()), None);
-        // A new report moves it at once, from the new post
-        let f = b.take_dirty(RELOCATE_GAP_MS + MIN_GAP_MS).remove(0);
+        assert!(!f.relocate && f.ts.as_deref() == Some("1.5"));
+        b.on_sticky(&key(), to(), &json!([card(2)]), HOUR);
+        let f = b.take_dirty(HOUR).remove(0);
+        assert!(!f.relocate, "rows never move it, however long it has been");
+        // A new report moves it at once; held until it is known where the post went
+        b.on_progress(&key(), to(), "b", HOUR + 1);
+        let f = b.take_dirty(HOUR + MIN_GAP_MS).remove(0);
         assert!(f.relocate);
-        assert_eq!(f.ts.as_deref(), Some("1.9"));
+        b.on_sticky(&key(), to(), &json!([card(3)]), HOUR + MIN_GAP_MS + 1);
+        assert!(b.take_dirty(HOUR + 2 * MIN_GAP_MS).is_empty(), "held while it moves");
         b.set_posted(&key(), Some("1.9".into()), None);
-        // The same report again is no news
-        b.on_progress(&key(), to(), "b", RELOCATE_GAP_MS + 2 * MIN_GAP_MS);
-        assert!(!b.take_dirty(RELOCATE_GAP_MS + 2 * MIN_GAP_MS)[0].relocate);
-        assert_eq!(b.records()[0].1.ts, "1.9");
+        // The rows that came meanwhile go into the new post, in place
+        let f = b.take_dirty(HOUR + 2 * MIN_GAP_MS).remove(0);
+        assert!(!f.relocate);
+        assert_eq!(f.ts.as_deref(), Some("1.9"));
+        // The same report again is no news; a change of plan moves it
+        b.on_progress(&key(), to(), "b", HOUR + 3 * MIN_GAP_MS);
+        assert!(!b.take_dirty(HOUR + 3 * MIN_GAP_MS)[0].relocate);
+        b.on_plan(&key(), to(), "✓ 1. Read", HOUR + 4 * MIN_GAP_MS);
+        assert!(b.take_dirty(HOUR + 4 * MIN_GAP_MS)[0].relocate, "a step moves it");
+        b.set_posted(&key(), Some("2.0".into()), None);
+        assert_eq!(b.records()[0].1.ts, "2.0");
     }
 
     #[test]
@@ -778,17 +792,22 @@ mod tests {
         assert_eq!(b.take_dirty(MIN_GAP_MS).len(), 1);
     }
 
+    /// **An answer deletes the copy** (at once, not paced) and forgets its record; the next round opens
+    /// a new one.
     #[test]
-    fn an_answer_marks_the_post_done_once_and_the_next_round_opens_a_new_one() {
+    fn an_answer_deletes_the_post_and_the_next_round_opens_a_new_one() {
         let mut b = MirrorBook::default();
         b.on_progress(&key(), to(), "a", 0);
         b.take_dirty(0);
         b.set_posted(&key(), Some("1.5".into()), None);
         b.on_done(&key());
-        let f = b.take_dirty(MIN_GAP_MS);
-        assert_eq!(f[0].ts.as_deref(), Some("1.5"));
-        assert!(f[0].blocks.to_string().contains("white_check_mark"));
-        assert!(b.keys().is_empty());
+        let f = b.take_dirty(1);
+        assert_eq!(f.len(), 1, "taken down at once, not after the pacing gap");
+        assert_eq!((f[0].ts.as_deref(), f[0].end), (Some("1.5"), End::Done));
+        assert!(f[0].blocks.is_null() && f[0].text.is_empty(), "nothing is drawn");
+        assert!(b.keys().is_empty() && b.records().is_empty());
+        assert_eq!(b.take_released(), vec![key()], "its record is cleared");
+        assert!(b.take_dirty(MIN_GAP_MS).is_empty(), "deleted once");
         b.on_progress(&key(), to(), "again", MIN_GAP_MS + 1);
         assert_eq!(b.take_dirty(MIN_GAP_MS * 3)[0].ts, None);
     }
@@ -800,6 +819,26 @@ mod tests {
         b.on_done(&key());
         assert!(b.take_dirty(OPEN_AFTER_MS * 2).is_empty());
         assert!(b.keys().is_empty());
+    }
+
+    /// Answered while the first post is still on its way: it is deleted once its ts is back; a first
+    /// post that failed leaves nothing to delete.
+    #[test]
+    fn an_answer_during_the_first_post_deletes_it_once_it_is_up() {
+        let mut b = MirrorBook::default();
+        b.on_progress(&key(), to(), "a", 0);
+        b.take_dirty(0);
+        b.on_done(&key());
+        assert!(b.take_dirty(1).is_empty(), "held while it is posted");
+        b.set_posted(&key(), Some("1.5".into()), None);
+        let f = b.take_dirty(2);
+        assert_eq!((f[0].ts.as_deref(), f[0].end), (Some("1.5"), End::Done));
+        let mut b = MirrorBook::default();
+        b.on_progress(&key(), to(), "a", 0);
+        b.take_dirty(0);
+        b.on_done(&key());
+        b.set_posted(&key(), None, None);
+        assert!(b.take_dirty(MIN_GAP_MS).is_empty() && b.keys().is_empty());
     }
 
     #[test]

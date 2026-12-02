@@ -3538,12 +3538,12 @@ impl Bridge {
                 "bridge",
                 &format!(
                     "ask progress copy {} {}:{}{}{}: text={:?} blocks={}",
-                    if f.ts.is_some() { "update" } else { "post" },
+                    if f.end == crate::bridge::mirror::End::Done { "delete" } else if f.ts.is_some() { "update" } else { "post" },
                     f.to.channel,
                     f.to.thread_ts,
                     f.ts.as_deref().map(|t| format!(" {t}")).unwrap_or_default(),
                     match f.end {
-                        crate::bridge::mirror::End::Done => " (marked done)",
+                        crate::bridge::mirror::End::Done => " (answered: deleted)",
                         crate::bridge::mirror::End::Closed => " (marked closed)",
                         crate::bridge::mirror::End::Open => "",
                     },
@@ -3553,6 +3553,12 @@ impl Bridge {
             );
             tokio::spawn(async move {
                 match f.ts {
+                    // **Answered: the copy comes down.** The answer is posted in the asking thread; a
+                    // "done" copy above it only said the same thing again
+                    Some(ts) if f.end == crate::bridge::mirror::End::Done => match api.delete_message(&f.to.channel, &ts).await {
+                        Ok(()) => ctx.info("bridge", &format!("ask progress copy {ts} deleted from {}:{} (answered)", f.to.channel, f.to.thread_ts)),
+                        Err(e) => ctx.error("bridge", &format!("ask progress copy {ts} not deleted (answered): {e}")),
+                    },
                     // Posts came after the copy: post it again at the bottom and take the old one down
                     Some(ts) if f.relocate => {
                         let below = api.newer_in_thread(&f.to.channel, &f.to.thread_ts, &ts, 5).await;

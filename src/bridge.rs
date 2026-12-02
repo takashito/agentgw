@@ -3673,7 +3673,7 @@ mod tests {
     }
 
     /// A progress report in an asked thread is copied into the thread that asked, as one post
-    /// that is rewritten, secrets masked; the answer marks it done. Nothing is copied for a thread
+    /// that is rewritten, secrets masked; the answer deletes it. Nothing is copied for a thread
     /// nobody asked for.
     #[tokio::test]
     async fn an_asked_threads_progress_is_copied_into_the_asking_thread_as_one_post() {
@@ -3710,15 +3710,18 @@ mod tests {
         let ups: Vec<String> = slack.calls().into_iter().filter(|c| c.starts_with("update_blocks C_LAN ")).collect();
         assert!(ups.last().is_some_and(|u| u.contains("nearly there") && u.contains("https://slack/C_ADMIN/")), "{ups:?}");
         assert_eq!(slack.calls().iter().filter(|c| mirrored(c) && c.starts_with("post_blocks")).count(), 1, "one post");
-        // The answer marks it done, and then the copy is let go
+        // The answer deletes the copy (the post it was in), and then the copy is let go
+        let copy_ts = slack.calls().into_iter().rfind(|c| c.starts_with("update_blocks C_LAN ")).unwrap().split(' ').nth(2).unwrap().to_string();
+        let n = slack.calls().len();
         let mut d = dispo("reply", &[], Some("finished"), &sid);
         d.body.as_mut().unwrap().kind = "done".into();
         b.on_disposition(d).await;
-        clock.advance(crate::bridge::mirror::MIN_GAP_MS);
         b.flush_mirrors();
         settle().await;
-        let last = slack.calls().into_iter().rfind(|c| c.starts_with("update_blocks C_LAN ")).unwrap();
-        assert!(last.contains("white_check_mark"), "{last}");
+        let after: Vec<String> = slack.calls()[n..].to_vec();
+        assert!(after.contains(&format!("delete C_LAN {copy_ts}")), "{after:?}");
+        assert!(!after.iter().any(|c| c.starts_with("update_blocks C_LAN ") || c.starts_with("post_blocks C_LAN ") && c.contains("Progress")), "{after:?}");
+        assert!(b.threads.get(ROOT).unwrap().ask_copy.is_none(), "its record is cleared");
         let n = slack.calls().len();
         clock.advance(crate::bridge::mirror::MIN_GAP_MS);
         b.flush_mirrors();
@@ -3727,9 +3730,9 @@ mod tests {
     }
 
     /// A restart between two progress reports keeps the one copy: the next report rewrites the same
-    /// post (its place is in threads.json, not only in memory) and the answer marks it done.
+    /// post (its place is in threads.json, not only in memory) and the answer deletes that post.
     #[tokio::test]
-    async fn the_copy_survives_a_restart_and_is_marked_done_in_place() {
+    async fn the_copy_survives_a_restart_and_is_deleted_once_answered() {
         let (d, slack, _agent, clock) = flow_deps("ask-mirror-restart");
         let (mut b, _fx) = Bridge::for_test(d);
         let (tx, _up) = mpsc::unbounded_channel();
@@ -3771,8 +3774,7 @@ mod tests {
         clock.advance(crate::bridge::mirror::MIN_GAP_MS);
         b.flush_mirrors();
         settle().await;
-        let last = slack.calls().into_iter().rfind(|c| c.starts_with("update_blocks C_LAN ")).unwrap();
-        assert!(last.starts_with(&format!("update_blocks C_LAN {} ", rec.ts)) && last.contains("white_check_mark"), "{last}");
+        assert!(slack.calls().contains(&format!("delete C_LAN {}", rec.ts)), "the post kept across the restart deleted: {:?}", slack.calls());
         assert!(b.threads.get(ROOT).unwrap().ask_copy.is_none(), "let go once done");
     }
 
