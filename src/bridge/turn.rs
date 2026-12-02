@@ -3446,8 +3446,17 @@ impl Bridge {
         let Some(root) = key.split().1 else { return };
         let Some(to) = self.mirror_target(&root) else { return };
         let now = self.deps.clock.now_ms();
+        // **Drawn again in the language of the thread the copy is posted in**: the progress message
+        // itself speaks the asked thread's language, and the copy is read in the asking thread
+        let lang = crate::bridge::thread_lang::current(&to.channel, &to.thread_ts);
+        let foreign = |t: &str| crate::bridge::thread_lang::detect(t).is_some_and(|l| l != lang);
+        let (redrawn, left_out) = match self.sticky.blocks_in(key, lang, foreign) {
+            Some((b, d)) => (Some(b), d),
+            None => (None, false),
+        };
         if let Ok(mut m) = self.mirror.lock() {
-            m.on_sticky(key, to, blocks, now);
+            m.on_sticky(key, to, redrawn.as_ref().unwrap_or(blocks), now);
+            m.left_out(key, left_out);
         }
     }
 

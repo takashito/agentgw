@@ -286,7 +286,9 @@ fn perm_timeout_line() -> String {
 const SUMMARY_MAX: usize = 200;
 /// Closing line for a round cut off by stop. It goes **under**
 /// the progress so far — it shows the interruption while keeping "how far it got".
-const INTERRUPTED_NOTICE: &str = "└ `Interrupted by user.`";
+fn interrupted_notice() -> String {
+    crate::t!("└ `Interrupted by user.`", "└ `人が止めました`")
+}
 
 
 /// Result of settle — keep the progress message as a record, or delete it.
@@ -606,6 +608,19 @@ impl StickyBoard {
 
     /// Final render at settle. Ignores the throttle and returns once (called right before settle).
     /// Without it, a progress message whose last PostToolUse settled within 1 second stays at `◌`.
+    /// The progress message of `key` as it stands, drawn in `lang`, for a copy of it posted in a thread
+    /// that speaks `lang`. **What the agent wrote between steps in another language is left out**
+    /// (`foreign` = some was): the copy is read in that thread, and agentgw cannot translate it. Text
+    /// whose language cannot be told (code, a tool name, a short line) stays. `None` when the thread has
+    /// no progress message.
+    pub fn blocks_in(&self, key: &ThreadKey, lang: crate::i18n::Lang, foreign: impl Fn(&str) -> bool) -> Option<(serde_json::Value, bool)> {
+        let s = self.stickies.get(key)?;
+        let kept: Vec<RenderItem> =
+            s.items.iter().filter(|it| !matches!(it, RenderItem::Narration { text } if foreign(text))).cloned().collect();
+        let dropped = kept.len() < s.items.len();
+        Some((crate::i18n::with(lang, || Self::capped(Self::blocks_of(&kept, s.perm_timed_out))), dropped))
+    }
+
     pub fn take_final(&mut self, key: &ThreadKey) -> Option<(Option<String>, serde_json::Value)> {
         let s = self.stickies.get_mut(key)?;
         if !s.dirty {
@@ -846,20 +861,23 @@ impl StickyBoard {
             }
         }
         let mut parts: Vec<String> = Vec::new();
-        for (n, verb, one, many) in [
-            (reads, "Read", "file", "files"),
-            (searches, "Searched for", "pattern", "patterns"),
-            (cmds, "Ran", "command", "commands"),
-            (edits, "Edited", "file", "files"),
-        ] {
-            if n > 0 {
-                parts.push(format!("{verb} {n} {}", if n == 1 { one } else { many }));
-            }
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        if reads > 0 {
+            parts.push({ let pl = s(reads); crate::t!("Read {reads} file{pl}", "ファイルを {reads} 件読んだ{pl:.0}") });
+        }
+        if searches > 0 {
+            parts.push({ let pl = s(searches); crate::t!("Searched for {searches} pattern{pl}", "{searches} 件を検索した{pl:.0}") });
+        }
+        if cmds > 0 {
+            parts.push({ let pl = s(cmds); crate::t!("Ran {cmds} command{pl}", "コマンドを {cmds} 件実行した{pl:.0}") });
+        }
+        if edits > 0 {
+            parts.push({ let pl = s(edits); crate::t!("Edited {edits} file{pl}", "ファイルを {edits} 件編集した{pl:.0}") });
         }
         for (name, n) in other {
-            parts.push(format!("{name} {n}"));
+            parts.push(crate::t!("{name} {n}", "{name} {n} 回"));
         }
-        parts.join(", ")
+        parts.join(&crate::t!(", ", "、"))
     }
 
 
@@ -1182,7 +1200,7 @@ impl StickyBoard {
                 }
                 RenderItem::Interrupted => {
                     flush(&mut fold, &mut fold_id, &mut blocks);
-                    blocks.push(Self::markdown_block(INTERRUPTED_NOTICE));
+                    blocks.push(Self::markdown_block(&interrupted_notice()));
                 }
             }
         }
@@ -2240,7 +2258,7 @@ mod tests {
         // Its own block under the running row — the blocks are the paragraphs now
         assert_eq!(
             text_of(&dirty[0].2),
-            format!("*◌ Bash*\n```\nx\n```\n{INTERRUPTED_NOTICE}")
+            format!("*◌ Bash*\n```\nx\n```\n{}", interrupted_notice())
         );
         // After settling, new rows stay silent (until the next on_turn_start)
         b.push_narration(&ThreadKey::parse("k"), "続き");

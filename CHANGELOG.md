@@ -16,6 +16,7 @@ in [README.md](README.md#release-notes).
 - What agentgw posts in a Slack thread (progress, the "working" status, reminders, stall notices, request lines, the list of requests, closing lines) is now written in the language people use in that thread, Japanese or English, and follows when they switch. Notices outside a thread stay in English. No setting is needed.
 - Notices meant only for the Claude in a thread are no longer posted there for people to read past: the reminder to post progress, the first notice that a requested task has stopped, permission prompts that Claude decides, step-by-step progress reports, and the note that replies arrived while its machine was away now reach that Claude directly. A stopped task that nobody acts on is still posted, for a person to look at.
 - Closing lines and stall notices that people see now say plainly what happened and who was told.
+- The copy of a request's progress shown in the thread that made the request is now wholly in that thread's language. Text the Claude doing the work wrote in another language is left out of the copy, with a link to where it can be read, and that Claude is told which language each thread uses so it writes in it.
 - A request a thread makes into its own channel now starts an independent task instead of a linked request. Its replies stay in its own thread, and closing either thread no longer stops the other. Links of this kind made by earlier versions are removed on restart.
 
 ### Fixed

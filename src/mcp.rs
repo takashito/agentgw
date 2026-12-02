@@ -383,7 +383,8 @@ pub fn server_instructions() -> String {
      failures). Use `download_attachment` only for a file from another \
      message/thread. `thread_title` is the thread's current name (empty = none \
      yet): name it with `set_thread_title` once its topic is clear, and again \
-     whenever the topic moves on. \
+     whenever the topic moves on. `thread_language` is the language people in the thread use: write \
+     everything shown there in it, the words you write between steps included. \
      To get work done by the Claude in another channel, use ask_channel (find the channel with \
      list_channels); its reply comes back as a message, so end your turn instead of waiting. \
      For a task tracked in an issue, the ask is a short summary with the issue's link (details live \

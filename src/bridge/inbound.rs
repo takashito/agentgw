@@ -122,6 +122,11 @@ pub fn envelope_guarded(
     Envelope {
         loop_guard,
         thread_title: Some(title.unwrap_or_default().to_string()),
+        // What people in the thread speak, so the agent writes in it (`thread_lang`)
+        thread_language: crate::bridge::thread_lang::recorded(&msg.channel, root_ts).map(|l| match l {
+            crate::i18n::Lang::Ja => "Japanese",
+            crate::i18n::Lang::En => "English",
+        }),
         channel_id: msg.channel.clone(),
         message_id: msg.ts.clone(),
         user: msg.user.clone().unwrap_or_else(|| "unknown".to_string()),

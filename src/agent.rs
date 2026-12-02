@@ -320,6 +320,10 @@ pub struct Envelope {
     /// attribute out. Without it the agent can't tell whether the name still fits the conversation,
     /// which is the one thing `set_thread_title` asks it to judge.
     pub thread_title: Option<String>,
+    /// The language people use in the thread (`thread_language`, "Japanese" / "English"), with a line
+    /// asking the agent to write everything shown there in it — what it writes between steps
+    /// included, since that is copied to the thread that asked. `None` leaves both out.
+    pub thread_language: Option<&'static str>,
     /// Set when this came from an agent in another channel: where it came from, and the line that
     /// tells the agent what that means (its reply goes back, or this is the answer to its ask).
     pub from_agent: Option<EnvelopeAgent>,
@@ -458,6 +462,11 @@ pub const ANSWER_NOTE: &str = "This is the result of your ask in from_channel/fr
 pub const NOTICE_NOTE: &str = "This is a notice from agentgw about a thread you asked (from_channel/from_thread \
     when given, otherwise named in the text), not a reply from its Claude. Look with thread_activity, follow up with ask_channel and that thread_ts, or close it with end_ask.";
 
+/// The line on a delivery to a thread whose language is known (followed by the language). Read by the
+/// agent, so English only.
+pub const LANGUAGE_NOTE: &str = "People in this thread write in the language below: write everything shown in this thread \
+    in it, the words you write between steps included (they are copied to the thread that asked you). Language:";
+
 /// The source Claude Code uses when drawing a push notification. Using the same value makes
 /// the injected first message byte-identical to a pushed one.
 ///
@@ -480,6 +489,10 @@ impl Envelope {
             .thread_title
             .as_deref()
             .map_or(String::new(), |t| format!(" thread_title=\"{}\"", t.replace('"', "'")));
+        let (thread_language, language_note) = match e.thread_language {
+            Some(l) => (format!(" thread_language=\"{l}\""), format!("{} {l}.\n", LANGUAGE_NOTE)),
+            None => (String::new(), String::new()),
+        };
         // Attachments were downloaded on receipt. Successes give
         // file_count/file_paths, failures give file_errors. Missing ones leave the attribute out entirely
         let files = if e.file_paths.is_empty() {
@@ -519,7 +532,7 @@ impl Envelope {
         let text = if e.from_agent.is_some() { escape_envelope_tags(&e.text) } else { e.text.clone() };
         format!(
             "<channel source=\"{CHANNEL_SOURCE}\" channel_id=\"{}\" message_id=\"{}\" user=\"{}\" \
-             user_id=\"{}\" ts=\"{}\"{thread_ts}{thread_title}{files}{file_errors}{loop_guard}{agent}>\n{note}{quotes}{text}\n</channel>",
+             user_id=\"{}\" ts=\"{}\"{thread_ts}{thread_title}{thread_language}{files}{file_errors}{loop_guard}{agent}>\n{language_note}{note}{quotes}{text}\n</channel>",
             e.channel_id, e.message_id, e.user, e.user, e.ts
         )
     }
@@ -1226,6 +1239,29 @@ mod tests {
     }
 
     #[test]
+    fn the_thread_language_is_given_with_a_line_asking_to_write_in_it() {
+        let e = Envelope {
+            channel_id: "C1".into(),
+            message_id: "171.002".into(),
+            user: "U1".into(),
+            ts: "2026-07-28T00:00:00.000Z".into(),
+            thread_ts: Some("171.001".into()),
+            text: "これを直して".into(),
+            file_paths: Vec::new(),
+            file_errors: Vec::new(),
+            loop_guard: None,
+            thread_title: None,
+            thread_language: Some("Japanese"),
+            from_agent: None,
+            note: None,
+        };
+        let r = e.render();
+        assert!(r.contains(" thread_language=\"Japanese\">\n"), "{r}");
+        assert!(r.contains(&format!("{LANGUAGE_NOTE} Japanese.\nこれを直して")), "{r}");
+        assert!(LANGUAGE_NOTE.contains("between steps"), "the words between steps are named");
+    }
+
+    #[test]
     fn envelope_matches_current_shape() {
         let e = Envelope {
             channel_id: "C1".into(),
@@ -1238,6 +1274,7 @@ mod tests {
             file_errors: Vec::new(),
             loop_guard: None,
             thread_title: None,
+            thread_language: None,
             from_agent: None,
             note: None,
         };
@@ -1266,6 +1303,7 @@ mod tests {
                 file_errors: Vec::new(),
                 loop_guard: None,
                 thread_title: Some(t.into()),
+                thread_language: None,
                 from_agent: None,
                 note: None,
             }
@@ -1289,6 +1327,7 @@ mod tests {
             file_errors: Vec::new(),
             loop_guard: None,
             thread_title: None,
+            thread_language: None,
             from_agent: Some(EnvelopeAgent {
                 channel: "C1".into(),
                 thread_ts: "1.1".into(),
@@ -1315,6 +1354,7 @@ mod tests {
             file_errors: Vec::new(),
             loop_guard: None,
             thread_title: None,
+            thread_language: None,
             from_agent: Some(EnvelopeAgent {
                 channel: "C2".into(),
                 thread_ts: "2.1".into(),
@@ -1359,6 +1399,7 @@ mod tests {
             file_errors: Vec::new(),
             loop_guard: None,
             thread_title: None,
+            thread_language: None,
             from_agent: None,
             note: None,
         };
@@ -1416,6 +1457,7 @@ mod tests {
             file_errors: errors,
             loop_guard: None,
             thread_title: None,
+            thread_language: None,
             from_agent: None,
             note: None,
         }
@@ -1437,6 +1479,7 @@ mod tests {
                 file_errors: Vec::new(),
                 loop_guard: guard.map(str::to_string),
                 thread_title: None,
+                thread_language: None,
                 from_agent: None,
                 note: None,
             }
