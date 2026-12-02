@@ -287,7 +287,7 @@ const SUMMARY_MAX: usize = 200;
 /// Closing line for a round cut off by stop. It goes **under**
 /// the progress so far — it shows the interruption while keeping "how far it got".
 fn interrupted_notice() -> String {
-    crate::t!("└ `Interrupted by user.`", "└ `人が止めました`")
+    crate::t!("└ `Interrupted by user.`", "└ `人が作業を止めました`")
 }
 
 
