@@ -4733,7 +4733,7 @@ mod tests {
         assert!(out.contains("7/29 09:05 (Asia/Tokyo)"), "{out}");
     }
 
-    /// WORK-311: the notice of 2026-11-29 said `11/28 18:09 (Asia/Tokyo)` for a reset at 18:09 UTC.
+    /// The notice of 2026-11-29 said `11/28 18:09 (Asia/Tokyo)` for a reset at 18:09 UTC.
     /// From the record a host on UTC writes to the notice, the time is Tokyo's and says so.
     #[test]
     fn limit_notice_from_a_utc_record_is_in_the_shown_zone() {

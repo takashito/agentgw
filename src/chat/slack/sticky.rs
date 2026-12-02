@@ -1760,7 +1760,7 @@ mod tests {
 
     /// The people in a thread switch Japanese → English → Japanese: each redraw of its progress message
     /// is wholly in the language of the moment — agentgw's rows and the agent's words alike (what it
-    /// wrote in the other language is left out, with a line) — never the two mixed (OPS-78, case 1).
+    /// wrote in the other language is left out, with a line) — never the two mixed.
     #[test]
     fn a_thread_that_switches_language_gets_each_redraw_wholly_in_the_new_one() {
         use crate::i18n::Lang;

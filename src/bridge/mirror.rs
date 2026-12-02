@@ -537,7 +537,7 @@ mod tests {
     }
 
     /// The thread the copy is in switches Japanese → English → Japanese: each rewrite of the copy is
-    /// wholly in the language of the moment, frame and the agent's words alike (OPS-78, case 1).
+    /// wholly in the language of the moment, frame and the agent's words alike.
     #[test]
     fn a_copy_rewritten_after_its_thread_switched_language_is_wholly_in_the_new_one() {
         use crate::chat::slack::sticky::{AgentRef, StickyBoard, ToolStatus};
@@ -582,8 +582,8 @@ mod tests {
 
     /// The copy of an asked thread's progress, drawn for a Japanese and for an English asking thread,
     /// open and then closed: **every text in its blocks** is in that thread's language — the rows
-    /// agentgw draws, the heading, the agent's report and the line that stands for what was left out
-    /// (OPS-78). Text in neither language (a command, a path) may stay.
+    /// agentgw draws, the heading, the agent's report and the line that stands for what was left out.
+    /// Text in neither language (a command, a path) may stay.
     #[test]
     fn a_copy_is_wholly_in_the_language_of_the_thread_it_is_in() {
         use crate::chat::slack::sticky::{AgentRef, StickyBoard, ToolStatus};

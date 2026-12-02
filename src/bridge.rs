@@ -3600,7 +3600,7 @@ mod tests {
         assert!(replies_up(&mut up).is_empty());
     }
 
-    /// A progress reply (OPS-27) goes back marked as one, and answers nothing: the request stays owed
+    /// A progress reply goes back marked as one, and answers nothing: the request stays owed
     /// until the result, which pays it.
     #[tokio::test]
     async fn a_progress_reply_goes_back_marked_and_leaves_the_request_owed() {
@@ -3623,7 +3623,7 @@ mod tests {
         assert!(b.threads.get(ROOT).unwrap().ask_owed.is_empty(), "the result pays it");
     }
 
-    /// The asked agent's task list (OPS-62): a run of task-list calls goes up as one `plan` report
+    /// The asked agent's task list: a run of task-list calls goes up as one `plan` report
     /// when the agent turns to other work, a finished item as another, starting an item as none;
     /// the request stays owed. A thread nobody asked for sends nothing.
     #[tokio::test]
@@ -4271,7 +4271,7 @@ mod tests {
         assert!(!frames.iter().any(|f| matches!(f, crate::bridge::gateway::link::LinkFrame::NeedsHuman { .. })));
     }
 
-    // ── Permission prompts the gateway answers (WORK-195) ──────────────────────────────────
+    // ── Permission prompts the gateway answers ──────────────────────────────────
 
     fn perm_with(sid: &str, command: &str) -> (HookEvent, tokio::sync::oneshot::Receiver<serde_json::Value>) {
         let (tx, rx) = tokio::sync::oneshot::channel();

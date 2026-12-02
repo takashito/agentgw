@@ -399,7 +399,7 @@ mod tests {
     }
 
     /// A person's post with both languages makes the thread Japanese (any Japanese letter), but an
-    /// agent's sentence goes by its main language (OPS-78, cases 2 and 4).
+    /// agent's sentence goes by its main language.
     #[test]
     fn a_mixed_sentence_goes_by_its_main_language_and_a_mixed_post_by_any_japanese() {
         // 2: a person's post

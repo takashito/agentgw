@@ -12090,7 +12090,7 @@ mod ask_tests {
         f
     }
 
-    /// Reply kinds on (OPS-27): a progress reply is not delivered, and the request stays owed; a
+    /// Reply kinds on: a progress reply is not delivered, and the request stays owed; a
     /// question and a result are delivered as before. Nor is a link line posted for it: the asked
     /// thread's Bridge keeps a copy of its progress in the asking thread (`bridge::mirror`).
     #[tokio::test]
@@ -13087,7 +13087,7 @@ mod ask_tests {
         assert_eq!(r.fleet.asks.lock().await[&thread].1.state, AskState::Approved);
     }
 
-    // ── Permission prompts in asked threads (WORK-195) ─────────────────────────────────────
+    // ── Permission prompts in asked threads ─────────────────────────────────────
 
     /// A rig whose own machine answers every permission decision the way `answer` says, and an
     /// asked thread in C2 (asked from C1:1.1). Returns the thread and the decisions seen.
@@ -13338,7 +13338,7 @@ mod ask_tests {
         assert_eq!(records(&r).last().unwrap()["event"], "closed");
     }
 
-    // ── Stall notices (OPS-1) ─────────────────────────────────────────────────────────
+    // ── Stall notices ─────────────────────────────────────────────────────────
 
     fn stall_env(r: &Rig, body: &str) {
         std::fs::write(r.fleet.dir.path().join(".env"), body).unwrap();
@@ -13582,7 +13582,7 @@ mod ask_tests {
         assert!(next_delivery(&got).await.is_some(), "told again");
     }
 
-    /// A step report from the asked thread (OPS-62) wakes the asker with the plan, and leaves the
+    /// A step report from the asked thread wakes the asker with the plan, and leaves the
     /// request owed. Off by default, and only logged while observing.
     #[tokio::test]
     async fn a_step_report_wakes_the_asker_and_leaves_the_request_owed() {
@@ -13610,7 +13610,7 @@ mod ask_tests {
         assert!(r.msgs.try_recv().is_err(), "not a repo channel");
     }
 
-    // ── Notices in the asking thread's language (OPS-78) ─────────────────────────────────────
+    // ── Notices in the asking thread's language ─────────────────────────────────────
 
     use crate::i18n::Lang;
 
@@ -13911,7 +13911,7 @@ mod ask_tests {
     }
 
     /// Each line of an ask is in the language of the thread it is posted in: the line saying it was
-    /// asked in the asking thread's, the request in its own language (OPS-78).
+    /// asked in the asking thread's, the request in its own language.
     #[tokio::test]
     async fn each_line_of_an_ask_is_in_its_threads_language() {
         use crate::i18n::Lang;
@@ -13939,7 +13939,7 @@ mod ask_tests {
     }
 
     /// A thread with nothing on record (it predates this) is read from Slack once: the last post a
-    /// person wrote there decides (OPS-78).
+    /// person wrote there decides.
     #[tokio::test]
     async fn a_thread_with_nothing_on_record_is_read_once() {
         use crate::i18n::Lang;
@@ -13956,7 +13956,7 @@ mod ask_tests {
     }
 
     /// A thread owing an answer whose own asks below are not moving is stopped, not waiting; a result
-    /// left open reads as finished and waiting to be closed (OPS-66).
+    /// left open reads as finished and waiting to be closed.
     #[tokio::test]
     async fn the_board_tells_stopped_from_waiting_and_finished() {
         let mut r = rig("board-states", FakeChat::in_channels(&[("C2", "lead"), ("C3", "repo")]));
@@ -14044,7 +14044,7 @@ mod ask_tests {
         assert!(!r.fleet.dir.path().join("ask-board.jsonl").exists());
     }
 
-    // ── Old asks close by themselves (OPS-43) ─────────────────────────────────────────
+    // ── Old asks close by themselves ─────────────────────────────────────────
 
     fn sweep_records(r: &Rig) -> Vec<serde_json::Value> {
         std::fs::read_to_string(r.fleet.dir.path().join("auto-closed-asks.jsonl"))
