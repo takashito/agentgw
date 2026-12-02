@@ -8,14 +8,18 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+## [0.80.0] - 2026-12-03
+
 ### Added
 - `AGENTGW_PLAN_REPORTS` (in the gateway's `.env`; `off` by default, `observe` or `on`): when the Claude doing a request keeps a task list, the thread that made the request is told each time an item is finished or the list changes, with the whole list and what is done. Unlike a progress report, this makes the Claude in that thread respond, so it can check the work step by step. The same list also shows in the progress copy in that thread. Only channels whose topic includes `role=repo` send these. Agents started by agentgw now have Claude Code's task-list tools, which current models do not get by default.
+- `AGENTGW_LIST_NUDGES` (in the gateway's `.env`; `off` by default, `observe` or `on`): when the Owner has posted in a thread within the last 30 minutes and that thread has requests still open, the Claude in it is reminded to post where the work stands if nothing new has shown in the thread for 10 minutes. Both times can be changed.
 - `AGENTGW_SYSTEM_PROMPT_FILE` (in the gateway's `.env`): a file whose text every Claude that agentgw starts gets at the end of its system prompt, on the gateway and on every machine. The gateway hands the text to each machine whenever it connects, so all of them use the same words. If there is no such file, agents start without it and the log says so.
 
 ### Changed
 - The list of threads working for a request (`AGENTGW_ASK_BOARD`) no longer sinks out of sight: when what it says changes and the conversation has moved on, it is posted again at the bottom of the thread and the old copy removed (at most every five minutes). It no longer shows the command each thread is running, and its wording says plainly which requests are working, waiting on requests of their own that are still moving, stopped without answering, finished and waiting to be closed, or closed.
 - What agentgw posts in a Slack thread (progress, the "working" status, reminders, stall notices, request lines, the list of requests, closing lines) is now written in the language people use in that thread, Japanese or English, and follows when they switch. Notices outside a thread stay in English. No setting is needed.
 - Notices meant only for the Claude in a thread are no longer posted there for people to read past: the reminder to post progress, the first notice that a requested task has stopped, permission prompts that Claude decides, step-by-step progress reports, and the note that replies arrived while its machine was away now reach that Claude directly. A stopped task that nobody acts on is still posted, for a person to look at.
+- When a person stops a Claude in the middle of its work, the progress message now says that a person stopped it, in the thread's language.
 - Closing lines and stall notices that people see now say plainly what happened and who was told.
 - The copy of a request's progress shown in the thread that made the request is now wholly in that thread's language. Text the Claude doing the work wrote in another language is left out of the copy, with a link to where it can be read, and that Claude is told which language each thread uses so it writes in it.
 - When a request is answered, the copy of its progress in the thread that made the request is now removed instead of being kept above the answer marked as done. A copy for a request that is closed without an answer stays, marked as closed.
@@ -26,8 +30,13 @@ in [README.md](README.md#release-notes).
 - Tokens, passwords and API keys are now masked as `***` in the progress message each thread shows while its agent works: in the command that is running, in the list of finished commands, and in the changes shown for an edited file. Before, they were shown as typed.
 - After agentgw restarts (for example on an update), a request's thread no longer reads as "no activity" or as just received when its Claude had already stopped or finished, and a task list whose last item is finished right after the restart is no longer shown as that one item. What each thread was doing and its task list are now kept across restarts.
 - When the Claude doing a request posts a progress update ("building now") and then stops without having started anything that is still running, it is now told right away to carry on, or to reply with the result or a question. Before, the requester waited on work nobody was doing until the stall notice minutes later. A Claude waiting on a background task or on another channel's answer can still stop.
+- When the Claude doing a request gets back the answer to a request of its own and chooses not to reply to it, the thread that asked it is no longer told that it chose not to reply. The request stays open until the real answer comes.
+- A request no longer carries the Owner's earlier posts from the thread it was made in when it is about other work than those posts.
 - On Windows, messages are now pasted into the agent's input box in one piece, as on macOS and Linux, instead of being typed one key at a time. Typing was slow enough that a message could stay in the input box unsent.
 - A message that stays in the agent's input box after it was typed in is now submitted again (Enter is pressed up to three times, 20 seconds apart), instead of sitting there until the notice that it never arrived. Nothing is typed twice. The log now records what the agent's screen showed when this happens.
+
+### Security
+- The file in which agentgw records what each thread's agent is running is now readable only by the user agentgw runs as. It holds the agents' command lines.
 
 ## [0.79.0] - 2026-11-30
 
