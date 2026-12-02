@@ -30,8 +30,9 @@ const FILE: &str = "thread-langs.json";
 /// The most threads remembered; the oldest-noted are dropped past it.
 const MAX: usize = 5_000;
 /// A language read from Slack (for a thread whose posts this process does not see, such as the thread
-/// that asked one of ours) is read again after this long, so a switch there is followed.
-const READ_AGAIN_MS: u64 = 10 * 60_000;
+/// that asked one of ours, where its copy is drawn) is read again after this long, so a switch there is
+/// followed by the next rewrite of the copy or so. One read of that thread a minute at most.
+const READ_AGAIN_MS: u64 = 60_000;
 /// The longest a read of a thread may take before the thread is posted to in what is on record.
 const READ_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
