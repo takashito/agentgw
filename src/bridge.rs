@@ -7022,7 +7022,7 @@ mod tests {
             "the agent is asked to carry on: {delivered:?}"
         );
         let calls = slack.calls();
-        let said = "⚠️ The machine *test-machine* went to sleep, so Claude stopped partway through its reply. The machine is awake again, and agentgw has asked Claude to carry on.";
+        let said = "⚠️ The machine *test-machine* went offline, so Claude stopped partway through its reply. It is back online, and agentgw has asked Claude to carry on.";
         assert!(calls.iter().any(|c| c.contains(said)), "{calls:?}");
         assert!(!calls.iter().any(|c| c.contains("temporary problem")), "not a Claude fault: {calls:?}");
     }
@@ -7047,7 +7047,7 @@ mod tests {
         .await;
         settle().await;
         let calls = slack.calls();
-        let said = "⚠️ The machine *test-machine* went to sleep, so Claude stopped partway through its reply. agentgw could not ask Claude to carry on, so send your last message again.";
+        let said = "⚠️ The machine *test-machine* went offline, so Claude stopped partway through its reply. agentgw could not ask Claude to carry on, so send your last message again.";
         assert!(calls.iter().any(|c| c.contains(said)), "{calls:?}");
         // The message is still owed, so the recovery paths can deliver it once the agent is up
         assert!(!b.ledger.pending(&ThreadKey::new("C1", ROOT)).is_empty());
@@ -7059,11 +7059,11 @@ mod tests {
         crate::i18n::with(crate::i18n::Lang::Ja, || {
             assert_eq!(
                 crate::bridge::turn::slept_notice("3dm-mbpti", true),
-                "マシン(*3dm-mbpti*)が眠ったため、Claude の返事が途中で止まりました。マシンが目覚めたので、agentgw が Claude に続きを頼みました。"
+                "マシン(*3dm-mbpti*)がオフラインになったため、Claude の返事が途中で止まりました。オンラインに戻ったので、agentgw が Claude に続きを頼みました。"
             );
             assert_eq!(
                 crate::bridge::turn::slept_notice("3dm-mbpti", false),
-                "マシン(*3dm-mbpti*)が眠ったため、Claude の返事が途中で止まりました。agentgw が Claude に続きを頼めなかったので、最後の依頼をもう一度送ってください。"
+                "マシン(*3dm-mbpti*)がオフラインになったため、Claude の返事が途中で止まりました。agentgw が Claude に続きを頼めなかったので、最後の依頼をもう一度送ってください。"
             );
         });
     }

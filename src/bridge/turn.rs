@@ -242,13 +242,13 @@ pub(super) const CARRY_ON_AFTER_SLEEP: &str = "The machine went to sleep while y
 pub(super) fn slept_notice(machine: &str, carried_on: bool) -> String {
     if carried_on {
         crate::t!(
-            "The machine *{machine}* went to sleep, so Claude stopped partway through its reply. The machine is awake again, and agentgw has asked Claude to carry on.",
-            "マシン(*{machine}*)が眠ったため、Claude の返事が途中で止まりました。マシンが目覚めたので、agentgw が Claude に続きを頼みました。"
+            "The machine *{machine}* went offline, so Claude stopped partway through its reply. It is back online, and agentgw has asked Claude to carry on.",
+            "マシン(*{machine}*)がオフラインになったため、Claude の返事が途中で止まりました。オンラインに戻ったので、agentgw が Claude に続きを頼みました。"
         )
     } else {
         crate::t!(
-            "The machine *{machine}* went to sleep, so Claude stopped partway through its reply. agentgw could not ask Claude to carry on, so send your last message again.",
-            "マシン(*{machine}*)が眠ったため、Claude の返事が途中で止まりました。agentgw が Claude に続きを頼めなかったので、最後の依頼をもう一度送ってください。"
+            "The machine *{machine}* went offline, so Claude stopped partway through its reply. agentgw could not ask Claude to carry on, so send your last message again.",
+            "マシン(*{machine}*)がオフラインになったため、Claude の返事が途中で止まりました。agentgw が Claude に続きを頼めなかったので、最後の依頼をもう一度送ってください。"
         )
     }
 }
