@@ -2756,6 +2756,9 @@ pub struct Fleet {
     /// Machines whose link dropped, and when. Their asks are only given up once they stay away past
     /// [`ASK_OFFLINE_GRACE_MS`] — a restart or an update drops the link for a moment, workers and all intact.
     pub departed: std::sync::Mutex<HashMap<String, u64>>,
+    /// Asks whose agents were told their machine went offline, by machine: (channel, thread, asking
+    /// channel, asking thread). Told again when the machine is back. Memory only.
+    pub offline_told: std::sync::Mutex<HashMap<String, Vec<(String, String, String, String)>>>,
     /// Machines that said they take asks (in their `MachineVersion`). Memory only: every machine says
     /// it again on each connect.
     pub ask_capable: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -3191,6 +3194,8 @@ impl Fleet {
         });
         // Replies that waited for an asking machine to come back
         self.catch_up_asks().await;
+        // The agents told this machine went offline hear it is back
+        self.asks_machine_back(bridge_id).await;
         (conn, rx)
     }
 
@@ -5150,7 +5155,7 @@ impl Fleet {
                 // **Receive only through `beat`.** Waiting on `next()` directly hangs forever on a half-open socket
                 incoming = beat(&mut socket, &mut watch) => match incoming {
                     Beat::Text(t) => self.on_machine_text(bridge_id, &t).await,
-                    Beat::Alive => {}
+                    Beat::Alive | Beat::Pong(_) => {}
                     Beat::Ping => {
                         if socket.send(M::Ping(Default::default())).await.is_err() {
                             break;
@@ -6382,6 +6387,12 @@ impl Fleet {
             self.on_quiet_end(channel, thread, &row, &text).await;
             return;
         }
+        // A reply cut off by the machine going offline ends nothing either: the asker hears what
+        // agentgw did about it, and the answer still comes as usual
+        if matches!(outcome, crate::bridge::turn::CUT_OFF_RESUMED | crate::bridge::turn::CUT_OFF_STOPPED) {
+            self.on_cut_off(channel, thread, &row, outcome == crate::bridge::turn::CUT_OFF_RESUMED).await;
+            return;
+        }
         // The asked Bridge redraws the progress copy in the asking thread for a progress report, a
         // step of the plan and the answer: progress the Owner sees there, which the list nudge counts
         if matches!(outcome, "plan" | "reply") {
@@ -7049,7 +7060,10 @@ impl Fleet {
         }
     }
 
-    /// A machine dropped: the threads asking something of one of its threads hear so, once.
+    /// A machine dropped: the agents asking something of one of its threads hear so, once. **For the
+    /// asking agent only** (as a stall is): it decides whether to wait, ask elsewhere or tell its person,
+    /// and a line in its thread would be one more notice people there read past. The asks told are
+    /// kept, so their agents hear when the machine is back ([`Self::asks_machine_back`]).
     pub(crate) async fn asks_machine_left(&self, machine: &str) {
         let routes = self.thread_routes.lock().await.clone();
         let hit: Vec<(String, String, String, String)> = self
@@ -7062,12 +7076,34 @@ impl Fleet {
             .collect();
         for (ch, ts, origin, origin_thread) in hit {
             self.edit_ask(&ch, &ts, |r| r.outstanding = false).await;
-            let shown = crate::i18n::with(crate::bridge::thread_lang::of(&origin, &origin_thread, None).await, || crate::t!(
-                ":information_source: The machine for <#{ch}> went offline while working on this request.",
-                ":information_source: 依頼の処理中に <#{ch}> のマシンがオフラインになりました。"
-            ));
-            self.tell_origin(&origin, &origin_thread, Some(&shown), crate::bridge::asks::OFFLINE_LINE).await;
+            let for_agent = crate::bridge::asks::offline_line(machine, &ch, &ts);
+            if self.tell_origin_about(&origin, &origin_thread, None, &for_agent, Some((&ch, &ts))).await {
+                self.offline_told
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(machine.to_string())
+                    .or_default()
+                    .push((ch, ts, origin, origin_thread));
+            }
         }
+    }
+
+    /// A machine whose asks were told it went offline is back: their agents hear so, once.
+    pub(crate) async fn asks_machine_back(&self, machine: &str) {
+        let told = self.offline_told.lock().unwrap_or_else(|e| e.into_inner()).remove(machine).unwrap_or_default();
+        for (ch, ts, origin, origin_thread) in told {
+            let for_agent = crate::bridge::asks::back_line(machine, &ch, &ts);
+            self.tell_origin_about(&origin, &origin_thread, None, &for_agent, Some((&ch, &ts))).await;
+        }
+    }
+
+    /// An asked thread's reply was cut off by its machine going offline: the asking agent hears what
+    /// agentgw did about it. Nothing is posted (the machine posts only in threads a person started).
+    pub(crate) async fn on_cut_off(&self, channel: &str, thread: &str, row: &crate::bridge::state::AskedFrom, resumed: bool) {
+        let machine = self.thread_routes.lock().await.get(thread).cloned().unwrap_or_else(|| "?".into());
+        rlog("info", &format!("ask: the reply in {channel}:{thread} was cut off on {machine} (resumed: {resumed}); telling {}:{}", row.channel, row.thread_ts));
+        let for_agent = crate::bridge::asks::cut_off_line(&machine, channel, thread, resumed);
+        self.tell_origin_about(&row.channel, &row.thread_ts, None, &for_agent, Some((channel, thread))).await;
     }
 
     async fn rewrite(&self, channel: &str, ts: &str, text: &str) {
@@ -7187,7 +7223,7 @@ async fn on_socket(fleet: Arc<Fleet>, bridge_id: String, mut socket: WebSocket) 
             // **Receive only through `beat`.** Waiting on `recv()` directly hangs forever on a half-open socket
             incoming = beat(&mut socket, &mut watch) => match incoming {
                 Beat::Text(t) => fleet.on_machine_text(&bridge_id, &t).await,
-                Beat::Alive => {}
+                Beat::Alive | Beat::Pong(_) => {}
                 Beat::Ping => {
                     if socket.send(Message::Ping(Default::default())).await.is_err() {
                         break;
@@ -7615,8 +7651,11 @@ impl IdleWatch {
 pub enum Frame {
     /// A payload.
     Text(String),
-    /// Not a payload (Pong etc.). Its content is irrelevant, but **the fact it arrived** proves liveness.
+    /// Not a payload (Ping etc.). Its content is irrelevant, but **the fact it arrived** proves liveness.
     Other,
+    /// The answer to one of our Pings, with the Ping's payload. Like [`Frame::Other`] it proves
+    /// liveness; the payload also says the peer has read everything we sent before that Ping.
+    Pong(Vec<u8>),
     /// The peer closed / broke. The reason is a line for humans.
     Closed(String),
 }
@@ -7638,6 +7677,8 @@ pub enum Beat {
     Text(String),
     /// Something other than a payload arrived. Alive.
     Alive,
+    /// The answer to one of our Pings (its payload). Alive, and everything sent before that Ping was read.
+    Pong(Vec<u8>),
     /// Silence continued. **The caller sends one Ping and waits for the next.**
     Ping,
     /// Disconnected, with a reason. The caller leaves the loop.
@@ -7662,6 +7703,10 @@ async fn beat_within<S: LinkRead>(socket: &mut S, watch: &mut IdleWatch, window_
             watch.on_traffic();
             Beat::Alive
         }
+        Ok(Frame::Pong(payload)) => {
+            watch.on_traffic();
+            Beat::Pong(payload)
+        }
         Ok(Frame::Closed(why)) => Beat::Gone(why),
         Err(_) => match watch.on_idle() {
             Idle::Ping => Beat::Ping,
@@ -7680,7 +7725,8 @@ where
         match self.next().await {
             Some(Ok(M::Text(t))) => Frame::Text(t.to_string()),
             Some(Ok(M::Close(_))) | None => Frame::Closed("closed by the other side".to_string()),
-            Some(Ok(_)) => Frame::Other, // tungstenite handles ping/pong and the like
+            Some(Ok(M::Pong(p))) => Frame::Pong(p.to_vec()),
+            Some(Ok(_)) => Frame::Other, // tungstenite answers pings itself
             Some(Err(e)) => Frame::Closed(e.to_string()),
         }
     }
@@ -8988,6 +9034,7 @@ mod tests {
             reads: Default::default(),
             closed_with: Default::default(),
             departed: Default::default(),
+            offline_told: Default::default(),
             ask_capable: Default::default(),
             catch_up: Default::default(),
             resending: Default::default(),
@@ -11339,6 +11386,7 @@ mod ask_tests {
             reads: Default::default(),
             closed_with: Default::default(),
             departed: Default::default(),
+            offline_told: Default::default(),
             ask_capable: Default::default(),
             catch_up: Default::default(),
             resending: Default::default(),
@@ -12772,15 +12820,65 @@ mod ask_tests {
         assert!(calls(&r.api)[before..].iter().all(|c| !c.contains("person is needed")), "{:?}", &calls(&r.api)[before..]);
     }
 
+    /// **The asking agent hears its machine is gone, and nothing is posted**: it decides what to do
+    /// (wait, ask elsewhere, tell its person), and the notice names the machine and the thread.
     #[tokio::test]
     async fn the_asker_hears_once_when_the_asked_machine_drops() {
         let (mut r, thread) = approved("dropped").await;
         r.fleet.thread_routes.lock().await.insert(thread.clone(), "pve".into());
+        let before = calls(&r.api).len();
         r.fleet.asks_machine_left("pve").await;
         r.fleet.asks_machine_left("pve").await;
         let m = r.msgs.try_recv().expect("told once");
-        assert!(m.text.contains("offline"), "{}", m.text);
+        eprintln!("offline notice to the asking agent: {}", m.text);
+        assert_eq!((m.channel.as_str(), m.thread_ts.as_deref()), ("C1", Some("1.1")));
+        assert!(m.text.contains("The machine pve has been offline") && m.text.contains(&thread), "{}", m.text);
+        let from = m.from_agent.clone().unwrap();
+        assert_eq!((from.kind, from.channel.as_deref(), from.thread_ts.as_deref()), (DeliveryKind::Notice, Some("C2"), Some(thread.as_str())));
         assert!(r.msgs.try_recv().is_err());
+        assert!(calls(&r.api)[before..].iter().all(|c| !c.starts_with("post")), "nothing posted: {:?}", &calls(&r.api)[before..]);
+    }
+
+    /// The agents told a machine went offline hear it is back — once, and only they.
+    #[tokio::test]
+    async fn the_asker_hears_when_the_machine_is_back() {
+        let (mut r, thread) = approved("back-online").await;
+        r.fleet.thread_routes.lock().await.insert(thread.clone(), "pve".into());
+        r.fleet.asks_machine_back("pve").await;
+        assert!(r.msgs.try_recv().is_err(), "not told it went offline, so nothing to take back");
+        r.fleet.asks_machine_left("pve").await;
+        let _ = r.msgs.try_recv();
+        let before = calls(&r.api).len();
+        r.fleet.asks_machine_back("pve").await;
+        r.fleet.asks_machine_back("pve").await;
+        let m = r.msgs.try_recv().expect("told it is back");
+        eprintln!("back-online notice to the asking agent: {}", m.text);
+        assert!(m.text.contains("The machine pve is back online") && m.text.contains(&thread), "{}", m.text);
+        assert_eq!(m.from_agent.clone().unwrap().kind, DeliveryKind::Notice);
+        assert!(r.msgs.try_recv().is_err(), "once");
+        assert!(calls(&r.api)[before..].iter().all(|c| !c.starts_with("post")), "{:?}", &calls(&r.api)[before..]);
+    }
+
+    /// A reply cut off by its machine going offline: the asking agent hears what agentgw did about it,
+    /// nothing is posted, and the request is still owed.
+    #[tokio::test]
+    async fn the_asker_hears_when_a_reply_was_cut_off() {
+        for (outcome, says) in [
+            (crate::bridge::turn::CUT_OFF_RESUMED, "agentgw asked the agent there to carry on"),
+            (crate::bridge::turn::CUT_OFF_STOPPED, "Send your request again"),
+        ] {
+            let (mut r, thread) = approved(outcome).await;
+            r.fleet.thread_routes.lock().await.insert(thread.clone(), "3dm-mbpti".into());
+            let before = calls(&r.api).len();
+            r.fleet.on_machine_frame("parent", reply_frame(&thread, outcome, "")).await;
+            let m = r.msgs.try_recv().expect("the asker is told");
+            eprintln!("{outcome} notice to the asking agent: {}", m.text);
+            assert!(m.text.contains("its machine 3dm-mbpti was offline") && m.text.contains(says) && m.text.contains(&thread), "{}", m.text);
+            let from = m.from_agent.clone().unwrap();
+            assert_eq!((from.kind, from.channel.as_deref(), from.thread_ts.as_deref()), (DeliveryKind::Notice, Some("C2"), Some(thread.as_str())));
+            assert!(r.fleet.asks.lock().await[&thread].1.outstanding, "the answer is still owed");
+            assert!(calls(&r.api)[before..].iter().all(|c| !c.starts_with("post")), "{:?}", &calls(&r.api)[before..]);
+        }
     }
 
     #[tokio::test]

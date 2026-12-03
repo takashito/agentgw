@@ -237,21 +237,28 @@ pub(super) const TURN_FAILURE_RETRY_CAP: u32 = 1;
 /// not to Slack, so it stays in English.
 pub(super) const CARRY_ON_AFTER_SLEEP: &str = "The machine went to sleep while you were working, so your last response was cut off (API error: computer_slept). It is awake again. Carry on with the task from where you stopped. If you had not yet replied in the thread, reply there now.";
 
-/// The thread's notice when its machine slept mid-response (the ⚠️ is added by `post_error_frame`).
-/// `carried_on`: agentgw asked the agent to carry on.
+/// The thread's notice when its machine went offline mid-response (the ⚠️ is added by
+/// `post_error_frame`). Only for a thread a person started: in an asked thread the asking agent is
+/// told instead ([`CUT_OFF_RESUMED`] / [`CUT_OFF_STOPPED`]). `carried_on`: agentgw asked the agent to carry on.
 pub(super) fn slept_notice(machine: &str, carried_on: bool) -> String {
     if carried_on {
         crate::t!(
-            "The machine *{machine}* went offline, so Claude stopped partway through its reply. It is back online, and agentgw has asked Claude to carry on.",
-            "マシン(*{machine}*)がオフラインになったため、Claude の返事が途中で止まりました。オンラインに戻ったので、agentgw が Claude に続きを頼みました。"
+            "The machine {machine} went offline and the reply stopped. It has resumed.",
+            "マシン {machine} がオフラインになり、返事が止まっていました。再開しました。"
         )
     } else {
         crate::t!(
-            "The machine *{machine}* went offline, so Claude stopped partway through its reply. agentgw could not ask Claude to carry on, so send your last message again.",
-            "マシン(*{machine}*)がオフラインになったため、Claude の返事が途中で止まりました。agentgw が Claude に続きを頼めなかったので、最後の依頼をもう一度送ってください。"
+            "The machine {machine} went offline and the reply stopped. Send your last message again.",
+            "マシン {machine} がオフラインになり、返事が止まっていました。最後の依頼をもう一度送ってください。"
         )
     }
 }
+
+/// What an asked thread reports up when its reply was cut off by its machine going offline and
+/// agentgw asked the agent to carry on. The gateway tells the asking agent; nothing is posted.
+pub const CUT_OFF_RESUMED: &str = "cut_off_resumed";
+/// Like [`CUT_OFF_RESUMED`], when agentgw could not ask the agent to carry on.
+pub const CUT_OFF_STOPPED: &str = "cut_off_stopped";
 
 /// Grace period before the usage-limit watch starts (don't hit start-up with a probe).
 const USAGE_MONITOR_STARTUP_DELAY_MS: u64 = 60_000;
@@ -679,7 +686,16 @@ impl Bridge {
             } else {
                 self.retry_turn_failure(key, reason, ctx)
             };
-            self.post_error_frame(channel, thread_ts, slept_notice(&self.machine_name, carried_on));
+            // **Told to whoever sent the request**: the agent that asked for it (it is not watching
+            // this thread, and a person there would only read past a notice), or the person who
+            // started the thread — only they can send their message again
+            if self.asked_and_open(&thread_ts) {
+                let outcome = if carried_on { CUT_OFF_RESUMED } else { CUT_OFF_STOPPED };
+                ctx.info("bridge", &format!("the reply was cut off by the machine going offline; the gateway is told ({outcome})"));
+                self.send_agent_reply(key, &thread_ts, outcome, String::new(), String::new(), false, false);
+            } else {
+                self.post_error_frame(channel, thread_ts, slept_notice(&self.machine_name, carried_on));
+            }
             return;
         }
         // Retry-class failures clear with "deliver once more". If that delivery works, post nothing —

@@ -1353,6 +1353,7 @@ impl Bridge {
                 reads: Default::default(),
                 closed_with: Default::default(),
                 departed: Default::default(),
+                offline_told: Default::default(),
                 ask_capable: Default::default(),
                 catch_up: Default::default(),
                 resending: Default::default(),
@@ -7022,7 +7023,7 @@ mod tests {
             "the agent is asked to carry on: {delivered:?}"
         );
         let calls = slack.calls();
-        let said = "⚠️ The machine *test-machine* went offline, so Claude stopped partway through its reply. It is back online, and agentgw has asked Claude to carry on.";
+        let said = "⚠️ The machine test-machine went offline and the reply stopped. It has resumed.";
         assert!(calls.iter().any(|c| c.contains(said)), "{calls:?}");
         assert!(!calls.iter().any(|c| c.contains("temporary problem")), "not a Claude fault: {calls:?}");
     }
@@ -7047,10 +7048,54 @@ mod tests {
         .await;
         settle().await;
         let calls = slack.calls();
-        let said = "⚠️ The machine *test-machine* went offline, so Claude stopped partway through its reply. agentgw could not ask Claude to carry on, so send your last message again.";
+        let said = "⚠️ The machine test-machine went offline and the reply stopped. Send your last message again.";
         assert!(calls.iter().any(|c| c.contains(said)), "{calls:?}");
         // The message is still owed, so the recovery paths can deliver it once the agent is up
         assert!(!b.ledger.pending(&ThreadKey::new("C1", ROOT)).is_empty());
+    }
+
+    /// **In an asked thread the asking agent is told, not the thread.** Nobody reads the asked thread:
+    /// the machine reports up what agentgw did, and posts nothing there.
+    #[tokio::test]
+    async fn a_reply_cut_off_in_an_asked_thread_is_reported_to_the_gateway_not_posted() {
+        let (d, slack, agent, _clock) = flow_deps("slept-asked");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        b.on_hook(HookEvent {
+            kind: "user_prompt".into(),
+            session_id: sid.clone(),
+            payload: serde_json::json!({ "hook_event_name": "UserPromptSubmit", "prompt": "check it" }),
+            respond: None,
+        })
+        .await;
+        b.on_disposition(dispo("reply", &[ROOT], Some("on it"), &sid)).await;
+        while up.try_recv().is_ok() {}
+        let before = slack.calls().len();
+        *agent.failure_type.lock().unwrap() = Some(crate::agent::RecordedFailure {
+            kind: crate::agent::COMPUTER_SLEPT.into(),
+            said: "API Error: Your computer went to sleep mid-response.".into(),
+        });
+        b.on_hook(HookEvent {
+            kind: "error".into(),
+            session_id: sid,
+            payload: serde_json::json!({ "hook_event_name": "StopFailure", "error_type": null }),
+            respond: None,
+        })
+        .await;
+        settle().await;
+        let frames: Vec<_> = std::iter::from_fn(|| up.try_recv().ok()).collect();
+        assert!(
+            frames.iter().any(|f| matches!(f, crate::bridge::gateway::link::LinkFrame::AgentReply { outcome, thread_ts, .. }
+                if outcome == crate::bridge::turn::CUT_OFF_RESUMED && thread_ts == ROOT)),
+            "{frames:?}"
+        );
+        let posted = &slack.calls()[before..];
+        assert!(!posted.iter().any(|c| c.contains("went offline")), "nothing posted in the asked thread: {posted:?}");
+        let delivered = agent.delivered.lock().unwrap().clone();
+        assert!(delivered.iter().any(|(_, t)| t == crate::bridge::turn::CARRY_ON_AFTER_SLEEP), "{delivered:?}");
     }
 
     /// The Japanese wording, as the Lead approved it.
@@ -7059,11 +7104,11 @@ mod tests {
         crate::i18n::with(crate::i18n::Lang::Ja, || {
             assert_eq!(
                 crate::bridge::turn::slept_notice("3dm-mbpti", true),
-                "マシン(*3dm-mbpti*)がオフラインになったため、Claude の返事が途中で止まりました。オンラインに戻ったので、agentgw が Claude に続きを頼みました。"
+                "マシン 3dm-mbpti がオフラインになり、返事が止まっていました。再開しました。"
             );
             assert_eq!(
                 crate::bridge::turn::slept_notice("3dm-mbpti", false),
-                "マシン(*3dm-mbpti*)がオフラインになったため、Claude の返事が途中で止まりました。agentgw が Claude に続きを頼めなかったので、最後の依頼をもう一度送ってください。"
+                "マシン 3dm-mbpti がオフラインになり、返事が止まっていました。最後の依頼をもう一度送ってください。"
             );
         });
     }

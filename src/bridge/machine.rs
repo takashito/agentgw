@@ -284,6 +284,61 @@ impl GatewayAsk {
 /// machine has had, so an answer queued while the link was down goes out on the next one.
 pub type Uplink = Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<LinkFrame>>>;
 
+/// Whether a frame must reach the gateway even when the link it was written to turns out dead.
+///
+/// After a laptop wakes, its link is usually dead without either side knowing yet: what we write
+/// goes into the kernel's buffer and is lost with the connection (and a write that fails is dropped
+/// too). For most frames that is fine — they are answers to the gateway's own questions, or are
+/// repeated. **A reply cut off by the machine going offline is reported exactly then**, so it is
+/// kept until the gateway confirms it ([`Unconfirmed`]) and sent again on the next link.
+fn must_arrive(frame: &LinkFrame) -> bool {
+    matches!(frame, LinkFrame::AgentReply { outcome, .. }
+        if outcome == crate::bridge::turn::CUT_OFF_RESUMED || outcome == crate::bridge::turn::CUT_OFF_STOPPED)
+}
+
+/// The frames that [`must_arrive`], written but not yet known to be read. Each is followed by a Ping
+/// carrying a number; the gateway answers a Ping only after reading what came before it, so the Pong
+/// with that number confirms the frame. Whatever is still here when a link ends is sent on the next.
+#[derive(Default)]
+pub(crate) struct Unconfirmed {
+    pings: u64,
+    sent: Vec<(u64, LinkFrame)>,
+}
+
+impl Unconfirmed {
+    /// `frame` is being written: the payload of the Ping to write right after it.
+    fn written(&mut self, frame: LinkFrame) -> Vec<u8> {
+        self.pings += 1;
+        self.sent.push((self.pings, frame));
+        self.pings.to_be_bytes().to_vec()
+    }
+
+    /// A Pong came back: everything written before the Ping it answers was read.
+    fn ponged(&mut self, payload: &[u8]) {
+        if let Ok(n) = <[u8; 8]>::try_from(payload).map(u64::from_be_bytes) {
+            self.sent.retain(|(k, _)| *k > n);
+        }
+    }
+
+    /// A new link: what the last one did not confirm, to write again.
+    fn take(&mut self) -> Vec<LinkFrame> {
+        std::mem::take(&mut self.sent).into_iter().map(|(_, f)| f).collect()
+    }
+}
+
+/// Write a frame that [`must_arrive`], with the Ping that will confirm it. `false` = the link broke
+/// (the frame stays in `book`, for the next link).
+async fn write_confirmed<S>(socket: &mut S, book: &std::sync::Mutex<Unconfirmed>, frame: LinkFrame) -> bool
+where
+    S: futures_util::Sink<tokio_tungstenite::tungstenite::protocol::Message> + Unpin,
+{
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::protocol::Message as M;
+    let text = link::encode(&frame);
+    let ping = book.lock().unwrap_or_else(|e| e.into_inner()).written(frame);
+    socket.send(M::Text(text.into())).await.is_ok() && socket.send(M::Ping(ping.into())).await.is_ok()
+}
+
 /// What woke a machine's link loop: something from the gateway, or an answer of ours to send up.
 enum Wake {
     Beat(Beat),
@@ -454,6 +509,8 @@ pub struct RelayLink {
     up: Uplink,
     /// Whether the link to the gateway is up right now (`status` says so).
     live: Arc<AtomicBool>,
+    /// Frames that must arrive, not yet confirmed. Outlives each link.
+    unconfirmed: std::sync::Mutex<Unconfirmed>,
 }
 
 impl RelayLink {
@@ -465,6 +522,7 @@ impl RelayLink {
             stopped: Arc::new(AtomicBool::new(false)),
             up,
             live,
+            unconfirmed: Default::default(),
         }
     }
 
@@ -541,10 +599,29 @@ impl RelayLink {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::protocol::Message as M;
         let mut watch = IdleWatch::default();
+        let again = self.unconfirmed.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if !again.is_empty() {
+            LogCtx::default().info(
+                "bridge",
+                &format!("remote link: sending {} report(s) again that the last link did not confirm", again.len()),
+            );
+        }
+        for frame in again {
+            if !write_confirmed(&mut socket, &self.unconfirmed, frame).await {
+                self.live.store(false, Ordering::SeqCst);
+                return Ok(true);
+            }
+        }
         loop {
             // **Receive only via `beat`.** Waiting on `next()` directly hangs forever on half-open
             let raw = match wake(&mut socket, &mut watch, &self.up).await {
                 // Sending proves nothing about the gateway: the watch is not touched (see `IdleWatch`)
+                Wake::Up(frame) if must_arrive(&frame) => {
+                    if !write_confirmed(&mut socket, &self.unconfirmed, frame).await {
+                        break;
+                    }
+                    continue;
+                }
                 Wake::Up(frame) => {
                     if socket.send(M::Text(link::encode(&frame).into())).await.is_err() {
                         break;
@@ -553,6 +630,10 @@ impl RelayLink {
                 }
                 Wake::Beat(Beat::Text(t)) => t,
                 Wake::Beat(Beat::Alive) => continue,
+                Wake::Beat(Beat::Pong(payload)) => {
+                    self.unconfirmed.lock().unwrap_or_else(|e| e.into_inner()).ponged(&payload);
+                    continue;
+                }
                 Wake::Beat(Beat::Ping) => {
                     if socket.send(M::Ping(Default::default())).await.is_err() {
                         break;
@@ -1310,6 +1391,81 @@ mod tests {
                 "{other}"
             );
         }
+    }
+
+    /// **A cut-off report written to a link that is already dead comes again on the next link**, and
+    /// once the gateway has read it (its Pong came back), never again. The first link here is what a
+    /// laptop has right after it wakes: the report is written, and the link dies with it unread.
+    #[tokio::test]
+    async fn a_report_written_to_a_dead_link_is_sent_again_on_the_next() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        use tokio_tungstenite::tungstenite::protocol::Message as M;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (up_tx, up_rx) = tokio::sync::mpsc::unbounded_channel();
+        let report = LinkFrame::AgentReply {
+            channel: "C2".into(),
+            thread_ts: "9.1".into(),
+            ts: String::new(),
+            text: String::new(),
+            needs_human: false,
+            outcome: crate::bridge::turn::CUT_OFF_RESUMED.into(),
+            posted_in_asker: false,
+            kind: String::new(),
+        };
+        up_tx.send(report).unwrap();
+        let l = Arc::new(RelayLink::new(
+            &format!("ws://{addr}"),
+            "tok",
+            "laptop",
+            Arc::new(tokio::sync::Mutex::new(up_rx)),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let runner = {
+            let l = l.clone();
+            tokio::spawn(async move { l.run(tx).await })
+        };
+        let next_link = || async {
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await.unwrap().unwrap();
+            tokio_tungstenite::accept_hdr_async(stream, |_: &Request, mut resp: Response| {
+                resp.headers_mut().insert("sec-websocket-protocol", link::LINK_SUBPROTOCOL.parse().unwrap());
+                Ok(resp)
+            })
+            .await
+            .unwrap()
+        };
+        // Read for `ms`: how many cut-off reports arrived (answering Pings as it reads)
+        async fn reports_in<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>, ms: u64) -> usize
+        where
+            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        {
+            let mut n = 0;
+            let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+            while let Ok(Some(Ok(m))) = tokio::time::timeout_at(until, ws.next()).await {
+                if let M::Text(t) = m
+                    && t.contains(crate::bridge::turn::CUT_OFF_RESUMED)
+                {
+                    n += 1;
+                }
+            }
+            n
+        }
+
+        // 1st link: written, never read — the link dies with it
+        let first = next_link().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(first);
+        // 2nd link: it comes again, and this time it is read
+        let mut second = next_link().await;
+        assert_eq!(reports_in(&mut second, 1_500).await, 1, "sent again on the next link");
+        drop(second);
+        // 3rd link: the gateway read it, so it is not sent a third time
+        let mut third = next_link().await;
+        assert_eq!(reports_in(&mut third, 1_500).await, 0, "confirmed, so not sent again");
+        l.stop();
+        runner.abort();
     }
 
     /// The dial target is built including the path — the connection string's URL has no path.

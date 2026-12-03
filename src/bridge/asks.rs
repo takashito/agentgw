@@ -328,6 +328,41 @@ fn notify_targets_in(
 /// What the asking agent is told when the asked machine drops mid-request.
 pub const OFFLINE_LINE: &str = "The machine for that channel went offline while working on your request.";
 
+/// What the asking agent is told when the machine of a thread it asked has been away for
+/// [`crate::bridge::gateway::ASK_OFFLINE_GRACE_MS`]. Names the machine and the thread. English: read by the agent.
+pub fn offline_line(machine: &str, channel: &str, thread: &str) -> String {
+    format!(
+        "The machine {machine} has been offline for 2 minutes, so the thread you asked (channel {channel}, \
+         thread {thread}) has stopped. Wait for it, ask another channel, or tell your person. You will be told \
+         when the machine is back."
+    )
+}
+
+/// What the asking agent is told when that machine is back.
+pub fn back_line(machine: &str, channel: &str, thread: &str) -> String {
+    format!(
+        "The machine {machine} is back online. The thread you asked (channel {channel}, thread {thread}) can \
+         go on; its answer comes to you as usual."
+    )
+}
+
+/// What the asking agent is told when the reply in a thread it asked was cut off by its machine
+/// going offline. `resumed`: agentgw asked the agent there to carry on.
+pub fn cut_off_line(machine: &str, channel: &str, thread: &str, resumed: bool) -> String {
+    let head = format!(
+        "The reply in the thread you asked (channel {channel}, thread {thread}) was cut off while its machine \
+         {machine} was offline."
+    );
+    if resumed {
+        format!("{head} agentgw asked the agent there to carry on; its answer comes to you as usual.")
+    } else {
+        format!(
+            "{head} agentgw could not ask the agent there to carry on. Send your request again with ask_channel \
+             and thread_ts {thread}."
+        )
+    }
+}
+
 /// What the asking agent is told when its request ended without a reply. English: read by the agent.
 pub fn dead_end_line(outcome: &str, detail: &str) -> String {
     let detail = if detail.is_empty() { "no reason given" } else { detail };
