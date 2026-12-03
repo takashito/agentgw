@@ -6156,7 +6156,7 @@ impl Fleet {
                     out["held"] = serde_json::json!({
                         "count": n,
                         "since": crate::clock::iso8601_shown(since),
-                        "until": crate::clock::iso8601_shown(since + crate::bridge::asks::HOLD_MS),
+                        "until": crate::clock::iso8601_shown(since + self.hold_ms()),
                         "note": "Requests the gateway holds for this thread; they are handed over when the machine is back.",
                     });
                 }
@@ -6349,7 +6349,7 @@ impl Fleet {
     /// confirms it read it); `Ok(Some((machine, until)))` = held for `machine` until `until` (ms).
     pub(crate) async fn hand_ask(&self, d: crate::bridge::asks::AgentDelivery) -> Result<Option<(String, u64)>, String> {
         let now = now_ms();
-        let until = now + crate::bridge::asks::HOLD_MS;
+        let until = now + self.hold_ms();
         if let Some(machine) = self.offline_machine(&d.channel, &d.thread_ts).await {
             self.remember_route(&d.thread_ts, &machine).await;
             rlog("info", &format!("ask {}:{} (message {}): {machine} is offline; held until it is back", d.channel, d.thread_ts, d.ts));
@@ -6465,11 +6465,21 @@ impl Fleet {
         told
     }
 
-    /// Give up the requests kept for [`crate::bridge::asks::HOLD_MS`]: their agents hear so, one notice per thread.
+    /// How long a request is held for an offline machine (`AGENTGW_HOLD_HOURS`, 24 by default).
+    fn hold_ms(&self) -> u64 {
+        crate::bridge::asks::hold_ms(self.setting(&[crate::bridge::asks::HOLD_HOURS_KEY]).as_deref())
+    }
+
+    /// Give up the requests kept for [`Self::hold_ms`]: their agents hear so, one notice per thread.
     pub(crate) async fn held_expire(&self, now: u64) {
+        // Every second: nothing to read (not even the setting) while nothing is held
+        if self.held.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return;
+        }
+        let hold_ms = self.hold_ms();
         let gone = {
             let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            let gone = book.expire(now, crate::bridge::asks::HOLD_MS);
+            let gone = book.expire(now, hold_ms);
             if !gone.is_empty() {
                 book.save(&self.dir);
             }
@@ -6478,7 +6488,7 @@ impl Fleet {
         for (ch, ts, origin, origin_thread, n) in held::by_thread(&gone) {
             let machine = gone.iter().find(|h| h.delivery.channel == ch && h.delivery.thread_ts == ts).map(|h| h.machine.clone()).unwrap_or_default();
             rlog("info", &format!("ask {ch}:{ts}: {n} request(s) for {machine} given up after being kept too long"));
-            let line = crate::bridge::asks::expired_line(&machine, &ch, &ts, n);
+            let line = crate::bridge::asks::expired_line(&machine, &ch, &ts, n, hold_ms);
             self.tell_origin_about(&origin, &origin_thread, None, &line, Some((&ch, &ts))).await;
         }
     }
@@ -12240,6 +12250,23 @@ mod ask_tests {
         assert!(calls(&r.api)[before..].iter().all(|c| !c.starts_with("post")), "nothing in Slack: {:?}", &calls(&r.api)[before..]);
         let (_conn, mut rx) = r.fleet.attach("pve").await;
         assert!(wire(&mut rx).is_empty(), "never handed over");
+    }
+
+    /// The hold comes from the gateway's `.env` when set there.
+    #[tokio::test]
+    async fn the_hold_can_be_set_in_the_gateway_env() {
+        assert_eq!(crate::bridge::asks::hold_ms(None), 24 * 3_600_000);
+        assert_eq!(crate::bridge::asks::hold_ms(Some("0.5")), 1_800_000);
+        assert_eq!(crate::bridge::asks::hold_ms(Some("0")), 24 * 3_600_000, "not a hold");
+        assert_eq!(crate::bridge::asks::hold_ms(Some("soon")), 24 * 3_600_000);
+        let mut r = offline_rig("held-env");
+        std::fs::write(r.fleet.dir.path().join(".env"), "AGENTGW_HOLD_HOURS=2\n").unwrap();
+        let out = r.fleet.ask("C1", "1.1", "C2", None, "short hold", None, &[]).await.unwrap();
+        let thread = out["thread_ts"].as_str().unwrap().to_string();
+        let since = r.fleet.held.lock().unwrap().of_thread("C2", &thread).unwrap().1;
+        r.fleet.held_expire(since + 2 * 3_600_000).await;
+        let m = r.msgs.try_recv().expect("given up after 2 hours");
+        assert!(m.text.contains("stayed offline for 2 hours"), "{}", m.text);
     }
 
     /// Test 3: what is held survives a gateway restart, and the count does not start again.

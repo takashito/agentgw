@@ -346,8 +346,19 @@ pub fn back_line(machine: &str, channel: &str, thread: &str) -> String {
     )
 }
 
-/// How long the gateway holds a request for a machine that is offline before giving it up.
+/// How long the gateway holds a request for a machine that is offline before giving it up, by default.
 pub const HOLD_MS: u64 = 24 * 3_600_000;
+
+/// Hours to hold a request for an offline machine (the gateway's `.env`). Unset or unreadable: [`HOLD_MS`].
+pub const HOLD_HOURS_KEY: &str = "AGENTGW_HOLD_HOURS";
+
+/// The hold from the setting's value (whole or fractional hours above 0).
+pub fn hold_ms(setting: Option<&str>) -> u64 {
+    match setting.and_then(|v| v.trim().parse::<f64>().ok()).filter(|h| *h > 0.0) {
+        Some(h) => (h * 3_600_000.0) as u64,
+        None => HOLD_MS,
+    }
+}
 
 /// The `note` of an `ask_channel` result whose request is held: its machine is offline. `until` is
 /// when it is given up, as shown to people (the Owner's zone).
@@ -369,10 +380,10 @@ pub fn handed_line(machine: &str, channel: &str, thread: &str, n: usize) -> Stri
 }
 
 /// What the asking agent is told when the requests held for a thread it asked were given up: the
-/// machine stayed offline for [`HOLD_MS`].
-pub fn expired_line(machine: &str, channel: &str, thread: &str, n: usize) -> String {
+/// machine stayed offline for `hold_ms`.
+pub fn expired_line(machine: &str, channel: &str, thread: &str, n: usize, hold_ms: u64) -> String {
     let (what, was) = if n == 1 { ("the request".to_string(), "was") } else { (format!("the {n} requests"), "were") };
-    let hours = HOLD_MS / 3_600_000;
+    let hours = format!("{}", hold_ms as f64 / 3_600_000.0);
     format!(
         "The machine {machine} stayed offline for {hours} hours, so {what} held for the thread you asked \
          (channel {channel}, thread {thread}) {was} given up and not handed over. Ask again once {machine} is back."
