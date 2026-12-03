@@ -2066,6 +2066,12 @@ impl Transcript {
             serde_json::Value::String(s) => s.clone(),
             _ => String::new(),
         };
+        // The machine slept mid-response: Claude Code files it under `server_error`, and only
+        // `apiError` says what it was (seen 2026-12-03 on a laptop that slept while working).
+        // Read as a server fault, it told people Claude itself was broken
+        if rec["apiError"].as_str() == Some(crate::agent::COMPUTER_SLEPT) {
+            return Some(RecordedFailure { kind: crate::agent::COMPUTER_SLEPT.to_string(), said });
+        }
         let kind = match rec["error"].as_str().filter(|k| !k.is_empty()) {
             Some(k) => k.to_string(),
             // Text seen on a real machine (2026-09-18): `Login expired · Please run /login`

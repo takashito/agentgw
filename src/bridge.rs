@@ -6985,6 +6985,89 @@ mod tests {
         assert!(!calls.iter().any(|c| c.contains("Send `login`")), "{calls:?}");
     }
 
+    /// The machine slept mid-response (Claude Code files it as `server_error`; its record says
+    /// `computer_slept`). Every message was already answered, so the same agent is asked to carry
+    /// on, and the thread says the machine slept — not that Claude broke.
+    #[tokio::test]
+    async fn a_machine_that_slept_mid_response_asks_the_agent_to_carry_on() {
+        let (d, slack, agent, _clock) = flow_deps("slept-carry-on");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let sid = running_thread(&mut b, &agent).await;
+        b.on_disposition(bridge::Disposition {
+            kind: "reply",
+            channel_id: "C1".into(),
+            thread_ts: Some(ROOT.to_string()),
+            message_ids: vec![ROOT.to_string()],
+            session_id: sid.clone(),
+            title: None,
+            body: Some(bridge::DispoBody { text: "on it".into(), ts: "1782000000.000900".into(), ..Default::default() }),
+        })
+        .await;
+        assert!(b.ledger.undisposed(&ThreadKey::new("C1", ROOT)).is_empty(), "answered before the sleep");
+        *agent.failure_type.lock().unwrap() = Some(crate::agent::RecordedFailure {
+            kind: crate::agent::COMPUTER_SLEPT.into(),
+            said: "API Error: Your computer went to sleep mid-response.".into(),
+        });
+        b.on_hook(HookEvent {
+            kind: "error".into(),
+            session_id: sid,
+            payload: serde_json::json!({ "hook_event_name": "StopFailure", "error_type": null }),
+            respond: None,
+        })
+        .await;
+        settle().await;
+        let delivered = agent.delivered.lock().unwrap().clone();
+        assert!(
+            delivered.iter().any(|(_, text)| text == crate::bridge::turn::CARRY_ON_AFTER_SLEEP),
+            "the agent is asked to carry on: {delivered:?}"
+        );
+        let calls = slack.calls();
+        let said = "⚠️ The machine *test-machine* went to sleep, so Claude stopped partway through its reply. The machine is awake again, and agentgw has asked Claude to carry on.";
+        assert!(calls.iter().any(|c| c.contains(said)), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("temporary problem")), "not a Claude fault: {calls:?}");
+    }
+
+    /// The machine slept, but the agent can't hear yet: the person is told to send it again.
+    #[tokio::test]
+    async fn a_machine_that_slept_on_a_starting_agent_asks_for_the_message_again() {
+        let (d, slack, agent, _clock) = flow_deps("slept-starting");
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.on_inbound(&channel_msg(ROOT, "U_OWNER", "<@U_BOT> fix the tests")).await;
+        let sid = agent.spawned.lock().unwrap()[0].session_id.as_str().to_string();
+        *agent.failure_type.lock().unwrap() = Some(crate::agent::RecordedFailure {
+            kind: crate::agent::COMPUTER_SLEPT.into(),
+            said: "API Error: Your computer went to sleep mid-response.".into(),
+        });
+        b.on_hook(HookEvent {
+            kind: "error".into(),
+            session_id: sid,
+            payload: serde_json::json!({ "hook_event_name": "StopFailure", "error_type": null }),
+            respond: None,
+        })
+        .await;
+        settle().await;
+        let calls = slack.calls();
+        let said = "⚠️ The machine *test-machine* went to sleep, so Claude stopped partway through its reply. agentgw could not ask Claude to carry on, so send your last message again.";
+        assert!(calls.iter().any(|c| c.contains(said)), "{calls:?}");
+        // The message is still owed, so the recovery paths can deliver it once the agent is up
+        assert!(!b.ledger.pending(&ThreadKey::new("C1", ROOT)).is_empty());
+    }
+
+    /// The Japanese wording, as the Lead approved it.
+    #[test]
+    fn the_slept_notices_in_japanese() {
+        crate::i18n::with(crate::i18n::Lang::Ja, || {
+            assert_eq!(
+                crate::bridge::turn::slept_notice("3dm-mbpti", true),
+                "マシン(*3dm-mbpti*)が眠ったため、Claude の返事が途中で止まりました。マシンが目覚めたので、agentgw が Claude に続きを頼みました。"
+            );
+            assert_eq!(
+                crate::bridge::turn::slept_notice("3dm-mbpti", false),
+                "マシン(*3dm-mbpti*)が眠ったため、Claude の返事が途中で止まりました。agentgw が Claude に続きを頼めなかったので、最後の依頼をもう一度送ってください。"
+            );
+        });
+    }
+
     /// A failure that re-sending can fix, on an agent that isn't ready yet: the message stays
     /// unanswered so the recovery paths can still deliver it.
     #[tokio::test]

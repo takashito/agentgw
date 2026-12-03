@@ -233,6 +233,26 @@ fn answers_from_state(
 /// The same failure twice is real, so tell a person rather than show a loop.
 pub(super) const TURN_FAILURE_RETRY_CAP: u32 = 1;
 
+/// What the agent is told when its machine slept mid-response and woke again. It goes to Claude,
+/// not to Slack, so it stays in English.
+pub(super) const CARRY_ON_AFTER_SLEEP: &str = "The machine went to sleep while you were working, so your last response was cut off (API error: computer_slept). It is awake again. Carry on with the task from where you stopped. If you had not yet replied in the thread, reply there now.";
+
+/// The thread's notice when its machine slept mid-response (the ⚠️ is added by `post_error_frame`).
+/// `carried_on`: agentgw asked the agent to carry on.
+pub(super) fn slept_notice(machine: &str, carried_on: bool) -> String {
+    if carried_on {
+        crate::t!(
+            "The machine *{machine}* went to sleep, so Claude stopped partway through its reply. The machine is awake again, and agentgw has asked Claude to carry on.",
+            "マシン(*{machine}*)が眠ったため、Claude の返事が途中で止まりました。マシンが目覚めたので、agentgw が Claude に続きを頼みました。"
+        )
+    } else {
+        crate::t!(
+            "The machine *{machine}* went to sleep, so Claude stopped partway through its reply. agentgw could not ask Claude to carry on, so send your last message again.",
+            "マシン(*{machine}*)が眠ったため、Claude の返事が途中で止まりました。agentgw が Claude に続きを頼めなかったので、最後の依頼をもう一度送ってください。"
+        )
+    }
+}
+
 /// Grace period before the usage-limit watch starts (don't hit start-up with a probe).
 const USAGE_MONITOR_STARTUP_DELAY_MS: u64 = 60_000;
 
@@ -648,6 +668,18 @@ impl Bridge {
         if !ev.session_id.is_empty() && self.turn_hit_usage_limit(&ev.session_id, key, ctx) {
             self.tell_asker(key, "failed", "usage limit".into());
             self.settle_told(key);
+            return;
+        }
+        // The machine slept mid-response. By the time Claude Code reports it the machine is awake
+        // again, so ask the same agent to carry on — and **always say so**: read as a server fault,
+        // a laptop's sleep sent people looking for a broken Claude (2026-12-03)
+        if reason == crate::agent::COMPUTER_SLEPT {
+            let carried_on = if self.ledger.undisposed(key).is_empty() {
+                self.carry_on_after_sleep(key, ctx)
+            } else {
+                self.retry_turn_failure(key, reason, ctx)
+            };
+            self.post_error_frame(channel, thread_ts, slept_notice(&self.machine_name, carried_on));
             return;
         }
         // Retry-class failures clear with "deliver once more". If that delivery works, post nothing —
@@ -1148,6 +1180,36 @@ impl Bridge {
                 ids.join(",")
             ),
         );
+        self.touch_thread(key, true);
+        true
+    }
+
+    /// The machine slept mid-response and every message here was already answered: ask the same
+    /// agent, once, to carry on with the work it was doing. `false` when it can't hear right now
+    /// (the person is told to send their last message again).
+    fn carry_on_after_sleep(&mut self, key: &ThreadKey, ctx: &LogCtx) -> bool {
+        let (_, root) = key.split();
+        let entry = self.threads.get(&root.unwrap_or_default()).cloned();
+        let sid = entry.as_ref().and_then(|e| e.agent_id.clone());
+        let window = sid
+            .as_deref()
+            .map(|s| SessionId::from(s.to_string()).window_name())
+            .unwrap_or_default();
+        let state = self.workers.state_of(entry.as_ref(), &window, self.deps.agent.as_ref());
+        if state != crate::agent::WorkerState::Ready {
+            ctx.info("bridge", &format!("the machine slept mid-response in {key} — worker is {state:?}, not READY: not asking it to carry on"));
+            return false;
+        }
+        let target = sid
+            .as_deref()
+            .and_then(|s| self.workers.warm(s))
+            .and_then(|h| h.window_id.clone())
+            .unwrap_or(window);
+        if let Err(e) = self.deps.agent.deliver(&Window::of(&target), CARRY_ON_AFTER_SLEEP) {
+            ctx.error("bridge", &format!("the machine slept mid-response in {key} — asking the agent to carry on failed: {e}"));
+            return false;
+        }
+        ctx.info("bridge", &format!("the machine slept mid-response in {key} — asked the agent to carry on"));
         self.touch_thread(key, true);
         true
     }

@@ -572,6 +572,10 @@ pub struct ContextReport {
     pub categories: Vec<ContextCategory>,
 }
 
+/// The kind of a turn failure that happened because the machine went to sleep mid-response.
+/// Claude Code's own name for it (`apiError` in its record).
+pub const COMPUTER_SLEPT: &str = "computer_slept";
+
 /// What a failed turn died of, as the agent's own record tells it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedFailure {
