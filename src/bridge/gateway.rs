@@ -5139,8 +5139,8 @@ impl Fleet {
             use tokio_tungstenite::tungstenite::protocol::Message as M;
             tokio::select! {
                 outgoing = rx.recv() => match outgoing {
+                    // Sending proves nothing about the peer: the watch is not touched (see `IdleWatch`)
                     Some(text) => {
-                        watch.on_traffic();
                         if socket.send(M::Text(text.into())).await.is_err() {
                             break;
                         }
@@ -7176,8 +7176,8 @@ async fn on_socket(fleet: Arc<Fleet>, bridge_id: String, mut socket: WebSocket) 
     loop {
         tokio::select! {
             outgoing = rx.recv() => match outgoing {
+                // Sending proves nothing about the peer: the watch is not touched (see `IdleWatch`)
                 Some(text) => {
-                    watch.on_traffic();
                     if socket.send(Message::Text(text.into())).await.is_err() {
                         break;
                     }
@@ -7569,15 +7569,35 @@ pub enum Idle {
 /// exit, and the reconnect beyond it is never reached (2026-08-03: a machine went silent for 74 minutes).
 /// For WebSocket Ping, both tungstenite and axum **only answer received Pings with Pong** and never
 /// send their own. TCP keepalive is off by default too. So the only way is to poke from our side.
-#[derive(Default)]
+///
+/// **Only what the peer sends proves it is alive.** What we send goes into the kernel's buffer
+/// whether or not anyone is there, so counting it kept a sleeping laptop "connected" for as long as
+/// we kept writing to it (2026-12-03: the stall watcher asks every open ask's machine every minute,
+/// and a slept Mac stayed linked for 52 minutes until TCP itself gave up). And the clock runs from
+/// **when the peer was last heard**, not from the last wake of the loop — a loop woken every 20
+/// seconds to send would otherwise restart a 30-second window forever.
 pub struct IdleWatch {
     pinged: bool,
+    heard_at: tokio::time::Instant,
+}
+
+impl Default for IdleWatch {
+    fn default() -> Self {
+        Self { pinged: false, heard_at: tokio::time::Instant::now() }
+    }
 }
 
 impl IdleWatch {
-    /// Something arrived / was sent. Alive.
+    /// Something arrived **from the peer**. Alive. Never call it for what we send.
     pub fn on_traffic(&mut self) {
         self.pinged = false;
+        self.heard_at = tokio::time::Instant::now();
+    }
+
+    /// When the current silent window closes: one window after the peer was last heard, two once it was pinged.
+    fn window_ends(&self, window_ms: u64) -> tokio::time::Instant {
+        let windows = if self.pinged { 2 } else { 1 };
+        self.heard_at + std::time::Duration::from_millis(window_ms * windows)
     }
 
     /// The window closed with no traffic.
@@ -7633,7 +7653,7 @@ pub async fn beat<S: LinkRead>(socket: &mut S, watch: &mut IdleWatch) -> Beat {
 
 /// The body of [`beat`]. The window size is passable **only for tests** — callers use `beat`.
 async fn beat_within<S: LinkRead>(socket: &mut S, watch: &mut IdleWatch, window_ms: u64) -> Beat {
-    match tokio::time::timeout(std::time::Duration::from_millis(window_ms), socket.read_frame()).await {
+    match tokio::time::timeout_at(watch.window_ends(window_ms), socket.read_frame()).await {
         Ok(Frame::Text(t)) => {
             watch.on_traffic();
             Beat::Text(t)
@@ -11028,6 +11048,35 @@ mod tests {
             panic!("2窓目は Gone のはず");
         };
         assert!(why.contains("no reply to ping"), "{why}");
+    }
+
+    /// **Our own sends keep nothing alive.** The link loop wakes for each frame it sends and starts
+    /// `beat` again; a peer that never answers must still be cut about two windows after it was
+    /// last heard, however often we write to it (2026-12-03: one ask read every minute kept a slept
+    /// Mac linked for 52 minutes).
+    #[tokio::test]
+    async fn sending_often_to_a_silent_peer_still_cuts_it() {
+        let mut s = SilentSocket;
+        let mut w = IdleWatch::default();
+        let window = 50;
+        let started = std::time::Instant::now();
+        let mut send_every = tokio::time::interval(std::time::Duration::from_millis(window / 3));
+        let mut pinged = false;
+        let why = loop {
+            tokio::select! {
+                _ = send_every.tick() => {} // a frame of ours goes out: the loop goes round again
+                b = beat_within(&mut s, &mut w, window) => match b {
+                    Beat::Ping => pinged = true,
+                    Beat::Gone(why) => break why,
+                    _ => panic!("nothing arrives from a silent peer"),
+                },
+            }
+            assert!(started.elapsed().as_millis() < 20 * window as u128, "never cut while we keep sending");
+        };
+        assert!(pinged, "pinged before being cut");
+        assert!(why.contains("no reply to ping"), "{why}");
+        let took = started.elapsed().as_millis();
+        assert!(took >= 2 * window as u128 && took < 4 * window as u128, "cut about two windows after last heard: {took}ms");
     }
 
     /// When something arrives, return the payload and **restart the watchman's count** — the key to not cutting a live link.

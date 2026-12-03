@@ -544,8 +544,8 @@ impl RelayLink {
         loop {
             // **Receive only via `beat`.** Waiting on `next()` directly hangs forever on half-open
             let raw = match wake(&mut socket, &mut watch, &self.up).await {
+                // Sending proves nothing about the gateway: the watch is not touched (see `IdleWatch`)
                 Wake::Up(frame) => {
-                    watch.on_traffic();
                     if socket.send(M::Text(link::encode(&frame).into())).await.is_err() {
                         break;
                     }
