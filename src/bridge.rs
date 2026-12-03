@@ -1354,6 +1354,8 @@ impl Bridge {
                 closed_with: Default::default(),
                 departed: Default::default(),
                 offline_told: Default::default(),
+                // Kept in a file, so a restart hands over what was held and does not restart the count
+                held: std::sync::Mutex::new(crate::bridge::gateway::held::HeldBook::load(&dir)),
                 ask_capable: Default::default(),
                 catch_up: Default::default(),
                 resending: Default::default(),

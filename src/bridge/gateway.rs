@@ -27,6 +27,7 @@ pub mod stalls;
 pub mod nudges;
 pub mod plan_reports;
 pub mod sweep;
+pub mod held;
 
 pub mod link {
     //! The Relay ⇄ Bridge link protocol — the frames carried over WebSocket and the connection
@@ -1123,6 +1124,9 @@ pub(crate) fn secret_eq(a: &str, b: &str) -> bool {
 
 // ── Section 3: who is connected right now (connection book) ───────────────────────────
 
+/// What [`Conn::ping`] puts in the queue: not a frame (frames are JSON), read by the writer as a Ping.
+pub const PING_MARK: &str = "\u{0}ping:";
+
 /// The writer side of one link. It's only "somewhere to throw strings" — the connection book knows no sockets,
 /// so tests run without them.
 #[derive(Clone)]
@@ -1136,6 +1140,12 @@ impl Conn {
     /// Send one frame. `false` = that link is already dead (the receiver is gone).
     pub fn send(&self, frame: &link::LinkFrame) -> bool {
         self.0.send(link::encode(frame)).is_ok()
+    }
+
+    /// Send a numbered Ping after what was sent so far: the machine's Pong with that number says it
+    /// has read all of it (see [`held`]). Rides the same queue as the frames, so it keeps their order.
+    pub fn ping(&self, n: u64) -> bool {
+        self.0.send(format!("{PING_MARK}{n}")).is_ok()
     }
 
     /// **Is it the same link** (identity, not content equality). The key that keeps an old link's
@@ -1245,6 +1255,12 @@ impl LinkServer {
     pub fn send_to(&self, bridge_id: &str, frame: &link::LinkFrame) -> bool {
         let conn = self.bridges.lock().unwrap_or_else(|e| e.into_inner()).get(bridge_id).cloned();
         conn.is_some_and(|c| c.send(frame))
+    }
+
+    /// A numbered Ping to one machine, after what was sent to it so far ([`Conn::ping`]).
+    pub fn ping_to(&self, bridge_id: &str, n: u64) -> bool {
+        let conn = self.bridges.lock().unwrap_or_else(|e| e.into_inner()).get(bridge_id).cloned();
+        conn.is_some_and(|c| c.ping(n))
     }
 
     fn names(bridges: &HashMap<String, Conn>) -> String {
@@ -2759,6 +2775,8 @@ pub struct Fleet {
     /// Asks whose agents were told their machine went offline, by machine: (channel, thread, asking
     /// channel, asking thread). Told again when the machine is back. Memory only.
     pub offline_told: std::sync::Mutex<HashMap<String, Vec<(String, String, String, String)>>>,
+    /// Requests from agents kept until their machine has read them: held while it is offline (see [`held`]).
+    pub held: std::sync::Mutex<held::HeldBook>,
     /// Machines that said they take asks (in their `MachineVersion`). Memory only: every machine says
     /// it again on each connect.
     pub ask_capable: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -2878,6 +2896,19 @@ fn with_auto_title(mut out: serde_json::Value, auto: Option<crate::chat::AutoTit
 ///
 /// The title shows only when the asking agent gave one: one made from the first line would only
 /// repeat the line right below it.
+/// The `ask_channel` result for a request held for an offline machine.
+fn held_result(thread: &str, permalink: &str, machine: &str, until: u64) -> serde_json::Value {
+    let until = crate::clock::iso8601_shown(until);
+    serde_json::json!({
+        "thread_ts": thread,
+        "permalink": permalink,
+        "status": "held",
+        "machine": machine,
+        "held_until": until,
+        "note": crate::bridge::asks::held_note(machine, &until),
+    })
+}
+
 fn ask_heading(title: Option<&str>, from_channel: &str, line_link: &str, follow_up: bool) -> String {
     match (follow_up, title) {
         (true, Some(title)) => crate::t!(
@@ -3194,8 +3225,10 @@ impl Fleet {
         });
         // Replies that waited for an asking machine to come back
         self.catch_up_asks().await;
+        // Requests held while it was away, and the ones it did not confirm, go now
+        let handed = self.hand_held(bridge_id).await;
         // The agents told this machine went offline hear it is back
-        self.asks_machine_back(bridge_id).await;
+        self.asks_machine_back(bridge_id, &handed).await;
         (conn, rx)
     }
 
@@ -3259,6 +3292,7 @@ impl Fleet {
                 self.post_home(&line).await;
             }
             self.asks_check_departed(now_ms()).await;
+            self.held_expire(now_ms()).await;
             n += 1;
             if n % 5 == 0 {
                 self.send_owner_if_changed();
@@ -5376,7 +5410,8 @@ impl Fleet {
                 .get(thread)
                 .filter(|(ch, _)| ch == to_channel)
                 .map(|(_, r)| r.clone());
-            let online = self.thread_online(to_channel, thread).await;
+            // A machine that is only offline takes the follow-up later: it is held for it
+            let online = self.thread_online(to_channel, thread).await || self.offline_machine(to_channel, thread).await.is_some();
             // A thread further down the chain of this channel's asks: straight there, with the threads
             // in between only told (`AGENTGW_DIRECT_ASKS`). It does not take the exchange over: the answer
             // still goes to the thread that asked it
@@ -5435,19 +5470,26 @@ impl Fleet {
                 Some(_) => format!("{DIRECT_NOTE}\n{text}"),
                 None => text.to_string(),
             };
-            self.deliver_agent(AgentDelivery {
-                channel: to_channel.to_string(),
-                thread_ts: thread.to_string(),
-                ts: ts.clone(),
-                text,
-                origin_channel: Some(from_channel.to_string()),
-                origin_thread: Some(from_thread.to_string()),
-                kind: DeliveryKind::Ask,
-                needs_human: false,
-                quotes: quotes.clone(),
-                auto_title: auto.clone(),
-            })
-            .await?;
+            let held = self
+                .hand_ask(AgentDelivery {
+                    channel: to_channel.to_string(),
+                    thread_ts: thread.to_string(),
+                    ts: ts.clone(),
+                    text,
+                    origin_channel: Some(from_channel.to_string()),
+                    origin_thread: Some(from_thread.to_string()),
+                    kind: DeliveryKind::Ask,
+                    needs_human: false,
+                    quotes: quotes.clone(),
+                    auto_title: auto.clone(),
+                })
+                .await?;
+            if let Some((machine, until)) = held {
+                if let Some(middles) = &middles {
+                    self.tell_middles(middles, direct, from_channel, to_channel, &permalink).await;
+                }
+                return Ok(with_auto_title(held_result(thread, &permalink, &machine, until), auto));
+            }
             self.edit_ask(to_channel, thread, |r| {
                 r.outstanding = true;
                 r.last_kind = None;
@@ -5465,8 +5507,11 @@ impl Fleet {
         // One thread per issue: this channel already asked there for the same issue
         let same = self.same_issue(from_channel, to_channel, issue.as_deref(), new_thread).await?;
         // The request is handed over the moment it is posted: refuse **before** posting when that
-        // cannot happen, or the asker is told "failed" about a request that sits there anyway
-        self.agent_route(to_channel, "").await?;
+        // cannot happen, or the asker is told "failed" about a request that sits there anyway. A machine
+        // that is only offline is no reason: the request is held for it
+        if self.offline_machine(to_channel, "").await.is_none() {
+            self.agent_route(to_channel, "").await?;
+        }
         // The line in the asking thread comes first, so the request can point at **where** it was asked
         let (line, line_link) =
             crate::i18n::scoped(origin_lang, self.post_asked_line(from_channel, from_thread, to_channel, &title, false)).await?;
@@ -5503,7 +5548,7 @@ impl Fleet {
         let permalink = self.api.get_permalink(to_channel, &root).await.unwrap_or_default();
         crate::i18n::scoped(origin_lang, self.finish_asked_line(from_channel, &line, to_channel, &title, &permalink, false)).await;
         let delivered = self
-            .deliver_agent(AgentDelivery {
+            .hand_ask(AgentDelivery {
                 channel: to_channel.to_string(),
                 thread_ts: root.clone(),
                 ts: root.clone(),
@@ -5516,6 +5561,15 @@ impl Fleet {
                 auto_title: auto.clone(),
             })
             .await;
+        if let Ok(Some((machine, until))) = &delivered {
+            // Nothing is owed until the request is there: no "no answer" watch on a held one
+            self.edit_ask(to_channel, &root, |r| r.outstanding = false).await;
+            let mut out = held_result(&root, &permalink, machine, *until);
+            if let Some(same) = same {
+                out["same_issue_thread"] = same;
+            }
+            return Ok(with_auto_title(out, auto));
+        }
         if let Err(why) = delivered {
             // The machine went between the check and the hand-over. The request is posted, so asking
             // again would make a second one; nothing is owed for a request that never arrived
@@ -5701,6 +5755,8 @@ impl Fleet {
                 .into());
         }
         let check = crate::bridge::asks::check_end(row.as_ref(), from_channel, from_thread)?;
+        // Requests still held for it are dropped with it (`close_tree`): the result says how many
+        let held_n = self.held.lock().unwrap_or_else(|e| e.into_inner()).of_thread(to_channel, to_thread).map_or(0, |x| x.0);
         // Ended already: nothing of its own to do, but whatever was left open below it still closes
         let top = (!check.ended).then_some(canceled);
         // Closed from another thread of the channel: marked, so a follow-up opens it again
@@ -5721,6 +5777,13 @@ impl Fleet {
         };
         if check.aside {
             out["reopens_on_follow_up"] = true.into();
+        }
+        if held_n > 0 {
+            out["held_dropped"] = held_n.into();
+            out["held_note"] = format!(
+                "{held_n} request(s) held for that thread (its machine is offline) were dropped and will not be handed over."
+            )
+            .into();
         }
         Ok(out)
     }
@@ -5862,6 +5925,19 @@ impl Fleet {
             }
         }
         drop(asks);
+        // What was still held for a closed thread is never handed over
+        {
+            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dropped = 0;
+            for s in &stops {
+                dropped += book.drop_thread(&s.channel, &s.thread).len();
+            }
+            if dropped > 0 {
+                book.save(&self.dir);
+                drop(book);
+                rlog("info", &format!("ask {channel}:{thread}: closed; {dropped} held request(s) dropped"));
+            }
+        }
         // threads.json after the lock: the rows are already closed in memory, which is what replies check
         for n in notes {
             let _ = self.remember.send(n).await;
@@ -6068,13 +6144,23 @@ impl Fleet {
             Delivery::Local => self.self_id.clone(),
             Delivery::Forward(b) => b,
             Delivery::Offline(b) => {
-                return Ok(serde_json::json!({
+                let mut out = serde_json::json!({
                     "state": "machine_offline",
                     "summary": format!("The machine for that thread ({b}) is not connected to the gateway now; its agent may still be working, but nothing can be read."),
                     "machine": b,
                     "exchange_ended": exchange_ended,
                     "asked": asked,
-                }));
+                });
+                let held = self.held.lock().unwrap_or_else(|e| e.into_inner()).of_thread(to_channel, to_thread);
+                if let Some((n, since)) = held {
+                    out["held"] = serde_json::json!({
+                        "count": n,
+                        "since": crate::clock::iso8601_shown(since),
+                        "until": crate::clock::iso8601_shown(since + crate::bridge::asks::HOLD_MS),
+                        "note": "Requests the gateway holds for this thread; they are handed over when the machine is back.",
+                    });
+                }
+                return Ok(out);
             }
             Delivery::UnknownChannel => return Err("no channel given".into()),
         };
@@ -6255,6 +6341,145 @@ impl Fleet {
             Ok(())
         } else {
             Err(Delivery::offline_notice(&to, &self.links.connected()))
+        }
+    }
+
+    /// Hand a request (`ask_channel`, new or a follow-up) to the machine of its thread, **or hold it**
+    /// when that machine is offline. `Ok(None)` = handed over (or sent, and kept until the machine
+    /// confirms it read it); `Ok(Some((machine, until)))` = held for `machine` until `until` (ms).
+    pub(crate) async fn hand_ask(&self, d: crate::bridge::asks::AgentDelivery) -> Result<Option<(String, u64)>, String> {
+        let now = now_ms();
+        let until = now + crate::bridge::asks::HOLD_MS;
+        if let Some(machine) = self.offline_machine(&d.channel, &d.thread_ts).await {
+            self.remember_route(&d.thread_ts, &machine).await;
+            rlog("info", &format!("ask {}:{} (message {}): {machine} is offline; held until it is back", d.channel, d.thread_ts, d.ts));
+            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            book.hold(&machine, d, now, true);
+            book.save(&self.dir);
+            return Ok(Some((machine, until)));
+        }
+        let (decision, to) = self.agent_route(&d.channel, &d.thread_ts).await?;
+        self.remember_route(&d.thread_ts, &to).await;
+        if matches!(decision, Delivery::Local) {
+            self.msg_tx.send(d.into()).await.map_err(|_| "this Bridge is shutting down".to_string())?;
+            return Ok(None);
+        }
+        let held = {
+            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let id = book.hold(&to, d, now, false);
+            book.save(&self.dir);
+            book.to_send_one(id)
+        };
+        let Some(held) = held else { return Ok(None) };
+        if self.send_held(&to, &held) {
+            return Ok(None);
+        }
+        // The link went between the look-up and the send: it stays held, and the asking agent is told so
+        rlog("info", &format!("ask {}:{}: {to} dropped as it was sent; held until it is back", held.delivery.channel, held.delivery.thread_ts));
+        let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        book.told(held.id);
+        book.save(&self.dir);
+        Ok(Some((to, until)))
+    }
+
+    /// The machine of `channel`/`thread` when it is known and offline (a request for it can be held).
+    async fn offline_machine(&self, channel: &str, thread: &str) -> Option<String> {
+        let (routes, connected) = (self.access().bridges(), self.links.connected());
+        let thread_routes = self.thread_routes.lock().await.clone();
+        match Delivery::decide(Some(channel), Some(thread), &thread_routes, &routes, &self.self_id, |b| {
+            connected.iter().any(|c| c == b)
+        }) {
+            Delivery::Offline(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Note which machine a thread goes to, the first time (deliveries to it follow).
+    async fn remember_route(&self, thread: &str, machine: &str) {
+        if !self.thread_routes.lock().await.contains_key(thread) {
+            self.thread_routes.lock().await.insert(thread.to_string(), machine.to_string());
+            let _ = self
+                .remember
+                .send(RouteNote::Thread { thread_ts: thread.to_string(), machine: machine.to_string() })
+                .await;
+        }
+    }
+
+    /// Write one kept request on `machine`'s link, followed by its numbered Ping.
+    fn send_held(&self, machine: &str, h: &held::Held) -> bool {
+        let Ok(msg) = serde_json::to_value(&h.delivery) else { return false };
+        if !self.links.send_to(machine, &link::LinkFrame::AgentMessage { msg }) {
+            return false;
+        }
+        let n = self.held.lock().unwrap_or_else(|e| e.into_inner()).sent(h.id);
+        self.links.ping_to(machine, n)
+    }
+
+    /// `machine` answered a numbered Ping: what was sent to it before that has been read.
+    pub(crate) fn on_pong(&self, machine: &str, payload: &[u8]) {
+        let Ok(bytes) = <[u8; 8]>::try_from(payload) else { return };
+        let n = u64::from_be_bytes(bytes);
+        let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let read = book.ponged(machine, n);
+        if !read.is_empty() {
+            book.save(&self.dir);
+            drop(book);
+            rlog("info", &format!("{machine}: read {} request(s) sent to it (ping {n})", read.len()));
+        }
+    }
+
+    /// A machine is (back) on a link: what was held for it, and what it did not confirm, goes now,
+    /// oldest first. The agents told their requests were held hear they were handed over, one notice
+    /// per thread. Returns those threads (channel, ts), so the "back" notice is not sent for them too.
+    pub(crate) async fn hand_held(&self, machine: &str) -> Vec<(String, String)> {
+        let items = self.held.lock().unwrap_or_else(|e| e.into_inner()).to_send(machine);
+        if items.is_empty() {
+            return Vec::new();
+        }
+        rlog("info", &format!("{machine}: handing over {} kept request(s)", items.len()));
+        for h in &items {
+            if !self.send_held(machine, h) {
+                // Gone again: the rest stays kept for the next link
+                return Vec::new();
+            }
+        }
+        let mut told = Vec::new();
+        let told_held: Vec<held::Held> = items.iter().filter(|h| h.told_held).cloned().collect();
+        {
+            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            book.handed(&told_held.iter().map(|h| h.id).collect::<Vec<_>>());
+            book.save(&self.dir);
+        }
+        for (ch, ts, origin, origin_thread, n) in held::by_thread(&told_held) {
+            // The exchange owes an answer again, now that its request is there
+            self.edit_ask(&ch, &ts, |r| {
+                if r.state != crate::bridge::state::AskState::Ended {
+                    r.outstanding = true;
+                }
+            })
+            .await;
+            let line = crate::bridge::asks::handed_line(machine, &ch, &ts, n);
+            self.tell_origin_about(&origin, &origin_thread, None, &line, Some((&ch, &ts))).await;
+            told.push((ch, ts));
+        }
+        told
+    }
+
+    /// Give up the requests kept for [`crate::bridge::asks::HOLD_MS`]: their agents hear so, one notice per thread.
+    pub(crate) async fn held_expire(&self, now: u64) {
+        let gone = {
+            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let gone = book.expire(now, crate::bridge::asks::HOLD_MS);
+            if !gone.is_empty() {
+                book.save(&self.dir);
+            }
+            gone
+        };
+        for (ch, ts, origin, origin_thread, n) in held::by_thread(&gone) {
+            let machine = gone.iter().find(|h| h.delivery.channel == ch && h.delivery.thread_ts == ts).map(|h| h.machine.clone()).unwrap_or_default();
+            rlog("info", &format!("ask {ch}:{ts}: {n} request(s) for {machine} given up after being kept too long"));
+            let line = crate::bridge::asks::expired_line(&machine, &ch, &ts, n);
+            self.tell_origin_about(&origin, &origin_thread, None, &line, Some((&ch, &ts))).await;
         }
     }
 
@@ -7088,10 +7313,14 @@ impl Fleet {
         }
     }
 
-    /// A machine whose asks were told it went offline is back: their agents hear so, once.
-    pub(crate) async fn asks_machine_back(&self, machine: &str) {
+    /// A machine whose asks were told it went offline is back: their agents hear so, once. Not the
+    /// threads in `handed`: their agents were just told their held requests were handed over.
+    pub(crate) async fn asks_machine_back(&self, machine: &str, handed: &[(String, String)]) {
         let told = self.offline_told.lock().unwrap_or_else(|e| e.into_inner()).remove(machine).unwrap_or_default();
         for (ch, ts, origin, origin_thread) in told {
+            if handed.iter().any(|(c, t)| *c == ch && *t == ts) {
+                continue;
+            }
             let for_agent = crate::bridge::asks::back_line(machine, &ch, &ts);
             self.tell_origin_about(&origin, &origin_thread, None, &for_agent, Some((&ch, &ts))).await;
         }
@@ -7188,6 +7417,7 @@ impl LinkRead for WebSocket {
     async fn read_frame(&mut self) -> Frame {
         match self.recv().await {
             Some(Ok(Message::Text(t))) => Frame::Text(t.to_string()),
+            Some(Ok(Message::Pong(p))) => Frame::Pong(p.to_vec()),
             Some(Ok(Message::Close(_))) | None => {
                 Frame::Closed("closed by the other side".to_string())
             }
@@ -7214,7 +7444,14 @@ async fn on_socket(fleet: Arc<Fleet>, bridge_id: String, mut socket: WebSocket) 
             outgoing = rx.recv() => match outgoing {
                 // Sending proves nothing about the peer: the watch is not touched (see `IdleWatch`)
                 Some(text) => {
-                    if socket.send(Message::Text(text.into())).await.is_err() {
+                    let sent = match text.strip_prefix(PING_MARK) {
+                        Some(n) => {
+                            let n: u64 = n.parse().unwrap_or(0);
+                            socket.send(Message::Ping(n.to_be_bytes().to_vec().into())).await
+                        }
+                        None => socket.send(Message::Text(text.into())).await,
+                    };
+                    if sent.is_err() {
                         break;
                     }
                 }
@@ -7223,7 +7460,8 @@ async fn on_socket(fleet: Arc<Fleet>, bridge_id: String, mut socket: WebSocket) 
             // **Receive only through `beat`.** Waiting on `recv()` directly hangs forever on a half-open socket
             incoming = beat(&mut socket, &mut watch) => match incoming {
                 Beat::Text(t) => fleet.on_machine_text(&bridge_id, &t).await,
-                Beat::Alive | Beat::Pong(_) => {}
+                Beat::Pong(p) => fleet.on_pong(&bridge_id, &p),
+                Beat::Alive => {}
                 Beat::Ping => {
                     if socket.send(Message::Ping(Default::default())).await.is_err() {
                         break;
@@ -9035,6 +9273,7 @@ mod tests {
             closed_with: Default::default(),
             departed: Default::default(),
             offline_told: Default::default(),
+            held: Default::default(),
             ask_capable: Default::default(),
             catch_up: Default::default(),
             resending: Default::default(),
@@ -11370,6 +11609,7 @@ mod ask_tests {
             bot_token: "xoxb-test".to_string(),
             api: api.clone(),
             asks: AsyncMutex::new(crate::bridge::state::Threads::load(&dir).asked()),
+            held: std::sync::Mutex::new(held::HeldBook::load(&dir)),
             dir,
             cooldown: Default::default(),
             presence: Default::default(),
@@ -11925,37 +12165,148 @@ mod ask_tests {
         assert!(started.elapsed() < std::time::Duration::from_millis(400), "{:?}", started.elapsed());
     }
 
-    #[tokio::test]
-    async fn an_ask_to_an_offline_machine_posts_nothing() {
-        let r = rig("offnoconfirm", FakeChat::in_channels(&[("C2", "lead")]));
-        {
-            let mut a = Access::load(&r.fleet.dir);
-            a.set_bridge("C2", "pve"); // not connected
-            a.save(&r.fleet.dir).unwrap();
-        }
-        let e = r.fleet.ask("C1", "1.1", "C2", None, "plan this", None, &[]).await.unwrap_err();
-        assert!(e.contains("offline"), "{e}");
-        assert!(calls(&r.api).iter().all(|c| !c.starts_with("post")), "{:?}", calls(&r.api));
-        assert!(r.fleet.asks.lock().await.is_empty());
+    /// A rig whose channel C2 is on the machine pve, which is not connected.
+    fn offline_rig(name: &str) -> Rig {
+        let r = rig(name, FakeChat::in_channels(&[("C2", "lead")]));
+        let mut a = Access::load(&r.fleet.dir);
+        a.set_bridge("C2", "pve");
+        a.save(&r.fleet.dir).unwrap();
+        r
     }
 
-    #[tokio::test]
-    async fn an_ask_posted_but_not_delivered_is_not_left_waiting() {
-        let r = rig("lostlink", FakeChat::in_channels(&[("C2", "lead")]));
-        {
-            let mut a = Access::load(&r.fleet.dir);
-            a.set_bridge("C2", "pve");
-            a.save(&r.fleet.dir).unwrap();
+    /// What a machine's link carried: the requests (by text) and the numbered Pings, in order.
+    fn wire(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(raw) = rx.try_recv() {
+            if let Some(n) = raw.strip_prefix(PING_MARK) {
+                out.push(format!("ping {n}"));
+            } else if let Some(link::LinkFrame::AgentMessage { msg }) = link::decode(&raw) {
+                out.push(format!("ask {}", msg["text"].as_str().unwrap_or_default()));
+            }
         }
-        let (tx, wire) = tokio::sync::mpsc::unbounded_channel::<String>();
-        drop(wire); // connected a moment ago, gone by the time the request goes out
-        r.fleet.links.register("pve", Conn::new(tx));
+        out
+    }
+
+    /// Test 1: a new request and a follow-up for an offline machine are held (posted in Slack, not
+    /// refused), and handed over in order, once, when it is back; the asker hears it once.
+    #[tokio::test]
+    async fn requests_for_an_offline_machine_are_held_and_handed_over_in_order_once() {
+        let mut r = offline_rig("held-order");
+        let out = r.fleet.ask("C1", "1.1", "C2", None, "first request", None, &[]).await.unwrap();
+        eprintln!("ask_channel result while pve is offline: {out}");
+        assert_eq!(out["status"], "held");
+        assert!(out["note"].as_str().unwrap().contains("The machine pve is offline"), "{out}");
+        let thread = out["thread_ts"].as_str().unwrap().to_string();
+        assert!(calls(&r.api).iter().any(|c| c.starts_with("post_md C2 - ") && c.contains("first request")), "posted in Slack");
+        assert!(!r.fleet.asks.lock().await[&thread].1.outstanding, "nothing is owed while it is held");
+        let follow = r.fleet.ask("C1", "1.1", "C2", Some(&thread), "second request", None, &[]).await.unwrap();
+        eprintln!("ask_channel result for the follow-up: {follow}");
+        assert_eq!(follow["status"], "held");
+        assert!(r.msgs.try_recv().is_err(), "nothing for the asker yet");
+        // pve is back
+        let (_conn, mut rx) = r.fleet.attach("pve").await;
+        let got = wire(&mut rx);
+        assert_eq!(got.iter().filter(|w| w.starts_with("ask")).cloned().collect::<Vec<_>>(), vec!["ask first request", "ask second request"]);
+        assert!(got.last().unwrap().starts_with("ping"), "{got:?}");
+        let m = r.msgs.try_recv().expect("the asker hears it was handed over");
+        eprintln!("handed-over notice to the asking agent: {}", m.text);
+        assert!(m.text.contains("The machine pve is back online") && m.text.contains("the 2 requests") && m.text.contains(&thread), "{}", m.text);
+        assert_eq!(m.from_agent.clone().unwrap().kind, DeliveryKind::Notice);
+        assert!(r.msgs.try_recv().is_err(), "one notice for the thread");
+        assert!(r.fleet.asks.lock().await[&thread].1.outstanding, "owed again, now that it is there");
+        // The machine read both: nothing goes on its next link
+        let last: u64 = got.last().unwrap().trim_start_matches("ping ").parse().unwrap();
+        r.fleet.on_pong("pve", &last.to_be_bytes());
+        let (_conn2, mut rx2) = r.fleet.attach("pve").await;
+        assert!(wire(&mut rx2).iter().all(|w| !w.starts_with("ask")), "handed over once");
+        assert!(r.msgs.try_recv().is_err());
+    }
+
+    /// Test 2: held past the limit, the request is given up: the asker hears so, nothing is posted,
+    /// and the machine never gets it.
+    #[tokio::test]
+    async fn a_request_held_too_long_is_given_up_and_the_asker_told() {
+        let mut r = offline_rig("held-expire");
+        let out = r.fleet.ask("C1", "1.1", "C2", None, "old request", None, &[]).await.unwrap();
+        let thread = out["thread_ts"].as_str().unwrap().to_string();
+        let since = r.fleet.held.lock().unwrap().of_thread("C2", &thread).unwrap().1;
+        r.fleet.held_expire(since + crate::bridge::asks::HOLD_MS - 1).await;
+        assert!(r.msgs.try_recv().is_err(), "not yet");
+        let before = calls(&r.api).len();
+        r.fleet.held_expire(since + crate::bridge::asks::HOLD_MS).await;
+        let m = r.msgs.try_recv().expect("the asker is told");
+        eprintln!("given-up notice to the asking agent: {}", m.text);
+        assert!(m.text.contains("The machine pve stayed offline for 24 hours") && m.text.contains(&thread), "{}", m.text);
+        assert!(calls(&r.api)[before..].iter().all(|c| !c.starts_with("post")), "nothing in Slack: {:?}", &calls(&r.api)[before..]);
+        let (_conn, mut rx) = r.fleet.attach("pve").await;
+        assert!(wire(&mut rx).is_empty(), "never handed over");
+    }
+
+    /// Test 3: what is held survives a gateway restart, and the count does not start again.
+    #[tokio::test]
+    async fn held_requests_survive_a_restart_without_a_longer_limit() {
+        let r = offline_rig("held-restart");
+        let out = r.fleet.ask("C1", "1.1", "C2", None, "kept request", None, &[]).await.unwrap();
+        let thread = out["thread_ts"].as_str().unwrap().to_string();
+        let since = r.fleet.held.lock().unwrap().of_thread("C2", &thread).unwrap().1;
+        let dir = r.fleet.dir.clone();
+        drop(r);
+        // A new gateway process on the same folder
+        let mut r = rig_at(dir, Arc::new(FakeChat::in_channels(&[("C2", "lead")])));
+        assert_eq!(r.fleet.held.lock().unwrap().of_thread("C2", &thread), Some((1, since)), "kept, same start");
+        r.fleet.held_expire(since + crate::bridge::asks::HOLD_MS).await;
+        assert!(r.msgs.try_recv().expect("given up on the original count").text.contains("stayed offline"));
+    }
+
+    /// Test 4: closing the exchange with `end_ask` drops what is held for it.
+    #[tokio::test]
+    async fn end_ask_drops_what_is_held_for_the_thread() {
+        let mut r = offline_rig("held-end");
+        let out = r.fleet.ask("C1", "1.1", "C2", None, "unwanted request", None, &[]).await.unwrap();
+        let thread = out["thread_ts"].as_str().unwrap().to_string();
+        let ended = r.fleet.end_ask("C1", "1.1", "C2", &thread, true).await.unwrap();
+        eprintln!("end_ask result: {ended}");
+        assert_eq!(ended["held_dropped"], 1);
+        assert!(r.fleet.held.lock().unwrap().is_empty());
+        while r.msgs.try_recv().is_ok() {}
+        let (_conn, mut rx) = r.fleet.attach("pve").await;
+        assert!(wire(&mut rx).iter().all(|w| !w.starts_with("ask")), "not handed over");
+        assert!(r.msgs.try_recv().is_err(), "no notice");
+    }
+
+    /// Test 5: a request written into a link that turns out dead (a laptop that went to sleep) is sent
+    /// again on the next link, until the machine confirms it; the machine takes it once.
+    #[tokio::test]
+    async fn a_request_not_confirmed_goes_again_on_the_next_link_and_is_taken_once() {
+        let mut r = offline_rig("held-resend");
         r.fleet.ask_capable.lock().unwrap().insert("pve".into());
-        let e = r.fleet.ask("C1", "1.1", "C2", None, "plan this", None, &[]).await.unwrap_err();
-        let asks = r.fleet.asks.lock().await;
-        let (thread, (_, row)) = asks.iter().next().expect("the request was posted");
-        assert!(!row.outstanding, "nothing is owed for a request that never arrived");
-        assert!(e.contains(thread.as_str()) && e.contains("follow-up"), "{e}");
+        let (conn1, mut rx1) = r.fleet.attach("pve").await;
+        let out = r.fleet.ask("C1", "1.1", "C2", None, "request on a dying link", None, &[]).await.unwrap();
+        assert_eq!(out["status"], "delivered", "the machine looked connected");
+        let first = wire(&mut rx1);
+        assert_eq!(first.iter().filter(|w| w.starts_with("ask")).count(), 1);
+        // No Pong: the link was dead. It goes, and the machine comes back on a new one
+        r.fleet.detach("pve", &conn1).await;
+        let (conn2, mut rx2) = r.fleet.attach("pve").await;
+        let second = wire(&mut rx2);
+        assert_eq!(second.iter().filter(|w| w.starts_with("ask")).cloned().collect::<Vec<_>>(), vec!["ask request on a dying link"]);
+        assert!(r.msgs.try_recv().is_err(), "the asker was told it was delivered: nothing more to say");
+        // Read this time
+        let n: u64 = second.last().unwrap().trim_start_matches("ping ").parse().unwrap();
+        r.fleet.on_pong("pve", &n.to_be_bytes());
+        r.fleet.detach("pve", &conn2).await;
+        let (_conn3, mut rx3) = r.fleet.attach("pve").await;
+        assert!(wire(&mut rx3).iter().all(|w| !w.starts_with("ask")), "confirmed: not sent again");
+        // The machine got it twice (once on each link): the second copy is dropped there
+        let d: crate::bridge::asks::AgentDelivery = serde_json::from_value(serde_json::json!({
+            "channel": "C2", "thread_ts": out["thread_ts"], "ts": out["thread_ts"], "text": "request on a dying link",
+            "origin_channel": "C1", "origin_thread": "1.1", "kind": "ask"
+        }))
+        .unwrap();
+        let (a, b): (InboundMsg, InboundMsg) = (d.clone().into(), d.into());
+        let mut seen = crate::bridge::inbound::RecentDeliveries::new();
+        assert!(!seen.seen(&a.channel, &crate::bridge::inbound::dedup_key(&a)), "the first copy is taken");
+        assert!(seen.seen(&b.channel, &crate::bridge::inbound::dedup_key(&b)), "the second is dropped");
     }
 
     #[tokio::test]
@@ -12844,13 +13195,13 @@ mod ask_tests {
     async fn the_asker_hears_when_the_machine_is_back() {
         let (mut r, thread) = approved("back-online").await;
         r.fleet.thread_routes.lock().await.insert(thread.clone(), "pve".into());
-        r.fleet.asks_machine_back("pve").await;
+        r.fleet.asks_machine_back("pve", &[]).await;
         assert!(r.msgs.try_recv().is_err(), "not told it went offline, so nothing to take back");
         r.fleet.asks_machine_left("pve").await;
         let _ = r.msgs.try_recv();
         let before = calls(&r.api).len();
-        r.fleet.asks_machine_back("pve").await;
-        r.fleet.asks_machine_back("pve").await;
+        r.fleet.asks_machine_back("pve", &[]).await;
+        r.fleet.asks_machine_back("pve", &[]).await;
         let m = r.msgs.try_recv().expect("told it is back");
         eprintln!("back-online notice to the asking agent: {}", m.text);
         assert!(m.text.contains("The machine pve is back online") && m.text.contains(&thread), "{}", m.text);

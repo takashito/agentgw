@@ -346,6 +346,39 @@ pub fn back_line(machine: &str, channel: &str, thread: &str) -> String {
     )
 }
 
+/// How long the gateway holds a request for a machine that is offline before giving it up.
+pub const HOLD_MS: u64 = 24 * 3_600_000;
+
+/// The `note` of an `ask_channel` result whose request is held: its machine is offline. `until` is
+/// when it is given up, as shown to people (the Owner's zone).
+pub fn held_note(machine: &str, until: &str) -> String {
+    format!(
+        "The machine {machine} is offline. The gateway holds this request and hands it over when {machine} is \
+         back online, until {until}; you are told when it does, or when it gives the request up. Do not ask \
+         again (that would send it twice)."
+    )
+}
+
+/// What the asking agent is told when the requests held for a thread it asked were handed over.
+pub fn handed_line(machine: &str, channel: &str, thread: &str, n: usize) -> String {
+    let (what, was) = if n == 1 { ("the request".to_string(), "was") } else { (format!("the {n} requests"), "were") };
+    format!(
+        "The machine {machine} is back online, and {what} held for the thread you asked (channel {channel}, \
+         thread {thread}) {was} handed over. Its answer comes to you as usual."
+    )
+}
+
+/// What the asking agent is told when the requests held for a thread it asked were given up: the
+/// machine stayed offline for [`HOLD_MS`].
+pub fn expired_line(machine: &str, channel: &str, thread: &str, n: usize) -> String {
+    let (what, was) = if n == 1 { ("the request".to_string(), "was") } else { (format!("the {n} requests"), "were") };
+    let hours = HOLD_MS / 3_600_000;
+    format!(
+        "The machine {machine} stayed offline for {hours} hours, so {what} held for the thread you asked \
+         (channel {channel}, thread {thread}) {was} given up and not handed over. Ask again once {machine} is back."
+    )
+}
+
 /// What the asking agent is told when the reply in a thread it asked was cut off by its machine
 /// going offline. `resumed`: agentgw asked the agent there to carry on.
 pub fn cut_off_line(machine: &str, channel: &str, thread: &str, resumed: bool) -> String {
