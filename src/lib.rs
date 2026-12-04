@@ -13,3 +13,4 @@ pub mod log;
 pub mod state_dir;
 pub mod system_prompt;
 pub mod service;
+pub mod schedule;
