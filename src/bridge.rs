@@ -1479,12 +1479,12 @@ impl Bridge {
         });
 
         match (mode, relay_rx) {
-            (machine::Mode::Direct { app_token, .. }, _) => {
+            (machine::Mode::Direct { app_token, bot_token }, _) => {
                 tokio::spawn(async move {
                     // **Returning is a failure too.** `listen` ends with `Ok(())` when the socket closes for
                     // good, so an `if let Err` here caught nothing: the Bridge stayed up with an empty inbox
                     // and looked, from Slack, exactly like a hang. Going down hands it to the service manager
-                    let why = match slack::Api::listen(&app_token, msg_tx, click_tx, fleet_tx).await {
+                    let why = match slack::Api::listen(&app_token, &bot_token, msg_tx, click_tx, fleet_tx).await {
                         Err(e) => format!("socket mode stopped: {e}"),
                         Ok(()) => "socket mode closed and will not reopen".to_string(),
                     };
