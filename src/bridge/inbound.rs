@@ -494,6 +494,17 @@ impl Bridge {
             );
             return;
         }
+        // The Owner wrote in a thread: the To-dos put there for them before this post are done
+        if !msg.is_bot
+            && msg.reaction.is_none()
+            && msg.deleted_ts.is_none()
+            && msg.edited.is_none()
+            && !self.access.owner.is_empty()
+            && msg.user.as_deref() == Some(self.access.owner.as_str())
+            && let Some(root) = msg.thread_ts.as_deref()
+        {
+            self.owner_todo_owner_wrote(&msg.channel, root, &msg.ts);
+        }
         // A command is a **button**: it works when pressed or not at all.
         // Slack delivers posts made while the Bridge was down in a batch on reconnect, so an `exit`
         // the sender gave up on long ago arrives and says goodbye a second time. Drop it before

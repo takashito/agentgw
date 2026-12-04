@@ -450,8 +450,8 @@ fn clip_head(s: &str, max: usize) -> String {
 }
 
 /// Prefixes of tokens issued by well-known services.
-const TOKEN_PREFIXES: [&str; 18] = [
-    "xoxb-", "xoxp-", "xoxa-", "xoxe-", "xoxr-", "xapp-", "ghp_", "gho_", "ghs_", "ghu_", "ghr_",
+const TOKEN_PREFIXES: [&str; 20] = [
+    "xoxb-", "xoxp-", "xoxa-", "xoxe-", "xoxr-", "xoxc-", "xoxd-", "xapp-", "ghp_", "gho_", "ghs_", "ghu_", "ghr_",
     "github_pat_", "glpat-", "sk-", "lin_api_", "AKIA", "AIza", "hf_",
 ];
 
@@ -730,6 +730,9 @@ mod tests {
     #[test]
     fn known_token_prefixes_are_masked_but_the_prefix_stays() {
         assert_eq!(redact("curl -H x xoxb-1234-5678-abcdefgh"), "curl -H x xoxb-***");
+        // A Slack web sign-in (token and cookie)
+        assert_eq!(redact("curl -d xoxc-1234-5678-abcdefgh"), "curl -d xoxc-***");
+        assert_eq!(redact("Cookie: d=xoxd-abcdefgh1234"), "Cookie: d=xoxd-***");
         assert_eq!(redact("push https://ghp_abcdefghijklmnop@github.com"), "push https://ghp_***@github.com");
         assert_eq!(redact("sk-short"), "sk-short", "too short to be a key");
         assert_eq!(redact("task-runner"), "task-runner", "a word that only contains a prefix");

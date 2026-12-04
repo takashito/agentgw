@@ -443,6 +443,39 @@ impl Bridge {
         self.agent_exit(&channel, &key, &root, d.kind == "end_done", &ctx).await;
     }
 
+    /// The agent posted `ts` marked `owner_todo`: put it into the Owner's To-do list (off the loop).
+    pub(super) fn owner_todo_add(&self, channel: &str, root: &str, ts: &str, ctx: &LogCtx) {
+        let Some(todos) = self.owner_todos.clone() else {
+            ctx.info("bridge", "owner_todo ignored: Owner To-dos are off on this Bridge");
+            return;
+        };
+        let item = crate::bridge::owner_todos::Item { channel: channel.into(), thread_ts: root.into(), ts: ts.into() };
+        let now = self.deps.clock.now_ms();
+        tokio::spawn(async move {
+            let _ = todos.add(item, now).await;
+        });
+    }
+
+    /// The Owner wrote `ts` in a thread: the To-dos this put there before it are done.
+    pub(super) fn owner_todo_owner_wrote(&self, channel: &str, root: &str, ts: &str) {
+        let Some(todos) = self.owner_todos.clone() else { return };
+        if !todos.on_in(channel) {
+            return;
+        }
+        let (channel, root, ts) = (channel.to_string(), root.to_string(), ts.to_string());
+        tokio::spawn(async move { todos.owner_wrote(&channel, &root, &ts).await });
+    }
+
+    /// The thread ended: the To-dos this put there are done.
+    pub(super) fn owner_todo_thread_ended(&self, channel: &str, root: &str) {
+        let Some(todos) = self.owner_todos.clone() else { return };
+        if !todos.on_in(channel) {
+            return;
+        }
+        let (channel, root) = (channel.to_string(), root.to_string());
+        tokio::spawn(async move { todos.thread_ended(&channel, &root).await });
+    }
+
     /// Adds a reason and tells Slack, if that changed what the thread is doing.
     pub(super) fn presence_add(&self, key: &ThreadKey, why: Reason) {
         if why == Reason::Perm {
@@ -3328,6 +3361,12 @@ impl Bridge {
         // own person. No separate "a person is needed" notice goes up the chain for it — that only
         // repeated the reply, once per thread above.
         self.answer_asker(&key, &root, &d, posted_in_asker);
+        // A post asking the Owner to do something goes into their Slack To-do list
+        if d.kind == "reply"
+            && let Some(b) = d.body.as_ref().filter(|b| b.owner_todo && !b.ts.is_empty())
+        {
+            self.owner_todo_add(&d.channel_id, &root, &b.ts, &ctx);
+        }
         let before = self.ledger.pending(&key).len();
         if d.message_ids.is_empty() {
             self.ledger.dispose_all(&key); // no ids = the whole thread is done
@@ -4434,6 +4473,7 @@ pub async fn execute_tool(
                         ts: ts.clone(),
                         needs_human: args["needs_human"].as_bool().unwrap_or(false),
                         kind: reply_kind(&args),
+                        owner_todo: args["owner_todo"].as_bool().unwrap_or(false),
                     }),
                 };
                 notify(dispo, d, &c).await;
@@ -4534,6 +4574,7 @@ pub async fn execute_tool(
                                 ts: s("message_ts"),
                                 needs_human: args["needs_human"].as_bool().unwrap_or(false),
                                 kind: reply_kind(&args),
+                                owner_todo: false,
                             }),
                         };
                         notify(dispo, d, &c).await;

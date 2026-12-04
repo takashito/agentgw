@@ -189,6 +189,8 @@ impl Bridge {
         line: Option<String>,
         done: bool,
     ) {
+        // The Owner's To-dos from this thread are done with it
+        self.owner_todo_thread_ended(channel, root_ts);
         let farewell = Some(crate::bridge::worker::Farewell {
             channel: channel.to_string(),
             thread_ts: root_ts.to_string(),

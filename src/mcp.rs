@@ -37,6 +37,9 @@ pub trait ToolExecutor: Send + Sync + 'static {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
 }
 
+/// `reply`'s `owner_todo`.
+pub const OWNER_TODO_DESCRIPTION: &str = "Set true only when this post asks the Owner to do something themselves (an operation, a setting, pasting something in). The post itself then goes into the Owner's Slack To-do list, and is checked off when the Owner writes in this thread after it, or the thread ends. Not for an approval or a decision alone; needs_human does not do this. Works only in the channels where Owner To-dos are on; elsewhere it does nothing.";
+
 /// The MCP endpoint: tool definitions, and writing the config file handed to agents.
 pub struct Mcp;
 
@@ -57,6 +60,7 @@ impl Mcp {
                         "thread_ts": { "type": "string", "description": "Thread timestamp for threaded replies" },
                         "needs_human": { "type": "boolean", "description": "Set true when a person must decide or act before the work can continue. The thread that asked you is notified." },
                         "kind": { "type": "string", "enum": ["progress", "question", "done"], "description": "For a reply to a request from another channel's Claude: what this reply is. progress = work under way, nothing for that Claude to do (it is posted in its thread but may not wake it); question = that Claude must answer before you can go on; done = the result (the default when left out). needs_human always reaches it." },
+                        "owner_todo": { "type": "boolean", "description": OWNER_TODO_DESCRIPTION },
                         "files": {
                             "type": "array",
                             "items": { "type": "string" },
@@ -747,6 +751,16 @@ mod tests {
             let t = Mcp::tool_definitions().into_iter().find(|t| t["name"] == n).unwrap();
             assert!(t["inputSchema"]["properties"]["needs_human"].is_object(), "{n}");
         }
+    }
+
+    /// Only `reply` puts a post into the Owner's To-dos, and the agent is told it is not `needs_human`.
+    #[test]
+    fn reply_takes_owner_todo() {
+        let reply = Mcp::tool_definitions().into_iter().find(|t| t["name"] == "reply").unwrap();
+        let d = reply["inputSchema"]["properties"]["owner_todo"]["description"].as_str().unwrap();
+        assert!(d.contains("needs_human does not do this"), "{d}");
+        let edit = Mcp::tool_definitions().into_iter().find(|t| t["name"] == "edit_message").unwrap();
+        assert!(edit["inputSchema"]["properties"]["owner_todo"].is_null());
     }
 
     #[test]

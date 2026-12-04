@@ -2205,6 +2205,8 @@ pub struct DispoBody {
     /// What the agent says this reply is (`reply`'s `kind`): `progress`, `question` or `done`. Empty when
     /// it said nothing, which is taken as `done` (the way every reply was read before there were kinds).
     pub kind: String,
+    /// The agent marked the post `owner_todo`: it asks the Owner to do something ([`crate::bridge::owner_todos`]).
+    pub owner_todo: bool,
 }
 
 /// Whether the agent may end its turn. true means block Stop and push for a disposition.

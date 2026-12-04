@@ -21,6 +21,7 @@ pub mod mirror;
 pub mod plan;
 pub mod perm_class;
 pub mod thread_lang;
+pub mod owner_todos;
 
 use crate::agent::claude::HookIntake;
 use crate::agent::claude::Claude;
@@ -282,6 +283,8 @@ pub struct Bridge {
     link: Option<LinkStatus>,
     /// Set on the gateway: who is connected right now.
     machines_now: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
+    /// The Owner's Slack To-dos for posts marked `owner_todo` ([`owner_todos`]). `None` = off.
+    owner_todos: Option<crate::bridge::owner_todos::OwnerTodosRef>,
     /// The sign-in / sign-out in progress ([`command::SignIn`]).
     sign_in: command::SignIn,
     /// Whether a restart has begun. A flag so the few hundred ms until exit(0) don't run twice
@@ -471,6 +474,37 @@ pub struct LinkStatus {
     pub up: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// `AGENTGW_OWNER_TODOS` (the channels; unset = off) and `AGENTGW_OWNER_TODOS_SIGNIN_URL` (where the
+/// Owner signs in again), from the `.env` first, then the environment. Starts the daily look at the sign-in.
+fn owner_todos_from_settings(deps: &Deps) -> Option<crate::bridge::owner_todos::OwnerTodosRef> {
+    use crate::bridge::owner_todos::{CurlWeb, OwnerTodos, channels_from};
+    let file = deps.dir.load_env().ok().unwrap_or_default();
+    let setting = |key: &str| {
+        file.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).or_else(|| std::env::var(key).ok())
+    };
+    let channels = channels_from(setting("AGENTGW_OWNER_TODOS").as_deref());
+    if channels.is_empty() {
+        return None;
+    }
+    LogCtx::default().info("bridge", &format!("owner_todo: on for {}", channels.join(",")));
+    let todos = Arc::new(OwnerTodos::new(
+        channels,
+        setting("AGENTGW_OWNER_TODOS_SIGNIN_URL").unwrap_or_default(),
+        Arc::new(CurlWeb::new(&deps.dir)),
+        deps.slack.clone(),
+        deps.dir.clone(),
+    ));
+    let daily = todos.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        loop {
+            daily.check().await;
+            tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+        }
+    });
+    Some(todos)
+}
+
 impl Bridge {
     /// Loads the state files from `deps.dir`; everything else starts empty.
     fn new(deps: Deps, config: Config) -> Bridge {
@@ -536,6 +570,7 @@ impl Bridge {
             ask_gateway: config.ask_gateway,
             link: config.link,
             machines_now: config.machines_now,
+            owner_todos: None,
             sign_in: command::SignIn::default(),
             restarting: false,
             limited_until_ms: 0,
@@ -1601,6 +1636,11 @@ impl Bridge {
             && let Some(up) = &b.ask_gateway
         {
             report_folders(&b.deps.dir, up, &Host::name().await, Some(&link_address));
+        }
+        // The Owner's To-dos (off unless channels are named). Only where the Owner's web sign-in is
+        // kept: the gateway, or a Bridge on its own — never a machine linked to one
+        if !up_is_linked {
+            b.owner_todos = owner_todos_from_settings(&b.deps);
         }
         // Sweep login sessions the previous Bridge left before going down
         b.deps.agent.login_kill();
@@ -7028,6 +7068,92 @@ mod tests {
         let said = "⚠️ The machine test-machine went offline and the reply stopped. It has resumed.";
         assert!(calls.iter().any(|c| c.contains(said)), "{calls:?}");
         assert!(!calls.iter().any(|c| c.contains("temporary problem")), "not a Claude fault: {calls:?}");
+    }
+
+    /// A Bridge with Owner To-dos on for C1, calling a fake instead of Slack.
+    fn with_owner_todos(b: &mut Bridge) -> Arc<crate::bridge::owner_todos::fake::FakeWeb> {
+        let web = Arc::new(crate::bridge::owner_todos::fake::FakeWeb::default());
+        b.owner_todos = Some(Arc::new(crate::bridge::owner_todos::OwnerTodos::new(
+            vec!["C1".into()],
+            String::new(),
+            web.clone(),
+            b.deps.slack.clone(),
+            b.deps.dir.clone(),
+        )));
+        web
+    }
+
+    fn todo_calls(web: &crate::bridge::owner_todos::fake::FakeWeb) -> Vec<(crate::bridge::owner_todos::Call, String)> {
+        web.calls.lock().unwrap().iter().map(|(c, i)| (*c, i.as_ref().map(|i| i.ts.clone()).unwrap_or_default())).collect()
+    }
+
+    fn reply_dispo(sid: &str, ts: &str, needs_human: bool, owner_todo: bool) -> bridge::Disposition {
+        bridge::Disposition {
+            kind: "reply",
+            channel_id: "C1".into(),
+            thread_ts: Some(ROOT.to_string()),
+            message_ids: vec![],
+            session_id: sid.to_string(),
+            title: None,
+            body: Some(bridge::DispoBody { text: "please do X".into(), ts: ts.into(), needs_human, owner_todo, ..Default::default() }),
+        }
+    }
+
+    /// A post marked `owner_todo` goes into the Owner's To-dos, and is completed when the Owner
+    /// writes in the thread after it. A post that is not marked — `needs_human` included — does not.
+    #[tokio::test]
+    async fn owner_todo_posts_go_into_the_owners_todos_and_the_owners_reply_completes_them() {
+        use crate::bridge::owner_todos::Call;
+        let (d, _slack, agent, _clock) = flow_deps("owner-todo-flow");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let web = with_owner_todos(&mut b);
+        let sid = running_thread(&mut b, &agent).await;
+        b.on_disposition(reply_dispo(&sid, "1782000000.000300", true, false)).await;
+        b.on_disposition(reply_dispo(&sid, "1782000000.000400", false, false)).await;
+        settle().await;
+        assert!(todo_calls(&web).is_empty(), "not marked: no To-do: {:?}", todo_calls(&web));
+        b.on_disposition(reply_dispo(&sid, "1782000000.000500", false, true)).await;
+        settle().await;
+        assert_eq!(todo_calls(&web), vec![(Call::Add, "1782000000.000500".to_string())]);
+        // Someone else writing does not complete it
+        let mut other = in_thread("1782000000.000600", "ok");
+        other.user = Some("U_SOMEONE".into());
+        b.on_inbound(&other).await;
+        settle().await;
+        assert_eq!(todo_calls(&web).len(), 1);
+        b.on_inbound(&in_thread("1782000000.000700", "done that")).await;
+        settle().await;
+        assert_eq!(todo_calls(&web)[1], (Call::Complete, "1782000000.000500".to_string()));
+        assert!(b.owner_todos.as_ref().unwrap().open_items().is_empty());
+    }
+
+    /// A thread that ends completes what is still open there.
+    #[tokio::test]
+    async fn owner_todos_are_completed_when_the_thread_ends() {
+        use crate::bridge::owner_todos::Call;
+        let (d, _slack, agent, _clock) = flow_deps("owner-todo-exit");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let web = with_owner_todos(&mut b);
+        let sid = running_thread(&mut b, &agent).await;
+        b.on_disposition(reply_dispo(&sid, "1782000000.000500", false, true)).await;
+        settle().await;
+        let key = ThreadKey::new("C1", ROOT);
+        b.agent_exit("C1", &key, ROOT, true, &LogCtx::default()).await;
+        settle().await;
+        assert_eq!(todo_calls(&web).last().cloned(), Some((Call::Complete, "1782000000.000500".to_string())));
+    }
+
+    /// Off (the default): a marked post changes nothing.
+    #[tokio::test]
+    async fn owner_todo_does_nothing_when_off() {
+        let (d, slack, agent, _clock) = flow_deps("owner-todo-off");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let sid = running_thread(&mut b, &agent).await;
+        let before = slack.calls().len();
+        b.on_disposition(reply_dispo(&sid, "1782000000.000500", false, true)).await;
+        settle().await;
+        assert!(b.owner_todos.is_none());
+        assert!(!slack.calls()[before..].iter().any(|c| c.contains("To-do")), "{:?}", slack.calls());
     }
 
     /// The machine slept, but the agent can't hear yet: the person is told to send it again.
