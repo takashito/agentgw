@@ -30,6 +30,9 @@ pub struct AgentDelivery {
     /// The name for the thread, from the request's title. Unknown to an older machine, which skips it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_title: Option<crate::chat::AutoTitle>,
+    /// The scheduled task that sent it. Unknown to an older machine, which takes it as a plain task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<crate::chat::ScheduledMark>,
 }
 
 impl From<AgentDelivery> for crate::chat::InboundMsg {
@@ -57,6 +60,7 @@ impl From<AgentDelivery> for crate::chat::InboundMsg {
                 needs_human: d.needs_human,
                 quotes: d.quotes,
                 auto_title: d.auto_title,
+                scheduled: d.scheduled,
             }),
         }
     }
@@ -1002,7 +1006,7 @@ pub fn pick_owner_post(
     if m.user != owner {
         return Err("the post is not the Owner's");
     }
-    let cut = |t: &str| truncate_chars(t, QUOTE_MAX_CHARS);
+    let cut = |t: &str| crate::text::truncate_chars(t, QUOTE_MAX_CHARS);
     Ok(crate::chat::OwnerQuote {
         user: m.user.clone(),
         channel: link.channel.clone(),
@@ -1049,13 +1053,6 @@ pub fn is_gateway_notice(text: &str) -> bool {
     ];
     let t = text.trim_start();
     STARTS.iter().any(|p| t.starts_with(p)) || HAS.iter().any(|h| t.contains(h))
-}
-
-fn truncate_chars(t: &str, max: usize) -> String {
-    if t.chars().count() <= max {
-        return t.to_string();
-    }
-    t.chars().take(max).chain(['…']).collect()
 }
 
 /// [`notify_targets`] for a thread that is about to ask: itself, and the top of its chain.
@@ -1190,7 +1187,7 @@ mod frame_tests {
 
     #[test]
     fn an_agent_message_reaches_the_machine_as_a_delivery() {
-        let d = super::AgentDelivery {
+        let d = super::AgentDelivery { scheduled: None,
             channel: "C2".into(),
             thread_ts: "2.1".into(),
             ts: "2.1".into(),
@@ -1818,7 +1815,7 @@ mod owner_link_tests {
 
     #[test]
     fn quotes_ride_the_wire_and_reach_the_envelope() {
-        let d = AgentDelivery {
+        let d = AgentDelivery { scheduled: None,
             channel: "C2".into(),
             thread_ts: "2.1".into(),
             ts: "2.1".into(),

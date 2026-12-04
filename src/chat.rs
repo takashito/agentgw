@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+pub mod quiet;
 pub mod slack;
 
 use async_trait::async_trait;
@@ -78,6 +79,61 @@ pub struct AgentOrigin {
     pub quotes: OwnerQuotes,
     /// The name the gateway gives the asked thread from the request's title, when that is on.
     pub auto_title: Option<AutoTitle>,
+    /// Set when a scheduled task sent this (its kind is then [`DeliveryKind::Task`]).
+    pub scheduled: Option<ScheduledMark>,
+}
+
+/// Which scheduled task sent a delivery, and for which run. Lets the agent tell it from a person's
+/// answer, and lets the machine keep only the newest run of a task waiting in a thread's queue.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScheduledMark {
+    /// The task's ID, `S12`.
+    pub task_id: String,
+    /// The run's ID, `S12-R5`.
+    pub run_id: String,
+    pub name: String,
+    /// The run's due time, as an ISO 8601 moment.
+    pub due: String,
+    /// Carry on the thread's conversation only: refused (with [`SCHEDULED_NO_RECORD`]) when the
+    /// machine has none to carry on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_only: bool,
+    /// The folder a new thread starts in (a task set to run in a machine's folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// For a quiet run ([`is_quiet`]) in an existing thread: that thread's `thread_ts`, whose
+    /// conversation the run starts from as a copy (`--fork-session`), leaving the thread's own session alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_from: Option<String>,
+    /// For a quiet run set to a channel: that channel, whose folder the run works in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_of: Option<String>,
+}
+
+/// Why a scheduled task's run in a thread was refused: no conversation there to carry on.
+pub const SCHEDULED_NO_RECORD: &str = "no conversation record in this thread";
+/// Why a quiet run failed: the agent's turn ended without writing the result.
+pub const SCHEDULED_NO_RESULT: &str = "the run ended without a result";
+/// Why a quiet run failed: it stopped at a permission prompt nobody can see.
+pub const SCHEDULED_PERMISSION: &str = "stopped at a permission prompt";
+
+/// The channel a quiet run (a scheduled task's run with no Slack thread) is keyed under: `Q` and the
+/// run's ID. Slack's own IDs never contain `-`, so this can never be a real conversation.
+pub fn quiet_channel(run_id: &str) -> String {
+    format!("Q{run_id}")
+}
+
+/// A timestamp shaped like Slack's for something that was never posted (a quiet run's thread and
+/// posts), unique within this process: the time, and a counter in the fraction.
+pub fn made_up_ts(now_ms: u64) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1_000_000;
+    format!("{}.{n:06}", now_ms / 1000)
+}
+
+/// Whether `channel` is a quiet run's ([`quiet_channel`]): nothing for it goes to Slack.
+pub fn is_quiet(channel: &str) -> bool {
+    channel.starts_with('Q') && channel.contains('-')
 }
 
 /// A thread name the gateway made from a request's title (`ask_channel`), for the machine to give

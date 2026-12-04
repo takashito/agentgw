@@ -467,7 +467,7 @@ mod tests {
     }
 
     fn delivered(channel: &str, kind: crate::chat::DeliveryKind, text: &str) -> crate::chat::InboundMsg {
-        crate::bridge::asks::AgentDelivery {
+        crate::bridge::asks::AgentDelivery { scheduled: None,
             channel: channel.into(),
             thread_ts: "1.1".into(),
             ts: "1.2".into(),

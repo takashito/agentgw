@@ -1321,7 +1321,8 @@ impl Bridge {
             drop_gateway_records(&dir);
         }
 
-        let api: crate::chat::ChatRef = Arc::new(slack::Api::new(&bot_token)?);
+        // Every call goes through the one place a quiet scheduled run's output stops
+        let api: crate::chat::ChatRef = crate::chat::quiet::Quiet::wrap(Arc::new(slack::Api::new(&bot_token)?));
         let (hook_tx, mut hook_rx) = mpsc::channel(64);
         let (dispo_tx, mut dispo_rx) = mpsc::channel(64);
         let (hook_port, hook_token) = HookIntake::serve(&dir, hook_tx.clone()).await?;
@@ -1417,6 +1418,7 @@ impl Bridge {
                 // Kept in a file, so a restart hands over what was held and does not restart the count
                 held: std::sync::Mutex::new(crate::bridge::gateway::held::HeldBook::load(&dir)),
                 ask_capable: Default::default(),
+                schedule_capable: Default::default(),
                 catch_up: Default::default(),
                 resending: Default::default(),
                 joins: Default::default(),
@@ -1424,6 +1426,7 @@ impl Bridge {
                 perms: std::sync::Mutex::new(crate::bridge::gateway::perms::load_open(&dir)),
                 stalls: Default::default(),
                 nudges: Default::default(),
+                schedules: Default::default(),
                 boards: std::sync::Mutex::new(crate::bridge::gateway::board::load(&dir)),
             });
             // One listener per address: loopback for whatever terminates TLS in front, the LAN address
@@ -1437,6 +1440,7 @@ impl Bridge {
             tokio::spawn(fleet.clone().drive_lead_perms());
             tokio::spawn(fleet.clone().drive_stalls());
             tokio::spawn(fleet.clone().drive_sweep());
+            tokio::spawn(fleet.clone().drive_schedules());
             tokio::spawn(fleet.clone().drive_boards());
             // Stops owed to the gateway's own threads from before a restart (a machine's go out when
             // it reports in)
@@ -2119,6 +2123,7 @@ fn version_frame() -> crate::bridge::gateway::link::LinkFrame {
         build: crate::build_label::LABEL.to_string(),
         triple: crate::setup::update::this_triple().unwrap_or_default().to_string(),
         asks: true,
+        schedules: true,
         up_secs: Some(PROCESS_START.get_or_init(std::time::Instant::now).elapsed().as_secs()),
     }
 }
@@ -2349,6 +2354,14 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
             if click_tx.send(click).await.is_err() {
                 return;
             }
+        }
+        // `schedule_runs`: the gateway asks for an excerpt of a scheduled run's conversation record
+        machine::FromRelay::ReadTranscript { req_id, session_id } => {
+            let activity = match crate::agent::claude::transcript_excerpt(&session_id) {
+                Ok(v) => v,
+                Err(e) => serde_json::json!({"error": e}),
+            };
+            let _ = up.send(crate::bridge::gateway::link::LinkFrame::ActivityRead { req_id, activity });
         }
         // `thread_activity`: the gateway asks what one of this machine's threads is doing
         machine::FromRelay::ReadActivity { req_id, channel, thread_ts } => {
@@ -3219,6 +3232,7 @@ mod tests {
                 cwd: Host::home(),
                 prompt: None,
                 resume_from: None,
+                fork: false,
                 window: crate::agent::SessionId::from(live_sid.to_string()).window_name(),
                 state: crate::agent::WorkerState::Absent,
                 hooks_file: String::new(),
@@ -3327,7 +3341,7 @@ mod tests {
     }
 
     fn agent_msg(thread: &str, ts: &str, text: &str, kind: crate::chat::DeliveryKind) -> InboundMsg {
-        crate::bridge::asks::AgentDelivery {
+        crate::bridge::asks::AgentDelivery { scheduled: None,
             channel: "C_ADMIN".into(),
             thread_ts: thread.into(),
             ts: ts.into(),
@@ -3348,7 +3362,7 @@ mod tests {
         let (msg_tx, mut msg_rx) = mpsc::channel(4);
         let sinks = RelaySinks { msg_tx, click_tx: mpsc::channel(4).0, dir, reload: mpsc::channel(4).0, relink: mpsc::channel(4).0, up: mpsc::unbounded_channel().0, machine: "desk".into(), gateway_url: String::new(), left: mpsc::channel(4).0, arriving: mpsc::channel(4).0, updated: mpsc::channel(4).0, asker: None, activity: Default::default(), agent: None };
         let d = match agent_msg(ROOT, ROOT, "check", crate::chat::DeliveryKind::Ask) {
-            m => crate::bridge::asks::AgentDelivery {
+            m => crate::bridge::asks::AgentDelivery { scheduled: None,
                 channel: m.channel,
                 thread_ts: ROOT.into(),
                 ts: m.ts,
@@ -6022,6 +6036,7 @@ mod tests {
                     cwd: "/tmp".into(),
                     prompt: None,
                     resume_from: None,
+                    fork: false,
                     window: crate::agent::SessionId::from(sid).window_name(),
                     state: crate::agent::WorkerState::Absent,
                     hooks_file: String::new(),
@@ -6736,6 +6751,7 @@ mod tests {
             cwd: home.clone(),
             prompt: None,
             resume_from: None,
+            fork: false,
             window: SessionId::from(sid.clone()).window_name(),
             state: crate::agent::WorkerState::Absent,
             hooks_file: String::new(),
@@ -6827,6 +6843,7 @@ mod tests {
                 cwd: Host::home(),
                 prompt: None,
                 resume_from: None,
+                fork: false,
                 window: SessionId::from(sid.to_string()).window_name(),
                 state: crate::agent::WorkerState::Absent,
                 hooks_file: String::new(),

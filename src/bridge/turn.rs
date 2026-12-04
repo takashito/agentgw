@@ -618,7 +618,13 @@ impl Bridge {
                 self.flush_queued(&ev.session_id, owning, key.as_ref(), &ctx);
             }
             "perm" => self.on_perm(&mut ev, key.as_ref(), &ctx).await,
-            "error" => self.on_turn_failure(&ev, key.as_ref(), &ctx),
+            "error" => {
+                self.on_turn_failure(&ev, key.as_ref(), &ctx);
+                // A scheduled run with no Slack thread is not sent again: it has failed, and its agent goes
+                if let Some(key) = key.as_ref().filter(|k| crate::chat::is_quiet(&k.split().0)) {
+                    self.end_quiet_run(&key.clone(), None, &ctx).await;
+                }
+            }
             "progress" => self.on_progress(key.as_ref(), &ev.payload),
             "narration" => self.on_narration(key.as_ref(), &ev.payload, &ctx),
             "stop" => {
@@ -631,6 +637,12 @@ impl Bridge {
                     self.note_activity(|b, now| b.turn_end(key, now));
                     self.report_plan(key);
                     self.report_quiet_end(key);
+                    // A scheduled run with no Slack thread ends with its turn: a result was sent up by
+                    // `reply`; a turn that wrote none is a failed run
+                    if crate::chat::is_quiet(&key.split().0) {
+                        let why = (!self.ledger.pending(key).is_empty()).then_some(crate::chat::SCHEDULED_NO_RESULT);
+                        self.end_quiet_run(&key.clone(), why, &ctx).await;
+                    }
                     if let (_, Some(thread)) = key.split() {
                         self.close_lead_conf_for_tool(&thread, None);
                     }
@@ -726,6 +738,13 @@ impl Bridge {
         // is **the one answer that never works**, and it replaces the one sentence the person needs with silence
         if !ev.session_id.is_empty() && self.turn_hit_usage_limit(&ev.session_id, key, ctx) {
             self.tell_asker(key, "failed", "usage limit".into());
+            self.settle_told(key);
+            return;
+        }
+        // A scheduled run with no Slack thread: nobody to tell here and nothing to send again. It
+        // fails with the reason (the caller closes its agent)
+        if crate::chat::is_quiet(&channel) {
+            self.tell_asker(key, "failed", reason.to_string());
             self.settle_told(key);
             return;
         }
@@ -2077,6 +2096,18 @@ impl Bridge {
         )
     }
 
+    /// A scheduled run with no Slack thread is over: say why it failed (`why`) to the gateway, if it
+    /// did, and close its agent.
+    async fn end_quiet_run(&mut self, key: &ThreadKey, why: Option<&str>, ctx: &LogCtx) {
+        let (channel, Some(thread)) = key.split() else { return };
+        if let Some(why) = why {
+            ctx.info("bridge", &format!("quiet scheduled run failed: {why}"));
+            self.tell_asker(key, "failed", why.to_string());
+            self.settle_told(key);
+        }
+        self.end_agent(&channel, key, &thread, ctx, None, None, true).await;
+    }
+
     /// Answer on the spot if standing rules decide it; otherwise ask on Slack and hold on to `respond`.
     /// If the thread can't be looked up or posting fails, decline (`{}`) and fall back to Claude Code's own path —
     /// better to leave options than to deny silently.
@@ -2100,6 +2131,17 @@ impl Bridge {
             let _ = respond.send(serde_json::json!({}));
             return;
         };
+        // A scheduled run with no Slack thread: nobody can see a prompt, so the run is refused the
+        // permission and stopped, and the gateway says why
+        if crate::chat::is_quiet(&channel) {
+            let _ = respond.send(crate::bridge::command::ToolPermission::decision_output(
+                "deny",
+                "This scheduled run has no person watching, so it cannot be given permission.",
+            ));
+            ctx.info("bridge", &format!("perm tool={tool} in a quiet scheduled run — denied, the run is stopped"));
+            self.end_quiet_run(&ThreadKey::new(&channel, &thread_ts), Some(crate::chat::SCHEDULED_PERMISSION), ctx).await;
+            return;
+        }
         // The question dialog carries its whole question in this payload, so there is nothing
         // worth asking about the tool itself: let it open and put **the question** in the
         // thread instead. Answering it there is what the person wanted to do anyway.
@@ -4120,7 +4162,7 @@ impl crate::mcp::ToolExecutor for ToolExec {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
         let (slack, dir, dispo, ask) = (self.slack.clone(), self.state_dir.clone(), self.dispo.clone(), self.ask.clone());
         Box::pin(async move {
-            if matches!(tool.as_str(), "ask_channel" | "end_ask" | "thread_activity" | "answer_permission" | "list_channels" | "set_channel_info" | "create_channel" | "join_channel" | "invite_to_channel") {
+            if matches!(tool.as_str(), "ask_channel" | "end_ask" | "thread_activity" | "answer_permission" | "list_channels" | "set_channel_info" | "create_channel" | "join_channel" | "invite_to_channel" | "schedule_add" | "schedule_remove" | "schedule_enable" | "schedule_update" | "schedule_list" | "schedule_runs") {
                 return execute_ask_tool(slack.as_ref(), &dir, &session_id, &tool, &args, ask.as_ref(), &dispo).await;
             }
             execute_tool(slack.as_ref(), &dir, &session_id, &tool, &args, &dispo).await
@@ -4201,6 +4243,12 @@ pub async fn execute_ask_tool(
         return Err("this session has no thread".into());
     };
     let (from_channel, from_thread) = (entry.channel_id.clone().unwrap_or_default(), root.clone());
+    // Scheduled tasks are kept by the gateway: the arguments go up as they are, and it checks them
+    if let Some(action) = tool.strip_prefix("schedule_") {
+        let (action, args) = (action.to_string(), args.clone());
+        let out = ask.ask(|req_id| LinkFrame::Schedule { req_id, from_channel, from_thread, action, args }).await?;
+        return Ok(out.to_string());
+    }
     if tool == "end_ask" {
         // A number, or a number written as text (an agent may quote it)
         let idle_days = match &args["idle_days"] {

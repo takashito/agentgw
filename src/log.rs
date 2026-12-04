@@ -87,6 +87,10 @@ impl LogCtx {
     /// neither → plugin-debug.log
     fn path(&self, dir: &StateDir) -> std::path::PathBuf {
         match (&self.thread_key, &self.session_id) {
+            // A scheduled task's run with no Slack thread: under its run ID
+            (Some(key), _) if crate::chat::is_quiet(&key.split().0) => {
+                dir.join("logs").join("scheduled").join(key.split().0.trim_start_matches('Q')).join("bridge.log")
+            }
             (Some(key), _) => dir
                 .join("logs")
                 .join("by-thread")

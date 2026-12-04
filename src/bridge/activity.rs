@@ -8,6 +8,7 @@
 //! output) is cut short and passed through [`redact`] before it leaves.
 
 use crate::chat::ThreadKey;
+use crate::text::truncate_chars;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -422,7 +423,7 @@ fn first_line(s: &str) -> &str {
 
 /// A command line or a path as it goes out: secrets masked, then cut to [`DETAIL_MAX`].
 pub fn detail(s: &str) -> String {
-    clip_head(&redact(&clip_head(s, SCAN_MAX)), DETAIL_MAX)
+    truncate_chars(&redact(&truncate_chars(s, SCAN_MAX)), DETAIL_MAX)
 }
 
 /// The end of a tool's output as it goes out: secrets masked, then its last lines up to [`RESULT_MAX`].
@@ -441,13 +442,6 @@ pub fn result_tail(s: &str) -> Option<String> {
     Some(format!("…{}", chars[chars.len() - RESULT_MAX..].iter().collect::<String>()))
 }
 
-fn clip_head(s: &str, max: usize) -> String {
-    let mut out: String = s.chars().take(max).collect();
-    if out.len() < s.len() {
-        out.push('…');
-    }
-    out
-}
 
 /// Prefixes of tokens issued by well-known services.
 const TOKEN_PREFIXES: [&str; 20] = [
