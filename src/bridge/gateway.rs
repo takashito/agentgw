@@ -5069,8 +5069,11 @@ impl Fleet {
                     self.edit_access(|a| a.update = Some(saved)).await;
                 }
             }
+            // A catch-up that failed: its own post says so, and the progress message was taken down
+            // (see `tell_update_failures`) — editing it would bring the same words back twice
+            let failed_catch_up = r.catch_up && !r.not_updated().is_empty();
             let text = rollout_text(&r, &self.self_id, finished);
-            if text != shown && !r.progress_ts.is_empty() {
+            if text != shown && !r.progress_ts.is_empty() && !failed_catch_up {
                 if let Err(e) = self.api.update_message(&r.channel, &r.progress_ts, &text).await {
                     rlog("error", &format!("update: could not update the progress message: {e}"));
                 }
@@ -5106,6 +5109,12 @@ impl Fleet {
                 false => update_failure_line(&goal, &id, &why),
             };
             self.post_home(&line).await;
+            // A catch-up is one machine: its "updating" message has nothing left to say
+            if r.catch_up && !r.progress_ts.is_empty() {
+                if let Err(e) = self.api.delete_message(&r.channel, &r.progress_ts).await {
+                    rlog("error", &format!("update: could not take the progress message down: {e}"));
+                }
+            }
             // Away now, and nobody said so (its drop was expected): count it lost, so its return is told
             if id != self.self_id && !connected.contains(&id) {
                 self.presence.lock().await.mark_lost(&id);
@@ -10051,6 +10060,39 @@ mod tests {
                 assert!(got.contains(want), "{raw} → {got}");
             }
         });
+    }
+
+    /// A catch-up that failed says so once: a new post in home, and its "updating" message is
+    /// taken down rather than edited into the same words.
+    #[tokio::test]
+    async fn a_failed_catch_up_is_one_post() {
+        use crate::bridge::state::{Rollout, RolloutStep};
+        let dir = StateDir::at(std::env::temp_dir().join(format!("agentgw-catch-up-fail-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let api = Arc::new(crate::chat::fake::FakeChat::default());
+        let (fleet, _rx) = a_fleet_with(dir.clone(), api.clone());
+        fleet.edit_access(|a| a.home_channel = Some("C_HOME".into())).await;
+        let mut step = RolloutStep::new("pve", "0.80.0+old0000");
+        step.state = RolloutStep::FAILED.into();
+        step.note = "checksum mismatch (expected a, got b)".into();
+        let r = Rollout {
+            target: "0.80.0".into(),
+            build: "0.80.0+new0000".into(),
+            catch_up: true,
+            channel: "C_HOME".into(),
+            progress_ts: "111.222".into(),
+            machines: vec![step],
+            ..Default::default()
+        };
+        let mut told = std::collections::HashSet::new();
+        fleet.tell_update_failures(&r, &["pve".to_string()], &mut told).await;
+        fleet.tell_update_failures(&r, &["pve".to_string()], &mut told).await;
+        let calls = api.calls.lock().unwrap().clone();
+        let posts: Vec<&String> = calls.iter().filter(|c| c.contains("Could not update pve")).collect();
+        assert_eq!(posts.len(), 1, "{calls:?}");
+        assert!(calls.iter().any(|c| c == "delete C_HOME 111.222"), "{calls:?}");
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     /// A machine back on a build the last `update local` replaced gets the kept build, from `files/`;
