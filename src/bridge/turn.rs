@@ -2690,13 +2690,21 @@ impl Bridge {
             return; // the prompt the gateway already holds answers this screen too
         }
         // Said in English: it goes over the link and into the logs; the gateway words its own notices
-        let v = crate::i18n::with(crate::i18n::Lang::En, || {
+        let mut v = crate::i18n::with(crate::i18n::Lang::En, || {
             if restates {
                 Verdict { class: Class::Owner, why: "a rule's confirmation on the screen, with no command to judge it by".into() }
             } else {
                 crate::bridge::perm_class::screen_verdict(&d.title)
             }
         });
+        // **Never weaker than the prompt it replaces.** While a prompt waits, the agent runs nothing
+        // else: a screen that comes up as its hook's wait runs out is Claude Code's own check of the
+        // same call, worded its own way (2026-12-04: "Compound command contains cd with write
+        // operation…" replaced the Owner's prompt for a command copying a sign-in file, and the
+        // asking agent allowed it)
+        if v.class == Class::Lead && self.lead_confs.get(thread_ts).is_some_and(|c| c.class == Class::Owner) {
+            v = Verdict { class: Class::Owner, why: "Claude Code's own safety check".into() };
+        }
         if let Some(old) = self.lead_confs.remove(thread_ts) {
             self.send_perm_closed(&old, thread_ts, "", "superseded");
             LeadConf::save(&self.deps.dir, &self.lead_confs);
