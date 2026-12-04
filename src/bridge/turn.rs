@@ -599,7 +599,13 @@ impl Bridge {
                 self.flush_queued(&ev.session_id, owning, key.as_ref(), &ctx);
             }
             "perm" => self.on_perm(&mut ev, key.as_ref(), &ctx).await,
-            "error" => self.on_turn_failure(&ev, key.as_ref(), &ctx),
+            "error" => {
+                self.on_turn_failure(&ev, key.as_ref(), &ctx);
+                // A scheduled run with no Slack thread is not sent again: it has failed, and its agent goes
+                if let Some(key) = key.as_ref().filter(|k| crate::chat::is_quiet(&k.split().0)) {
+                    self.end_quiet_run(&key.clone(), None, &ctx).await;
+                }
+            }
             "progress" => self.on_progress(key.as_ref(), &ev.payload),
             "narration" => self.on_narration(key.as_ref(), &ev.payload, &ctx),
             "stop" => {
@@ -713,6 +719,13 @@ impl Bridge {
         // is **the one answer that never works**, and it replaces the one sentence the person needs with silence
         if !ev.session_id.is_empty() && self.turn_hit_usage_limit(&ev.session_id, key, ctx) {
             self.tell_asker(key, "failed", "usage limit".into());
+            self.settle_told(key);
+            return;
+        }
+        // A scheduled run with no Slack thread: nobody to tell here and nothing to send again. It
+        // fails with the reason (the caller closes its agent)
+        if crate::chat::is_quiet(&channel) {
+            self.tell_asker(key, "failed", reason.to_string());
             self.settle_told(key);
             return;
         }

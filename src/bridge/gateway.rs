@@ -231,6 +231,10 @@ pub mod link {
             /// old to say would drop those frames unread, so the gateway refuses to send it asks.
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             asks: bool,
+            /// It runs scheduled tasks' runs (`ScheduledMark`, quiet channels). A machine too old to say
+            /// would take a quiet run as a real channel and never answer, so it gets none.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            schedules: bool,
             /// Seconds since its process started. A machine that has just started posts its own
             /// online notice, so the gateway does not also say it is connected again. Absent from an
             /// older machine.
@@ -2895,6 +2899,8 @@ pub struct Fleet {
     /// Machines that said they take asks (in their `MachineVersion`). Memory only: every machine says
     /// it again on each connect.
     pub ask_capable: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Machines that said they run scheduled tasks' runs (`MachineVersion.schedules`).
+    pub schedule_capable: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Catching up machines that come back behind the gateway (see [`CatchUp`]).
     pub catch_up: CatchUp,
     /// Held while owed stops are being sent again ([`Fleet::resend_stops`]): two machines reporting
@@ -4335,7 +4341,7 @@ impl Fleet {
                 self.assign_project(&channel, &thread_ts, &machine, path, thread_only, false)
                     .await
             }
-            link::LinkFrame::MachineVersion { version, build, triple, asks, up_secs } => {
+            link::LinkFrame::MachineVersion { version, build, triple, asks, schedules, up_secs } => {
                 let id = bridge_id.to_string();
                 // Home was told it was lost: say it is back, unless it has just started and says so itself
                 let back = self.presence.lock().await.take_back(&id, up_secs.is_some_and(|s| s < JUST_STARTED_SECS));
@@ -4349,6 +4355,12 @@ impl Fleet {
                         able.insert(id.clone());
                     } else {
                         able.remove(&id);
+                    }
+                    let mut runs = self.schedule_capable.lock().unwrap_or_else(|e| e.into_inner());
+                    if schedules {
+                        runs.insert(id.clone());
+                    } else {
+                        runs.remove(&id);
                     }
                 }
                 // Stops owed to its threads: only now is it known to take them (the connect is too early)
@@ -9563,6 +9575,7 @@ mod tests {
             offline_told: Default::default(),
             held: Default::default(),
             ask_capable: Default::default(),
+            schedule_capable: Default::default(),
             catch_up: Default::default(),
             resending: Default::default(),
             joins: JoinBook::settled_after(std::time::Duration::ZERO),
@@ -9953,7 +9966,7 @@ mod tests {
             .map(|id| {
                 let (fleet, id) = (fleet.clone(), id.clone());
                 tokio::spawn(async move {
-                    let frame = link::LinkFrame::MachineVersion { version: "0.57.0".into(), build: String::new(), triple: String::new(), asks: false, up_secs: None };
+                    let frame = link::LinkFrame::MachineVersion { version: "0.57.0".into(), build: String::new(), triple: String::new(), asks: false, schedules: false, up_secs: None };
                     fleet.on_machine_frame(&id, frame).await;
                 })
             })
@@ -10201,6 +10214,7 @@ mod tests {
                 build: build.into(),
                 triple: "aarch64-apple-darwin".into(),
                 asks: true,
+                schedules: false,
                 up_secs: None,
             })
             .unwrap()
@@ -10249,6 +10263,7 @@ mod tests {
                 build: format!("{version}+abc"),
                 triple: "aarch64-apple-darwin".into(),
                 asks: true,
+                schedules: false,
                 up_secs: None,
             })
             .unwrap()
@@ -11383,6 +11398,7 @@ mod tests {
                 build: String::new(),
                 triple: String::new(),
                 asks: false,
+                schedules: false,
                 up_secs: None,
             })
         );
@@ -11403,6 +11419,7 @@ mod tests {
             build: "0.65.0+e1a48c9".into(),
             triple: "x86_64-unknown-linux-musl".into(),
             asks: true,
+            schedules: false,
             up_secs: Some(3),
         };
         fleet.on_machine_frame("pve", frame).await;
@@ -11615,12 +11632,13 @@ mod tests {
             link::LinkFrame::Update { version: "0.56.0".into(), build: String::new() },
             link::LinkFrame::Update { version: "0.65.0".into(), build: "0.65.0+aaa".into() },
             link::LinkFrame::UpdateFailed { version: "0.56.0".into(), why: "404".into() },
-            link::LinkFrame::MachineVersion { version: "0.55.0".into(), build: String::new(), triple: String::new(), asks: false, up_secs: None },
+            link::LinkFrame::MachineVersion { version: "0.55.0".into(), build: String::new(), triple: String::new(), asks: false, schedules: false, up_secs: None },
             link::LinkFrame::MachineVersion {
                 version: "0.65.0".into(),
                 build: "0.65.0+aaa".into(),
                 triple: "aarch64-apple-darwin".into(),
                 asks: true,
+                schedules: false,
                 up_secs: Some(42),
             },
             link::LinkFrame::StartUpdate { channel: "D1".into(), thread_ts: "1.0".into(), version: None },
@@ -12107,6 +12125,7 @@ mod ask_tests {
             departed: Default::default(),
             offline_told: Default::default(),
             ask_capable: Default::default(),
+            schedule_capable: Default::default(),
             catch_up: Default::default(),
             resending: Default::default(),
             joins: JoinBook::settled_after(std::time::Duration::ZERO),
@@ -13931,7 +13950,7 @@ mod ask_tests {
         r.fleet.thread_routes.lock().await.insert("2.1".into(), "pve".into());
         assert!(r.fleet.deliver_agent(d("2.1")).await.unwrap_err().contains("update"));
         r.fleet
-            .on_machine_frame("pve", link::LinkFrame::MachineVersion { version: "0.68.0".into(), build: String::new(), triple: String::new(), asks: true, up_secs: None })
+            .on_machine_frame("pve", link::LinkFrame::MachineVersion { version: "0.68.0".into(), build: String::new(), triple: String::new(), asks: true, schedules: false, up_secs: None })
             .await;
         assert!(r.fleet.deliver_agent(d("2.1")).await.is_ok());
     }
@@ -15235,6 +15254,52 @@ mod ask_tests {
         r.fleet.schedule_reply(&first.channel, &ts, "ok", "reply", "done").await;
         let second = r.msgs.try_recv().expect("a slot came free");
         assert_eq!(second.channel, "QS2-R1");
+    }
+
+    #[tokio::test]
+    async fn a_removed_tasks_run_still_frees_its_slot() {
+        let mut r = rig("sched-cap-removed", FakeChat::in_channels(&[("C1", "ops")]));
+        stall_env(&r, "AGENTGW_SCHEDULE_MAX=1\n");
+        add_task(&r, serde_json::json!({"prompt": "a", "name": "a", "channel": "C1", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        add_task(&r, serde_json::json!({"prompt": "b", "name": "b", "channel": "C1", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        r.fleet.schedule_round(now_ms() + 61_000).await;
+        let first = r.msgs.try_recv().unwrap();
+        r.fleet.schedule_tool("C9", "9.9", "remove", &serde_json::json!({"task": "S1"})).await.unwrap();
+        let ts = first.thread_ts.clone().unwrap_or(first.ts.clone());
+        r.fleet.schedule_reply(&first.channel, &ts, "ok", "reply", "done").await;
+        assert_eq!(r.msgs.try_recv().expect("the slot came free").channel, "QS2-R1");
+        assert!(!r.fleet.thread_routes.lock().await.contains_key(&ts), "a quiet run's route goes with it");
+    }
+
+    #[tokio::test]
+    async fn runs_held_for_an_offline_machine_keep_to_the_cap() {
+        let r = offline_rig("sched-held-cap");
+        stall_env(&r, "AGENTGW_SCHEDULE_MAX=1\n");
+        add_task(&r, serde_json::json!({"prompt": "a", "name": "a", "channel": "C2", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        add_task(&r, serde_json::json!({"prompt": "b", "name": "b", "channel": "C2", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        r.fleet.schedule_round(now_ms() + 61_000).await;
+        let log = sched_log(&r);
+        assert!(log.iter().any(|e| e["event"] == "held" && e["run_id"] == "S1-R1"), "{log:?}");
+        assert!(log.iter().any(|e| e["event"] == "waiting" && e["run_id"] == "S2-R1"), "the held run holds the slot: {log:?}");
+        let (_conn, mut rx) = r.fleet.attach("pve").await;
+        assert_eq!(wire(&mut rx).iter().filter(|w| w.starts_with("ask")).count(), 1, "only the run in the slot is handed over");
+    }
+
+    #[tokio::test]
+    async fn a_machine_too_old_for_scheduled_tasks_gets_no_runs() {
+        let r = offline_rig("sched-too-old");
+        let (_conn, mut rx) = r.fleet.attach("pve").await;
+        wire(&mut rx);
+        add_task(&r, serde_json::json!({"prompt": "調べる", "name": "a", "channel": "C2", "mode": "result", "when": {"every": [{"minutes": 1}]}})).await;
+        let now = now_ms() + 61_000;
+        r.fleet.schedule_round(now).await;
+        assert!(wire(&mut rx).iter().all(|w| !w.starts_with("ask")), "nothing sent to a machine that cannot run it");
+        let said = calls(&r.api);
+        assert!(said.iter().any(|c| c.contains("マシン pve の agentgw が古く")), "{said:?}");
+        r.fleet.ask_capable.lock().unwrap().insert("pve".into());
+        r.fleet.schedule_capable.lock().unwrap().insert("pve".into());
+        r.fleet.schedule_round(now + 60_000).await;
+        assert_eq!(wire(&mut rx).iter().filter(|w| w.starts_with("ask")).count(), 1, "sent once it says it can");
     }
 
     #[tokio::test]

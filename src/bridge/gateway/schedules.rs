@@ -304,6 +304,9 @@ pub fn reason(outcome: &str, text: &str, machine: &str) -> String {
     if text == crate::chat::SCHEDULED_NO_RESULT {
         return crate::t!("Claude ended without writing a result", "Claude が結果を書かずに終わりました");
     }
+    if text == "usage limit" {
+        return crate::t!("Claude on the machine {machine} is at its usage limit", "マシン {machine} の Claude が利用上限に達しています");
+    }
     if text == crate::chat::SCHEDULED_PERMISSION {
         return crate::t!("it stopped at an operation that needs permission", "許可の確認が要る操作で止まりました");
     }
@@ -316,6 +319,22 @@ pub fn reason(outcome: &str, text: &str, machine: &str) -> String {
 
 fn unregistered(machine: &str) -> String {
     crate::t!("the machine {machine} is not registered with agentgw", "マシン {machine} が agentgw に登録されていません")
+}
+
+fn no_machine(place: &Place) -> String {
+    match place {
+        Place::Channel { channel } | Place::Thread { channel, .. } => {
+            crate::t!("no machine is set for <#{channel}>", "<#{channel}> を受け持つマシンが決まっていません")
+        }
+        Place::Machine { machine, .. } => unregistered(machine),
+    }
+}
+
+fn too_old(machine: &str) -> String {
+    crate::t!(
+        "the agentgw on the machine {machine} is too old to run scheduled tasks",
+        "マシン {machine} の agentgw が古く、定期タスクを動かせません"
+    )
 }
 
 fn thread_gone(link: &str) -> String {
@@ -652,6 +671,12 @@ impl Fleet {
         for r in &forgotten {
             self.log_run((&r.task_id, &r.run_id, &r.name), "forgotten", serde_json::json!({"detail": "no end heard for 24 hours"}));
             self.set_last(&r.task_id, &r.run_id, "ended", "");
+            if crate::chat::is_quiet(&r.channel) {
+                self.thread_routes.lock().await.remove(&r.thread_ts);
+            }
+        }
+        if forgotten.iter().any(|r| r.counted) {
+            self.start_waiting(now).await;
         }
         for r in &expired {
             let max = max_for(self.setting(&[MAX_KEY]).as_deref(), &r.machine);
@@ -776,7 +801,8 @@ impl Fleet {
     /// Start a run, or keep it waiting when its machine is at the cap.
     async fn try_start(&self, task: &Task, mut run: Run, now: u64) {
         let Some(machine) = self.task_machine(task).await else {
-            self.run_failed(task, &run, None, "failed", "no machine for this channel", "").await;
+            let why = crate::i18n::with(lang_of(run.ja), || no_machine(&task.place));
+            self.run_failed(task, &run, None, "failed", "no machine for this channel", &why).await;
             return;
         };
         run.machine = machine.clone();
@@ -844,6 +870,14 @@ impl Fleet {
             self.run_failed(task, &run, None, "failed", &format!("machine {machine} is not registered"), &why).await;
             return;
         }
+        if machine != self.self_id
+            && self.links.connected().contains(&machine)
+            && !self.schedule_capable.lock().unwrap_or_else(|e| e.into_inner()).contains(&machine)
+        {
+            let why = crate::i18n::with(lang, || too_old(&machine));
+            self.run_failed(task, &run, None, "failed", &format!("machine {machine} runs an agentgw without scheduled tasks"), &why).await;
+            return;
+        }
         let mut mark = ScheduledMark {
             task_id: task.id.clone(),
             run_id: run.run_id.clone(),
@@ -862,7 +896,8 @@ impl Fleet {
                 Place::Channel { channel } => mark.folder_of = Some(channel.clone()),
                 Place::Thread { thread_ts, .. } => mark.fork_from = Some(thread_ts.clone()),
             }
-            self.remember_route(&ts, &machine).await;
+            // Routed in memory only (no threads.json row): the route goes when the run closes
+            self.thread_routes.lock().await.insert(ts.clone(), machine.clone());
             (crate::chat::quiet_channel(&run.run_id), ts.clone(), ts)
         } else if let Place::Thread { channel, thread_ts } = &task.place {
             mark.resume_only = true;
@@ -933,7 +968,7 @@ impl Fleet {
         run.thread_ts = root.clone();
         run.since_ms = now;
         if replace {
-            self.replace_held(&task.id, &d.channel, &d.thread_ts);
+            self.replace_held(&task.id, &d.channel, &d.thread_ts).await;
         }
         match self.hand_ask(d, Some(until)).await {
             Ok(None) => {
@@ -943,8 +978,9 @@ impl Fleet {
                 self.set_last(&task.id, &run.run_id, "running", "");
             }
             Ok(Some((off, _))) => {
-                // Kept for the machine: it does not take a slot until it is handed over
+                // Kept for the machine, and holding its slot there: it starts as soon as the machine is back
                 run.state = RunState::Running;
+                run.counted = task.starts_claude();
                 self.log_run((&task.id, &run.run_id, &task.name), "held", fields(serde_json::json!({"detail": format!("{off} is offline")})));
                 self.set_last(&task.id, &run.run_id, "held", "");
             }
@@ -991,7 +1027,7 @@ impl Fleet {
 
     /// Drop the runs of task `task` still kept for the thread and not yet written to a link: a newer
     /// run stands for them.
-    fn replace_held(&self, task: &str, channel: &str, thread: &str) {
+    async fn replace_held(&self, task: &str, channel: &str, thread: &str) {
         let dropped = {
             let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
             let gone = book.drop_thread(channel, thread, |h| {
@@ -1004,17 +1040,24 @@ impl Fleet {
         };
         for m in dropped.iter().filter_map(|h| h.delivery.scheduled.as_ref()) {
             self.log_run((&m.task_id, &m.run_id, &m.name), "replaced", serde_json::json!({"detail": "a newer run of the task replaced it while it was held"}));
-            self.close_run(&m.run_id);
+            self.close_run(&m.run_id).await;
             self.set_last(&m.task_id, &m.run_id, "replaced", "");
         }
     }
 
     /// Take a run out of the open runs; it is returned when it was there.
-    fn close_run(&self, run_id: &str) -> Option<Run> {
-        let mut book = self.schedule_book();
-        let i = book.runs.iter().position(|r| r.run_id == run_id)?;
-        let run = book.runs.remove(i);
-        self.save_schedules(&book);
+    async fn close_run(&self, run_id: &str) -> Option<Run> {
+        let run = {
+            let mut book = self.schedule_book();
+            let i = book.runs.iter().position(|r| r.run_id == run_id)?;
+            let run = book.runs.remove(i);
+            self.save_schedules(&book);
+            run
+        };
+        // A quiet run's made-up thread was routed in memory only: it goes with the run
+        if crate::chat::is_quiet(&run.channel) {
+            self.thread_routes.lock().await.remove(&run.thread_ts);
+        }
         Some(run)
     }
 
@@ -1038,11 +1081,14 @@ impl Fleet {
     /// A held run was given up: its machine stayed offline until the next run (or the hold time).
     pub(super) async fn schedule_gave_up(&self, h: &held::Held) {
         let Some(m) = &h.delivery.scheduled else { return };
-        let run = self.close_run(&m.run_id);
+        let run = self.close_run(&m.run_id).await;
         self.log_run((&m.task_id, &m.run_id, &m.name), "gave_up", serde_json::json!({"machine": h.machine, "detail": format!("{} stayed offline", h.machine)}));
         self.set_last(&m.task_id, &m.run_id, "gave_up", "");
         let ja = run.as_ref().is_some_and(|r| r.ja);
         let due = run.as_ref().map_or(0, |r| r.due_ms);
+        if run.as_ref().is_some_and(|r| r.counted) {
+            self.start_waiting(now_ms()).await;
+        }
         match self.task_by_id(&m.task_id) {
             Some(task) => {
                 let t = timing_of(Some(&task.when));
@@ -1079,7 +1125,7 @@ impl Fleet {
                 self.log_run((&task_id, run_id, &name), "started", serde_json::json!({"machine": machine, "session_id": session_id}));
             }
             "replaced" => {
-                self.close_run(run_id);
+                self.close_run(run_id).await;
                 self.log_run((&task_id, run_id, &name), "replaced", serde_json::json!({"machine": machine, "detail": "a newer run of the task replaced it in the thread's queue"}));
                 self.set_last(&task_id, run_id, "replaced", "");
             }
@@ -1093,7 +1139,10 @@ impl Fleet {
         let found = self.schedule_book().runs.iter().find(|r| r.channel == channel && r.thread_ts == thread && r.state == RunState::Running).cloned();
         let Some(run) = found else { return };
         let Some(task) = self.task_by_id(&run.task_id) else {
-            self.close_run(&run.run_id);
+            self.close_run(&run.run_id).await;
+            if run.counted {
+                self.start_waiting(now_ms()).await;
+            }
             return;
         };
         let ids = (run.task_id.as_str(), run.run_id.as_str(), run.name.as_str());
@@ -1103,18 +1152,18 @@ impl Fleet {
             "reply" if matches!(kind, "progress") => false,
             "reply" if !quiet && kind == "question" => false,
             "reply" if quiet => {
-                self.close_run(&run.run_id);
+                self.close_run(&run.run_id).await;
                 self.quiet_result(&task, &run, text).await;
                 true
             }
             // A run whose result was wanted, ended without one
             "no_reply" if quiet && task.mode == Mode::Result => {
-                self.close_run(&run.run_id);
+                self.close_run(&run.run_id).await;
                 self.run_failed(&task, &run, None, "failed", crate::chat::SCHEDULED_NO_RESULT, "").await;
                 true
             }
             "reply" | "no_reply" | "quiet_end" => {
-                self.close_run(&run.run_id);
+                self.close_run(&run.run_id).await;
                 let link = self.api.get_permalink(channel, thread).await.unwrap_or_default();
                 let done_text = if quiet { String::new() } else { cut(text) };
                 self.log_run(ids, "done", serde_json::json!({"detail": outcome, "result": done_text, "thread_link": link}));
@@ -1122,7 +1171,7 @@ impl Fleet {
                 true
             }
             "failed" | "refused" => {
-                self.close_run(&run.run_id);
+                self.close_run(&run.run_id).await;
                 // A run that posts nothing ending without its record is not a failure
                 if quiet && task.mode == Mode::None && text == crate::chat::SCHEDULED_NO_RESULT {
                     self.log_run(ids, "done", serde_json::json!({"detail": "ended without a record"}));
@@ -1135,7 +1184,7 @@ impl Fleet {
             }
             // A person closed or deleted it: not a failure
             "closed" | "deleted" | "cancelled" | "exited" | "stopped" => {
-                self.close_run(&run.run_id);
+                self.close_run(&run.run_id).await;
                 self.log_run(ids, "ended", serde_json::json!({"detail": outcome}));
                 self.set_last(ids.0, ids.1, "ended", "");
                 true
@@ -1231,22 +1280,22 @@ impl Fleet {
                 let task = self.new_task(args, now).await?;
                 let next = task.when.timing().ok().and_then(|t| t.next_after(now));
                 let line = crate::i18n::scoped(Lang::En, self.list_line(&task, now)).await;
-                {
+                let task = {
                     let mut book = self.schedule_book();
                     // The ID is taken under the same lock the task goes in with
-                    let mut task = task.clone();
+                    let mut task = task;
                     task.id = format!("S{}", book.next_id);
                     book.next_id += 1;
-                    book.tasks.push(task);
+                    book.tasks.push(task.clone());
                     self.save_schedules(&book);
-                }
-                let task = self.schedule_book().tasks.last().cloned().ok_or("the task was not kept")?;
+                    task
+                };
                 self.log_run((&task.id, "", &task.name), "added", from);
                 Ok(serde_json::json!({
                     "task_id": task.id,
                     "name": task.name,
                     "name_made_up": task.name_auto,
-                    "next_run": next.map(|n| crate::schedule::jst_label(n)),
+                    "next_run": next.map(|n| crate::i18n::with(Lang::En, || crate::schedule::jst_label(n))),
                     "line": format!("{} {}", task.id, line.split_once(' ').map_or(line.as_str(), |(_, rest)| rest)),
                 }))
             }
@@ -1279,8 +1328,10 @@ impl Fleet {
                 Ok(serde_json::json!({"task_id": id, "name": name, "enabled": enabled}))
             }
             "update" => {
-                let i = Self::find_task(&self.schedule_book(), args)?;
-                let id = self.schedule_book().tasks[i].id.clone();
+                let id = {
+                    let book = self.schedule_book();
+                    book.tasks[Self::find_task(&book, args)?].id.clone()
+                };
                 let name = args["name"].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
                 if let Some(n) = &name {
                     check_name(n)?;
@@ -1339,7 +1390,7 @@ impl Fleet {
                         "name": t.name,
                         "enabled": t.enabled,
                         "line": line,
-                        "next_run": next.map(crate::schedule::jst_label),
+                        "next_run": next.map(|n| crate::i18n::with(Lang::En, || crate::schedule::jst_label(n))),
                         "last_run": t.last_run,
                         "labels": t.labels,
                         "prompt": t.prompt,
@@ -1393,8 +1444,10 @@ impl Fleet {
             }
             return Ok(out);
         }
-        let i = Self::find_task(&self.schedule_book(), args)?;
-        let task = self.schedule_book().tasks[i].clone();
+        let task = {
+            let book = self.schedule_book();
+            book.tasks[Self::find_task(&book, args)?].clone()
+        };
         let mut order: Vec<&str> = Vec::new();
         let mut by_run: HashMap<&str, Vec<&serde_json::Value>> = HashMap::new();
         for e in log.iter().filter(|e| e["task_id"] == task.id.as_str()) {

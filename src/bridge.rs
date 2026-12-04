@@ -1418,6 +1418,7 @@ impl Bridge {
                 // Kept in a file, so a restart hands over what was held and does not restart the count
                 held: std::sync::Mutex::new(crate::bridge::gateway::held::HeldBook::load(&dir)),
                 ask_capable: Default::default(),
+                schedule_capable: Default::default(),
                 catch_up: Default::default(),
                 resending: Default::default(),
                 joins: Default::default(),
@@ -2122,6 +2123,7 @@ fn version_frame() -> crate::bridge::gateway::link::LinkFrame {
         build: crate::build_label::LABEL.to_string(),
         triple: crate::setup::update::this_triple().unwrap_or_default().to_string(),
         asks: true,
+        schedules: true,
         up_secs: Some(PROCESS_START.get_or_init(std::time::Instant::now).elapsed().as_secs()),
     }
 }

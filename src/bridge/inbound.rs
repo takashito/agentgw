@@ -785,7 +785,7 @@ impl Bridge {
         if self.deps.clock.now_ms() < self.limited_until_ms {
             let text = super::turn::limited_notice(self.limited_until_ms);
             // A request from another channel's agent is turned away too: that agent hears why
-            if from_agent.as_ref().is_some_and(|o| o.kind == crate::chat::DeliveryKind::Ask) {
+            if from_agent.as_ref().is_some_and(|o| matches!(o.kind, crate::chat::DeliveryKind::Ask | crate::chat::DeliveryKind::Task)) {
                 self.ledger.track_from_agent(&key, &msg.ts);
                 self.tell_asker(&key, "refused", "usage limit".into());
             }
@@ -875,14 +875,15 @@ impl Bridge {
         // The conversation a quiet run in an existing thread starts from (a copy of it)
         let mut fork_from: Option<String> = None;
         if let Some(m) = &scheduled {
-            let fresh = self.threads.get(&root_ts).is_none();
+            // No agent here yet (on the gateway the thread already has a row: its route)
+            let fresh = self.threads.get(&root_ts).and_then(|e| e.agent_id.as_ref()).is_none();
             // A quiet run in an existing thread starts from a copy of that thread's conversation, in its folder
             let from = m.fork_from.as_ref().filter(|_| fresh).map(|t| {
                 self.threads.get(t).and_then(|e| e.agent_id.clone().map(|sid| (sid, e.repo_path.clone())))
             });
             // A run meant to carry on (or copy) a conversation, with none to carry on: starting a new one
             // would be work nobody asked for. Refused, and the gateway says why
-            let resumes_nothing = m.resume_only && self.threads.get(&root_ts).and_then(|e| e.agent_id.as_ref()).is_none();
+            let resumes_nothing = m.resume_only && fresh;
             if resumes_nothing || matches!(from, Some(None)) {
                 ctx(None).info("bridge", &format!("scheduled run {}: no conversation to carry on", m.run_id));
                 self.tell_asker(&key, "refused", crate::chat::SCHEDULED_NO_RECORD.to_string());
