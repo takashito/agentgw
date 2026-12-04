@@ -2507,10 +2507,101 @@ pub fn update_failure_line(goal: &str, id: &str, why: &str) -> String {
     format!("⚠️ *{id}* was not updated to v{goal}: {why}")
 }
 
+/// The one message of a catch-up (one machine that came back on an old build), from its step.
+/// **Pure function.**
+pub fn catch_up_text(id: &str, from: &str, goal: &str, state: &str, note: &str) -> String {
+    use crate::bridge::state::RolloutStep as S;
+    let from = if from.is_empty() { "?" } else { from };
+    match state {
+        S::DONE => crate::t!(
+            "Updated {id}'s agentgw to the new build ({goal}).",
+            "{id} の agentgw を新しい版({goal})に入れ替えました"
+        ),
+        S::PENDING | S::UPDATING => crate::t!(
+            "{id}'s agentgw connected with an old build ({from}). Updating it to the new build ({goal}).",
+            "{id} の agentgw が古い版({from})でつながったので、新しい版({goal})に入れ替えています"
+        ),
+        S::OFFLINE => catch_up_failure_line(id, from, goal, &crate::t!("it went offline", "オフラインになった")),
+        S::TOO_OLD => catch_up_failure_line(
+            id,
+            from,
+            goal,
+            &crate::t!("it is too old to update itself", "古くて自分では入れ替えられない"),
+        ),
+        _ => catch_up_failure_line(id, from, goal, &update_reason(note)),
+    }
+}
+
+/// The post when a catch-up failed. `why` is already in people's words ([`update_reason`]).
+pub fn catch_up_failure_line(id: &str, from: &str, goal: &str, why: &str) -> String {
+    crate::t!(
+        "Could not update {id}'s agentgw to the new build ({goal}). Reason: {why}. It is still running the old build ({from}).",
+        "{id} の agentgw を新しい版({goal})に入れ替えられませんでした。理由: {why}。古い版({from})のまま動いています"
+    )
+}
+
+/// Why an update failed, in people's words, from what the machine or the rollout said (English
+/// text from code, kept as it was in the log). **The fixed list people may see** — anything else is
+/// "something else", and the log has the details.
+pub fn update_reason(raw: &str) -> String {
+    let has = |p: &str| raw.contains(p);
+    if has("checksum mismatch") || has("does not hold a checksum") {
+        crate::t!("the download's checksum did not match", "落とした物のハッシュが合わない")
+    } else if has("the download says") {
+        crate::t!(
+            "the download is not the build it was named as",
+            "落とした物が、名指しされた版ではない"
+        )
+    } else if has("the download does not run") {
+        crate::t!("the download would not run", "落とした物が動かない")
+    } else if has("this build is for") || has("no build for its kind") || has("does not say which build") {
+        crate::t!(
+            "there is no build for its kind of machine (OS and CPU)",
+            "このマシンの種類(OS・CPU)用の版が無い"
+        )
+    } else if has("older version") {
+        crate::t!(
+            "the new build has an older version number than the one it runs",
+            "新しい版の番号が、今の版より古い"
+        )
+    } else if has("could not reach it") {
+        crate::t!("the gateway could not reach it", "ゲートウェイからの知らせが届かなかった")
+    } else if has("cannot tell where the gateway is") || has("download failed") || has("cannot run curl") {
+        crate::t!(
+            "it could not fetch the new build from the gateway",
+            "ゲートウェイから新しい版を落とせなかった"
+        )
+    } else if has("cannot put the new binary") || has("cannot keep the old binary") || has("cannot copy the download")
+        || has("cannot make the download executable") || has("cannot move")
+    {
+        crate::t!("it could not replace its program file", "プログラムのファイルを置き換えられなかった")
+    } else if has("did not come back") || has("5分以内") {
+        crate::t!(
+            "it did not come back on the new build within 5 minutes",
+            "5分以内に新しい版で戻ってこなかった"
+        )
+    } else if has("went back to") {
+        crate::t!(
+            "the new build would not start, so it went back to the old one",
+            "新しい版が起動しなかったので、古い版に戻した"
+        )
+    } else {
+        crate::t!(
+            "something else went wrong (the machine's log has the details)",
+            "そのほかの失敗(詳しくはマシンのログ)"
+        )
+    }
+}
+
 /// The progress message of an `update`, redrawn from the rollout each time (so the process that
 /// finishes draws the same message the one that started did). **Pure function.**
 pub fn rollout_text(r: &crate::bridge::state::Rollout, me: &str, finished: bool) -> String {
     use crate::bridge::state::RolloutStep as S;
+    if r.catch_up {
+        if let Some(s) = r.machines.first() {
+            return catch_up_text(&s.id, &s.from, r.goal(), &s.state, &s.note);
+        }
+    }
     // The build when the rollout knows it — a local one has no other name
     let goal = r.goal().to_string();
     let t = &goal;
@@ -2810,20 +2901,21 @@ pub struct Fleet {
 /// rollout already tried count as tried too: the ones that failed there were told once already.
 #[derive(Default)]
 pub struct CatchUp {
-    /// What each machine said it runs on the link it has now (its `MachineVersion`). Dropped when
-    /// the link goes, so a machine is judged on what it says when it is back, never on an old record.
-    reported: std::sync::Mutex<HashMap<String, String>>,
-    /// The version each machine was already sent to.
+    /// What each machine said it runs on the link it has now (its `MachineVersion`): version and
+    /// build. Dropped when the link goes, so a machine is judged on what it says when it is back,
+    /// never on an old record.
+    reported: std::sync::Mutex<HashMap<String, (String, String)>>,
+    /// What each machine was already sent to: the gateway's build, or its version when it has none.
     tried: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl CatchUp {
     /// A machine said what it runs.
-    pub fn reported(&self, id: &str, version: &str) {
+    pub fn reported(&self, id: &str, version: &str, build: &str) {
         self.reported
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), version.to_string());
+            .insert(id.to_string(), (version.to_string(), build.to_string()));
     }
 
     /// A machine's link is gone.
@@ -2831,31 +2923,63 @@ impl CatchUp {
         self.reported.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
     }
 
-    /// A rollout to `version` told this machine to update (whatever came of it).
-    pub fn tried(&self, id: &str, version: &str) {
+    /// A rollout to `goal` (its build, else its version) told this machine to update (whatever came of it).
+    pub fn tried(&self, id: &str, goal: &str) {
         self.tried
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), version.to_string());
+            .insert(id.to_string(), goal.to_string());
     }
 
-    /// The next connected machine behind `mine` that was not sent to `mine` yet, with the version
-    /// it runs — **marked as tried**. `None` = nobody to catch up.
-    pub fn next(&self, mine: &str, connected: &[String]) -> Option<(String, String)> {
+    /// The next connected machine behind the gateway (`mine` version, `my_build` label) that was not
+    /// sent there yet, with what it runs (its build, else its version) — **marked as tried**.
+    /// `None` = nobody to catch up.
+    ///
+    /// Behind = an older version, or **the same version on another build** (a deploy it was away for).
+    /// **Never one on a newer version**: the fleet does not go down to the gateway.
+    pub fn next(&self, mine: &str, my_build: &str, past: &[String], connected: &[String]) -> Option<(String, String)> {
+        let goal = if my_build.is_empty() { mine } else { my_build };
         let reported = self.reported.lock().unwrap_or_else(|e| e.into_inner());
         let mut tried = self.tried.lock().unwrap_or_else(|e| e.into_inner());
         let (id, from) = reported
             .iter()
-            .filter(|(id, v)| {
+            .filter(|(id, (v, b))| {
                 connected.contains(id)
-                    && crate::setup::update::older(v, mine)
-                    && tried.get(*id).map(String::as_str) != Some(mine)
+                    && behind(v, b, mine, my_build, past)
+                    && tried.get(*id).map(String::as_str) != Some(goal)
             })
             .min_by(|a, b| a.0.cmp(b.0))
-            .map(|(id, v)| (id.clone(), v.clone()))?;
-        tried.insert(id.clone(), mine.to_string());
+            .map(|(id, (v, b))| (id.clone(), if b.is_empty() { v.clone() } else { b.clone() }))?;
+        tried.insert(id.clone(), goal.to_string());
         Some((id, from))
     }
+}
+
+/// Whether a machine on `version` / `build` is behind a gateway on `mine` / `my_build`: an older
+/// version, or the same version on a build the fleet ran before (`past`). **A build of the same
+/// version the fleet never ran is left alone** — someone put it on that machine to try it, and it
+/// may well be newer than the gateway's.
+pub fn behind(version: &str, build: &str, mine: &str, my_build: &str, past: &[String]) -> bool {
+    use crate::setup::update::older;
+    if older(version, mine) {
+        return true;
+    }
+    version == mine && !my_build.is_empty() && build != my_build && past.iter().any(|p| p == build)
+}
+
+/// The builds the fleet ran before, after a rollout to `goal`: the old list, then what each machine
+/// was on when the rollout reached it. Only labels, never `goal` itself, each once, the last 100.
+pub fn past_builds(old: &[String], r: &crate::bridge::state::Rollout) -> Vec<String> {
+    let goal = r.goal();
+    let mut out: Vec<String> = vec![];
+    for b in old.iter().chain(r.machines.iter().map(|s| &s.from)) {
+        if b.contains('+') && b != goal {
+            out.retain(|x| x != b);
+            out.push(b.clone());
+        }
+    }
+    let skip = out.len().saturating_sub(100);
+    out.split_off(skip)
 }
 
 /// The bot being brought into channels. **Memory only**: a restart forgets which channels were asked
@@ -2994,14 +3118,31 @@ impl Fleet {
     /// The rollout is over: **remove** it from access.json. `edit_access` can't — a save leaves out
     /// an empty field, and leaving it out leaves the old value on disk.
     async fn end_update(&self, r: &crate::bridge::state::Rollout) {
-        // The builds it handed out are nobody's now
+        use crate::bridge::state::{LocalBuilds, Rollout};
+        // **The builds of an `update local` are kept** for the machines that were away (see
+        // `catch_up_one`); the ones they replace, or that a release made stale, are nobody's now.
+        // A catch-up hands out the kept ones, so it changes nothing
         let store = crate::files::Store::at(&self.dir);
-        for id in r.files.values() {
-            store.remove(id);
+        let last = self.access().last_local;
+        // A release keeps only the list of past builds (its own binaries come from GitHub)
+        let past = past_builds(last.as_ref().map_or(&[][..], |l| &l.past[..]), r);
+        let keep: Option<LocalBuilds> = match (r.catch_up, r.source == Rollout::LOCAL) {
+            (true, _) => last.clone(),
+            (false, true) => Some(LocalBuilds { build: r.build.clone(), files: r.files.clone(), past, ..Default::default() }),
+            (false, false) => Some(LocalBuilds { past, ..Default::default() }),
+        };
+        let kept: Vec<&String> = keep.iter().flat_map(|k| k.files.values()).collect();
+        for id in r.files.values().chain(last.iter().flat_map(|l| l.files.values())) {
+            if !kept.contains(&id) {
+                store.remove(id);
+            }
         }
         let cleared = {
             let _one = EDITING.lock().unwrap_or_else(|e| e.into_inner());
-            self.dir.patch_json("access.json", "update", serde_json::Value::Null)
+            let value = keep.as_ref().map_or(serde_json::Value::Null, |k| serde_json::json!(k));
+            self.dir
+                .patch_json("access.json", "lastLocal", value)
+                .and_then(|_| self.dir.patch_json("access.json", "update", serde_json::Value::Null))
         };
         if let Err(e) = cleared {
             rlog("error", &format!("could not save access.json: {e}"));
@@ -4170,7 +4311,7 @@ impl Fleet {
                 if let Some(line) = back {
                     self.post_home(&line).await;
                 }
-                self.catch_up.reported(&id, &version);
+                self.catch_up.reported(&id, &version, &build);
                 {
                     let mut able = self.ask_capable.lock().unwrap_or_else(|e| e.into_inner());
                     if asks {
@@ -4482,20 +4623,59 @@ impl Fleet {
         let Some(home) = self.home() else {
             return;
         };
-        let mine = env!("CARGO_PKG_VERSION");
-        let Some((id, from)) = self.catch_up.next(mine, &self.links.connected()) else {
+        let (mine, my_build) = (env!("CARGO_PKG_VERSION"), crate::build_label::LABEL);
+        let past = self.access().last_local.map(|l| l.past).unwrap_or_default();
+        let Some((id, from)) = self.catch_up.next(mine, my_build, &past, &self.links.connected()) else {
             return;
         };
+        let Some(mut r) = self.catch_up_rollout(&id, &from).await else {
+            let why = crate::t!(
+                "the gateway no longer holds its own build to hand out",
+                "ゲートウェイに、配る新しい版が残っていない"
+            );
+            rlog(
+                "error",
+                &format!("update: {id} is back on {from}, behind this gateway ({my_build}) — cannot catch it up: no copy of {my_build} to hand out"),
+            );
+            self.post_home(&catch_up_failure_line(&id, &from, my_build, &why)).await;
+            return;
+        };
+        r.catch_up = true;
         rlog(
             "info",
-            &format!("update: {id} is back on v{from}, behind this gateway (v{mine}) — updating it alone"),
+            &format!("update: {id} is back on {from}, behind this gateway ({}) — updating it alone", r.goal()),
         );
-        let r = crate::bridge::state::Rollout {
-            target: mine.to_string(),
-            machines: vec![crate::bridge::state::RolloutStep::new(&id, &from)],
-            ..Default::default()
-        };
         self.post_rollout(&home, "", r).await;
+    }
+
+    /// Where a machine behind the gateway gets the gateway's own build: the builds the last
+    /// `update local` handed out when the gateway runs one of them, else the release of the gateway's
+    /// version — **only when that release is what the gateway runs** (or the machine is on an older
+    /// version and the release says no build). `None` = nothing to hand out.
+    async fn catch_up_rollout(&self, id: &str, from: &str) -> Option<crate::bridge::state::Rollout> {
+        use crate::bridge::state::{Rollout, RolloutStep};
+        let (mine, my_build) = (env!("CARGO_PKG_VERSION"), crate::build_label::LABEL);
+        let machines = vec![RolloutStep::new(id, from)];
+        if let Some(l) = self.access().last_local.filter(|l| l.build == my_build) {
+            return Some(Rollout {
+                source: Rollout::LOCAL.to_string(),
+                target: mine.to_string(),
+                build: l.build,
+                files: l.files,
+                machines,
+                ..Default::default()
+            });
+        }
+        let tag = crate::setup::update::tag_of(mine);
+        // Tests never reach GitHub: no release says a build there
+        let build = if cfg!(test) { String::new() } else { crate::setup::update::release_build(&tag).await };
+        let release_is_mine = build == my_build;
+        // A release made before there were labels names no build: it still brings an older version up
+        let older_version = build.is_empty() && crate::setup::update::older(from, mine);
+        if !(release_is_mine || older_version) {
+            return None;
+        }
+        Some(Rollout { target: mine.to_string(), build, machines, ..Default::default() })
     }
 
     /// `rename-machine <from> <to>`: give a connected machine a new name.
@@ -4725,11 +4905,14 @@ impl Fleet {
     /// Clear `files/` of what nobody needs. **A rollout in progress keeps its builds** — the gateway
     /// restarts halfway through one, and the machines after it still need theirs.
     fn sweep_files(&self) {
-        let keep: Vec<String> = self
-            .access()
+        let access = self.access();
+        let keep: Vec<String> = access
             .update
-            .map(|r| r.files.into_values().collect())
-            .unwrap_or_default();
+            .map(|r| r.files.into_values().collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(access.last_local.into_iter().flat_map(|l| l.files.into_values()))
+            .collect();
         crate::files::Store::at(&self.dir).sweep(now_ms(), &keep);
     }
 
@@ -4856,9 +5039,15 @@ impl Fleet {
             if finished {
                 // A machine the rollout reached was told once; one it skipped as away was not
                 for s in r.machines.iter().filter(|s| s.state != crate::bridge::state::RolloutStep::OFFLINE) {
-                    self.catch_up.tried(&s.id, &r.target);
+                    self.catch_up.tried(&s.id, r.goal());
                 }
                 self.end_update(&r).await;
+                // One line per machine: who went from what to what, and how it ended
+                for s in &r.machines {
+                    let from = if s.from.is_empty() { "?" } else { s.from.as_str() };
+                    let note = if s.note.is_empty() { String::new() } else { format!(" ({})", s.note) };
+                    rlog("info", &format!("update: {} {from} → {}: {}{note}", s.id, r.goal(), s.state));
+                }
                 rlog("info", &format!("update: rollout to v{} finished", r.goal()));
             } else if r != before {
                 let saved = r.clone();
@@ -4899,7 +5088,8 @@ impl Fleet {
         connected: &[String],
         told: &mut std::collections::HashSet<String>,
     ) {
-        if !crate::bridge::quiet_updates() {
+        // A catch-up's failure is always its own post: nobody asked for it, so nobody is watching
+        if !crate::bridge::quiet_updates() && !r.catch_up {
             return;
         }
         let goal = r.goal().to_string();
@@ -4907,7 +5097,15 @@ impl Fleet {
             if !told.insert(format!("{goal}/{id}")) {
                 continue;
             }
-            self.post_home(&update_failure_line(&goal, &id, &why)).await;
+            let line = match r.catch_up {
+                true => {
+                    let from = r.machines.iter().find(|s| s.id == id).map(|s| s.from.clone()).unwrap_or_default();
+                    rlog("error", &format!("update: catching {id} up from {from} to {goal} failed: {why}"));
+                    catch_up_failure_line(&id, &from, &goal, &update_reason(&why))
+                }
+                false => update_failure_line(&goal, &id, &why),
+            };
+            self.post_home(&line).await;
             // Away now, and nobody said so (its drop was expected): count it lost, so its return is told
             if id != self.self_id && !connected.contains(&id) {
                 self.presence.lock().await.mark_lost(&id);
@@ -9744,29 +9942,182 @@ mod tests {
     fn catch_up_picks_each_machine_behind_once_per_version() {
         let c = CatchUp::default();
         let on = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        c.reported("mac", "0.73.0");
-        c.reported("pve", "0.73.2");
-        c.reported("win", "0.74.0");
-        c.reported("old", "");
+        c.reported("mac", "0.73.0", "");
+        c.reported("pve", "0.73.2", "");
+        c.reported("win", "0.74.0", "");
+        c.reported("old", "", "");
         // Away: nothing, and nothing is spent on it
-        assert_eq!(c.next("0.73.2", &on(&["pve", "win", "old"])), None);
-        assert_eq!(c.next("0.73.2", &on(&["mac", "pve", "win", "old"])), Some(("mac".into(), "0.73.0".into())));
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["pve", "win", "old"])), None);
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["mac", "pve", "win", "old"])), Some(("mac".into(), "0.73.0".into())));
         // Comes back still behind (the update failed): not again for the same version
         c.gone("mac");
-        c.reported("mac", "0.73.0");
-        assert_eq!(c.next("0.73.2", &on(&["mac", "pve"])), None);
+        c.reported("mac", "0.73.0", "");
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["mac", "pve"])), None);
         // A newer gateway tries again
-        assert_eq!(c.next("0.74.0", &on(&["mac", "pve"])), Some(("mac".into(), "0.73.0".into())));
-        assert_eq!(c.next("0.74.0", &on(&["mac", "pve"])), Some(("pve".into(), "0.73.2".into())));
+        assert_eq!(c.next("0.74.0", "", &[], &on(&["mac", "pve"])), Some(("mac".into(), "0.73.0".into())));
+        assert_eq!(c.next("0.74.0", "", &[], &on(&["mac", "pve"])), Some(("pve".into(), "0.73.2".into())));
         // A machine a rollout already told counts as tried
         let c = CatchUp::default();
-        c.reported("nuc", "0.73.0");
+        c.reported("nuc", "0.73.0", "");
         c.tried("nuc", "0.73.2");
-        assert_eq!(c.next("0.73.2", &on(&["nuc"])), None);
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["nuc"])), None);
         // A link that went away leaves nothing to judge it on
-        c.reported("pi", "0.70.0");
+        c.reported("pi", "0.70.0", "");
         c.gone("pi");
-        assert_eq!(c.next("0.73.2", &on(&["pi"])), None);
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["pi"])), None);
+    }
+
+    /// The same version on another build: behind only when the fleet ran that build before (a
+    /// deploy the machine was away for). One put on that machine alone to try it is left alone,
+    /// and a newer version never goes down.
+    #[test]
+    fn the_same_version_is_behind_only_on_a_build_the_fleet_ran_before() {
+        let past = vec!["0.80.0+b646ef8".to_string()];
+        assert!(behind("0.80.0", "0.80.0+b646ef8", "0.80.0", "0.80.0+44a9b05", &past));
+        assert!(!behind("0.80.0", "0.80.0+1234567", "0.80.0", "0.80.0+44a9b05", &past), "a build tried on one machine");
+        assert!(!behind("0.80.0", "0.80.0+44a9b05", "0.80.0", "0.80.0+44a9b05", &past), "level");
+        assert!(!behind("0.81.0", "0.81.0+b646ef8", "0.80.0", "0.80.0+44a9b05", &past), "newer version");
+        assert!(behind("0.79.0", "0.79.0+aaaaaaa", "0.80.0", "0.80.0+44a9b05", &[]), "older version, whatever build");
+        // Tried once per gateway build
+        let c = CatchUp::default();
+        let on = vec!["mbp".to_string()];
+        c.reported("mbp", "0.80.0", "0.80.0+b646ef8");
+        assert_eq!(c.next("0.80.0", "0.80.0+44a9b05", &past, &on), Some(("mbp".into(), "0.80.0+b646ef8".into())));
+        assert_eq!(c.next("0.80.0", "0.80.0+44a9b05", &past, &on), None);
+    }
+
+    /// The list of past builds keeps what each machine was on when a rollout reached it, each once,
+    /// never the goal, never a bare version.
+    #[test]
+    fn past_builds_remember_what_machines_ran() {
+        use crate::bridge::state::{Rollout, RolloutStep};
+        let r = Rollout {
+            target: "0.80.0".into(),
+            build: "0.80.0+44a9b05".into(),
+            machines: vec![
+                RolloutStep::new("dock", "0.80.0+b646ef8"),
+                RolloutStep::new("pve", "0.80.0+b646ef8"),
+                RolloutStep::new("win", "0.80.0+44a9b05"),
+                RolloutStep::new("old", "0.79.0"),
+            ],
+            ..Default::default()
+        };
+        let old = vec!["0.80.0+b646ef8".to_string(), "0.79.0+0000000".to_string()];
+        assert_eq!(past_builds(&old, &r), ["0.79.0+0000000", "0.80.0+b646ef8"]);
+    }
+
+    /// The words of a catch-up, and the fixed reasons people may see.
+    #[test]
+    fn catch_up_words() {
+        use crate::bridge::state::RolloutStep as S;
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert_eq!(
+                catch_up_text("3dm-mbpti", "0.80.0+b646ef8", "0.80.0+44a9b05", S::UPDATING, ""),
+                "3dm-mbpti's agentgw connected with an old build (0.80.0+b646ef8). Updating it to the new build (0.80.0+44a9b05)."
+            );
+            assert_eq!(
+                catch_up_text("3dm-mbpti", "0.80.0+b646ef8", "0.80.0+44a9b05", S::DONE, ""),
+                "Updated 3dm-mbpti's agentgw to the new build (0.80.0+44a9b05)."
+            );
+            assert_eq!(
+                catch_up_text("3dm-mbpti", "0.80.0+b646ef8", "0.80.0+44a9b05", S::FAILED, "checksum mismatch (expected a, got b)"),
+                "Could not update 3dm-mbpti's agentgw to the new build (0.80.0+44a9b05). Reason: the download's checksum did not match. It is still running the old build (0.80.0+b646ef8)."
+            );
+        });
+        crate::i18n::with(crate::i18n::Lang::Ja, || {
+            assert_eq!(
+                catch_up_text("3dm-mbpti", "0.80.0+b646ef8", "0.80.0+44a9b05", S::UPDATING, ""),
+                "3dm-mbpti の agentgw が古い版(0.80.0+b646ef8)でつながったので、新しい版(0.80.0+44a9b05)に入れ替えています"
+            );
+            assert_eq!(update_reason("download failed: curl: (7)"), "ゲートウェイから新しい版を落とせなかった");
+        });
+        let cases = [
+            ("checksum mismatch (expected a, got b)", "checksum"),
+            ("the download says \"agentgw 0.1.0+x\", not agentgw 0.80.0+y", "not the build"),
+            ("the download does not run: No such file", "would not run"),
+            ("this build is for x86_64, and this machine is aarch64", "kind of machine"),
+            ("no build for its kind of machine", "kind of machine"),
+            ("0.79.0+a is an older version than this machine's 0.80.0", "older version number"),
+            ("could not reach it", "could not reach it"),
+            ("download failed: 404", "could not fetch"),
+            ("cannot put the new binary in place: denied", "program file"),
+            ("did not come back on 0.80.0+a within 5 minutes", "5 minutes"),
+            ("went back to 0.80.0+a", "would not start"),
+            ("something odd", "something else"),
+        ];
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            for (raw, want) in cases {
+                let got = update_reason(raw);
+                assert!(got.contains(want), "{raw} → {got}");
+            }
+        });
+    }
+
+    /// A machine back on a build the last `update local` replaced gets the kept build, from `files/`;
+    /// one on a build tried alone is left as it is. Ending a local rollout keeps its builds.
+    #[tokio::test]
+    async fn a_machine_back_on_a_deployed_over_build_gets_the_kept_one() {
+        use crate::bridge::state::{LocalBuilds, Rollout, RolloutStep};
+        let dir = StateDir::at(std::env::temp_dir().join(format!("agentgw-catch-up-local-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let (fleet, _rx) = a_fleet_in(dir.clone());
+        fleet.edit_access(|a| a.home_channel = Some("C_HOME".into())).await;
+        let mine = env!("CARGO_PKG_VERSION");
+        let my_build = crate::build_label::LABEL;
+        let old_build = format!("{mine}+0ld0ld0");
+        // The rollout that put this build everywhere ends: its builds are kept, and what the
+        // machines were on is remembered
+        let deployed = Rollout {
+            source: Rollout::LOCAL.into(),
+            target: mine.into(),
+            build: my_build.into(),
+            files: [("aarch64-apple-darwin".to_string(), "f1".to_string())].into(),
+            machines: vec![RolloutStep::new("dock", &old_build), RolloutStep::new("mbp", &old_build)],
+            ..Default::default()
+        };
+        fleet.end_update(&deployed).await;
+        let kept = Access::load(&dir).last_local.expect("the builds are kept");
+        assert_eq!(kept.build, my_build);
+        assert_eq!(kept.files.get("aarch64-apple-darwin").map(String::as_str), Some("f1"));
+        assert_eq!(kept.past, [old_build.clone()]);
+        let say = |build: &str| {
+            serde_json::to_string(&link::LinkFrame::MachineVersion {
+                version: mine.into(),
+                build: build.into(),
+                triple: "aarch64-apple-darwin".into(),
+                asks: true,
+                up_secs: None,
+            })
+            .unwrap()
+        };
+        // A build tried on one machine alone: left as it is
+        let (_t, _trx) = fleet.attach("tryout").await;
+        fleet.on_machine_text("tryout", &say(&format!("{mine}+7e57ed0"))).await;
+        fleet.catch_up_one().await;
+        assert_eq!(Access::load(&dir).update, None);
+        // Back on the build the deploy replaced: the kept build, that machine alone
+        let (_m, _mrx) = fleet.attach("mbp").await;
+        fleet.on_machine_text("mbp", &say(&old_build)).await;
+        fleet.catch_up_one().await;
+        let r = Access::load(&dir).update.expect("a catch-up was written down");
+        assert!(r.catch_up);
+        assert_eq!(r.source, Rollout::LOCAL);
+        assert_eq!(r.build, my_build);
+        assert_eq!(r.files, kept.files);
+        assert_eq!(r.machines.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["mbp"]);
+        assert_eq!(r.machines[0].from, old_build);
+        // Ending the catch-up keeps the builds for the next one
+        fleet.end_update(&r).await;
+        assert_eq!(Access::load(&dir).last_local.map(|l| l.files), Some(kept.files.clone()));
+        // A release afterwards drops the builds, keeps the list
+        let rel = Rollout { target: mine.into(), machines: vec![RolloutStep::new("dock", my_build)], ..Default::default() };
+        fleet.end_update(&rel).await;
+        let after = Access::load(&dir).last_local.expect("the list stays");
+        assert!(after.files.is_empty() && after.build.is_empty());
+        assert!(after.past.contains(&old_build));
+        let _ = LocalBuilds::default();
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     /// A machine that links on an older version gets a rollout of its own, to the gateway's version
@@ -9800,11 +10151,12 @@ mod tests {
         fleet.catch_up_one().await;
         let r = Access::load(&dir).update.expect("a rollout was written down");
         assert_eq!(r.target, mine);
-        assert_eq!(r.build, "", "the version decides — a machine on a local build is never behind it");
+        assert_eq!(r.build, "", "no release says a build in tests: the version decides");
+        assert!(r.catch_up);
         assert_eq!(r.channel, "C_HOME");
         let ids: Vec<&str> = r.machines.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["mac"]);
-        assert_eq!(r.machines[0].from, "0.1.0");
+        assert_eq!(r.machines[0].from, "0.1.0+abc");
         // It came back still behind: not asked again
         fleet.end_update(&r).await;
         fleet.on_machine_text("mac", &say("0.1.0")).await;
@@ -11026,8 +11378,11 @@ mod tests {
             fleet.update_frame(&rel, "mac", &access),
             Some(link::LinkFrame::Update { version: "0.65.0".into(), build: "0.65.0+rel".into() })
         );
-        // Finishing it lets the builds go
+        // Finishing it **keeps** the builds, for a machine that was away (a catch-up)
         fleet.end_update(&r).await;
+        assert!(store.get(&e.id).is_some());
+        // The next rollout (a release here) lets them go
+        fleet.end_update(&rel).await;
         assert!(store.get(&e.id).is_none());
         let _ = std::fs::remove_dir_all(dir.path());
     }

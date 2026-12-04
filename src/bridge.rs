@@ -1153,6 +1153,31 @@ impl Bridge {
     /// SIGTERM/SIGINT=graceful shutdown / SIGUSR1=maintenance restart / SIGHUP=reload.
     pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let dir = crate::state_dir::StateDir::resolve();
+        // **First**: a new build that keeps failing to start goes back to the old one (see
+        // `setup::update::TRIAL_FILE`). Counted before anything else can fail
+        match crate::setup::update::start_trial(&dir, crate::build_label::LABEL) {
+            crate::setup::update::TrialStart::WentBack(t) => {
+                LogCtx::default().error(
+                    "bridge",
+                    &format!(
+                        "update: {} failed to start {} times — went back to {}; exiting so it starts",
+                        t.build,
+                        crate::setup::update::TRIAL_STARTS,
+                        t.from
+                    ),
+                );
+                std::process::exit(1);
+            }
+            crate::setup::update::TrialStart::OnTrial => {
+                let d = dir.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(crate::setup::update::TRIAL_SETTLED).await;
+                    crate::setup::update::settle_trial(&d, crate::build_label::LABEL);
+                    LogCtx::default().info("bridge", &format!("update: {} stayed up — kept", crate::build_label::LABEL));
+                });
+            }
+            crate::setup::update::TrialStart::None => {}
+        }
         // **Before anything reads it.** An older `.env` is folded into the shape below first
         crate::setup::migrate_env(&dir);
         // **Secrets stay in here, out of the process environment** (see `SECRET_ENV_KEYS`): the
@@ -2056,6 +2081,15 @@ async fn take_build(
         return Ok(None);
     }
     let fail = |why: String| (build.clone(), why);
+    // **Never down to an older version**: whatever the gateway hands out, the version only goes up
+    // (or stays, for another build of it)
+    let theirs = crate::build_label::version_of_label(&build);
+    if crate::setup::update::older(theirs, env!("CARGO_PKG_VERSION")) {
+        return Err(fail(format!(
+            "{build} is an older version than this machine's {}",
+            env!("CARGO_PKG_VERSION")
+        )));
+    }
     let env: HashMap<String, String> = dir.load_env().unwrap_or_default().into_iter().collect();
     let (base, token) = crate::files::base_of(&env, &bridge::Access::load(dir))
         .ok_or_else(|| fail("cannot tell where the gateway is".into()))?;
@@ -2068,7 +2102,7 @@ async fn take_build(
     );
     if let Err(why) = crate::files::download(&base, &token, id, &new).await {
         let _ = std::fs::remove_file(&new);
-        return Err(fail(why));
+        return Err(fail(format!("download failed: {why}")));
     }
     let (sum, b) = (sha256.to_string(), build.clone());
     tokio::task::spawn_blocking(move || crate::setup::update::replace_with(&new, &sum, &b))
@@ -2351,7 +2385,7 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
         // The gateway's `update`: replace this binary, then restart into it. **Off this task** — the
         // download takes a while, and Slack events keep flowing meanwhile
         machine::FromRelay::Update { version, build } => {
-            let (up, updated) = (up.clone(), updated.clone());
+            let (up, updated, dir) = (up.clone(), updated.clone(), dir.clone());
             tokio::spawn(async move {
                 let me = env!("CARGO_PKG_VERSION");
                 // Already there (a repeated ask): say so, and the gateway counts it done. **By the
@@ -2369,6 +2403,10 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
                 LogCtx::default().info("bridge", &format!("update: {me} → {tag}"));
                 match crate::setup::update::self_replace(&tag, &build).await {
                     Ok(()) => {
+                        // A release that says no build cannot be told apart once it runs: no trial
+                        if !build.is_empty() {
+                            crate::setup::update::begin_trial(&dir, &build);
+                        }
                         let _ = updated.send(format!("update to {tag}")).await;
                     }
                     Err(why) => {
@@ -2405,6 +2443,7 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
                 }
                 match take_build(&dir, &id, &meta, &sha256).await {
                     Ok(Some(build)) => {
+                        crate::setup::update::begin_trial(&dir, &build);
                         let _ = updated.send(format!("update to {build} (from {from})")).await;
                     }
                     // Already on it: say so, and the gateway counts it done
