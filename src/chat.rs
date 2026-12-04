@@ -90,7 +90,17 @@ pub struct ScheduledMark {
     pub name: String,
     /// The run's time as shown to people, "Dec 5 09:00 JST".
     pub run: String,
+    /// Carry on the thread's conversation only: refused (with [`SCHEDULED_NO_RECORD`]) when the
+    /// machine has none to carry on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_only: bool,
+    /// The folder a new thread starts in (a task set to run in a machine's folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
+
+/// Why a scheduled task's run in a thread was refused: no conversation there to carry on.
+pub const SCHEDULED_NO_RECORD: &str = "no conversation record in this thread";
 
 /// A thread name the gateway made from a request's title (`ask_channel`), for the machine to give
 /// the thread **only if it has no name yet** and no person named it. `apply: false` is the

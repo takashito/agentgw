@@ -810,6 +810,11 @@ impl Bridge {
                     self.rename_thread(&key, crate::bridge::state::TitleAsk::auto(t), &ctx(None)).await;
                 }
             }
+            // A scheduled task's instruction: owed to the gateway, which hears how it ended (a reply,
+            // a failure, a refusal) as it does for an ask
+            Some(crate::chat::DeliveryKind::Task) if from_agent.as_ref().is_some_and(|o| o.scheduled.is_some()) => {
+                self.ledger.track_from_agent(&key, &msg.ts);
+            }
             // Work from another thread of this channel: owed to the person here, like their own message
             Some(crate::chat::DeliveryKind::Task) => {
                 self.ledger.track(&key, &msg.ts);
@@ -865,7 +870,23 @@ impl Bridge {
         // envelope exists), so store it in the ledger **here**, once built; every delivery path below comes after this
         self.ledger.remember_envelope(&key, &msg.ts, &envelope);
         // Resolve the same way as pwd
-        let (cwd, home_fallback) = self.thread_cwd(&root_ts, &msg.channel);
+        let (mut cwd, mut home_fallback) = self.thread_cwd(&root_ts, &msg.channel);
+        let scheduled = from_agent.as_ref().and_then(|o| o.scheduled.clone());
+        if let Some(m) = &scheduled {
+            // A scheduled task meant to carry on a conversation: with no record of one here, starting a
+            // new one would be work nobody asked for. Refused, and the gateway says why
+            if m.resume_only && self.threads.get(&root_ts).and_then(|e| e.agent_id.as_ref()).is_none() {
+                ctx(None).info("bridge", &format!("scheduled task {}: no conversation in this thread to carry on", m.id));
+                self.tell_asker(&key, "refused", crate::chat::SCHEDULED_NO_RECORD.to_string());
+                self.settle_told(&key);
+                return;
+            }
+            // A scheduled task run in a machine's folder: a new thread starts there
+            if let Some(folder) = m.folder.as_ref().filter(|_| self.threads.get(&root_ts).and_then(|e| e.repo_path.as_ref()).is_none()) {
+                cwd = folder.clone();
+                home_fallback = false;
+            }
+        }
         // About to start an agent in a registered folder that has gone away: tmux would quietly start it
         // in the home directory instead, working somewhere nobody asked for. Say so and stop
         if !home_fallback

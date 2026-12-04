@@ -4103,7 +4103,7 @@ impl crate::mcp::ToolExecutor for ToolExec {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
         let (slack, dir, dispo, ask) = (self.slack.clone(), self.state_dir.clone(), self.dispo.clone(), self.ask.clone());
         Box::pin(async move {
-            if matches!(tool.as_str(), "ask_channel" | "end_ask" | "thread_activity" | "answer_permission" | "list_channels" | "set_channel_info" | "create_channel" | "join_channel" | "invite_to_channel") {
+            if matches!(tool.as_str(), "ask_channel" | "end_ask" | "thread_activity" | "answer_permission" | "list_channels" | "set_channel_info" | "create_channel" | "join_channel" | "invite_to_channel" | "schedule_add" | "schedule_remove" | "schedule_enable" | "schedule_list") {
                 return execute_ask_tool(slack.as_ref(), &dir, &session_id, &tool, &args, ask.as_ref(), &dispo).await;
             }
             execute_tool(slack.as_ref(), &dir, &session_id, &tool, &args, &dispo).await
@@ -4184,6 +4184,12 @@ pub async fn execute_ask_tool(
         return Err("this session has no thread".into());
     };
     let (from_channel, from_thread) = (entry.channel_id.clone().unwrap_or_default(), root.clone());
+    // Scheduled tasks are kept by the gateway: the arguments go up as they are, and it checks them
+    if let Some(action) = tool.strip_prefix("schedule_") {
+        let (action, args) = (action.to_string(), args.clone());
+        let out = ask.ask(|req_id| LinkFrame::Schedule { req_id, from_channel, from_thread, action, args }).await?;
+        return Ok(out.to_string());
+    }
     if tool == "end_ask" {
         // A number, or a number written as text (an agent may quote it)
         let idle_days = match &args["idle_days"] {

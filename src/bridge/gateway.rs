@@ -28,6 +28,7 @@ pub mod nudges;
 pub mod plan_reports;
 pub mod sweep;
 pub mod held;
+pub mod schedules;
 
 pub mod link {
     //! The Relay ⇄ Bridge link protocol — the frames carried over WebSocket and the connection
@@ -281,6 +282,8 @@ pub mod link {
         },
         /// `machines`, asked from a machine — same reason as [`LinkFrame::Routes`].
         Machines { channel: String, thread_ts: String },
+        /// `schedules`, asked from a machine: the gateway posts the list there.
+        Schedules { channel: String, thread_ts: String },
         /// machine → gateway: an agent asks the agent in another channel for something (`ask_channel`).
         /// `to_thread` is a follow-up in a thread it asked before. Answered with [`LinkFrame::AskAnswer`].
         AskChannel {
@@ -370,6 +373,15 @@ pub mod link {
         /// machine → gateway: add apps, bots or the Owner to a channel the bot is in (`invite_to_channel`).
         /// `users` are IDs or names. Answered with [`LinkFrame::AskAnswer`].
         InviteToChannel { req_id: String, channel_id: String, users: Vec<String> },
+        /// machine → gateway: an agent adds, removes, turns on or off, or lists scheduled tasks
+        /// (`schedule_<action>`, `args` as the tool got them). Answered with [`LinkFrame::AskAnswer`].
+        Schedule {
+            req_id: String,
+            from_channel: String,
+            from_thread: String,
+            action: String,
+            args: serde_json::Value,
+        },
         /// gateway → machine: the answer to an agent's ask ([`LinkFrame::AskChannel`], [`LinkFrame::ListChannels`],
         /// [`LinkFrame::SetChannelInfo`], [`LinkFrame::CreateChannel`], [`LinkFrame::JoinChannel`],
         /// [`LinkFrame::InviteToChannel`]),
@@ -2886,6 +2898,8 @@ pub struct Fleet {
     /// Stops in asked threads already told to the threads that asked (see [`stalls`]). Memory only.
     pub stalls: std::sync::Mutex<stalls::StallBook>,
     pub nudges: std::sync::Mutex<nudges::NudgeBook>,
+    /// Scheduled tasks and their runs in progress (see [`schedules`]).
+    pub schedules: std::sync::Mutex<schedules::ScheduleBook>,
     /// The ask boards in the threads that asked (see [`board`]).
     pub boards: std::sync::Mutex<board::BoardBook>,
 }
@@ -4201,6 +4215,7 @@ impl Fleet {
             F::ProjectSet { channel, thread_ts, .. }
             | F::Routes { channel, thread_ts }
             | F::Machines { channel, thread_ts }
+            | F::Schedules { channel, thread_ts }
             | F::SetHome { channel, thread_ts }
             | F::PwdOn { channel, thread_ts, .. }
             | F::StartUpdate { channel, thread_ts, .. }
@@ -4270,6 +4285,10 @@ impl Fleet {
                 {
                     rlog("error", &format!("could not post to {channel}: {e}"));
                 }
+            }
+            link::LinkFrame::Schedules { channel, thread_ts } => {
+                let text = self.schedules_text().await;
+                self.post(&channel, Some(&thread_ts), &text).await;
             }
             link::LinkFrame::SetHome {
                 channel,
@@ -4391,6 +4410,15 @@ impl Fleet {
             }
             // Off the link loop too: a channel's notes can come up this very link, and waiting
             // here for them would wait on ourselves
+            link::LinkFrame::Schedule { req_id, from_channel, from_thread, action, args } => {
+                let (fleet, machine) = (self.clone(), bridge_id.to_string());
+                tokio::spawn(async move {
+                    let result = fleet.schedule_tool(&from_channel, &from_thread, &action, &args).await;
+                    if !fleet.send_frame(&machine, &link::LinkFrame::AskAnswer { req_id, result }).await {
+                        rlog("info", &format!("{machine}: could not return the scheduled tasks answer (link dropped)"));
+                    }
+                });
+            }
             link::LinkFrame::ListChannels { req_id, channel_id } => {
                 let (fleet, machine) = (self.clone(), bridge_id.to_string());
                 tokio::spawn(async move {
@@ -6657,6 +6685,11 @@ impl Fleet {
         }
         let mut told = Vec::new();
         let told_held: Vec<held::Held> = items.iter().filter(|h| h.told_held).cloned().collect();
+        // A scheduled task's run has no asking agent to tell: it is noted in the run log
+        for h in items.iter().filter(|h| h.delivery.scheduled.is_some()) {
+            self.schedule_handed(h);
+        }
+        let told_held: Vec<held::Held> = told_held.into_iter().filter(|h| h.delivery.scheduled.is_none()).collect();
         {
             let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
             book.handed(&told_held.iter().map(|h| h.id).collect::<Vec<_>>());
@@ -6697,6 +6730,11 @@ impl Fleet {
             }
             gone
         };
+        // A scheduled task's run that never got there: said where its result goes
+        let (scheduled, gone): (Vec<held::Held>, Vec<held::Held>) = gone.into_iter().partition(|h| h.delivery.scheduled.is_some());
+        for h in &scheduled {
+            self.schedule_gave_up(h).await;
+        }
         for (ch, ts, origin, origin_thread, n) in held::by_thread(&gone) {
             let machine = gone.iter().find(|h| h.delivery.channel == ch && h.delivery.thread_ts == ts).map(|h| h.machine.clone()).unwrap_or_default();
             rlog("info", &format!("ask {ch}:{ts}: {n} request(s) for {machine} given up after being kept too long"));
@@ -6823,6 +6861,8 @@ impl Fleet {
     /// reply-kinds setting is on ([`reply_kinds`]), and leaves the request owed.
     async fn on_agent_reply(&self, channel: &str, thread: &str, ts: &str, text: String, needs_human: bool, outcome: &str, posted_in_asker: bool, kind: &str) {
         use crate::bridge::state::AskState;
+        // A scheduled task's run hears how it ended here too (the thread may also be an asked one)
+        self.schedule_reply(channel, thread, &text, outcome).await;
         let found = self.asks.lock().await.get(thread).filter(|(ch, _)| ch == channel).map(|(_, r)| r.clone());
         let Some(row) = found else {
             rlog("info", &format!("ask: an answer from {channel}:{thread}, which nobody asked"));
@@ -9506,6 +9546,7 @@ mod tests {
             perms: Default::default(),
             stalls: Default::default(),
             nudges: Default::default(),
+            schedules: Default::default(),
             boards: Default::default(),
         });
         (fleet, msg_rx)
@@ -12049,6 +12090,7 @@ mod ask_tests {
             perms: Default::default(),
             stalls: Default::default(),
             nudges: Default::default(),
+            schedules: Default::default(),
             boards: Default::default(),
         });
         Rig { fleet, api, msgs, _notes: notes }

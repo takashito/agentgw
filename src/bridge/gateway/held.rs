@@ -29,6 +29,10 @@ pub struct Held {
     /// handed over or given up. A request sent while the machine was connected was reported delivered.
     #[serde(default)]
     pub told_held: bool,
+    /// Given up at this time (ms) instead of after the hold time: a scheduled task's run waits only
+    /// until its next run is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
     /// Sent on the current link, followed by the Ping with this number. **Memory only**: after a
     /// restart, or on a new link, it is sent again.
     #[serde(skip)]
@@ -60,7 +64,7 @@ impl HeldBook {
     pub fn hold(&mut self, machine: &str, delivery: AgentDelivery, now: u64, told_held: bool) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.items.push(Held { id, machine: machine.to_string(), delivery, since: now, told_held, sent: None });
+        self.items.push(Held { id, machine: machine.to_string(), delivery, since: now, told_held, until: None, sent: None });
         id
     }
 
@@ -139,9 +143,29 @@ impl HeldBook {
     pub fn expire(&mut self, now: u64, hold_ms: u64) -> Vec<Held> {
         let (old, kept): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.items)
             .into_iter()
-            .partition(|h| now.saturating_sub(h.since) >= hold_ms);
+            .partition(|h| match h.until {
+                Some(until) => now >= until,
+                None => now.saturating_sub(h.since) >= hold_ms,
+            });
         self.items = kept;
         old
+    }
+
+    /// Give the request `id` its own time to be given up at.
+    pub fn set_until(&mut self, id: u64, until: u64) {
+        if let Some(h) = self.items.iter_mut().find(|h| h.id == id) {
+            h.until = Some(until);
+        }
+    }
+
+    /// Drop the runs of the scheduled task `task` still kept and not yet written to a link: a newer
+    /// run stands for them. Returns what was dropped.
+    pub fn drop_scheduled(&mut self, task: u64) -> Vec<Held> {
+        let (gone, kept): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.items)
+            .into_iter()
+            .partition(|h| h.sent.is_none() && h.delivery.scheduled.as_ref().is_some_and(|m| m.id == task));
+        self.items = kept;
+        gone
     }
 
     pub fn is_empty(&self) -> bool {
