@@ -308,16 +308,22 @@ impl When {
 }
 
 impl Timing {
-    pub fn zone(&self) -> &str {
-        &self.zone_name
+    /// Japan time with no runs: the labels for a run whose task is gone or whose times no longer read.
+    pub fn japan() -> Timing {
+        Timing {
+            zone_name: DEFAULT_ZONE.into(),
+            tz: TimeZone::get(DEFAULT_ZONE).unwrap_or(TimeZone::fixed(jiff::tz::offset(9))),
+            once: Vec::new(),
+            rules: Vec::new(),
+            except_weekdays: Vec::new(),
+            except_dates: Vec::new(),
+            except_times: Vec::new(),
+            except_at: Vec::new(),
+        }
     }
 
     pub fn is_jst(&self) -> bool {
         self.zone_name == DEFAULT_ZONE
-    }
-
-    pub fn has_repeats(&self) -> bool {
-        !self.rules.is_empty()
     }
 
     fn day_excepted(&self, d: Date) -> bool {
@@ -402,21 +408,25 @@ impl Timing {
         }
     }
 
-    /// The runs due in `(after, upto]`: how many, and the latest of them.
+    /// The runs due in `(after, upto]`: how many, and the latest of them. Counted a day at a time, so a
+    /// 1-minute rule over a long stop (about 525,000 runs a year) is counted in full.
     pub fn due(&self, after: u64, upto: u64) -> Option<(usize, u64)> {
-        let mut n = 0;
-        let mut last = None;
-        let mut at = after;
-        // Bounded: a 10-minute rule over a year is ~52k steps
-        while let Some(t) = self.next_after(at) {
-            if t > upto || n > 100_000 {
-                break;
+        let inside = |t: &u64| *t > after && *t <= upto;
+        let mut runs: Vec<u64> = self.once.iter().map(|(_, ms)| *ms).filter(inside).collect();
+        if !self.rules.is_empty() && upto > after {
+            // A day early and late: a wall time shifted across midnight by a gap
+            let (first, last) = (wall(&self.tz, after).date().yesterday().ok(), wall(&self.tz, upto).date().tomorrow().ok());
+            if let (Some(mut d), Some(last)) = (first, last) {
+                while d <= last {
+                    runs.extend(self.runs_on(d).into_iter().filter(inside));
+                    let Ok(next) = d.tomorrow() else { break };
+                    d = next;
+                }
             }
-            n += 1;
-            last = Some(t);
-            at = t;
         }
-        last.map(|t| (n, t))
+        runs.sort();
+        runs.dedup();
+        runs.last().map(|t| (runs.len(), *t))
     }
 
     /// Every given time has passed and there are no repeating times.
@@ -478,16 +488,20 @@ impl Timing {
         }
     }
 
-    fn rule_text(&self, r: &Rule) -> String {
-        let z = self.zone_suffix();
+    /// A rule for the list, or (`short`) for an automatic name: the first month day only, no span
+    /// or days for an interval, and no "JST".
+    fn rule_text(&self, r: &Rule, short: bool) -> String {
+        let z = if short && self.is_jst() { String::new() } else { self.zone_suffix() };
         match r {
             Rule::At { time, weekdays, .. } if !weekdays.is_empty() => {
                 crate::t!("every {} {}{}", "毎週 {} {}{}", day_list(weekdays), hms(*time), z)
             }
             Rule::At { time, month_days, .. } if !month_days.is_empty() => {
-                crate::t!("monthly on the {} at {}{}", "毎月 {} {}{}", month_day_list(month_days), hms(*time), z)
+                let days = if short { &month_days[..1] } else { &month_days[..] };
+                crate::t!("monthly on the {} at {}{}", "毎月 {} {}{}", month_day_list(days), hms(*time), z)
             }
             Rule::At { time, .. } => crate::t!("daily {}{}", "毎日 {}{}", hms(*time), z),
+            Rule::Interval { secs, .. } if short => interval_text(*secs),
             Rule::Interval { secs, from, to, weekdays } => {
                 let span = if *from == 0 && *to == DAY_SECS - 1 {
                     String::new()
@@ -503,17 +517,7 @@ impl Timing {
     /// The short "when" an automatic name starts with: the first rule, or the first given time.
     pub fn short_when(&self, now: u64) -> String {
         if let Some(r) = self.rules.first() {
-            let z = if self.is_jst() { String::new() } else { format!(" {}", self.zone_label()) };
-            return match r {
-                Rule::At { time, weekdays, .. } if !weekdays.is_empty() => {
-                    crate::t!("every {} {}{}", "毎週 {} {}{}", day_list(weekdays), hms(*time), z)
-                }
-                Rule::At { time, month_days, .. } if !month_days.is_empty() => {
-                    crate::t!("monthly on the {} {}{}", "毎月 {} {}{}", month_day_list(&month_days[..1]), hms(*time), z)
-                }
-                Rule::At { time, .. } => crate::t!("daily {}{}", "毎日 {}{}", hms(*time), z),
-                Rule::Interval { secs, .. } => interval_text(*secs),
-            };
+            return self.rule_text(r, true);
         }
         let first = self.once.iter().find(|(_, ms)| *ms > now).or(self.once.first());
         match first {
@@ -528,7 +532,7 @@ impl Timing {
     /// The task's times for the list, in the current language: "毎日 09:00 JST(土日を除く)",
     /// "毎日 09:00 ロンドン時間(次は 18:00 JST)". `now` decides which given times are still to come.
     pub fn describe(&self, now: u64) -> String {
-        let mut parts: Vec<String> = self.rules.iter().map(|r| self.rule_text(r)).collect();
+        let mut parts: Vec<String> = self.rules.iter().map(|r| self.rule_text(r, false)).collect();
         let mut s = parts.join(&crate::t!(", ", "、"));
         if !self.rules.is_empty() {
             let mut ex: Vec<String> = Vec::new();
@@ -862,6 +866,14 @@ mod tests {
         let w = when(serde_json::json!({"every":[{"time":"08:30"}],"except_weekdays":["sun"],"except_dates":["2026-12-08"],"time_zone":"Europe/London"}));
         assert_eq!(w.next_after(utc("2026-12-05 09:00")), Some(utc("2026-12-07 08:30")));
         assert_eq!(w.next_after(utc("2026-12-07 08:30")), Some(utc("2026-12-09 08:30")), "the 8th London date is skipped");
+    }
+
+    #[test]
+    fn a_long_stop_counts_every_missed_minute() {
+        let w = when(serde_json::json!({"every":[{"minutes":1}]}));
+        let (n, last) = w.due(t("2026-01-01 00:00"), t("2027-01-01 00:00")).unwrap();
+        assert_eq!(n, 365 * 24 * 60);
+        assert_eq!(last, t("2027-01-01 00:00"));
     }
 
     #[test]

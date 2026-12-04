@@ -6,23 +6,19 @@
 use super::{Chat, ChatRef, FetchedMsg, MessageAt, Presence, UserBrief, is_quiet};
 use async_trait::async_trait;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Quiet {
     inner: ChatRef,
-    seq: AtomicU64,
 }
 
 impl Quiet {
     pub fn wrap(inner: ChatRef) -> ChatRef {
-        std::sync::Arc::new(Quiet { inner, seq: AtomicU64::new(0) })
+        std::sync::Arc::new(Quiet { inner })
     }
 
-    /// A timestamp shaped like Slack's, unique within this process: now, and a counter in the fraction.
     fn ts(&self) -> String {
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let n = self.seq.fetch_add(1, Ordering::Relaxed) % 1_000_000;
-        format!("{secs}.{n:06}")
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        super::made_up_ts(now)
     }
 }
 

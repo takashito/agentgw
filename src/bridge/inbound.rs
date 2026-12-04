@@ -875,10 +875,16 @@ impl Bridge {
         // The conversation a quiet run in an existing thread starts from (a copy of it)
         let mut fork_from: Option<String> = None;
         if let Some(m) = &scheduled {
-            // A scheduled task meant to carry on a conversation: with no record of one here, starting a
-            // new one would be work nobody asked for. Refused, and the gateway says why
-            if m.resume_only && self.threads.get(&root_ts).and_then(|e| e.agent_id.as_ref()).is_none() {
-                ctx(None).info("bridge", &format!("scheduled task {}: no conversation in this thread to carry on", m.run_id));
+            let fresh = self.threads.get(&root_ts).is_none();
+            // A quiet run in an existing thread starts from a copy of that thread's conversation, in its folder
+            let from = m.fork_from.as_ref().filter(|_| fresh).map(|t| {
+                self.threads.get(t).and_then(|e| e.agent_id.clone().map(|sid| (sid, e.repo_path.clone())))
+            });
+            // A run meant to carry on (or copy) a conversation, with none to carry on: starting a new one
+            // would be work nobody asked for. Refused, and the gateway says why
+            let resumes_nothing = m.resume_only && self.threads.get(&root_ts).and_then(|e| e.agent_id.as_ref()).is_none();
+            if resumes_nothing || matches!(from, Some(None)) {
+                ctx(None).info("bridge", &format!("scheduled run {}: no conversation to carry on", m.run_id));
                 self.tell_asker(&key, "refused", crate::chat::SCHEDULED_NO_RECORD.to_string());
                 self.settle_told(&key);
                 return;
@@ -889,18 +895,10 @@ impl Bridge {
                 home_fallback = false;
             }
             // A quiet run set to a channel works in that channel's folder
-            if let Some(ch) = m.folder_of.as_ref().filter(|_| self.threads.get(&root_ts).is_none()) {
+            if let Some(ch) = m.folder_of.as_ref().filter(|_| fresh) {
                 (cwd, home_fallback) = self.thread_cwd(&root_ts, ch);
             }
-            // A quiet run in an existing thread starts from a copy of that thread's conversation, in its folder
-            if let Some((_, from_thread)) = m.fork_from.as_ref().filter(|_| self.threads.get(&root_ts).is_none()) {
-                let from = self.threads.get(from_thread).and_then(|e| e.agent_id.clone().map(|sid| (sid, e.repo_path.clone())));
-                let Some((sid, folder)) = from else {
-                    ctx(None).info("bridge", &format!("scheduled run {}: no conversation in thread {from_thread} to start from", m.run_id));
-                    self.tell_asker(&key, "refused", crate::chat::SCHEDULED_NO_RECORD.to_string());
-                    self.settle_told(&key);
-                    return;
-                };
+            if let Some(Some((sid, folder))) = from {
                 fork_from = Some(sid);
                 if let Some(folder) = folder {
                     cwd = folder;

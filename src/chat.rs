@@ -101,14 +101,10 @@ pub struct ScheduledMark {
     /// The folder a new thread starts in (a task set to run in a machine's folder).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
-    /// A run with no Slack thread ([`is_quiet`]): nothing it does reaches Slack, and its reply goes
-    /// back to the gateway as the result.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub quiet: bool,
-    /// For a quiet run in an existing thread: that thread (`channel`, `thread_ts`), whose conversation
-    /// the run starts from as a copy (`--fork-session`), leaving the thread's own session alone.
+    /// For a quiet run ([`is_quiet`]) in an existing thread: that thread's `thread_ts`, whose
+    /// conversation the run starts from as a copy (`--fork-session`), leaving the thread's own session alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fork_from: Option<(String, String)>,
+    pub fork_from: Option<String>,
     /// For a quiet run set to a channel: that channel, whose folder the run works in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_of: Option<String>,
@@ -125,6 +121,14 @@ pub const SCHEDULED_PERMISSION: &str = "stopped at a permission prompt";
 /// run's ID. Slack's own IDs never contain `-`, so this can never be a real conversation.
 pub fn quiet_channel(run_id: &str) -> String {
     format!("Q{run_id}")
+}
+
+/// A timestamp shaped like Slack's for something that was never posted (a quiet run's thread and
+/// posts), unique within this process: the time, and a counter in the fraction.
+pub fn made_up_ts(now_ms: u64) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1_000_000;
+    format!("{}.{n:06}", now_ms / 1000)
 }
 
 /// Whether `channel` is a quiet run's ([`quiet_channel`]): nothing for it goes to Slack.

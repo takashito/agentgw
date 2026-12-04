@@ -5733,7 +5733,7 @@ impl Fleet {
                     needs_human: false,
                     quotes: quotes.clone(),
                     auto_title: auto.clone(),
-                })
+                }, None)
                 .await?;
             if let Some((machine, until)) = held {
                 if let Some(middles) = &middles {
@@ -5811,7 +5811,7 @@ impl Fleet {
                 needs_human: false,
                 quotes: quotes.clone(),
                 auto_title: auto.clone(),
-            })
+            }, None)
             .await;
         if let Ok(Some((machine, until))) = &delivered {
             // Nothing is owed until the request is there: no "no answer" watch on a held one
@@ -6183,7 +6183,7 @@ impl Fleet {
             let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
             let mut dropped = 0;
             for s in &stops {
-                dropped += book.drop_thread(&s.channel, &s.thread).len();
+                dropped += book.drop_thread(&s.channel, &s.thread, |_| true).len();
             }
             if dropped > 0 {
                 book.save(&self.dir);
@@ -6605,16 +6605,18 @@ impl Fleet {
     /// Hand a request (`ask_channel`, new or a follow-up) to the machine of its thread, **or hold it**
     /// when that machine is offline. `Ok(None)` = handed over (or sent, and kept until the machine
     /// confirms it read it); `Ok(Some((machine, until)))` = held for `machine` until `until` (ms).
-    pub(crate) async fn hand_ask(&self, d: crate::bridge::asks::AgentDelivery) -> Result<Option<(String, u64)>, String> {
+    pub(crate) async fn hand_ask(&self, d: crate::bridge::asks::AgentDelivery, until: Option<u64>) -> Result<Option<(String, u64)>, String> {
         let now = now_ms();
-        let until = now + self.hold_ms();
+        let shown_until = until.unwrap_or(now + self.hold_ms());
+        // A scheduled task's run has no asking agent to tell it is held: its run log says so
+        let tell = d.scheduled.is_none();
         if let Some(machine) = self.offline_machine(&d.channel, &d.thread_ts).await {
             self.remember_route(&d.thread_ts, &machine).await;
             rlog("info", &format!("ask {}:{} (message {}): {machine} is offline; held until it is back", d.channel, d.thread_ts, d.ts));
             let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            book.hold(&machine, d, now, true);
+            book.hold(&machine, d, now, tell, until);
             book.save(&self.dir);
-            return Ok(Some((machine, until)));
+            return Ok(Some((machine, shown_until)));
         }
         let (decision, to) = self.agent_route(&d.channel, &d.thread_ts).await?;
         self.remember_route(&d.thread_ts, &to).await;
@@ -6624,7 +6626,7 @@ impl Fleet {
         }
         let held = {
             let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            let id = book.hold(&to, d, now, false);
+            let id = book.hold(&to, d, now, false, until);
             book.save(&self.dir);
             book.to_send_one(id)
         };
@@ -6634,19 +6636,24 @@ impl Fleet {
         }
         // The link went between the look-up and the send: it stays held, and the asking agent is told so
         rlog("info", &format!("ask {}:{}: {to} dropped as it was sent; held until it is back", held.delivery.channel, held.delivery.thread_ts));
-        let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        book.told(held.id);
-        book.save(&self.dir);
-        Ok(Some((to, until)))
+        if tell {
+            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            book.told(held.id);
+            book.save(&self.dir);
+        }
+        Ok(Some((to, shown_until)))
+    }
+
+    /// Where a message in `channel` (and `thread`, when given) goes now.
+    pub(super) async fn route_of(&self, channel: &str, thread: Option<&str>) -> Delivery {
+        let (routes, connected) = (self.access().bridges(), self.links.connected());
+        let thread_routes = self.thread_routes.lock().await.clone();
+        Delivery::decide(Some(channel), thread, &thread_routes, &routes, &self.self_id, |b| connected.iter().any(|c| c == b))
     }
 
     /// The machine of `channel`/`thread` when it is known and offline (a request for it can be held).
     async fn offline_machine(&self, channel: &str, thread: &str) -> Option<String> {
-        let (routes, connected) = (self.access().bridges(), self.links.connected());
-        let thread_routes = self.thread_routes.lock().await.clone();
-        match Delivery::decide(Some(channel), Some(thread), &thread_routes, &routes, &self.self_id, |b| {
-            connected.iter().any(|c| c == b)
-        }) {
+        match self.route_of(channel, Some(thread)).await {
             Delivery::Offline(b) => Some(b),
             _ => None,
         }
@@ -6702,12 +6709,11 @@ impl Fleet {
             }
         }
         let mut told = Vec::new();
-        let told_held: Vec<held::Held> = items.iter().filter(|h| h.told_held).cloned().collect();
         // A scheduled task's run has no asking agent to tell: it is noted in the run log
         for h in items.iter().filter(|h| h.delivery.scheduled.is_some()) {
             self.schedule_handed(h);
         }
-        let told_held: Vec<held::Held> = told_held.into_iter().filter(|h| h.delivery.scheduled.is_none()).collect();
+        let told_held: Vec<held::Held> = items.iter().filter(|h| h.told_held).cloned().collect();
         {
             let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
             book.handed(&told_held.iter().map(|h| h.id).collect::<Vec<_>>());
@@ -15178,7 +15184,6 @@ mod ask_tests {
         let msg = r.msgs.try_recv().expect("the run is handed to this machine");
         assert_eq!(msg.channel, "QS1-R1", "a quiet run has no Slack thread");
         let mark = msg.from_agent.clone().unwrap().scheduled.unwrap();
-        assert!(mark.quiet);
         assert_eq!(mark.folder_of.as_deref(), Some("C1"));
         assert!(!calls(&r.api).iter().any(|c| c.starts_with("post")), "nothing posted before the result: {:?}", calls(&r.api));
         let ts = msg.thread_ts.clone().unwrap_or(msg.ts.clone());

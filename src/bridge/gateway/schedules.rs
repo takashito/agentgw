@@ -17,7 +17,7 @@
 //! waits for a free slot until the task's next run, then is skipped. Every event of a run is one line in
 //! [`RUNS_LOG`] (kept [`KEEP_DAYS`] days), which `schedule_runs` reads back.
 
-use super::{Delivery, Fleet, held, now_ms, rlog};
+use super::{Fleet, held, now_ms, rlog};
 use crate::chat::ScheduledMark;
 use crate::i18n::Lang;
 use crate::schedule::{Timing, When};
@@ -130,9 +130,6 @@ pub struct Task {
     pub late: Late,
     pub enabled: bool,
     pub created_ms: u64,
-    /// The thread whose agent added it, `channel/thread_ts`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_in: Option<String>,
     /// The time (ms) of the last run that came due and was dealt with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_due_ms: Option<u64>,
@@ -170,8 +167,6 @@ impl Task {
 pub enum RunState {
     /// Over the cap: waits for a free slot until `wait_until`.
     Waiting,
-    /// Kept for a machine that is offline.
-    Held,
     /// Handed to its machine.
     Running,
 }
@@ -183,9 +178,6 @@ pub struct Run {
     pub task_id: String,
     pub name: String,
     pub due_ms: u64,
-    /// How many runs came due at once (missed while stopped): this one stands for all of them.
-    #[serde(default = "first_run")]
-    pub count: u64,
     pub machine: String,
     /// The run's thread (a quiet run's made-up one).
     #[serde(default)]
@@ -229,13 +221,9 @@ fn lang_of(ja: bool) -> Lang {
     if ja { Lang::Ja } else { Lang::En }
 }
 
-/// The run's times in its task's zone, or Japan time when its `when` no longer reads.
-fn timing_of(when: &When) -> Timing {
-    when.timing().unwrap_or_else(|_| {
-        When { every: vec![crate::schedule::Every { time: Some("00:00".into()), ..Default::default() }], ..Default::default() }
-            .timing()
-            .expect("a daily rule reads")
-    })
+/// The run's times in its task's zone, or Japan time when its `when` no longer reads (or its task is gone).
+fn timing_of(when: Option<&When>) -> Timing {
+    when.and_then(|w| w.timing().ok()).unwrap_or_else(Timing::japan)
 }
 
 // ── The approved lines ──────────────────────────────────────────────────
@@ -450,8 +438,7 @@ fn prompt_head(prompt: &str) -> String {
         }
     }
     let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
-    let head: String = plain.chars().take(20).collect();
-    if plain.chars().count() > 20 { format!("{head}…") } else { head }
+    crate::text::truncate_chars(&plain, 20)
 }
 
 /// Read a bool, also when an agent sent it as text ("true").
@@ -469,12 +456,6 @@ fn load(dir: &crate::state_dir::StateDir) -> Saved {
 }
 
 /// A made-up thread timestamp for a quiet run, shaped like Slack's and unique in this process.
-fn quiet_ts(now: u64) -> String {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1_000_000;
-    format!("{}.{n:06}", now / 1000)
-}
-
 /// What a run came to, from its events (latest last).
 fn state_of(events: &[&serde_json::Value]) -> &'static str {
     for e in events.iter().rev() {
@@ -677,9 +658,9 @@ impl Fleet {
             self.log_run((&r.task_id, &r.run_id, &r.name), "skipped", serde_json::json!({"detail": "no free slot before the next run", "machine": r.machine}));
             self.set_last(&r.task_id, &r.run_id, "skipped", "");
             if let Some(task) = self.task_by_id(&r.task_id) {
-                let t = timing_of(&task.when);
+                let t = timing_of(Some(&task.when));
                 let line = crate::i18n::with(lang_of(r.ja), || limit_line(&r.name, &t, r.due_ms, &r.run_id, &r.machine, max));
-                self.say_for(&task, None, &line, lang_of(r.ja)).await;
+                self.say_for(&task, None, &line).await;
             }
         }
         for d in due {
@@ -695,9 +676,9 @@ impl Fleet {
             if late_by > LATE_LIMIT_MS {
                 self.log_run((&task.id, &d.run_id, &task.name), "skipped", serde_json::json!({"due_ms": d.due, "detail": "missed by more than 12 hours"}));
                 self.set_last(&task.id, &d.run_id, "skipped", "");
-                let t = timing_of(&task.when);
+                let t = timing_of(Some(&task.when));
                 let line = crate::i18n::with(lang_of(ja), || skipped_line(&task.name, &t, d.due, &d.run_id));
-                self.say_for(task, None, &line, lang_of(ja)).await;
+                self.say_for(task, None, &line).await;
                 continue;
             }
             self.log_run((&task.id, &d.run_id, &task.name), "due", fields);
@@ -706,7 +687,6 @@ impl Fleet {
                 task_id: task.id.clone(),
                 name: task.name.clone(),
                 due_ms: d.due,
-                count: d.count,
                 machine: String::new(),
                 channel: String::new(),
                 thread_ts: String::new(),
@@ -747,23 +727,12 @@ impl Fleet {
         self.api.open_dm(&owner).await
     }
 
-    /// The machine a channel (or a thread in it) goes to, connected or not.
-    async fn machine_of(&self, channel: &str, thread: Option<&str>) -> Option<String> {
-        let (routes, connected) = (self.access().bridges(), self.links.connected());
-        let thread_routes = self.thread_routes.lock().await.clone();
-        match Delivery::decide(Some(channel), thread, &thread_routes, &routes, &self.self_id, |b| connected.iter().any(|c| c == b)) {
-            Delivery::Local => Some(self.self_id.clone()),
-            Delivery::Forward(b) | Delivery::Offline(b) => Some(b),
-            Delivery::UnknownChannel => None,
-        }
-    }
-
     /// The machine a task's runs go to.
     async fn task_machine(&self, task: &Task) -> Option<String> {
         match &task.place {
             Place::Machine { machine, .. } => Some(machine.clone()),
-            Place::Channel { channel } => self.machine_of(channel, None).await,
-            Place::Thread { channel, thread_ts } => self.machine_of(channel, Some(thread_ts)).await,
+            Place::Channel { channel } => self.route_of(channel, None).await.bridge_id(&self.self_id),
+            Place::Thread { channel, thread_ts } => self.route_of(channel, Some(thread_ts)).await.bridge_id(&self.self_id),
         }
     }
 
@@ -783,7 +752,7 @@ impl Fleet {
     /// Post `text` where a task tells people about itself: home for a task that posts nothing;
     /// otherwise the run's thread (`run`) when it has one, else where its results or new threads go —
     /// home again when that place refuses the post.
-    async fn say_for(&self, task: &Task, run: Option<(&str, &str)>, text: &str, lang: Lang) {
+    async fn say_for(&self, task: &Task, run: Option<(&str, &str)>, text: &str) {
         if task.mode == Mode::None {
             self.post_home(text).await;
             return;
@@ -800,7 +769,6 @@ impl Fleet {
         let th = if task.mode == Mode::Thread && !matches!(task.place, Place::Thread { .. }) { None } else { th };
         if let Err(e) = self.api.post_message_no_unfurl(&ch, text, th.as_deref()).await {
             rlog("error", &format!("schedule: could not post to {ch} ({e}); saying it at home"));
-            let _ = lang;
             self.post_home(text).await;
         }
     }
@@ -865,7 +833,7 @@ impl Fleet {
     /// its machine is offline).
     async fn start_run(&self, task: &Task, mut run: Run, now: u64) {
         let lang = lang_of(run.ja);
-        let t = timing_of(&task.when);
+        let t = timing_of(Some(&task.when));
         let late_at = (now.saturating_sub(run.due_ms) > LATE_AFTER_MS).then_some(now);
         let machine = run.machine.clone();
         if let Place::Machine { machine, .. } = &task.place
@@ -883,18 +851,16 @@ impl Fleet {
             due: crate::clock::iso8601(run.due_ms),
             resume_only: false,
             folder: None,
-            quiet: false,
             fork_from: None,
             folder_of: None,
         };
         // The run's thread, and the post the instruction is shown as
         let (channel, root, ts) = if task.quiet() {
-            let ts = quiet_ts(now);
-            mark.quiet = true;
+            let ts = crate::chat::made_up_ts(now);
             match &task.place {
                 Place::Machine { folder, .. } => mark.folder = Some(folder.clone()),
                 Place::Channel { channel } => mark.folder_of = Some(channel.clone()),
-                Place::Thread { channel, thread_ts } => mark.fork_from = Some((channel.clone(), thread_ts.clone())),
+                Place::Thread { thread_ts, .. } => mark.fork_from = Some(thread_ts.clone()),
             }
             self.remember_route(&ts, &machine).await;
             (crate::chat::quiet_channel(&run.run_id), ts.clone(), ts)
@@ -966,15 +932,19 @@ impl Fleet {
         run.channel = channel.clone();
         run.thread_ts = root.clone();
         run.since_ms = now;
-        match self.hand_scheduled(d, now, until, replace).await {
+        if replace {
+            self.replace_held(&task.id, &d.channel, &d.thread_ts);
+        }
+        match self.hand_ask(d, Some(until)).await {
             Ok(None) => {
                 run.state = RunState::Running;
                 run.counted = task.starts_claude();
                 self.log_run((&task.id, &run.run_id, &task.name), "handed", fields(serde_json::json!({"late_at": late_at})));
                 self.set_last(&task.id, &run.run_id, "running", "");
             }
-            Ok(Some(off)) => {
-                run.state = RunState::Held;
+            Ok(Some((off, _))) => {
+                // Kept for the machine: it does not take a slot until it is handed over
+                run.state = RunState::Running;
                 self.log_run((&task.id, &run.run_id, &task.name), "held", fields(serde_json::json!({"detail": format!("{off} is offline")})));
                 self.set_last(&task.id, &run.run_id, "held", "");
             }
@@ -997,7 +967,7 @@ impl Fleet {
             Ok(ts) => Some(ts),
             Err(e) => {
                 let why = crate::i18n::with(lang_of(run.ja), || cannot_post(channel));
-                let t = timing_of(&task.when);
+                let t = timing_of(Some(&task.when));
                 self.log_run((&task.id, &run.run_id, &task.name), "failed", serde_json::json!({"detail": format!("could not post the heading to {channel}: {e}")}));
                 self.set_last(&task.id, &run.run_id, "failed", "");
                 let line = crate::i18n::with(lang_of(run.ja), || failed_line(&task.name, &t, run.due_ms, &run.run_id, &why));
@@ -1014,60 +984,29 @@ impl Fleet {
         self.log_run((&task.id, &run.run_id, &task.name), "failed", serde_json::json!({"detail": format!("{outcome}: {detail}"), "machine": run.machine}));
         self.set_last(&task.id, &run.run_id, "failed", "");
         let why = if why.is_empty() { crate::i18n::with(lang, || reason(outcome, detail, &run.machine)) } else { why.to_string() };
-        let t = timing_of(&task.when);
+        let t = timing_of(Some(&task.when));
         let line = crate::i18n::with(lang, || failed_line(&task.name, &t, run.due_ms, &run.run_id, &why));
-        self.say_for(task, thread, &line, lang).await;
+        self.say_for(task, thread, &line).await;
     }
 
-    /// Hand a run to its thread's machine, or hold it until `until` while that machine is offline.
-    /// `replace`: an earlier run of the same task still held for this thread is dropped (a run that
-    /// carries on a thread's session: this one stands for it). `Ok(None)` = handed over,
-    /// `Ok(Some(machine))` = held.
-    async fn hand_scheduled(&self, d: crate::bridge::asks::AgentDelivery, now: u64, until: u64, replace: bool) -> Result<Option<String>, String> {
-        let task = d.scheduled.as_ref().map(|m| m.task_id.clone()).unwrap_or_default();
-        if replace {
-            let dropped = {
-                let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
-                let gone = book.drop_scheduled(&task, &d.thread_ts);
-                if !gone.is_empty() {
-                    book.save(&self.dir);
-                }
-                gone
-            };
-            for h in &dropped {
-                if let Some(m) = &h.delivery.scheduled {
-                    self.log_run((&m.task_id, &m.run_id, &m.name), "replaced", serde_json::json!({"detail": "a newer run of the task replaced it while it was held"}));
-                    self.close_run(&m.run_id);
-                    self.set_last(&m.task_id, &m.run_id, "replaced", "");
-                }
+    /// Drop the runs of task `task` still kept for the thread and not yet written to a link: a newer
+    /// run stands for them.
+    fn replace_held(&self, task: &str, channel: &str, thread: &str) {
+        let dropped = {
+            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let gone = book.drop_thread(channel, thread, |h| {
+                h.sent.is_none() && h.delivery.scheduled.as_ref().is_some_and(|m| m.task_id == task)
+            });
+            if !gone.is_empty() {
+                book.save(&self.dir);
             }
-        }
-        if let Some(machine) = self.offline_machine(&d.channel, &d.thread_ts).await {
-            self.remember_route(&d.thread_ts, &machine).await;
-            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            let id = book.hold(&machine, d, now, false);
-            book.set_until(id, until);
-            book.save(&self.dir);
-            return Ok(Some(machine));
-        }
-        let (decision, to) = self.agent_route(&d.channel, &d.thread_ts).await?;
-        self.remember_route(&d.thread_ts, &to).await;
-        if matches!(decision, Delivery::Local) {
-            self.msg_tx.send(d.into()).await.map_err(|_| "this Bridge is shutting down".to_string())?;
-            return Ok(None);
-        }
-        let held = {
-            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            let id = book.hold(&to, d, now, false);
-            book.set_until(id, until);
-            book.save(&self.dir);
-            book.to_send_one(id)
+            gone
         };
-        let Some(held) = held else { return Ok(None) };
-        if self.send_held(&to, &held) {
-            return Ok(None);
+        for m in dropped.iter().filter_map(|h| h.delivery.scheduled.as_ref()) {
+            self.log_run((&m.task_id, &m.run_id, &m.name), "replaced", serde_json::json!({"detail": "a newer run of the task replaced it while it was held"}));
+            self.close_run(&m.run_id);
+            self.set_last(&m.task_id, &m.run_id, "replaced", "");
         }
-        Ok(Some(to))
     }
 
     /// Take a run out of the open runs; it is returned when it was there.
@@ -1106,14 +1045,14 @@ impl Fleet {
         let due = run.as_ref().map_or(0, |r| r.due_ms);
         match self.task_by_id(&m.task_id) {
             Some(task) => {
-                let t = timing_of(&task.when);
+                let t = timing_of(Some(&task.when));
                 let line = crate::i18n::with(lang_of(ja), || offline_line(&m.name, &t, due, &m.run_id, &h.machine));
                 // A new thread's heading was posted already: said in it
                 let thread = (!task.quiet()).then(|| (h.delivery.channel.clone(), h.delivery.thread_ts.clone()));
-                self.say_for(&task, thread.as_ref().map(|(c, t)| (c.as_str(), t.as_str())), &line, lang_of(ja)).await;
+                self.say_for(&task, thread.as_ref().map(|(c, t)| (c.as_str(), t.as_str())), &line).await;
             }
             None => {
-                let t = timing_of(&When::default());
+                let t = timing_of(None);
                 let line = crate::i18n::with(lang_of(ja), || offline_line(&m.name, &t, due, &m.run_id, &h.machine));
                 self.post_home(&line).await;
             }
@@ -1168,20 +1107,18 @@ impl Fleet {
                 self.quiet_result(&task, &run, text).await;
                 true
             }
+            // A run whose result was wanted, ended without one
+            "no_reply" if quiet && task.mode == Mode::Result => {
+                self.close_run(&run.run_id);
+                self.run_failed(&task, &run, None, "failed", crate::chat::SCHEDULED_NO_RESULT, "").await;
+                true
+            }
             "reply" | "no_reply" | "quiet_end" => {
                 self.close_run(&run.run_id);
                 let link = self.api.get_permalink(channel, thread).await.unwrap_or_default();
                 let done_text = if quiet { String::new() } else { cut(text) };
                 self.log_run(ids, "done", serde_json::json!({"detail": outcome, "result": done_text, "thread_link": link}));
-                if quiet && task.mode == Mode::Result && outcome == "no_reply" {
-                    let why = crate::i18n::with(lang_of(run.ja), || reason("failed", crate::chat::SCHEDULED_NO_RESULT, &run.machine));
-                    self.set_last(ids.0, ids.1, "failed", "");
-                    let t = timing_of(&task.when);
-                    let line = crate::i18n::with(lang_of(run.ja), || failed_line(&task.name, &t, run.due_ms, &run.run_id, &why));
-                    self.say_for(&task, None, &line, lang_of(run.ja)).await;
-                } else {
-                    self.set_last(ids.0, ids.1, "done", if quiet { "" } else { &link });
-                }
+                self.set_last(ids.0, ids.1, "done", if quiet { "" } else { &link });
                 true
             }
             "failed" | "refused" => {
@@ -1220,7 +1157,7 @@ impl Fleet {
             return;
         }
         let lang = lang_of(run.ja);
-        let t = timing_of(&task.when);
+        let t = timing_of(Some(&task.when));
         let late_at = (run.since_ms.saturating_sub(run.due_ms) > LATE_AFTER_MS).then_some(run.since_ms);
         let fail = |why: String| crate::i18n::with(lang, || failed_line(&task.name, &t, run.due_ms, &run.run_id, &why));
         let Some((channel, thread)) = self.result_place(task).await else {
@@ -1261,11 +1198,8 @@ impl Fleet {
 
 /// A result cut to [`RESULT_MAX`] characters, saying so when it was.
 fn cut(text: &str) -> String {
-    if text.chars().count() <= RESULT_MAX {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(RESULT_MAX).collect();
-    format!("{kept}\n[cut at {RESULT_MAX} characters]")
+    let kept = crate::text::truncate_chars(text, RESULT_MAX);
+    if kept == text { kept } else { format!("{kept}\n[cut at {RESULT_MAX} characters]") }
 }
 
 /// The run number of `S12-R5` (5).
@@ -1294,7 +1228,7 @@ impl Fleet {
         let from = serde_json::json!({"from": format!("{from_channel}/{from_thread}")});
         match action {
             "add" => {
-                let task = self.new_task(from_channel, from_thread, args, now).await?;
+                let task = self.new_task(args, now).await?;
                 let next = task.when.timing().ok().and_then(|t| t.next_after(now));
                 let line = crate::i18n::scoped(Lang::En, self.list_line(&task, now)).await;
                 {
@@ -1500,7 +1434,7 @@ impl Fleet {
     }
 
     /// A task from `schedule_add`'s arguments, checked (its ID is given when it is kept).
-    async fn new_task(&self, from_channel: &str, from_thread: &str, args: &serde_json::Value, now: u64) -> Result<Task, String> {
+    async fn new_task(&self, args: &serde_json::Value, now: u64) -> Result<Task, String> {
         let s = |k: &str| args[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
         let prompt = s("prompt").ok_or("prompt is required: the instruction the agent is given at each run")?;
         let when: When = match &args["when"] {
@@ -1606,7 +1540,6 @@ impl Fleet {
             late,
             enabled,
             created_ms: now,
-            created_in: Some(format!("{from_channel}/{from_thread}")),
             last_due_ms: None,
             next_run: 1,
             last_run: None,
@@ -1919,7 +1852,6 @@ mod tests {
             late: Late::Once,
             enabled: true,
             created_ms: 0,
-            created_in: None,
             last_due_ms: None,
             next_run: 1,
             last_run: None,

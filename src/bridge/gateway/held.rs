@@ -61,10 +61,10 @@ impl HeldBook {
     }
 
     /// Keep a request for `machine`. Returns its id.
-    pub fn hold(&mut self, machine: &str, delivery: AgentDelivery, now: u64, told_held: bool) -> u64 {
+    pub fn hold(&mut self, machine: &str, delivery: AgentDelivery, now: u64, told_held: bool, until: Option<u64>) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.items.push(Held { id, machine: machine.to_string(), delivery, since: now, told_held, until: None, sent: None });
+        self.items.push(Held { id, machine: machine.to_string(), delivery, since: now, told_held, until, sent: None });
         id
     }
 
@@ -120,10 +120,11 @@ impl HeldBook {
     }
 
     /// Drop the requests for the asked thread `channel`/`thread` (its exchange was closed).
-    pub fn drop_thread(&mut self, channel: &str, thread: &str) -> Vec<Held> {
+    /// Only those `also` picks.
+    pub fn drop_thread(&mut self, channel: &str, thread: &str, also: impl Fn(&Held) -> bool) -> Vec<Held> {
         let (gone, kept): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.items)
             .into_iter()
-            .partition(|h| h.delivery.channel == channel && h.delivery.thread_ts == thread);
+            .partition(|h| h.delivery.channel == channel && h.delivery.thread_ts == thread && also(h));
         self.items = kept;
         gone
     }
@@ -152,22 +153,6 @@ impl HeldBook {
     }
 
     /// Give the request `id` its own time to be given up at.
-    pub fn set_until(&mut self, id: u64, until: u64) {
-        if let Some(h) = self.items.iter_mut().find(|h| h.id == id) {
-            h.until = Some(until);
-        }
-    }
-
-    /// Drop the runs of the scheduled task `task` for thread `thread` still kept and not yet written to
-    /// a link: a newer run stands for them. Returns what was dropped.
-    pub fn drop_scheduled(&mut self, task: &str, thread: &str) -> Vec<Held> {
-        let (gone, kept): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.items).into_iter().partition(|h| {
-            h.sent.is_none() && h.delivery.thread_ts == thread && h.delivery.scheduled.as_ref().is_some_and(|m| m.task_id == task)
-        });
-        self.items = kept;
-        gone
-    }
-
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -216,8 +201,8 @@ mod tests {
     #[test]
     fn a_pong_confirms_only_what_was_sent_before_its_ping() {
         let mut b = HeldBook::default();
-        let a = b.hold("pve", ask("9.1", "9.1"), 0, false);
-        let c = b.hold("pve", ask("9.1", "9.2"), 0, false);
+        let a = b.hold("pve", ask("9.1", "9.1"), 0, false, None);
+        let c = b.hold("pve", ask("9.1", "9.2"), 0, false, None);
         let pa = b.sent(a);
         let _pc = b.sent(c);
         let read = b.ponged("pve", pa);
@@ -230,8 +215,8 @@ mod tests {
     #[test]
     fn a_new_link_sends_again_what_was_not_confirmed_oldest_first() {
         let mut b = HeldBook::default();
-        let first = b.hold("pve", ask("9.1", "9.1"), 0, true);
-        let second = b.hold("pve", ask("9.1", "9.2"), 0, true);
+        let first = b.hold("pve", ask("9.1", "9.1"), 0, true, None);
+        let second = b.hold("pve", ask("9.1", "9.2"), 0, true, None);
         b.sent(first);
         let again = b.to_send("pve");
         assert_eq!(again.iter().map(|h| h.id).collect::<Vec<_>>(), vec![first, second]);
@@ -243,8 +228,8 @@ mod tests {
     #[test]
     fn expiry_counts_from_when_it_was_first_kept() {
         let mut b = HeldBook::default();
-        b.hold("pve", ask("9.1", "9.1"), 1_000, true);
-        b.hold("pve", ask("8.1", "8.1"), 5_000, true);
+        b.hold("pve", ask("9.1", "9.1"), 1_000, true, None);
+        b.hold("pve", ask("8.1", "8.1"), 5_000, true, None);
         assert!(b.expire(1_000 + 9_999, 10_000).is_empty());
         let gone = b.expire(1_000 + 10_000, 10_000);
         assert_eq!(gone.len(), 1);
@@ -254,9 +239,9 @@ mod tests {
     #[test]
     fn grouped_by_the_thread_they_were_for() {
         let mut b = HeldBook::default();
-        b.hold("pve", ask("9.1", "9.1"), 0, true);
-        b.hold("pve", ask("8.1", "8.1"), 0, true);
-        b.hold("pve", ask("9.1", "9.2"), 0, true);
+        b.hold("pve", ask("9.1", "9.1"), 0, true, None);
+        b.hold("pve", ask("8.1", "8.1"), 0, true, None);
+        b.hold("pve", ask("9.1", "9.2"), 0, true, None);
         let groups = by_thread(&b.to_send("pve"));
         assert_eq!(
             groups,

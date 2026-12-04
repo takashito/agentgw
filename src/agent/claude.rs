@@ -32,21 +32,15 @@ pub fn transcript_excerpt(session_id: &str) -> Result<serde_json::Value, String>
     if session_id.is_empty() || !session_id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         return Err("not a session ID".into());
     }
-    let root = std::path::Path::new(&crate::state_dir::home_env().ok_or("no home folder")?).join(".claude/projects");
-    let path = std::fs::read_dir(&root)
-        .map_err(|e| format!("cannot read {}: {e}", root.display()))?
-        .flatten()
-        .map(|e| e.path().join(format!("{session_id}.jsonl")))
-        .find(|p| p.is_file())
-        .ok_or("the conversation record is not on this machine (Claude Code may have removed it)")?;
+    let path = Transcript::locate(None, session_id)
+        .ok_or("the conversation record is not on this machine (Claude Code may have removed it)")?
+        .path;
     let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read the record: {e}"))?;
-    Ok(serde_json::json!({ "path": path.to_string_lossy(), "entries": excerpt_of(&text) }))
+    Ok(serde_json::json!({ "path": path, "entries": excerpt_of(&text) }))
 }
 
 fn excerpt_of(jsonl: &str) -> Vec<serde_json::Value> {
-    let cut = |s: &str, n: usize| -> String {
-        if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n).collect::<String>()) }
-    };
+    use crate::text::truncate_chars as cut;
     let mut out = Vec::new();
     for line in jsonl.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
@@ -54,15 +48,8 @@ fn excerpt_of(jsonl: &str) -> Vec<serde_json::Value> {
         let content = &v["message"]["content"];
         match v["type"].as_str() {
             Some("user") => {
-                let text = match content {
-                    serde_json::Value::String(s) => Some(s.clone()),
-                    serde_json::Value::Array(parts) => {
-                        let t: Vec<&str> = parts.iter().filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).collect();
-                        (!t.is_empty()).then(|| t.join("\n"))
-                    }
-                    _ => None,
-                };
-                if let Some(t) = text {
+                let t = Transcript::content_text(content);
+                if !t.is_empty() {
                     out.push(serde_json::json!({"at": at, "who": "prompt", "text": cut(&t, 4000)}));
                 }
             }
@@ -2130,14 +2117,9 @@ impl Transcript {
     /// (`"error":"authentication_failed"`), whichever provider failed. Matching the text only
     /// knew claude.ai's wording, so a Microsoft Foundry credential that expired read as unknown
     /// and was re-sent as if transient (seen 2026-10-03).
-    pub fn failure_type(tail: &str) -> Option<RecordedFailure> {
-        let rec = tail
-            .lines()
-            .filter(|l| l.contains("\"isApiErrorMessage\""))
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-            .filter(|rec| rec["isApiErrorMessage"] == serde_json::Value::Bool(true))
-            .last()?;
-        let said = match &rec["message"]["content"] {
+    /// The words of a record's `message.content`: the string itself, or its text parts joined.
+    fn content_text(content: &serde_json::Value) -> String {
+        match content {
             serde_json::Value::Array(a) => a
                 .iter()
                 .filter_map(|c| c["text"].as_str())
@@ -2145,7 +2127,17 @@ impl Transcript {
                 .join(" "),
             serde_json::Value::String(s) => s.clone(),
             _ => String::new(),
-        };
+        }
+    }
+
+    pub fn failure_type(tail: &str) -> Option<RecordedFailure> {
+        let rec = tail
+            .lines()
+            .filter(|l| l.contains("\"isApiErrorMessage\""))
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|rec| rec["isApiErrorMessage"] == serde_json::Value::Bool(true))
+            .last()?;
+        let said = Self::content_text(&rec["message"]["content"]);
         // The machine slept mid-response: Claude Code files it under `server_error`, and only
         // `apiError` says what it was (seen 2026-12-03 on a laptop that slept while working).
         // Read as a server fault, it told people Claude itself was broken
@@ -2177,15 +2169,7 @@ impl Transcript {
             if rec["isApiErrorMessage"] != serde_json::Value::Bool(true) {
                 continue;
             }
-            let text = match &rec["message"]["content"] {
-                serde_json::Value::Array(a) => a
-                    .iter()
-                    .filter_map(|c| c["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                serde_json::Value::String(s) => s.clone(),
-                _ => String::new(),
-            };
+            let text = Self::content_text(&rec["message"]["content"]);
             // Claude Code names the kind in `apiError` — that comes first, the wording changes
             let kind_says = rec["apiError"].as_str() == Some("usage_limit_reached");
             if !kind_says && !Self::says_limit_reached(&text) {

@@ -614,16 +614,9 @@ impl Bridge {
                     self.report_quiet_end(key);
                     // A scheduled run with no Slack thread ends with its turn: a result was sent up by
                     // `reply`; a turn that wrote none is a failed run
-                    if let (channel, Some(thread)) = key.split()
-                        && crate::chat::is_quiet(&channel)
-                    {
-                        if !self.ledger.pending(key).is_empty() {
-                            ctx.info("bridge", "quiet scheduled run ended without a result");
-                            self.tell_asker(key, "failed", crate::chat::SCHEDULED_NO_RESULT.to_string());
-                            self.settle_told(key);
-                        }
-                        let key = key.clone();
-                        self.end_agent(&channel, &key, &thread, &ctx, None, None, true).await;
+                    if crate::chat::is_quiet(&key.split().0) {
+                        let why = (!self.ledger.pending(key).is_empty()).then_some(crate::chat::SCHEDULED_NO_RESULT);
+                        self.end_quiet_run(&key.clone(), why, &ctx).await;
                     }
                     if let (_, Some(thread)) = key.split() {
                         self.close_lead_conf_for_tool(&thread, None);
@@ -2071,6 +2064,18 @@ impl Bridge {
         )
     }
 
+    /// A scheduled run with no Slack thread is over: say why it failed (`why`) to the gateway, if it
+    /// did, and close its agent.
+    async fn end_quiet_run(&mut self, key: &ThreadKey, why: Option<&str>, ctx: &LogCtx) {
+        let (channel, Some(thread)) = key.split() else { return };
+        if let Some(why) = why {
+            ctx.info("bridge", &format!("quiet scheduled run failed: {why}"));
+            self.tell_asker(key, "failed", why.to_string());
+            self.settle_told(key);
+        }
+        self.end_agent(&channel, key, &thread, ctx, None, None, true).await;
+    }
+
     /// Answer on the spot if standing rules decide it; otherwise ask on Slack and hold on to `respond`.
     /// If the thread can't be looked up or posting fails, decline (`{}`) and fall back to Claude Code's own path —
     /// better to leave options than to deny silently.
@@ -2102,10 +2107,7 @@ impl Bridge {
                 "This scheduled run has no person watching, so it cannot be given permission.",
             ));
             ctx.info("bridge", &format!("perm tool={tool} in a quiet scheduled run — denied, the run is stopped"));
-            let key = ThreadKey::new(&channel, &thread_ts);
-            self.tell_asker(&key, "failed", crate::chat::SCHEDULED_PERMISSION.to_string());
-            self.settle_told(&key);
-            self.end_agent(&channel, &key, &thread_ts, ctx, None, None, true).await;
+            self.end_quiet_run(&ThreadKey::new(&channel, &thread_ts), Some(crate::chat::SCHEDULED_PERMISSION), ctx).await;
             return;
         }
         // The question dialog carries its whole question in this payload, so there is nothing

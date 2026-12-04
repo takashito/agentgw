@@ -1006,7 +1006,7 @@ pub fn pick_owner_post(
     if m.user != owner {
         return Err("the post is not the Owner's");
     }
-    let cut = |t: &str| truncate_chars(t, QUOTE_MAX_CHARS);
+    let cut = |t: &str| crate::text::truncate_chars(t, QUOTE_MAX_CHARS);
     Ok(crate::chat::OwnerQuote {
         user: m.user.clone(),
         channel: link.channel.clone(),
@@ -1053,13 +1053,6 @@ pub fn is_gateway_notice(text: &str) -> bool {
     ];
     let t = text.trim_start();
     STARTS.iter().any(|p| t.starts_with(p)) || HAS.iter().any(|h| t.contains(h))
-}
-
-fn truncate_chars(t: &str, max: usize) -> String {
-    if t.chars().count() <= max {
-        return t.to_string();
-    }
-    t.chars().take(max).chain(['…']).collect()
 }
 
 /// [`notify_targets`] for a thread that is about to ask: itself, and the top of its chain.
