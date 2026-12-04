@@ -902,6 +902,7 @@ impl Api {
     /// local delivery goes through the same conversion as a direct connection ([`inbound_of`]).
     pub async fn listen(
         app_token: &str,
+        bot_token: &str,
         tx: tokio::sync::mpsc::Sender<InboundMsg>,
         clicks: tokio::sync::mpsc::Sender<PermClick>,
         fleet: Option<tokio::sync::mpsc::Sender<FleetEvent>>,
@@ -911,7 +912,8 @@ impl Api {
         let mut listener_env = SlackClientEventsListenerEnvironment::new(client.clone())
             .with_error_handler(on_listener_error)
             .with_user_state(tx)
-            .with_user_state(clicks);
+            .with_user_state(clicks)
+            .with_user_state(ReadBackToken(SlackApiToken::new(bot_token.to_string().into())));
         if let Some(fleet) = fleet {
             listener_env = listener_env.with_user_state(fleet);
         }
@@ -1677,9 +1679,104 @@ fn on_listener_error(
     HttpStatusCode::BAD_REQUEST
 }
 
+/// The bot token, kept in the listener's state so a post the library could not read can be read again.
+struct ReadBackToken(SlackApiToken);
+
+/// A person's post whose content the library **lost**. Its content is a flattened `Option`, so one part of
+/// the post it has no model for (a `rich_text_header`, which Slack makes when a `##` heading is quoted)
+/// does not fail the event: it turns the whole content — text included — into `None`, and the post would
+/// be dropped as unanswerable. Deletes, edits and system messages are not this.
+fn lost_content(ev: &SlackMessageEvent) -> bool {
+    ev.content.is_none()
+        && ev.deleted_ts.is_none()
+        && ev.origin.channel.is_some()
+        && ev.sender.user.is_some()
+        && ev.sender.bot_id.is_none()
+        && ev
+            .subtype
+            .as_ref()
+            .is_none_or(|s| matches!(s, SlackMessageEventType::ThreadBroadcast))
+}
+
+/// The content of one post read as plain JSON: its text and its files. **The blocks are left out** — they
+/// are what the library could not read, and the text already carries the same words.
+fn content_from_raw(m: &serde_json::Value) -> Option<SlackMessageContent> {
+    let text = str_of(m, "text").map(str::to_string);
+    // A file the library cannot read is skipped, not the post
+    let files: Vec<SlackFile> = m["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| serde_json::from_value(f.clone()).ok())
+        .collect();
+    if text.is_none() && files.is_empty() {
+        return None;
+    }
+    let mut content = SlackMessageContent::new();
+    content.text = text;
+    content.files = (!files.is_empty()).then_some(files);
+    Some(content)
+}
+
+/// Give a post whose content was lost ([`lost_content`]) its text back, read once more from Slack as
+/// plain JSON. When that fails, say so as an error naming the post — a person's post is about to be
+/// dropped, and this is the line that tells.
+async fn read_back_lost_content(
+    event: &mut SlackPushEventCallback,
+    client: &SlackHyperClient,
+    state: &SlackClientEventsUserState,
+) {
+    let SlackEventCallbackBody::Message(ev) = &mut event.event else {
+        return;
+    };
+    if !lost_content(ev) {
+        return;
+    }
+    let channel = ev.origin.channel.as_ref().map(|c| c.to_string()).unwrap_or_default();
+    let ts = ev.origin.ts.to_string();
+    let user = ev.sender.user.as_ref().map(|u| u.to_string()).unwrap_or_default();
+    let token = state.read().await.get_user_state::<ReadBackToken>().map(|t| t.0.clone());
+    let read = match token {
+        None => Err("no bot token in listener state".to_string()),
+        Some(token) => {
+            let params = [
+                ("channel", Some(channel.as_str())),
+                ("ts", Some(ts.as_str())),
+                ("limit", Some("1")),
+                ("inclusive", Some("true")),
+            ];
+            client
+                .open_session(&token)
+                .http_session_api
+                .http_get("conversations.replies", &params, None)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|page: serde_json::Value| {
+                    messages_of(&page)
+                        .find(|m| str_of(m, "ts") == Some(ts.as_str()))
+                        .and_then(content_from_raw)
+                        .ok_or_else(|| "the post is not in the reply".to_string())
+                })
+        }
+    };
+    match read {
+        Ok(content) => {
+            LogCtx::default().info(
+                "slack",
+                &format!("read {channel}:{ts} again as plain JSON — the library could not read its blocks"),
+            );
+            ev.content = Some(content);
+        }
+        Err(e) => LogCtx::default().error(
+            "slack",
+            &format!("a post by {user} at {channel}:{ts} could not be read and is dropped: {e}"),
+        ),
+    }
+}
+
 async fn on_push_event(
-    event: SlackPushEventCallback,
-    _client: Arc<SlackHyperClient>,
+    mut event: SlackPushEventCallback,
+    client: Arc<SlackHyperClient>,
     state: SlackClientEventsUserState,
 ) -> UserCallbackResult<()> {
     // An event slack-morphism has no model for. Both paths below drop it, so **record that we did** —
@@ -1687,6 +1784,8 @@ async fn on_push_event(
     if let SlackEventCallbackBody::Unknown(raw) = &event.event {
         LogCtx::default().info("slack", &format!("unhandled event: {}", unknown_event_line(raw)));
     }
+    // Before either path below: both the gateway's routing and the local fold need the text
+    read_back_lost_content(&mut event, &client, &state).await;
     let guard = state.read().await;
     // A gateway (a Bridge with machines) does not fold before deciding who handles it
     if let Some(fleet) = guard.get_user_state::<tokio::sync::mpsc::Sender<FleetEvent>>() {
@@ -2074,7 +2173,13 @@ fn inbound_of(event: SlackEventCallbackBody) -> Option<InboundMsg> {
             None => {
                 LogCtx::default().debug(
                     "slack",
-                    &format!("dropped unanswerable message subtype={:?}", ev.subtype),
+                    &format!(
+                        "dropped unanswerable message subtype={:?} at {}:{} by {:?}",
+                        ev.subtype,
+                        ev.origin.channel.as_ref().map(|c| c.to_string()).unwrap_or_default(),
+                        ev.origin.ts,
+                        ev.sender.user.as_ref().map(|u| u.to_string())
+                    ),
                 );
                 return None;
             }
@@ -3030,6 +3135,54 @@ mod tests {
         )
         .unwrap();
         assert!(message_of(&empty).is_none());
+    }
+
+    /// A person's reply quoting a `##` heading: Slack stores the heading as a `rich_text_header`, which the
+    /// library has no model for. The event still parses, but with **no content at all** — so it must be read
+    /// back, and the read-back JSON must give the text.
+    #[test]
+    fn a_post_with_a_heading_block_is_read_back_from_plain_json() {
+        let blocks = r#"[{"type":"rich_text","block_id":"b1","elements":[
+            {"type":"rich_text_header","level":2,"elements":[{"type":"text","text":"3. Remove the old hosts"}]},
+            {"type":"rich_text_section","elements":[{"type":"text","text":"Not done.","style":{"bold":true}}]},
+            {"type":"rich_text_list","style":"bullet","indent":0,"border":0,"elements":[
+              {"type":"rich_text_section","elements":[{"type":"link","url":"https://example.com/1","text":"one"}]}]},
+            {"type":"rich_text_section","elements":[{"type":"text","text":"\nIs there a thread for each?"}]}]}]"#;
+        let text = "### 3. Remove the old hosts\n*Not done.*\n• <https://example.com/1|one>\nIs there a thread for each?";
+        let raw = serde_json::json!({
+            "type":"message","ts":"171.010","thread_ts":"171.001","channel":"C1",
+            "channel_type":"channel","user":"U1","text":text,
+            "blocks": serde_json::from_str::<serde_json::Value>(blocks).unwrap(),
+        });
+        let lost: SlackMessageEvent = serde_json::from_value(raw.clone()).unwrap();
+        assert!(lost.content.is_none(), "the library loses the whole content over one heading");
+        assert!(lost_content(&lost));
+        assert!(message_of(&lost).is_none(), "without a read-back it is dropped");
+
+        let mut fixed = lost;
+        fixed.content = content_from_raw(&raw);
+        let m = message_of(&fixed).expect("read back, the post is answerable");
+        assert_eq!(m.text, text);
+        assert_eq!(m.user.as_deref(), Some("U1"));
+        assert_eq!(m.thread_ts.as_deref(), Some("171.001"));
+    }
+
+    /// Only a person's post whose content went missing is read back — not deletes, system messages or the bot.
+    #[test]
+    fn only_lost_human_posts_are_read_back() {
+        let sys = ev(r#"{"type":"message","subtype":"channel_join","ts":"1.1","channel":"C1","user":"U1"}"#);
+        assert!(!lost_content(&sys));
+        let bot = ev(r#"{"type":"message","ts":"1.2","channel":"C1","user":"U1","bot_id":"B1"}"#);
+        assert!(!lost_content(&bot));
+        let fine = ev(r#"{"type":"message","ts":"1.3","channel":"C1","user":"U1","text":"hi"}"#);
+        assert!(!lost_content(&fine));
+        let deleted = ev(r#"{"type":"message","subtype":"message_deleted","ts":"1.4","channel":"C1","deleted_ts":"1.0"}"#);
+        assert!(!lost_content(&deleted));
+        // Files survive the read-back even when one of them cannot be read
+        let raw = serde_json::json!({"ts":"1.5","files":[{"id":"F1","name":"a.png"},{"bogus":1}]});
+        let c = content_from_raw(&raw).expect("a post with a file has content");
+        assert_eq!(c.files.map(|f| f.len()), Some(1));
+        assert!(content_from_raw(&serde_json::json!({"ts":"1.6"})).is_none());
     }
 
     fn ev(json: &str) -> SlackMessageEvent {
