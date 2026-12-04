@@ -67,6 +67,17 @@ pub struct InboundMsg {
     pub from_agent: Option<AgentOrigin>,
 }
 
+/// The text a person's post is given when it could not be read at all. A marker in the text (not a field)
+/// so it survives the gateway handing the event to a machine as Slack's own JSON.
+pub const UNREADABLE_POST: &str = "\u{2063}agentgw:unreadable-post";
+
+impl InboundMsg {
+    /// A person's post whose words agentgw could not read: the thread is told, the agent is not.
+    pub fn is_unreadable(&self) -> bool {
+        self.text == UNREADABLE_POST
+    }
+}
+
 /// The other end of an exchange between agents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentOrigin {

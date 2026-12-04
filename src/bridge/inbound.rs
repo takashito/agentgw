@@ -636,7 +636,23 @@ impl Bridge {
             }
             GateVerdict::Serve => false,
         };
-        let _ = context_only;
+
+        // A person's post agentgw could not read. The agent gets nothing to act on, so say so in
+        // the thread — once per post (dedup above) — before the person waits for an answer that
+        // will not come. Not for someone merely talking in another's thread (no answer expected)
+        if msg.is_unreadable() {
+            if !context_only {
+                let text = crate::t!(
+                    "This post did not reach Claude (agentgw could not read it). Please post it again.",
+                    "この書き込みは Claude に届いていません(agentgw が中身を読めませんでした)。もう一度書いてください。"
+                );
+                if let Err(e) = self.deps.slack.post_message(&msg.channel, &text, Some(&root_ts)).await {
+                    ctx(None).error("bridge", &format!("could not tell {}:{} its post was unreadable: {e}", msg.channel, msg.ts));
+                }
+            }
+            ctx(None).info("bridge", &format!("unreadable post {}:{} — told the thread, not the agent", msg.channel, msg.ts));
+            return;
+        }
 
         // The user deleted their own request. Report the cancellation **only if it's still in
         // progress**: deleting an old, already answered message leaves no work to withdraw

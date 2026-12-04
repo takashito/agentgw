@@ -257,7 +257,7 @@ pub async fn scoped_inbound<F: std::future::Future>(msg: &crate::chat::InboundMs
         Some(o) => request(o),
         None => !msg.is_bot,
     };
-    if said && says {
+    if said && says && !msg.is_unreadable() {
         note(&msg.channel, thread, &msg.text);
     }
     let parent = msg.from_agent.as_ref().and_then(|o| Some((o.channel.as_deref()?, o.thread_ts.as_deref()?)));

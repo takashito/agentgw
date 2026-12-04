@@ -1761,10 +1761,19 @@ async fn read_back_lost_content(
     let ts = ev.origin.ts.to_string();
     let user = ev.sender.user.as_ref().map(|u| u.to_string()).unwrap_or_default();
     let token = state.read().await.get_user_state::<ReadBackToken>().map(|t| t.0.clone());
-    let read = match token {
-        None => Err("no bot token in listener state".to_string()),
-        Some(token) => fetch_content(client, &token, &channel, &ts).await,
-    };
+    // A brief failure on Slack's side should not make the person write it again: a few tries, a few seconds apart
+    let mut read = Err("no bot token in listener state".to_string());
+    if let Some(token) = token {
+        for attempt in 0..READ_BACK_TRIES {
+            if attempt > 0 {
+                tokio::time::sleep(READ_BACK_GAP).await;
+            }
+            read = fetch_content(client, &token, &channel, &ts).await;
+            if read.is_ok() {
+                break;
+            }
+        }
+    }
     match read {
         Ok(content) => {
             LogCtx::default().info(
@@ -1773,11 +1782,28 @@ async fn read_back_lost_content(
             );
             ev.content = Some(content);
         }
-        Err(e) => LogCtx::default().error(
-            "slack",
-            &format!("a post by {user} at {channel}:{ts} could not be read and is dropped: {e}"),
-        ),
+        Err(e) => {
+            LogCtx::default().error(
+                "slack",
+                &format!(
+                    "a post by {user} at {channel}:{ts} could not be read after {READ_BACK_TRIES} tries \
+                     — the thread is told, the agent gets nothing: {e}"
+                ),
+            );
+            ev.content = Some(unreadable_content());
+        }
     }
+}
+
+/// How often, and how far apart, a lost post is read back before its thread is told.
+const READ_BACK_TRIES: u32 = 3;
+const READ_BACK_GAP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The content a post that could not be read is handed on with: the marker the Bridge recognises.
+fn unreadable_content() -> SlackMessageContent {
+    let mut content = SlackMessageContent::new();
+    content.text = Some(crate::chat::UNREADABLE_POST.to_string());
+    content
 }
 
 async fn on_push_event(
@@ -3198,6 +3224,20 @@ mod tests {
         assert!(!m.text.trim().is_empty());
         println!("folded: ts={} thread={:?} user={:?} text_chars={}", m.ts, m.thread_ts, m.user, m.text.chars().count());
         println!("last line: {}", m.text.lines().last().unwrap_or_default());
+    }
+
+    /// A post that could not be read even after the tries goes on with the marker, and survives the
+    /// gateway handing it to a machine as JSON.
+    #[test]
+    fn an_unreadable_post_keeps_its_marker_through_the_relay() {
+        let mut lost = ev(r#"{"type":"message","ts":"1.7","thread_ts":"1.0","channel":"C1","user":"U1","text":"x",
+            "blocks":[{"type":"rich_text","elements":[{"type":"rich_text_header","level":2,"elements":[]}]}]}"#);
+        assert!(lost_content(&lost));
+        lost.content = Some(unreadable_content());
+        let relayed: SlackMessageEvent = serde_json::from_value(serde_json::to_value(&lost).unwrap()).unwrap();
+        let m = message_of(&relayed).expect("handed on, marked");
+        assert!(m.is_unreadable());
+        assert_eq!(m.thread_ts.as_deref(), Some("1.0"));
     }
 
     /// Only a person's post whose content went missing is read back — not deletes, system messages or the bot.
