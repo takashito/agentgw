@@ -21,6 +21,7 @@ pub mod mirror;
 pub mod plan;
 pub mod perm_class;
 pub mod thread_lang;
+pub mod owner_todos;
 
 use crate::agent::claude::HookIntake;
 use crate::agent::claude::Claude;
@@ -282,6 +283,8 @@ pub struct Bridge {
     link: Option<LinkStatus>,
     /// Set on the gateway: who is connected right now.
     machines_now: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
+    /// The Owner's Slack To-dos for posts marked `owner_todo` ([`owner_todos`]). `None` = off.
+    owner_todos: Option<crate::bridge::owner_todos::OwnerTodosRef>,
     /// The sign-in / sign-out in progress ([`command::SignIn`]).
     sign_in: command::SignIn,
     /// Whether a restart has begun. A flag so the few hundred ms until exit(0) don't run twice
@@ -472,6 +475,37 @@ pub struct LinkStatus {
     pub up: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// `AGENTGW_OWNER_TODOS` (the channels; unset = off) and `AGENTGW_OWNER_TODOS_SIGNIN_URL` (where the
+/// Owner signs in again), from the `.env` first, then the environment. Starts the daily look at the sign-in.
+fn owner_todos_from_settings(deps: &Deps) -> Option<crate::bridge::owner_todos::OwnerTodosRef> {
+    use crate::bridge::owner_todos::{CurlWeb, OwnerTodos, channels_from};
+    let file = deps.dir.load_env().ok().unwrap_or_default();
+    let setting = |key: &str| {
+        file.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).or_else(|| std::env::var(key).ok())
+    };
+    let channels = channels_from(setting("AGENTGW_OWNER_TODOS").as_deref());
+    if channels.is_empty() {
+        return None;
+    }
+    LogCtx::default().info("bridge", &format!("owner_todo: on for {}", channels.join(",")));
+    let todos = Arc::new(OwnerTodos::new(
+        channels,
+        setting("AGENTGW_OWNER_TODOS_SIGNIN_URL").unwrap_or_default(),
+        Arc::new(CurlWeb::new(&deps.dir)),
+        deps.slack.clone(),
+        deps.dir.clone(),
+    ));
+    let daily = todos.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        loop {
+            daily.check().await;
+            tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+        }
+    });
+    Some(todos)
+}
+
 impl Bridge {
     /// Loads the state files from `deps.dir`; everything else starts empty.
     fn new(deps: Deps, config: Config) -> Bridge {
@@ -537,6 +571,7 @@ impl Bridge {
             ask_gateway: config.ask_gateway,
             link: config.link,
             machines_now: config.machines_now,
+            owner_todos: None,
             sign_in: command::SignIn::default(),
             restarting: false,
             limited_until_ms: 0,
@@ -1119,6 +1154,31 @@ impl Bridge {
     /// SIGTERM/SIGINT=graceful shutdown / SIGUSR1=maintenance restart / SIGHUP=reload.
     pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let dir = crate::state_dir::StateDir::resolve();
+        // **First**: a new build that keeps failing to start goes back to the old one (see
+        // `setup::update::TRIAL_FILE`). Counted before anything else can fail
+        match crate::setup::update::start_trial(&dir, crate::build_label::LABEL) {
+            crate::setup::update::TrialStart::WentBack(t) => {
+                LogCtx::default().error(
+                    "bridge",
+                    &format!(
+                        "update: {} failed to start {} times — went back to {}; exiting so it starts",
+                        t.build,
+                        crate::setup::update::TRIAL_STARTS,
+                        t.from
+                    ),
+                );
+                std::process::exit(1);
+            }
+            crate::setup::update::TrialStart::OnTrial => {
+                let d = dir.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(crate::setup::update::TRIAL_SETTLED).await;
+                    crate::setup::update::settle_trial(&d, crate::build_label::LABEL);
+                    LogCtx::default().info("bridge", &format!("update: {} stayed up — kept", crate::build_label::LABEL));
+                });
+            }
+            crate::setup::update::TrialStart::None => {}
+        }
         // **Before anything reads it.** An older `.env` is folded into the shape below first
         crate::setup::migrate_env(&dir);
         // **Secrets stay in here, out of the process environment** (see `SECRET_ENV_KEYS`): the
@@ -1262,7 +1322,8 @@ impl Bridge {
             drop_gateway_records(&dir);
         }
 
-        let api: crate::chat::ChatRef = Arc::new(slack::Api::new(&bot_token)?);
+        // Every call goes through the one place a quiet scheduled run's output stops
+        let api: crate::chat::ChatRef = crate::chat::quiet::Quiet::wrap(Arc::new(slack::Api::new(&bot_token)?));
         let (hook_tx, mut hook_rx) = mpsc::channel(64);
         let (dispo_tx, mut dispo_rx) = mpsc::channel(64);
         let (hook_port, hook_token) = HookIntake::serve(&dir, hook_tx.clone()).await?;
@@ -1354,7 +1415,11 @@ impl Bridge {
                 reads: Default::default(),
                 closed_with: Default::default(),
                 departed: Default::default(),
+                offline_told: Default::default(),
+                // Kept in a file, so a restart hands over what was held and does not restart the count
+                held: std::sync::Mutex::new(crate::bridge::gateway::held::HeldBook::load(&dir)),
                 ask_capable: Default::default(),
+                schedule_capable: Default::default(),
                 catch_up: Default::default(),
                 resending: Default::default(),
                 joins: Default::default(),
@@ -1362,6 +1427,7 @@ impl Bridge {
                 perms: std::sync::Mutex::new(crate::bridge::gateway::perms::load_open(&dir)),
                 stalls: Default::default(),
                 nudges: Default::default(),
+                schedules: Default::default(),
                 boards: std::sync::Mutex::new(crate::bridge::gateway::board::load(&dir)),
             });
             // One listener per address: loopback for whatever terminates TLS in front, the LAN address
@@ -1375,6 +1441,7 @@ impl Bridge {
             tokio::spawn(fleet.clone().drive_lead_perms());
             tokio::spawn(fleet.clone().drive_stalls());
             tokio::spawn(fleet.clone().drive_sweep());
+            tokio::spawn(fleet.clone().drive_schedules());
             tokio::spawn(fleet.clone().drive_boards());
             // Stops owed to the gateway's own threads from before a restart (a machine's go out when
             // it reports in)
@@ -1599,6 +1666,11 @@ impl Bridge {
             && let Some(up) = &b.ask_gateway
         {
             report_folders(&b.deps.dir, up, &Host::name().await, Some(&link_address));
+        }
+        // The Owner's To-dos (off unless channels are named). Only where the Owner's web sign-in is
+        // kept: the gateway, or a Bridge on its own — never a machine linked to one
+        if !up_is_linked {
+            b.owner_todos = owner_todos_from_settings(&b.deps);
         }
         // Sweep login sessions the previous Bridge left before going down
         b.deps.agent.login_kill();
@@ -2014,6 +2086,15 @@ async fn take_build(
         return Ok(None);
     }
     let fail = |why: String| (build.clone(), why);
+    // **Never down to an older version**: whatever the gateway hands out, the version only goes up
+    // (or stays, for another build of it)
+    let theirs = crate::build_label::version_of_label(&build);
+    if crate::setup::update::older(theirs, env!("CARGO_PKG_VERSION")) {
+        return Err(fail(format!(
+            "{build} is an older version than this machine's {}",
+            env!("CARGO_PKG_VERSION")
+        )));
+    }
     let env: HashMap<String, String> = dir.load_env().unwrap_or_default().into_iter().collect();
     let (base, token) = crate::files::base_of(&env, &bridge::Access::load(dir))
         .ok_or_else(|| fail("cannot tell where the gateway is".into()))?;
@@ -2026,7 +2107,7 @@ async fn take_build(
     );
     if let Err(why) = crate::files::download(&base, &token, id, &new).await {
         let _ = std::fs::remove_file(&new);
-        return Err(fail(why));
+        return Err(fail(format!("download failed: {why}")));
     }
     let (sum, b) = (sha256.to_string(), build.clone());
     tokio::task::spawn_blocking(move || crate::setup::update::replace_with(&new, &sum, &b))
@@ -2043,6 +2124,7 @@ fn version_frame() -> crate::bridge::gateway::link::LinkFrame {
         build: crate::build_label::LABEL.to_string(),
         triple: crate::setup::update::this_triple().unwrap_or_default().to_string(),
         asks: true,
+        schedules: true,
         up_secs: Some(PROCESS_START.get_or_init(std::time::Instant::now).elapsed().as_secs()),
     }
 }
@@ -2274,6 +2356,14 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
                 return;
             }
         }
+        // `schedule_runs`: the gateway asks for an excerpt of a scheduled run's conversation record
+        machine::FromRelay::ReadTranscript { req_id, session_id } => {
+            let activity = match crate::agent::claude::transcript_excerpt(&session_id) {
+                Ok(v) => v,
+                Err(e) => serde_json::json!({"error": e}),
+            };
+            let _ = up.send(crate::bridge::gateway::link::LinkFrame::ActivityRead { req_id, activity });
+        }
         // `thread_activity`: the gateway asks what one of this machine's threads is doing
         machine::FromRelay::ReadActivity { req_id, channel, thread_ts } => {
             let key = crate::chat::ThreadKey::new(&channel, &thread_ts);
@@ -2309,7 +2399,7 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
         // The gateway's `update`: replace this binary, then restart into it. **Off this task** — the
         // download takes a while, and Slack events keep flowing meanwhile
         machine::FromRelay::Update { version, build } => {
-            let (up, updated) = (up.clone(), updated.clone());
+            let (up, updated, dir) = (up.clone(), updated.clone(), dir.clone());
             tokio::spawn(async move {
                 let me = env!("CARGO_PKG_VERSION");
                 // Already there (a repeated ask): say so, and the gateway counts it done. **By the
@@ -2327,6 +2417,10 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
                 LogCtx::default().info("bridge", &format!("update: {me} → {tag}"));
                 match crate::setup::update::self_replace(&tag, &build).await {
                     Ok(()) => {
+                        // A release that says no build cannot be told apart once it runs: no trial
+                        if !build.is_empty() {
+                            crate::setup::update::begin_trial(&dir, &build);
+                        }
                         let _ = updated.send(format!("update to {tag}")).await;
                     }
                     Err(why) => {
@@ -2363,6 +2457,7 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
                 }
                 match take_build(&dir, &id, &meta, &sha256).await {
                     Ok(Some(build)) => {
+                        crate::setup::update::begin_trial(&dir, &build);
                         let _ = updated.send(format!("update to {build} (from {from})")).await;
                     }
                     // Already on it: say so, and the gateway counts it done
@@ -3138,6 +3233,7 @@ mod tests {
                 cwd: Host::home(),
                 prompt: None,
                 resume_from: None,
+                fork: false,
                 window: crate::agent::SessionId::from(live_sid.to_string()).window_name(),
                 state: crate::agent::WorkerState::Absent,
                 hooks_file: String::new(),
@@ -3272,7 +3368,7 @@ mod tests {
     }
 
     fn agent_msg(thread: &str, ts: &str, text: &str, kind: crate::chat::DeliveryKind) -> InboundMsg {
-        crate::bridge::asks::AgentDelivery {
+        crate::bridge::asks::AgentDelivery { scheduled: None,
             channel: "C_ADMIN".into(),
             thread_ts: thread.into(),
             ts: ts.into(),
@@ -3293,7 +3389,7 @@ mod tests {
         let (msg_tx, mut msg_rx) = mpsc::channel(4);
         let sinks = RelaySinks { msg_tx, click_tx: mpsc::channel(4).0, dir, reload: mpsc::channel(4).0, relink: mpsc::channel(4).0, up: mpsc::unbounded_channel().0, machine: "desk".into(), gateway_url: String::new(), left: mpsc::channel(4).0, arriving: mpsc::channel(4).0, updated: mpsc::channel(4).0, asker: None, activity: Default::default(), agent: None };
         let d = match agent_msg(ROOT, ROOT, "check", crate::chat::DeliveryKind::Ask) {
-            m => crate::bridge::asks::AgentDelivery {
+            m => crate::bridge::asks::AgentDelivery { scheduled: None,
                 channel: m.channel,
                 thread_ts: ROOT.into(),
                 ts: m.ts,
@@ -4436,6 +4532,75 @@ mod tests {
         // The Lead's allow is refused there; nothing is pressed
         b.on_perm_click(gateway_says(&asks[0].0, true, true)).await;
         assert!(agent.answered.lock().unwrap().is_empty());
+    }
+
+    /// 2026-12-04 23:50 JST: the Owner's prompt for a command copying a sign-in file ran out, and
+    /// Claude Code asked about the same call in its own words ("Compound command contains cd with
+    /// write operation…"). The screen stays the Owner's: the asking agent cannot allow it.
+    #[tokio::test]
+    async fn a_screen_replacing_the_owners_prompt_stays_the_owners() {
+        let (d, _slack, agent, _clock) = flow_deps("lead-owner-screen");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        on_hook_user_prompt_for_test(&mut b, &sid).await;
+        settle().await;
+        let (ev, _rx) = perm_with(&sid, "P=/tmp/claude-1000/x; mkdir -p $P/cfg && cd $P\ncp ~/.claude/.credentials.json cfg/.credentials.json\npython3 - <<'EOF'\nprint(1)\nEOF");
+        b.on_hook(ev).await;
+        let (first, _) = perm_frames(&mut up);
+        assert_eq!(first[0].1, crate::bridge::perm_class::Class::Owner, "{first:?}");
+        *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+            title: "Compound command contains cd with write operation - manual approval required to prevent path resolution bypass".into(),
+            footer: "Esc to cancel".into(),
+            options: vec!["Yes".into(), "No".into()],
+            details: vec![String::new(), String::new()],
+            asked: false,
+            selected: 0,
+        });
+        let window = b.workers.window_for(&sid);
+        b.offer_dialog(&window, "C_ADMIN", ROOT, &LogCtx::default()).await;
+        let (asks, _) = perm_frames(&mut up);
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert_eq!(asks[0].1, crate::bridge::perm_class::Class::Owner);
+        b.on_perm_click(gateway_says(&asks[0].0, true, true)).await;
+        assert!(agent.answered.lock().unwrap().is_empty(), "the asker's allow is refused");
+    }
+
+    /// 2026-12-04 22:36 JST: the hook's wait for a long command ran out, Claude Code asked the same
+    /// on its screen, and the screen's first line was from the middle of the command. Same stop:
+    /// no new prompt, and the one the gateway holds still answers it. (And a here-document is the
+    /// asking agent's, not the Owner's.)
+    #[tokio::test]
+    async fn a_screen_showing_a_line_from_the_middle_of_the_held_command_is_the_same_stop() {
+        let (d, _slack, agent, _clock) = flow_deps("lead-same-heredoc");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        on_hook_user_prompt_for_test(&mut b, &sid).await;
+        settle().await;
+        let command = "mkdir -p /tmp/claude-1000/s/1/pv && cd /tmp/claude-1000/s/1/pv && cat > pv.js <<'E'\nconst kids = [...s.children];\n        if (a.width) probs.push('overlap: '+kids[i].className+' / '+kids[j].className); }\nE\nnode pv.js";
+        let (ev, _rx) = perm_with(&sid, command);
+        b.on_hook(ev).await;
+        let (first, _) = perm_frames(&mut up);
+        assert_eq!(first[0].1, crate::bridge::perm_class::Class::Lead, "{first:?}");
+        *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+            title: "if (a.width) probs.push('overlap: '+kids[i].className+' / '+kids[j].className); }".into(),
+            footer: "Esc to cancel".into(),
+            options: vec!["Yes".into(), "No".into()],
+            details: vec![String::new(), String::new()],
+            asked: false,
+            selected: 0,
+        });
+        let window = b.workers.window_for(&sid);
+        b.offer_dialog(&window, "C_ADMIN", ROOT, &LogCtx::default()).await;
+        let (asks, rest) = perm_frames(&mut up);
+        assert!(asks.is_empty(), "not a new prompt: {asks:?}");
+        assert!(!rest.iter().any(|f| f.contains("superseded")), "{rest:?}");
+        assert_eq!(b.lead_confs.get(ROOT).map(|c| c.id.clone()), Some(first[0].0.clone()));
     }
 
     #[tokio::test]
@@ -6008,6 +6173,7 @@ mod tests {
                     cwd: "/tmp".into(),
                     prompt: None,
                     resume_from: None,
+                    fork: false,
                     window: crate::agent::SessionId::from(sid).window_name(),
                     state: crate::agent::WorkerState::Absent,
                     hooks_file: String::new(),
@@ -6722,6 +6888,7 @@ mod tests {
             cwd: home.clone(),
             prompt: None,
             resume_from: None,
+            fork: false,
             window: SessionId::from(sid.clone()).window_name(),
             state: crate::agent::WorkerState::Absent,
             hooks_file: String::new(),
@@ -6813,6 +6980,7 @@ mod tests {
                 cwd: Host::home(),
                 prompt: None,
                 resume_from: None,
+                fork: false,
                 window: SessionId::from(sid.to_string()).window_name(),
                 state: crate::agent::WorkerState::Absent,
                 hooks_file: String::new(),
@@ -7086,6 +7254,223 @@ mod tests {
             "{calls:?}"
         );
         assert!(!calls.iter().any(|c| c.contains("Send `login`")), "{calls:?}");
+    }
+
+    /// The machine slept mid-response (Claude Code files it as `server_error`; its record says
+    /// `computer_slept`). Every message was already answered, so the same agent is asked to carry
+    /// on, and the thread says the machine slept — not that Claude broke.
+    #[tokio::test]
+    async fn a_machine_that_slept_mid_response_asks_the_agent_to_carry_on() {
+        let (d, slack, agent, _clock) = flow_deps("slept-carry-on");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let sid = running_thread(&mut b, &agent).await;
+        b.on_disposition(bridge::Disposition {
+            kind: "reply",
+            channel_id: "C1".into(),
+            thread_ts: Some(ROOT.to_string()),
+            message_ids: vec![ROOT.to_string()],
+            session_id: sid.clone(),
+            title: None,
+            body: Some(bridge::DispoBody { text: "on it".into(), ts: "1782000000.000900".into(), ..Default::default() }),
+        })
+        .await;
+        assert!(b.ledger.undisposed(&ThreadKey::new("C1", ROOT)).is_empty(), "answered before the sleep");
+        *agent.failure_type.lock().unwrap() = Some(crate::agent::RecordedFailure {
+            kind: crate::agent::COMPUTER_SLEPT.into(),
+            said: "API Error: Your computer went to sleep mid-response.".into(),
+        });
+        b.on_hook(HookEvent {
+            kind: "error".into(),
+            session_id: sid,
+            payload: serde_json::json!({ "hook_event_name": "StopFailure", "error_type": null }),
+            respond: None,
+        })
+        .await;
+        settle().await;
+        let delivered = agent.delivered.lock().unwrap().clone();
+        assert!(
+            delivered.iter().any(|(_, text)| text == crate::bridge::turn::CARRY_ON_AFTER_SLEEP),
+            "the agent is asked to carry on: {delivered:?}"
+        );
+        let calls = slack.calls();
+        let said = "⚠️ The machine test-machine went offline and the reply stopped. It has resumed.";
+        assert!(calls.iter().any(|c| c.contains(said)), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("temporary problem")), "not a Claude fault: {calls:?}");
+    }
+
+    /// A Bridge with Owner To-dos on for C1, calling a fake instead of Slack.
+    fn with_owner_todos(b: &mut Bridge) -> Arc<crate::bridge::owner_todos::fake::FakeWeb> {
+        let web = Arc::new(crate::bridge::owner_todos::fake::FakeWeb::default());
+        b.owner_todos = Some(Arc::new(crate::bridge::owner_todos::OwnerTodos::new(
+            vec!["C1".into()],
+            String::new(),
+            web.clone(),
+            b.deps.slack.clone(),
+            b.deps.dir.clone(),
+        )));
+        web
+    }
+
+    fn todo_calls(web: &crate::bridge::owner_todos::fake::FakeWeb) -> Vec<(crate::bridge::owner_todos::Call, String)> {
+        web.calls.lock().unwrap().iter().map(|(c, i)| (*c, i.as_ref().map(|i| i.ts.clone()).unwrap_or_default())).collect()
+    }
+
+    fn reply_dispo(sid: &str, ts: &str, needs_human: bool, owner_todo: bool) -> bridge::Disposition {
+        bridge::Disposition {
+            kind: "reply",
+            channel_id: "C1".into(),
+            thread_ts: Some(ROOT.to_string()),
+            message_ids: vec![],
+            session_id: sid.to_string(),
+            title: None,
+            body: Some(bridge::DispoBody { text: "please do X".into(), ts: ts.into(), needs_human, owner_todo, ..Default::default() }),
+        }
+    }
+
+    /// A post marked `owner_todo` goes into the Owner's To-dos, and is completed when the Owner
+    /// writes in the thread after it. A post that is not marked — `needs_human` included — does not.
+    #[tokio::test]
+    async fn owner_todo_posts_go_into_the_owners_todos_and_the_owners_reply_completes_them() {
+        use crate::bridge::owner_todos::Call;
+        let (d, _slack, agent, _clock) = flow_deps("owner-todo-flow");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let web = with_owner_todos(&mut b);
+        let sid = running_thread(&mut b, &agent).await;
+        b.on_disposition(reply_dispo(&sid, "1782000000.000300", true, false)).await;
+        b.on_disposition(reply_dispo(&sid, "1782000000.000400", false, false)).await;
+        settle().await;
+        assert!(todo_calls(&web).is_empty(), "not marked: no To-do: {:?}", todo_calls(&web));
+        b.on_disposition(reply_dispo(&sid, "1782000000.000500", false, true)).await;
+        settle().await;
+        assert_eq!(todo_calls(&web), vec![(Call::Add, "1782000000.000500".to_string())]);
+        // Someone else writing does not complete it
+        let mut other = in_thread("1782000000.000600", "ok");
+        other.user = Some("U_SOMEONE".into());
+        b.on_inbound(&other).await;
+        settle().await;
+        assert_eq!(todo_calls(&web).len(), 1);
+        b.on_inbound(&in_thread("1782000000.000700", "done that")).await;
+        settle().await;
+        assert_eq!(todo_calls(&web)[1], (Call::Complete, "1782000000.000500".to_string()));
+        assert!(b.owner_todos.as_ref().unwrap().open_items().is_empty());
+    }
+
+    /// A thread that ends completes what is still open there.
+    #[tokio::test]
+    async fn owner_todos_are_completed_when_the_thread_ends() {
+        use crate::bridge::owner_todos::Call;
+        let (d, _slack, agent, _clock) = flow_deps("owner-todo-exit");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let web = with_owner_todos(&mut b);
+        let sid = running_thread(&mut b, &agent).await;
+        b.on_disposition(reply_dispo(&sid, "1782000000.000500", false, true)).await;
+        settle().await;
+        let key = ThreadKey::new("C1", ROOT);
+        // A plain exit (the agent restarts on the next message) leaves the To-do open
+        b.agent_exit("C1", &key, ROOT, false, &LogCtx::default()).await;
+        settle().await;
+        assert_eq!(todo_calls(&web).last().cloned(), Some((Call::Add, "1782000000.000500".to_string())));
+        b.agent_exit("C1", &key, ROOT, true, &LogCtx::default()).await;
+        settle().await;
+        assert_eq!(todo_calls(&web).last().cloned(), Some((Call::Complete, "1782000000.000500".to_string())));
+    }
+
+    /// Off (the default): a marked post changes nothing.
+    #[tokio::test]
+    async fn owner_todo_does_nothing_when_off() {
+        let (d, slack, agent, _clock) = flow_deps("owner-todo-off");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let sid = running_thread(&mut b, &agent).await;
+        let before = slack.calls().len();
+        b.on_disposition(reply_dispo(&sid, "1782000000.000500", false, true)).await;
+        settle().await;
+        assert!(b.owner_todos.is_none());
+        assert!(!slack.calls()[before..].iter().any(|c| c.contains("To-do")), "{:?}", slack.calls());
+    }
+
+    /// The machine slept, but the agent can't hear yet: the person is told to send it again.
+    #[tokio::test]
+    async fn a_machine_that_slept_on_a_starting_agent_asks_for_the_message_again() {
+        let (d, slack, agent, _clock) = flow_deps("slept-starting");
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.on_inbound(&channel_msg(ROOT, "U_OWNER", "<@U_BOT> fix the tests")).await;
+        let sid = agent.spawned.lock().unwrap()[0].session_id.as_str().to_string();
+        *agent.failure_type.lock().unwrap() = Some(crate::agent::RecordedFailure {
+            kind: crate::agent::COMPUTER_SLEPT.into(),
+            said: "API Error: Your computer went to sleep mid-response.".into(),
+        });
+        b.on_hook(HookEvent {
+            kind: "error".into(),
+            session_id: sid,
+            payload: serde_json::json!({ "hook_event_name": "StopFailure", "error_type": null }),
+            respond: None,
+        })
+        .await;
+        settle().await;
+        let calls = slack.calls();
+        let said = "⚠️ The machine test-machine went offline and the reply stopped. Send your last message again.";
+        assert!(calls.iter().any(|c| c.contains(said)), "{calls:?}");
+        // The message is still owed, so the recovery paths can deliver it once the agent is up
+        assert!(!b.ledger.pending(&ThreadKey::new("C1", ROOT)).is_empty());
+    }
+
+    /// **In an asked thread the asking agent is told, not the thread.** Nobody reads the asked thread:
+    /// the machine reports up what agentgw did, and posts nothing there.
+    #[tokio::test]
+    async fn a_reply_cut_off_in_an_asked_thread_is_reported_to_the_gateway_not_posted() {
+        let (d, slack, agent, _clock) = flow_deps("slept-asked");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        b.on_hook(HookEvent {
+            kind: "user_prompt".into(),
+            session_id: sid.clone(),
+            payload: serde_json::json!({ "hook_event_name": "UserPromptSubmit", "prompt": "check it" }),
+            respond: None,
+        })
+        .await;
+        b.on_disposition(dispo("reply", &[ROOT], Some("on it"), &sid)).await;
+        while up.try_recv().is_ok() {}
+        let before = slack.calls().len();
+        *agent.failure_type.lock().unwrap() = Some(crate::agent::RecordedFailure {
+            kind: crate::agent::COMPUTER_SLEPT.into(),
+            said: "API Error: Your computer went to sleep mid-response.".into(),
+        });
+        b.on_hook(HookEvent {
+            kind: "error".into(),
+            session_id: sid,
+            payload: serde_json::json!({ "hook_event_name": "StopFailure", "error_type": null }),
+            respond: None,
+        })
+        .await;
+        settle().await;
+        let frames: Vec<_> = std::iter::from_fn(|| up.try_recv().ok()).collect();
+        assert!(
+            frames.iter().any(|f| matches!(f, crate::bridge::gateway::link::LinkFrame::AgentReply { outcome, thread_ts, .. }
+                if outcome == crate::bridge::turn::CUT_OFF_RESUMED && thread_ts == ROOT)),
+            "{frames:?}"
+        );
+        let posted = &slack.calls()[before..];
+        assert!(!posted.iter().any(|c| c.contains("went offline")), "nothing posted in the asked thread: {posted:?}");
+        let delivered = agent.delivered.lock().unwrap().clone();
+        assert!(delivered.iter().any(|(_, t)| t == crate::bridge::turn::CARRY_ON_AFTER_SLEEP), "{delivered:?}");
+    }
+
+    /// The Japanese wording, as the Lead approved it.
+    #[test]
+    fn the_slept_notices_in_japanese() {
+        crate::i18n::with(crate::i18n::Lang::Ja, || {
+            assert_eq!(
+                crate::bridge::turn::slept_notice("3dm-mbpti", true),
+                "マシン 3dm-mbpti がオフラインになり、返事が止まっていました。再開しました。"
+            );
+            assert_eq!(
+                crate::bridge::turn::slept_notice("3dm-mbpti", false),
+                "マシン 3dm-mbpti がオフラインになり、返事が止まっていました。最後の依頼をもう一度送ってください。"
+            );
+        });
     }
 
     /// A failure that re-sending can fix, on an agent that isn't ready yet: the message stays

@@ -8,6 +8,7 @@
 //! output) is cut short and passed through [`redact`] before it leaves.
 
 use crate::chat::ThreadKey;
+use crate::text::truncate_chars;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -422,7 +423,7 @@ fn first_line(s: &str) -> &str {
 
 /// A command line or a path as it goes out: secrets masked, then cut to [`DETAIL_MAX`].
 pub fn detail(s: &str) -> String {
-    clip_head(&redact(&clip_head(s, SCAN_MAX)), DETAIL_MAX)
+    truncate_chars(&redact(&truncate_chars(s, SCAN_MAX)), DETAIL_MAX)
 }
 
 /// The end of a tool's output as it goes out: secrets masked, then its last lines up to [`RESULT_MAX`].
@@ -441,17 +442,10 @@ pub fn result_tail(s: &str) -> Option<String> {
     Some(format!("…{}", chars[chars.len() - RESULT_MAX..].iter().collect::<String>()))
 }
 
-fn clip_head(s: &str, max: usize) -> String {
-    let mut out: String = s.chars().take(max).collect();
-    if out.len() < s.len() {
-        out.push('…');
-    }
-    out
-}
 
 /// Prefixes of tokens issued by well-known services.
-const TOKEN_PREFIXES: [&str; 18] = [
-    "xoxb-", "xoxp-", "xoxa-", "xoxe-", "xoxr-", "xapp-", "ghp_", "gho_", "ghs_", "ghu_", "ghr_",
+const TOKEN_PREFIXES: [&str; 20] = [
+    "xoxb-", "xoxp-", "xoxa-", "xoxe-", "xoxr-", "xoxc-", "xoxd-", "xapp-", "ghp_", "gho_", "ghs_", "ghu_", "ghr_",
     "github_pat_", "glpat-", "sk-", "lin_api_", "AKIA", "AIza", "hf_",
 ];
 
@@ -730,6 +724,9 @@ mod tests {
     #[test]
     fn known_token_prefixes_are_masked_but_the_prefix_stays() {
         assert_eq!(redact("curl -H x xoxb-1234-5678-abcdefgh"), "curl -H x xoxb-***");
+        // A Slack web sign-in (token and cookie)
+        assert_eq!(redact("curl -d xoxc-1234-5678-abcdefgh"), "curl -d xoxc-***");
+        assert_eq!(redact("Cookie: d=xoxd-abcdefgh1234"), "Cookie: d=xoxd-***");
         assert_eq!(redact("push https://ghp_abcdefghijklmnop@github.com"), "push https://ghp_***@github.com");
         assert_eq!(redact("sk-short"), "sk-short", "too short to be a key");
         assert_eq!(redact("task-runner"), "task-runner", "a word that only contains a prefix");

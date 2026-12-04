@@ -957,6 +957,24 @@ fn is_loopback(host: &str) -> bool {
         || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// The builds of one `update local`, one per kind of machine (see [`Access::last_local`]).
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct LocalBuilds {
+    /// The build label (`0.80.0+44a9b05`).
+    #[serde(default)]
+    pub build: String,
+    /// `triple` → `files/` id.
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    /// **Builds the fleet ran before**, newest last: what machines were on when a rollout reached
+    /// them. A machine back on one of these is behind; one on a build of the same version that is
+    /// not here (one put on that machine alone, to try it) is left as it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past: Vec<String>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
 /// An `update` going through the fleet: the gateway first, then each machine **one at a time**.
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 pub struct Rollout {
@@ -983,6 +1001,10 @@ pub struct Rollout {
     /// `local` only: the build for each kind of machine, as a `files/` id (`triple` → id).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, String>,
+    /// **One machine that came back on an old build**, brought up alone (see `Fleet::catch_up_one`).
+    /// Only changes the words people see.
+    #[serde(rename = "catchUp", default, skip_serializing_if = "std::ops::Not::not")]
+    pub catch_up: bool,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -1198,6 +1220,12 @@ pub struct Access {
     /// finishing it every 2 seconds. The gateway clears the key itself (`Fleet::end_update`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<Rollout>,
+    /// **The builds the last `update local` handed out**, on the gateway: kept after the rollout so a
+    /// machine that was away gets the same build when it is back (see `Fleet::catch_up_one`).
+    /// Replaced by the next `update local`, dropped by a release rollout. Cleared with `patch_json`,
+    /// like `update`.
+    #[serde(rename = "lastLocal", skip_serializing_if = "Option::is_none")]
+    pub last_local: Option<LocalBuilds>,
     /// **Channels taken away from a machine that still has its own row for them** (channel → that
     /// machine), on the gateway. A machine replays every folder it has on each handshake, and a
     /// channel with no row here is taken on that word — so a channel unassigned with `unroute` or
@@ -2205,6 +2233,8 @@ pub struct DispoBody {
     /// What the agent says this reply is (`reply`'s `kind`): `progress`, `question` or `done`. Empty when
     /// it said nothing, which is taken as `done` (the way every reply was read before there were kinds).
     pub kind: String,
+    /// The agent marked the post `owner_todo`: it asks the Owner to do something ([`crate::bridge::owner_todos`]).
+    pub owner_todo: bool,
 }
 
 /// Whether the agent may end its turn. true means block Stop and push for a disposition.

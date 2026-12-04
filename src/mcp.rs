@@ -37,6 +37,9 @@ pub trait ToolExecutor: Send + Sync + 'static {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
 }
 
+/// `reply`'s `owner_todo`.
+pub const OWNER_TODO_DESCRIPTION: &str = "Set true only when this post asks the Owner to do something themselves (an operation, a setting, pasting something in). The post itself then goes into the Owner's Slack To-do list, and is checked off when the Owner writes in this thread after it, or the thread ends. Not for an approval or a decision alone; needs_human does not do this. Works only in the channels where Owner To-dos are on; elsewhere it does nothing.";
+
 /// The MCP endpoint: tool definitions, and writing the config file handed to agents.
 pub struct Mcp;
 
@@ -57,6 +60,7 @@ impl Mcp {
                         "thread_ts": { "type": "string", "description": "Thread timestamp for threaded replies" },
                         "needs_human": { "type": "boolean", "description": "Set true when a person must decide or act before the work can continue. The thread that asked you is notified." },
                         "kind": { "type": "string", "enum": ["progress", "question", "done"], "description": "For a reply to a request from another channel's Claude: what this reply is. progress = work under way, nothing for that Claude to do (it is posted in its thread but may not wake it); question = that Claude must answer before you can go on; done = the result (the default when left out). needs_human always reaches it." },
+                        "owner_todo": { "type": "boolean", "description": OWNER_TODO_DESCRIPTION },
                         "files": {
                             "type": "array",
                             "items": { "type": "string" },
@@ -280,6 +284,82 @@ impl Mcp {
                     "required": ["channel_id", "users"],
                 },
             }),
+            serde_json::json!({
+                "name": "schedule_add",
+                "description": "Register a scheduled task: an instruction agentgw gives to a Claude at set times (given times and/or repeating ones), in one place. Returns its task ID (S12) and name. NAME IT: when the person gave no name, read the instruction and pass a short name for what it does, in the instruction's language, 1-40 characters, one line, no time in it (the list shows the times), no Slack markup, no 「」, not shaped like an ID (S12, S12-R5). A name that breaks these rules, or one another task has, is refused with the reason: fix it and call again. Every time is a wall clock in time_zone (default Asia/Tokyo). Each run gets a run ID (S12-R5) shown in its posts; schedule_runs reads how runs went. Runs that start a Claude count toward a per-machine limit (default 3); a run over it waits until the task's next run, then is skipped.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": { "type": "string", "description": "The instruction given to the Claude at each run." },
+                        "name": { "type": "string", "description": "Short name (rules above). Leave out only if you cannot name it: one is then made up from the times and the instruction's start." },
+                        "machine": { "type": "string", "description": "Place, option 1 (with folder): a machine registered with agentgw." },
+                        "folder": { "type": "string", "description": "Place, option 1 (with machine): the folder on that machine the Claude works in." },
+                        "channel": { "type": "string", "description": "Place, option 2: a channel or DM (C.../D...) — runs with its machine and folder. Option 3 with thread_ts: an existing thread." },
+                        "thread_ts": { "type": "string", "description": "Place, option 3 (with channel): an existing thread. mode thread carries on its own conversation (queued behind its current work); modes result and none run a copy of its conversation alongside it." },
+                        "when": { "type": "object", "description": "When it runs. {\"at\": [\"2026-12-05 09:00\", ...] (given times, each runs once, seconds optional), \"every\": [{\"time\": \"09:00\"}, {\"time\": \"09:00\", \"weekdays\": [\"mon\",\"fri\"]}, {\"time\": \"12:00\", \"month_days\": [1,15]}, {\"minutes\": 30, \"from\": \"09:00\", \"to\": \"18:00\"}, {\"seconds\": 90}] (interval at least 1 minute), \"except_weekdays\": [\"sat\",\"sun\"], \"except_dates\": [\"2026-12-31\"], \"except_times\": [{\"from\": \"12:00\", \"to\": \"13:00\"}, {\"from\": \"22:00\", \"to\": \"02:00\", \"weekdays\": [\"sat\"]}] (time-of-day spans, both ends included; to before from runs into the next day; weekdays = the day the span starts), \"except_at\": [\"2026-12-24 18:00\", {\"from\": \"2026-12-24 18:00\", \"to\": \"2026-12-24 23:00\"}], \"time_zone\": \"Europe/London\"}. Exceptions apply to repeating times only; given times always run." },
+                        "mode": { "type": "string", "enum": ["thread", "result", "none"], "description": "How a run shows. thread (default): a new thread with the work (or the existing thread carried on). result: one post with the result (the Claude runs out of sight and writes its result with one reply). none: nothing posted; the result is kept for schedule_runs. Failures are always said." },
+                        "post_to": { "type": "object", "description": "Optional: where posts go instead of the place's own. {\"channel\": \"C...\"} for a channel or DM, or {\"channel\": \"C...\", \"thread_ts\": \"...\"} for a given thread (mode result only). Not with mode none, nor with mode thread in an existing thread.", "properties": { "channel": { "type": "string" }, "thread_ts": { "type": "string" } } },
+                        "labels": { "type": "array", "items": { "type": "string" }, "description": "Up to 2 labels to group tasks by in the list: one word each (letters, digits, - and _, 1-20 characters), not shaped like an ID. Case does not matter." },
+                        "late": { "type": "string", "enum": ["once", "skip"], "description": "Runs missed while agentgw was stopped: once (default) runs them once together; skip does not run them." },
+                        "enabled": { "type": "boolean", "description": "Default true." },
+                    },
+                    "required": ["prompt", "when"],
+                },
+            }),
+            serde_json::json!({
+                "name": "schedule_remove",
+                "description": "Remove a scheduled task. Its ID is never used again.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "task": { "type": "string", "description": "The task's ID (S12, preferred) or its name." } },
+                    "required": ["task"],
+                },
+            }),
+            serde_json::json!({
+                "name": "schedule_enable",
+                "description": "Turn a scheduled task on or off. Turned back on, the runs that came due while it was off do not run.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task": { "type": "string", "description": "The task's ID (S12, preferred) or its name." },
+                        "enabled": { "type": "boolean", "description": "true = on, false = off." },
+                    },
+                    "required": ["task", "enabled"],
+                },
+            }),
+            serde_json::json!({
+                "name": "schedule_update",
+                "description": "Rename a scheduled task or change its labels. The instruction, times, place and mode cannot be changed: remove the task and add it again for that.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task": { "type": "string", "description": "The task's ID (S12, preferred) or its name." },
+                        "name": { "type": "string", "description": "The new name (same rules as schedule_add)." },
+                        "labels": { "type": "array", "items": { "type": "string" }, "description": "All its labels, replacing the old ones: up to 2, [] removes them." },
+                    },
+                    "required": ["task"],
+                },
+            }),
+            serde_json::json!({
+                "name": "schedule_list",
+                "description": "List the scheduled tasks: ID, name, labels, times, mode, on/off, next run and the latest run's ID and state.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "label": { "type": "string", "description": "Optional: only the tasks with this label." } },
+                },
+            }),
+            serde_json::json!({
+                "name": "schedule_runs",
+                "description": "How a scheduled task's runs went. With task: its latest 20 runs (run ID, due time, state, where the result is). With run: that run in full — due time, start and end, machine, folder, Claude Code session ID, state and reason, the result the Claude wrote, the result post or the thread with links. transcript: true adds an excerpt of the run's conversation record, read from its machine (the latest 50 entries, no tool output). Runs are kept 90 days.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task": { "type": "string", "description": "A task's ID (S12) or name: lists its latest runs." },
+                        "run": { "type": "string", "description": "A run ID (S12-R5): that run in full." },
+                        "transcript": { "type": "boolean", "description": "With run: add the conversation record's excerpt." },
+                    },
+                },
+            }),
         ]
     }
 
@@ -394,7 +474,9 @@ pub fn server_instructions() -> String {
      When you are told a permission prompt stopped the agent in a thread you asked, answer it with \
      answer_permission (allow only what is yours to decide, judged from what it runs). \
      When the person tells you the work in your thread is finished, reply, then end your session with \
-     end_session (outcome done) — but not when their words only answer something you asked of them."
+     end_session (outcome done) — but not when their words only answer something you asked of them. \
+     To have something done at set times, register a scheduled task with schedule_add, and give it a \
+     short name yourself when the person gave none."
         .into()
 }
 
@@ -658,7 +740,13 @@ mod tests {
                 "set_channel_info",
                 "create_channel",
                 "join_channel",
-                "invite_to_channel"
+                "invite_to_channel",
+                "schedule_add",
+                "schedule_remove",
+                "schedule_enable",
+                "schedule_update",
+                "schedule_list",
+                "schedule_runs"
             ]
         );
         for t in &tools {
@@ -747,6 +835,16 @@ mod tests {
             let t = Mcp::tool_definitions().into_iter().find(|t| t["name"] == n).unwrap();
             assert!(t["inputSchema"]["properties"]["needs_human"].is_object(), "{n}");
         }
+    }
+
+    /// Only `reply` puts a post into the Owner's To-dos, and the agent is told it is not `needs_human`.
+    #[test]
+    fn reply_takes_owner_todo() {
+        let reply = Mcp::tool_definitions().into_iter().find(|t| t["name"] == "reply").unwrap();
+        let d = reply["inputSchema"]["properties"]["owner_todo"]["description"].as_str().unwrap();
+        assert!(d.contains("needs_human does not do this"), "{d}");
+        let edit = Mcp::tool_definitions().into_iter().find(|t| t["name"] == "edit_message").unwrap();
+        assert!(edit["inputSchema"]["properties"]["owner_todo"].is_null());
     }
 
     #[test]

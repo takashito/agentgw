@@ -283,6 +283,9 @@ pub struct SpawnReq {
     pub prompt: Option<String>,
     /// The previous session id when continuing.
     pub resume_from: Option<SessionId>,
+    /// Start a copy of `resume_from`'s conversation under `session_id` instead of continuing it
+    /// (a scheduled run in an existing thread, alongside the thread's own session).
+    pub fork: bool,
     /// The seat's window name (rule of [`SessionId::window_name`]). It gets renamed, so not used for tracking.
     pub window: String,
     /// The seat's current state. The implementation refuses spawn into anything but `Absent` (spawn never kills).
@@ -329,6 +332,8 @@ pub struct Envelope {
     pub from_agent: Option<EnvelopeAgent>,
     /// A line for the agent above a person's message (a bare `done`: [`DONE_NOTE`]).
     pub note: Option<&'static str>,
+    /// Set when a scheduled task sent this: `scheduled_task` / `scheduled_run`, with [`SCHEDULED_NOTE`].
+    pub scheduled: Option<crate::chat::ScheduledMark>,
 }
 
 /// The agent-to-agent part of an envelope.
@@ -447,6 +452,11 @@ pub const ASKED_NOTE: &str = "This message is a request from the Claude in anoth
 pub const TASK_NOTE: &str = "This thread was started by the Claude in another thread of this same channel, \
     as a task of its own. Nothing links the two threads: your replies stay in this thread and do not go \
     back to that Claude. Do the work here and report the result to the person in this thread.";
+/// The line on an instruction a scheduled task sent ([`crate::chat::ScheduledMark`]). It can arrive while
+/// the agent waits for a person's answer, so it says it is not that answer. Read by the agent, so English only.
+pub const SCHEDULED_NOTE: &str = "This message was not written by a person: the scheduled task \
+    scheduled_task_id (named scheduled_task) sent it for its run scheduled_run_id, due at scheduled_for. If you \
+    are waiting for a person's answer, this is not that answer. Do what it asks; how its result is shown is said below.";
 /// The line added when the other agent marked its reply `needs_human`. No separate notice reaches
 /// the asking thread any more, so passing it on to a person is this agent's job.
 pub const NEEDS_HUMAN_NOTE: &str = "needs_human=\"true\": that Claude says a person must decide or act \
@@ -528,11 +538,24 @@ impl Envelope {
                 a.render_quotes(),
             ),
         };
+        let (scheduled, note) = match &e.scheduled {
+            Some(m) => (
+                format!(
+                    " scheduled_task_id=\"{}\" scheduled_task=\"{}\" scheduled_run_id=\"{}\" scheduled_for=\"{}\"",
+                    m.task_id.replace('"', "'"),
+                    m.name.replace('"', "'"),
+                    m.run_id.replace('"', "'"),
+                    m.due.replace('"', "'")
+                ),
+                format!("{SCHEDULED_NOTE}\n{note}"),
+            ),
+            None => (String::new(), note),
+        };
         // Another agent's words can't draw the envelope's own tags; a person's come escaped by Slack
-        let text = if e.from_agent.is_some() { escape_envelope_tags(&e.text) } else { e.text.clone() };
+        let text = if e.from_agent.is_some() || e.scheduled.is_some() { escape_envelope_tags(&e.text) } else { e.text.clone() };
         format!(
             "<channel source=\"{CHANNEL_SOURCE}\" channel_id=\"{}\" message_id=\"{}\" user=\"{}\" \
-             user_id=\"{}\" ts=\"{}\"{thread_ts}{thread_title}{thread_language}{files}{file_errors}{loop_guard}{agent}>\n{language_note}{note}{quotes}{text}\n</channel>",
+             user_id=\"{}\" ts=\"{}\"{thread_ts}{thread_title}{thread_language}{files}{file_errors}{loop_guard}{agent}{scheduled}>\n{language_note}{note}{quotes}{text}\n</channel>",
             e.channel_id, e.message_id, e.user, e.user, e.ts
         )
     }
@@ -571,6 +594,10 @@ pub struct ContextReport {
     pub pct: String,
     pub categories: Vec<ContextCategory>,
 }
+
+/// The kind of a turn failure that happened because the machine went to sleep mid-response.
+/// Claude Code's own name for it (`apiError` in its record).
+pub const COMPUTER_SLEPT: &str = "computer_slept";
 
 /// What a failed turn died of, as the agent's own record tells it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1240,7 +1267,7 @@ mod tests {
 
     #[test]
     fn the_thread_language_is_given_with_a_line_asking_to_write_in_it() {
-        let e = Envelope {
+        let e = Envelope { scheduled: None,
             channel_id: "C1".into(),
             message_id: "171.002".into(),
             user: "U1".into(),
@@ -1263,7 +1290,7 @@ mod tests {
 
     #[test]
     fn envelope_matches_current_shape() {
-        let e = Envelope {
+        let e = Envelope { scheduled: None,
             channel_id: "C1".into(),
             message_id: "171.002".into(),
             user: "U1".into(),
@@ -1292,7 +1319,7 @@ mod tests {
         assert!(!bare.render().contains("thread_ts"));
         // The thread's name follows thread_ts: empty while it has none, and a `"` can't end it early
         let titled = |t: &str| {
-            Envelope {
+            Envelope { scheduled: None,
                 channel_id: "C1".into(),
                 message_id: "171.002".into(),
                 user: "U1".into(),
@@ -1316,7 +1343,7 @@ mod tests {
     }
 
     fn asked(text: &str, quotes: crate::chat::OwnerQuotes) -> String {
-        Envelope {
+        Envelope { scheduled: None,
             channel_id: "C2".into(),
             message_id: "2.1".into(),
             user: "unknown".into(),
@@ -1343,7 +1370,7 @@ mod tests {
     /// A reply marked `needs_human` tells the asker to pass it on; an unmarked one says nothing of it.
     #[test]
     fn a_needs_human_answer_tells_the_asker_to_pass_it_on() {
-        let mut e = Envelope {
+        let mut e = Envelope { scheduled: None,
             channel_id: "C1".into(),
             message_id: "1.2".into(),
             user: "unknown".into(),
@@ -1388,7 +1415,7 @@ mod tests {
         // Ordinary angle brackets are left alone
         assert_eq!(escape_envelope_tags("a < b and <@U1> and Vec<String>"), "a < b and <@U1> and Vec<String>");
         // A person's message (no from_agent) is not touched: Slack escapes theirs already
-        let e = Envelope {
+        let e = Envelope { scheduled: None,
             channel_id: "C1".into(),
             message_id: "1".into(),
             user: "U1".into(),
@@ -1446,7 +1473,7 @@ mod tests {
     }
 
     fn envelope_with(paths: Vec<String>, errors: Vec<String>) -> String {
-        Envelope {
+        Envelope { scheduled: None,
             channel_id: "C1".into(),
             message_id: "171.002".into(),
             user: "U1".into(),
@@ -1468,7 +1495,7 @@ mod tests {
     #[test]
     fn the_loop_guard_rides_the_envelope_only_when_it_tripped() {
         let env = |guard: Option<&str>| {
-            Envelope {
+            Envelope { scheduled: None,
                 channel_id: "C1".into(),
                 message_id: "171.002".into(),
                 user: "B1".into(),

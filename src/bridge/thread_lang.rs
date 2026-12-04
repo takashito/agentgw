@@ -343,8 +343,12 @@ fn counts(text: &str) -> (usize, usize) {
             ) && *c != '・' && *c != 'ー'
         })
         .count();
+    // **A word is letters only**: a run with digits in it (a sign-in code, an id, a hash) is not
+    // English. Split at digits, `oybxvZi0R9JT7…` read as a dozen English words, and a pasted
+    // sign-in code turned a Japanese thread English (2026-12-04)
     let words = plain
-        .split(|c: char| !c.is_ascii_alphabetic() && c != '\'')
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '-')
+        .filter(|w| w.chars().all(|c| c.is_ascii_alphabetic() || c == '\'' || c == '-'))
         .filter(|w| w.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2)
         .count();
     (japanese, words)
@@ -396,6 +400,15 @@ mod tests {
         assert_eq!(detect("デプロイして"), Some(Lang::Ja));
         assert_eq!(detect("please deploy it now"), Some(Lang::En));
         assert_eq!(detect("fix `cargo test` and https://x.example/a 確認"), Some(Lang::Ja));
+    }
+
+    /// 2026-12-04: the Owner pasted a sign-in code in a Japanese thread, and it read as English.
+    #[test]
+    fn a_pasted_code_says_nothing_of_the_language() {
+        assert_eq!(detect("oybxvZi0R9JT7TVYOJvOZd4OnVf5FyFkTIU6wFaSsw6cZ3T4#Wu9_c7NLcoSTcfeGAf6I5Z9ImusLRjdREPKgQTpGs9I"), None);
+        assert_eq!(detect("a1b2c3 d4e5f6 g7h8i9 abc123"), None);
+        assert_eq!(detect("don't re-run it"), Some(Lang::En));
+        assert_eq!(detect("keep going"), None, "two words are too few");
     }
 
     /// A person's post with both languages makes the thread Japanese (any Japanese letter), but an
@@ -454,7 +467,7 @@ mod tests {
     }
 
     fn delivered(channel: &str, kind: crate::chat::DeliveryKind, text: &str) -> crate::chat::InboundMsg {
-        crate::bridge::asks::AgentDelivery {
+        crate::bridge::asks::AgentDelivery { scheduled: None,
             channel: channel.into(),
             thread_ts: "1.1".into(),
             ts: "1.2".into(),

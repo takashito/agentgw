@@ -186,6 +186,10 @@ pub enum Cmd {
     Routes,
     /// `machines` / `machine` — the gateway and every machine it knows, with where each can be reached.
     Machines,
+    /// `schedules` — the scheduled tasks, one line each. **The gateway answers it** (it keeps them).
+    Schedules,
+    /// `schedules <label>`: the tasks with that label.
+    SchedulesOf(String),
     /// `update [version]` — the gateway, then every machine one at a time. `None` = the latest release.
     /// **The gateway runs it**; wherever it is typed, it is passed up.
     Update(Option<String>),
@@ -200,7 +204,7 @@ impl Cmd {
     /// Name, synonyms and variants sit on one row, so neither `parse` nor `label` needs another table.
     /// The five that take arguments (`model` / `effort` / `mode` / `pwd` / access verbs) can't be recognised
     /// without reading the argument, so they are parsed separately below.
-    const WORDS: [(&str, &[&str], Cmd); 14] = [
+    const WORDS: [(&str, &[&str], Cmd); 15] = [
         // stop: word, `:shortcode:`, raw emoji — Slack's `text` may send any of them
         (
             "stop",
@@ -237,6 +241,7 @@ impl Cmd {
         // parsed by shape further down — the words here only match a message that is the word alone
         ("route", &["route"], Cmd::Routes),
         ("machines", &["machines", "machine"], Cmd::Machines),
+        ("schedules", &["schedules"], Cmd::Schedules),
     ];
 
     /// If the **whole** body is a command, return it. The five that need their argument read
@@ -284,6 +289,12 @@ impl Cmd {
                 _ => None,
             }));
         }
+        // `schedules <label>`: one word (labels are one word)
+        if let Some(args) = msg.verb_args("schedules")
+            && let [label] = args.as_slice()
+        {
+            return Some(Cmd::SchedulesOf(label.clone()));
+        }
         Self::owner(msg).map(Cmd::Owner)
     }
 
@@ -310,6 +321,7 @@ impl Cmd {
             Cmd::Route(_) => "route",
             Cmd::Routes => "route",
             Cmd::Machines => "machines",
+            Cmd::Schedules | Cmd::SchedulesOf(_) => "schedules",
             Cmd::Update(_) => "update",
             Cmd::RenameMachine(_) => "rename-machine",
             Cmd::Owner(oc) => return format!("owner-command '{}'", oc.verb),
@@ -987,6 +999,25 @@ impl Bridge {
                     let text = crate::t!(
                         "This machine works on its own — there are no other machines.",
                         "このマシンは単独で動いていて、ほかのマシンはありません。"
+                    );
+                    self.post(&msg.channel, root_ts, text, key);
+                }
+            }
+            // Same: only the gateway keeps the scheduled tasks
+            Cmd::Schedules | Cmd::SchedulesOf(_) => {
+                ctx.info("bridge", &format!("slack-events: schedules command msg={}", msg.ts));
+                let label = if let Cmd::SchedulesOf(l) = &cmd { l.clone() } else { String::new() };
+                if !self.ask_the_gateway(
+                    crate::bridge::gateway::link::LinkFrame::Schedules {
+                        channel: msg.channel.clone(),
+                        thread_ts: root_ts.to_string(),
+                        label,
+                    },
+                    &ctx,
+                ) {
+                    let text = crate::t!(
+                        "Scheduled tasks are kept by a gateway; this machine has none.",
+                        "定期タスクはゲートウェイが持ちます。このマシンにはありません。"
                     );
                     self.post(&msg.channel, root_ts, text, key);
                 }

@@ -119,7 +119,10 @@ pub fn envelope_guarded(
     // from_channel / from_thread — nothing to answer to), with a line saying so. Its words are still
     // another agent's, so they cannot draw the envelope's own tags
     let task = msg.from_agent.as_ref().is_some_and(|o| o.kind == crate::chat::DeliveryKind::Task);
+    // A scheduled task's instruction: a task with its own line instead of TASK_NOTE
+    let scheduled = msg.from_agent.as_ref().and_then(|o| o.scheduled.clone());
     Envelope {
+        scheduled: scheduled.clone(),
         loop_guard,
         thread_title: Some(title.unwrap_or_default().to_string()),
         // What people in the thread speak, so the agent writes in it (`thread_lang`)
@@ -150,7 +153,9 @@ pub fn envelope_guarded(
         }),
         // Only a person's bare `done` that got this far: the agent is running and decides (see
         // `handle_command`)
-        note: if task {
+        note: if scheduled.is_some() {
+            None
+        } else if task {
             Some(crate::agent::TASK_NOTE)
         } else {
             (msg.from_agent.is_none() && crate::bridge::command::Message::new(&msg.text, None).is("done"))
@@ -494,6 +499,17 @@ impl Bridge {
             );
             return;
         }
+        // The Owner wrote in a thread: the To-dos put there for them before this post are done
+        if !msg.is_bot
+            && msg.reaction.is_none()
+            && msg.deleted_ts.is_none()
+            && msg.edited.is_none()
+            && !self.access.owner.is_empty()
+            && msg.user.as_deref() == Some(self.access.owner.as_str())
+            && let Some(root) = msg.thread_ts.as_deref()
+        {
+            self.owner_todo_owner_wrote(&msg.channel, root, &msg.ts);
+        }
         // A command is a **button**: it works when pressed or not at all.
         // Slack delivers posts made while the Bridge was down in a batch on reconnect, so an `exit`
         // the sender gave up on long ago arrives and says goodbye a second time. Drop it before
@@ -785,7 +801,7 @@ impl Bridge {
         if self.deps.clock.now_ms() < self.limited_until_ms {
             let text = super::turn::limited_notice(self.limited_until_ms);
             // A request from another channel's agent is turned away too: that agent hears why
-            if from_agent.as_ref().is_some_and(|o| o.kind == crate::chat::DeliveryKind::Ask) {
+            if from_agent.as_ref().is_some_and(|o| matches!(o.kind, crate::chat::DeliveryKind::Ask | crate::chat::DeliveryKind::Task)) {
                 self.ledger.track_from_agent(&key, &msg.ts);
                 self.tell_asker(&key, "refused", "usage limit".into());
             }
@@ -809,6 +825,11 @@ impl Bridge {
                 if let Some(t) = from_agent.as_ref().and_then(|o| o.auto_title.as_ref()) {
                     self.rename_thread(&key, crate::bridge::state::TitleAsk::auto(t), &ctx(None)).await;
                 }
+            }
+            // A scheduled task's instruction: owed to the gateway, which hears how it ended (a reply,
+            // a failure, a refusal) as it does for an ask
+            Some(crate::chat::DeliveryKind::Task) if from_agent.as_ref().is_some_and(|o| o.scheduled.is_some()) => {
+                self.ledger.track_from_agent(&key, &msg.ts);
             }
             // Work from another thread of this channel: owed to the person here, like their own message
             Some(crate::chat::DeliveryKind::Task) => {
@@ -865,7 +886,43 @@ impl Bridge {
         // envelope exists), so store it in the ledger **here**, once built; every delivery path below comes after this
         self.ledger.remember_envelope(&key, &msg.ts, &envelope);
         // Resolve the same way as pwd
-        let (cwd, home_fallback) = self.thread_cwd(&root_ts, &msg.channel);
+        let (mut cwd, mut home_fallback) = self.thread_cwd(&root_ts, &msg.channel);
+        let scheduled = from_agent.as_ref().and_then(|o| o.scheduled.clone());
+        // The conversation a quiet run in an existing thread starts from (a copy of it)
+        let mut fork_from: Option<String> = None;
+        if let Some(m) = &scheduled {
+            // No agent here yet (on the gateway the thread already has a row: its route)
+            let fresh = self.threads.get(&root_ts).and_then(|e| e.agent_id.as_ref()).is_none();
+            // A quiet run in an existing thread starts from a copy of that thread's conversation, in its folder
+            let from = m.fork_from.as_ref().filter(|_| fresh).map(|t| {
+                self.threads.get(t).and_then(|e| e.agent_id.clone().map(|sid| (sid, e.repo_path.clone())))
+            });
+            // A run meant to carry on (or copy) a conversation, with none to carry on: starting a new one
+            // would be work nobody asked for. Refused, and the gateway says why
+            let resumes_nothing = m.resume_only && fresh;
+            if resumes_nothing || matches!(from, Some(None)) {
+                ctx(None).info("bridge", &format!("scheduled run {}: no conversation to carry on", m.run_id));
+                self.tell_asker(&key, "refused", crate::chat::SCHEDULED_NO_RECORD.to_string());
+                self.settle_told(&key);
+                return;
+            }
+            // A scheduled task run in a machine's folder: a new thread starts there
+            if let Some(folder) = m.folder.as_ref().filter(|_| self.threads.get(&root_ts).and_then(|e| e.repo_path.as_ref()).is_none()) {
+                cwd = folder.clone();
+                home_fallback = false;
+            }
+            // A quiet run set to a channel works in that channel's folder
+            if let Some(ch) = m.folder_of.as_ref().filter(|_| fresh) {
+                (cwd, home_fallback) = self.thread_cwd(&root_ts, ch);
+            }
+            if let Some(Some((sid, folder))) = from {
+                fork_from = Some(sid);
+                if let Some(folder) = folder {
+                    cwd = folder;
+                    home_fallback = false;
+                }
+            }
+        }
         // About to start an agent in a registered folder that has gone away: tmux would quietly start it
         // in the home directory instead, working somewhere nobody asked for. Say so and stop
         if !home_fallback
@@ -887,8 +944,9 @@ impl Bridge {
             return;
         }
 
-        // A new thread checks the pool before a cold spawn. If it's empty, fall through to decide below
-        if bridge::Threads::should_claim_pool(entry.as_ref()) {
+        // A new thread checks the pool before a cold spawn. If it's empty, fall through to decide below.
+        // A copy of a thread's conversation is never a pool agent: it starts from that conversation
+        if bridge::Threads::should_claim_pool(entry.as_ref()) && fork_from.is_none() {
             let key_pool = bridge::PoolKey::of_cwd(&cwd);
             if let Some(claimed) = self.claim_pool_worker(&key_pool) {
                 // Same topic as SpawnNew (trimmed, first 60 characters, counted in chars)
@@ -909,6 +967,9 @@ impl Bridge {
                     &key,
                     &ctx(None),
                 );
+                if assigned.is_ok() {
+                    self.schedule_started(scheduled.as_ref(), &root_ts);
+                }
                 // Assignment itself can fail before any delivery starts (threads.json, the pool). The
                 // message is already queued, so say so and leave it for the next tick
                 if let Err(e) = assigned {
@@ -952,7 +1013,8 @@ impl Bridge {
                     session_id: sid.clone().into(),
                     cwd: cwd.clone(),
                     prompt: Some(envelope.clone()),
-                    resume_from: None,
+                    resume_from: fork_from.clone().map(SessionId::from),
+                    fork: fork_from.is_some(),
                     // The window name comes from the session_id **just chosen** (the thread has no window name yet)
                     window: SessionId::from(sid.clone()).window_name(),
                     state,
@@ -962,6 +1024,7 @@ impl Bridge {
                     moved_from: None,
                 };
                 self.spawn_worker(&req, &key, &ctx(Some(&sid)), &sid);
+                self.schedule_started(scheduled.as_ref(), &root_ts);
             }
             Dispatch::SpawnResume(sid) => {
                 let Some((hooks_file, mcp)) = self.write_agent_files(&sid, &ctx(Some(&sid))) else {
@@ -973,6 +1036,7 @@ impl Bridge {
                     prompt: Some(envelope.clone()),
                     // To continue, reopen the same session_id with `--resume`
                     resume_from: Some(sid.clone().into()),
+                    fork: false,
                     window: SessionId::from(sid.clone()).window_name(),
                     state,
                     hooks_file,
@@ -982,6 +1046,7 @@ impl Bridge {
                     moved_from: self.threads.get(&root_ts).and_then(|e| e.moved_from.clone()),
                 };
                 self.spawn_worker(&req, &key, &ctx(Some(&sid)), &sid);
+                self.schedule_started(scheduled.as_ref(), &root_ts);
                 if req.moved_from.is_some()
                     && let Some(e) = self.threads.entries.get_mut(&root_ts)
                 {
@@ -994,11 +1059,9 @@ impl Bridge {
             Dispatch::Deliver => {
                 // **Queue first, hand over second.** The queue is the record of what has not been
                 // confirmed; a delivery that never reports leaves the message there for the next tick
-                self.pending
-                    .entry(root_ts.clone())
-                    .or_default()
-                    .push(msg.clone());
+                self.queue_pending(&key, &root_ts, msg.clone(), &ctx(None));
                 self.start_delivery(&target, &key, &root_ts, &ctx(None));
+                self.schedule_started(scheduled.as_ref(), &root_ts);
                 ctx(entry.as_ref().and_then(|e| e.agent_id.as_deref())).info(
                     "bridge",
                     &format!(
@@ -1009,10 +1072,8 @@ impl Bridge {
                 handed_off = true;
             }
             Dispatch::Queue => {
-                self.pending
-                    .entry(root_ts.clone())
-                    .or_default()
-                    .push(msg.clone());
+                self.queue_pending(&key, &root_ts, msg.clone(), &ctx(None));
+                self.schedule_started(scheduled.as_ref(), &root_ts);
                 ctx(None).info("bridge", "worker still starting — queued");
             }
         }
@@ -1592,6 +1653,7 @@ impl Bridge {
             cwd,
             prompt: Some(prompt),
             resume_from: Some(sid.clone().into()),
+            fork: false,
             window: SessionId::from(sid.clone()).window_name(),
             state: WorkerState::Absent,
             hooks_file,
@@ -1899,6 +1961,62 @@ impl Bridge {
     /// Delivery sleeps (up to 1.2 s, pressing Enter until the input box empties), and the loop answers
     /// hooks — the `PreToolUse` budget is 3 s — so it cannot be done here. One per window: a second text
     /// arriving mid-delivery would interleave in the agent's input box.
+    /// A scheduled run reached its agent (spawned, or queued for a live one): the gateway hears which
+    /// Claude Code session it is in, so the run can be traced to that conversation's record.
+    fn schedule_started(&self, mark: Option<&crate::chat::ScheduledMark>, root_ts: &str) {
+        let Some(m) = mark else { return };
+        let sid = self.threads.get(root_ts).and_then(|e| e.agent_id.clone()).unwrap_or_default();
+        LogCtx { session_id: Some(sid.clone()), thread_key: None }.info("bridge", &format!("scheduled run started run={} session={sid}", m.run_id));
+        self.schedule_event(&m.run_id, "started", &sid);
+    }
+
+    /// Tell the gateway about one scheduled run (`started` with its session, or `replaced`).
+    pub(super) fn schedule_event(&self, run_id: &str, event: &str, session_id: &str) {
+        let Some(up) = &self.ask_gateway else { return };
+        let _ = up.send(crate::bridge::gateway::link::LinkFrame::ScheduleEvent {
+            run_id: run_id.to_string(),
+            event: event.to_string(),
+            session_id: session_id.to_string(),
+        });
+    }
+
+    /// Put `msg` at the end of its thread's queue. A scheduled task's instruction **replaces** an earlier
+    /// run of the same task still waiting there (not the one being handed over right now), so a long
+    /// turn does not pile up the same instruction: the newer run stands for both.
+    fn queue_pending(&mut self, key: &ThreadKey, root_ts: &str, msg: InboundMsg, ctx: &LogCtx) {
+        let mark_of = |m: &InboundMsg| m.from_agent.as_ref().and_then(|o| o.scheduled.clone());
+        if let Some(id) = mark_of(&msg).map(|m| m.task_id) {
+            let in_flight: Vec<String> = self.delivering.values().map(|d| d.msg_ts.clone()).collect();
+            let mut dropped = Vec::new();
+            let mut runs = Vec::new();
+            if let Some(q) = self.pending.get_mut(root_ts) {
+                q.retain(|m| {
+                    let mark = mark_of(m);
+                    let same = mark.as_ref().is_some_and(|k| k.task_id == id) && !in_flight.contains(&m.ts);
+                    if same {
+                        dropped.push(m.ts.clone());
+                        runs.extend(mark.map(|k| k.run_id));
+                    }
+                    !same
+                });
+            }
+            if !dropped.is_empty() {
+                for ts in &dropped {
+                    self.pending_envelopes.remove(ts);
+                }
+                self.ledger.disposed(key, &dropped);
+                for run in runs {
+                    self.schedule_event(&run, "replaced", "");
+                }
+                ctx.info(
+                    "bridge",
+                    &format!("scheduled task {id}: run {} replaces the waiting one(s) [{}]", msg.ts, dropped.join(",")),
+                );
+            }
+        }
+        self.pending.entry(root_ts.to_string()).or_default().push(msg);
+    }
+
     pub(super) fn start_delivery(
         &mut self,
         window: &str,
@@ -2261,7 +2379,7 @@ mod tests {
     /// line saying so: nothing names a thread to answer to, and the other agent's words stay escaped.
     #[test]
     fn a_task_from_the_own_channel_names_no_thread_to_answer() {
-        let m: InboundMsg = crate::bridge::asks::AgentDelivery {
+        let m: InboundMsg = crate::bridge::asks::AgentDelivery { scheduled: None,
             channel: "C1".into(),
             thread_ts: "2.2".into(),
             ts: "2.2".into(),

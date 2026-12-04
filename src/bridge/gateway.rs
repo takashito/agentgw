@@ -27,6 +27,8 @@ pub mod stalls;
 pub mod nudges;
 pub mod plan_reports;
 pub mod sweep;
+pub mod held;
+pub mod schedules;
 
 pub mod link {
     //! The Relay ⇄ Bridge link protocol — the frames carried over WebSocket and the connection
@@ -229,6 +231,10 @@ pub mod link {
             /// old to say would drop those frames unread, so the gateway refuses to send it asks.
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             asks: bool,
+            /// It runs scheduled tasks' runs (`ScheduledMark`, quiet channels). A machine too old to say
+            /// would take a quiet run as a real channel and never answer, so it gets none.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            schedules: bool,
             /// Seconds since its process started. A machine that has just started posts its own
             /// online notice, so the gateway does not also say it is connected again. Absent from an
             /// older machine.
@@ -280,6 +286,14 @@ pub mod link {
         },
         /// `machines`, asked from a machine — same reason as [`LinkFrame::Routes`].
         Machines { channel: String, thread_ts: String },
+        /// `schedules`, asked from a machine: the gateway posts the list there.
+        Schedules {
+            channel: String,
+            thread_ts: String,
+            /// One label: only its tasks (empty = all).
+            #[serde(default, skip_serializing_if = "String::is_empty")]
+            label: String,
+        },
         /// machine → gateway: an agent asks the agent in another channel for something (`ask_channel`).
         /// `to_thread` is a follow-up in a thread it asked before. Answered with [`LinkFrame::AskAnswer`].
         AskChannel {
@@ -338,6 +352,12 @@ pub mod link {
         ReadActivity { req_id: String, channel: String, thread_ts: String },
         /// machine → gateway: the answer (see `bridge::activity::ActivityBook::snapshot`).
         ActivityRead { req_id: String, activity: serde_json::Value },
+        /// gateway → machine: an excerpt of one Claude Code session's conversation record (a scheduled
+        /// run's, for `schedule_runs`). Answered with [`LinkFrame::ActivityRead`].
+        ReadTranscript { req_id: String, session_id: String },
+        /// machine → gateway: one scheduled run reached its agent (`started`, with the Claude Code
+        /// session it is in) or was replaced by a newer run of its task waiting in the same thread.
+        ScheduleEvent { run_id: String, event: String, #[serde(default, skip_serializing_if = "String::is_empty")] session_id: String },
         /// machine → gateway: the channels an agent may ask (`list_channels`). Answered with [`LinkFrame::AskAnswer`].
         ListChannels {
             req_id: String,
@@ -369,6 +389,15 @@ pub mod link {
         /// machine → gateway: add apps, bots or the Owner to a channel the bot is in (`invite_to_channel`).
         /// `users` are IDs or names. Answered with [`LinkFrame::AskAnswer`].
         InviteToChannel { req_id: String, channel_id: String, users: Vec<String> },
+        /// machine → gateway: an agent adds, removes, turns on or off, or lists scheduled tasks
+        /// (`schedule_<action>`, `args` as the tool got them). Answered with [`LinkFrame::AskAnswer`].
+        Schedule {
+            req_id: String,
+            from_channel: String,
+            from_thread: String,
+            action: String,
+            args: serde_json::Value,
+        },
         /// gateway → machine: the answer to an agent's ask ([`LinkFrame::AskChannel`], [`LinkFrame::ListChannels`],
         /// [`LinkFrame::SetChannelInfo`], [`LinkFrame::CreateChannel`], [`LinkFrame::JoinChannel`],
         /// [`LinkFrame::InviteToChannel`]),
@@ -1123,6 +1152,9 @@ pub(crate) fn secret_eq(a: &str, b: &str) -> bool {
 
 // ── Section 3: who is connected right now (connection book) ───────────────────────────
 
+/// What [`Conn::ping`] puts in the queue: not a frame (frames are JSON), read by the writer as a Ping.
+pub const PING_MARK: &str = "\u{0}ping:";
+
 /// The writer side of one link. It's only "somewhere to throw strings" — the connection book knows no sockets,
 /// so tests run without them.
 #[derive(Clone)]
@@ -1136,6 +1168,12 @@ impl Conn {
     /// Send one frame. `false` = that link is already dead (the receiver is gone).
     pub fn send(&self, frame: &link::LinkFrame) -> bool {
         self.0.send(link::encode(frame)).is_ok()
+    }
+
+    /// Send a numbered Ping after what was sent so far: the machine's Pong with that number says it
+    /// has read all of it (see [`held`]). Rides the same queue as the frames, so it keeps their order.
+    pub fn ping(&self, n: u64) -> bool {
+        self.0.send(format!("{PING_MARK}{n}")).is_ok()
     }
 
     /// **Is it the same link** (identity, not content equality). The key that keeps an old link's
@@ -1245,6 +1283,12 @@ impl LinkServer {
     pub fn send_to(&self, bridge_id: &str, frame: &link::LinkFrame) -> bool {
         let conn = self.bridges.lock().unwrap_or_else(|e| e.into_inner()).get(bridge_id).cloned();
         conn.is_some_and(|c| c.send(frame))
+    }
+
+    /// A numbered Ping to one machine, after what was sent to it so far ([`Conn::ping`]).
+    pub fn ping_to(&self, bridge_id: &str, n: u64) -> bool {
+        let conn = self.bridges.lock().unwrap_or_else(|e| e.into_inner()).get(bridge_id).cloned();
+        conn.is_some_and(|c| c.ping(n))
     }
 
     fn names(bridges: &HashMap<String, Conn>) -> String {
@@ -2491,10 +2535,101 @@ pub fn update_failure_line(goal: &str, id: &str, why: &str) -> String {
     format!("⚠️ *{id}* was not updated to v{goal}: {why}")
 }
 
+/// The one message of a catch-up (one machine that came back on an old build), from its step.
+/// **Pure function.**
+pub fn catch_up_text(id: &str, from: &str, goal: &str, state: &str, note: &str) -> String {
+    use crate::bridge::state::RolloutStep as S;
+    let from = if from.is_empty() { "?" } else { from };
+    match state {
+        S::DONE => crate::t!(
+            "Updated {id}'s agentgw to the new build ({goal}).",
+            "{id} の agentgw を新しい版({goal})に入れ替えました"
+        ),
+        S::PENDING | S::UPDATING => crate::t!(
+            "{id}'s agentgw connected with an old build ({from}). Updating it to the new build ({goal}).",
+            "{id} の agentgw が古い版({from})でつながったので、新しい版({goal})に入れ替えています"
+        ),
+        S::OFFLINE => catch_up_failure_line(id, from, goal, &crate::t!("it went offline", "オフラインになった")),
+        S::TOO_OLD => catch_up_failure_line(
+            id,
+            from,
+            goal,
+            &crate::t!("it is too old to update itself", "古くて自分では入れ替えられない"),
+        ),
+        _ => catch_up_failure_line(id, from, goal, &update_reason(note)),
+    }
+}
+
+/// The post when a catch-up failed. `why` is already in people's words ([`update_reason`]).
+pub fn catch_up_failure_line(id: &str, from: &str, goal: &str, why: &str) -> String {
+    crate::t!(
+        "Could not update {id}'s agentgw to the new build ({goal}). Reason: {why}. It is still running the old build ({from}).",
+        "{id} の agentgw を新しい版({goal})に入れ替えられませんでした。理由: {why}。古い版({from})のまま動いています"
+    )
+}
+
+/// Why an update failed, in people's words, from what the machine or the rollout said (English
+/// text from code, kept as it was in the log). **The fixed list people may see** — anything else is
+/// "something else", and the log has the details.
+pub fn update_reason(raw: &str) -> String {
+    let has = |p: &str| raw.contains(p);
+    if has("checksum mismatch") || has("does not hold a checksum") {
+        crate::t!("the download's checksum did not match", "落とした物のハッシュが合わない")
+    } else if has("the download says") {
+        crate::t!(
+            "the download is not the build it was named as",
+            "落とした物が、名指しされた版ではない"
+        )
+    } else if has("the download does not run") {
+        crate::t!("the download would not run", "落とした物が動かない")
+    } else if has("this build is for") || has("no build for its kind") || has("does not say which build") {
+        crate::t!(
+            "there is no build for its kind of machine (OS and CPU)",
+            "このマシンの種類(OS・CPU)用の版が無い"
+        )
+    } else if has("older version") {
+        crate::t!(
+            "the new build has an older version number than the one it runs",
+            "新しい版の番号が、今の版より古い"
+        )
+    } else if has("could not reach it") {
+        crate::t!("the gateway could not reach it", "ゲートウェイからの知らせが届かなかった")
+    } else if has("cannot tell where the gateway is") || has("download failed") || has("cannot run curl") {
+        crate::t!(
+            "it could not fetch the new build from the gateway",
+            "ゲートウェイから新しい版を落とせなかった"
+        )
+    } else if has("cannot put the new binary") || has("cannot keep the old binary") || has("cannot copy the download")
+        || has("cannot make the download executable") || has("cannot move")
+    {
+        crate::t!("it could not replace its program file", "プログラムのファイルを置き換えられなかった")
+    } else if has("did not come back") || has("5分以内") {
+        crate::t!(
+            "it did not come back on the new build within 5 minutes",
+            "5分以内に新しい版で戻ってこなかった"
+        )
+    } else if has("went back to") {
+        crate::t!(
+            "the new build would not start, so it went back to the old one",
+            "新しい版が起動しなかったので、古い版に戻した"
+        )
+    } else {
+        crate::t!(
+            "something else went wrong (the machine's log has the details)",
+            "そのほかの失敗(詳しくはマシンのログ)"
+        )
+    }
+}
+
 /// The progress message of an `update`, redrawn from the rollout each time (so the process that
 /// finishes draws the same message the one that started did). **Pure function.**
 pub fn rollout_text(r: &crate::bridge::state::Rollout, me: &str, finished: bool) -> String {
     use crate::bridge::state::RolloutStep as S;
+    if r.catch_up {
+        if let Some(s) = r.machines.first() {
+            return catch_up_text(&s.id, &s.from, r.goal(), &s.state, &s.note);
+        }
+    }
     // The build when the rollout knows it — a local one has no other name
     let goal = r.goal().to_string();
     let t = &goal;
@@ -2756,9 +2891,16 @@ pub struct Fleet {
     /// Machines whose link dropped, and when. Their asks are only given up once they stay away past
     /// [`ASK_OFFLINE_GRACE_MS`] — a restart or an update drops the link for a moment, workers and all intact.
     pub departed: std::sync::Mutex<HashMap<String, u64>>,
+    /// Asks whose agents were told their machine went offline, by machine: (channel, thread, asking
+    /// channel, asking thread). Told again when the machine is back. Memory only.
+    pub offline_told: std::sync::Mutex<HashMap<String, Vec<(String, String, String, String)>>>,
+    /// Requests from agents kept until their machine has read them: held while it is offline (see [`held`]).
+    pub held: std::sync::Mutex<held::HeldBook>,
     /// Machines that said they take asks (in their `MachineVersion`). Memory only: every machine says
     /// it again on each connect.
     pub ask_capable: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Machines that said they run scheduled tasks' runs (`MachineVersion.schedules`).
+    pub schedule_capable: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Catching up machines that come back behind the gateway (see [`CatchUp`]).
     pub catch_up: CatchUp,
     /// Held while owed stops are being sent again ([`Fleet::resend_stops`]): two machines reporting
@@ -2774,6 +2916,8 @@ pub struct Fleet {
     /// Stops in asked threads already told to the threads that asked (see [`stalls`]). Memory only.
     pub stalls: std::sync::Mutex<stalls::StallBook>,
     pub nudges: std::sync::Mutex<nudges::NudgeBook>,
+    /// Scheduled tasks and their runs in progress (see [`schedules`]).
+    pub schedules: std::sync::Mutex<schedules::ScheduleBook>,
     /// The ask boards in the threads that asked (see [`board`]).
     pub boards: std::sync::Mutex<board::BoardBook>,
 }
@@ -2789,20 +2933,21 @@ pub struct Fleet {
 /// rollout already tried count as tried too: the ones that failed there were told once already.
 #[derive(Default)]
 pub struct CatchUp {
-    /// What each machine said it runs on the link it has now (its `MachineVersion`). Dropped when
-    /// the link goes, so a machine is judged on what it says when it is back, never on an old record.
-    reported: std::sync::Mutex<HashMap<String, String>>,
-    /// The version each machine was already sent to.
+    /// What each machine said it runs on the link it has now (its `MachineVersion`): version and
+    /// build. Dropped when the link goes, so a machine is judged on what it says when it is back,
+    /// never on an old record.
+    reported: std::sync::Mutex<HashMap<String, (String, String)>>,
+    /// What each machine was already sent to: the gateway's build, or its version when it has none.
     tried: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl CatchUp {
     /// A machine said what it runs.
-    pub fn reported(&self, id: &str, version: &str) {
+    pub fn reported(&self, id: &str, version: &str, build: &str) {
         self.reported
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), version.to_string());
+            .insert(id.to_string(), (version.to_string(), build.to_string()));
     }
 
     /// A machine's link is gone.
@@ -2810,31 +2955,63 @@ impl CatchUp {
         self.reported.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
     }
 
-    /// A rollout to `version` told this machine to update (whatever came of it).
-    pub fn tried(&self, id: &str, version: &str) {
+    /// A rollout to `goal` (its build, else its version) told this machine to update (whatever came of it).
+    pub fn tried(&self, id: &str, goal: &str) {
         self.tried
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), version.to_string());
+            .insert(id.to_string(), goal.to_string());
     }
 
-    /// The next connected machine behind `mine` that was not sent to `mine` yet, with the version
-    /// it runs — **marked as tried**. `None` = nobody to catch up.
-    pub fn next(&self, mine: &str, connected: &[String]) -> Option<(String, String)> {
+    /// The next connected machine behind the gateway (`mine` version, `my_build` label) that was not
+    /// sent there yet, with what it runs (its build, else its version) — **marked as tried**.
+    /// `None` = nobody to catch up.
+    ///
+    /// Behind = an older version, or **the same version on another build** (a deploy it was away for).
+    /// **Never one on a newer version**: the fleet does not go down to the gateway.
+    pub fn next(&self, mine: &str, my_build: &str, past: &[String], connected: &[String]) -> Option<(String, String)> {
+        let goal = if my_build.is_empty() { mine } else { my_build };
         let reported = self.reported.lock().unwrap_or_else(|e| e.into_inner());
         let mut tried = self.tried.lock().unwrap_or_else(|e| e.into_inner());
         let (id, from) = reported
             .iter()
-            .filter(|(id, v)| {
+            .filter(|(id, (v, b))| {
                 connected.contains(id)
-                    && crate::setup::update::older(v, mine)
-                    && tried.get(*id).map(String::as_str) != Some(mine)
+                    && behind(v, b, mine, my_build, past)
+                    && tried.get(*id).map(String::as_str) != Some(goal)
             })
             .min_by(|a, b| a.0.cmp(b.0))
-            .map(|(id, v)| (id.clone(), v.clone()))?;
-        tried.insert(id.clone(), mine.to_string());
+            .map(|(id, (v, b))| (id.clone(), if b.is_empty() { v.clone() } else { b.clone() }))?;
+        tried.insert(id.clone(), goal.to_string());
         Some((id, from))
     }
+}
+
+/// Whether a machine on `version` / `build` is behind a gateway on `mine` / `my_build`: an older
+/// version, or the same version on a build the fleet ran before (`past`). **A build of the same
+/// version the fleet never ran is left alone** — someone put it on that machine to try it, and it
+/// may well be newer than the gateway's.
+pub fn behind(version: &str, build: &str, mine: &str, my_build: &str, past: &[String]) -> bool {
+    use crate::setup::update::older;
+    if older(version, mine) {
+        return true;
+    }
+    version == mine && !my_build.is_empty() && build != my_build && past.iter().any(|p| p == build)
+}
+
+/// The builds the fleet ran before, after a rollout to `goal`: the old list, then what each machine
+/// was on when the rollout reached it. Only labels, never `goal` itself, each once, the last 100.
+pub fn past_builds(old: &[String], r: &crate::bridge::state::Rollout) -> Vec<String> {
+    let goal = r.goal();
+    let mut out: Vec<String> = vec![];
+    for b in old.iter().chain(r.machines.iter().map(|s| &s.from)) {
+        if b.contains('+') && b != goal {
+            out.retain(|x| x != b);
+            out.push(b.clone());
+        }
+    }
+    let skip = out.len().saturating_sub(100);
+    out.split_off(skip)
 }
 
 /// The bot being brought into channels. **Memory only**: a restart forgets which channels were asked
@@ -2875,6 +3052,19 @@ fn with_auto_title(mut out: serde_json::Value, auto: Option<crate::chat::AutoTit
 ///
 /// The title shows only when the asking agent gave one: one made from the first line would only
 /// repeat the line right below it.
+/// The `ask_channel` result for a request held for an offline machine.
+fn held_result(thread: &str, permalink: &str, machine: &str, until: u64) -> serde_json::Value {
+    let until = crate::clock::iso8601_shown(until);
+    serde_json::json!({
+        "thread_ts": thread,
+        "permalink": permalink,
+        "status": "held",
+        "machine": machine,
+        "held_until": until,
+        "note": crate::bridge::asks::held_note(machine, &until),
+    })
+}
+
 fn ask_heading(title: Option<&str>, from_channel: &str, line_link: &str, follow_up: bool) -> String {
     match (follow_up, title) {
         (true, Some(title)) => crate::t!(
@@ -2960,14 +3150,31 @@ impl Fleet {
     /// The rollout is over: **remove** it from access.json. `edit_access` can't — a save leaves out
     /// an empty field, and leaving it out leaves the old value on disk.
     async fn end_update(&self, r: &crate::bridge::state::Rollout) {
-        // The builds it handed out are nobody's now
+        use crate::bridge::state::{LocalBuilds, Rollout};
+        // **The builds of an `update local` are kept** for the machines that were away (see
+        // `catch_up_one`); the ones they replace, or that a release made stale, are nobody's now.
+        // A catch-up hands out the kept ones, so it changes nothing
         let store = crate::files::Store::at(&self.dir);
-        for id in r.files.values() {
-            store.remove(id);
+        let last = self.access().last_local;
+        // A release keeps only the list of past builds (its own binaries come from GitHub)
+        let past = past_builds(last.as_ref().map_or(&[][..], |l| &l.past[..]), r);
+        let keep: Option<LocalBuilds> = match (r.catch_up, r.source == Rollout::LOCAL) {
+            (true, _) => last.clone(),
+            (false, true) => Some(LocalBuilds { build: r.build.clone(), files: r.files.clone(), past, ..Default::default() }),
+            (false, false) => Some(LocalBuilds { past, ..Default::default() }),
+        };
+        let kept: Vec<&String> = keep.iter().flat_map(|k| k.files.values()).collect();
+        for id in r.files.values().chain(last.iter().flat_map(|l| l.files.values())) {
+            if !kept.contains(&id) {
+                store.remove(id);
+            }
         }
         let cleared = {
             let _one = EDITING.lock().unwrap_or_else(|e| e.into_inner());
-            self.dir.patch_json("access.json", "update", serde_json::Value::Null)
+            let value = keep.as_ref().map_or(serde_json::Value::Null, |k| serde_json::json!(k));
+            self.dir
+                .patch_json("access.json", "lastLocal", value)
+                .and_then(|_| self.dir.patch_json("access.json", "update", serde_json::Value::Null))
         };
         if let Err(e) = cleared {
             rlog("error", &format!("could not save access.json: {e}"));
@@ -3191,6 +3398,10 @@ impl Fleet {
         });
         // Replies that waited for an asking machine to come back
         self.catch_up_asks().await;
+        // Requests held while it was away, and the ones it did not confirm, go now
+        let handed = self.hand_held(bridge_id).await;
+        // The agents told this machine went offline hear it is back
+        self.asks_machine_back(bridge_id, &handed).await;
         (conn, rx)
     }
 
@@ -3254,6 +3465,7 @@ impl Fleet {
                 self.post_home(&line).await;
             }
             self.asks_check_departed(now_ms()).await;
+            self.held_expire(now_ms()).await;
             n += 1;
             if n % 5 == 0 {
                 self.send_owner_if_changed();
@@ -4021,6 +4233,7 @@ impl Fleet {
             F::ProjectSet { channel, thread_ts, .. }
             | F::Routes { channel, thread_ts }
             | F::Machines { channel, thread_ts }
+            | F::Schedules { channel, thread_ts, .. }
             | F::SetHome { channel, thread_ts }
             | F::PwdOn { channel, thread_ts, .. }
             | F::StartUpdate { channel, thread_ts, .. }
@@ -4091,6 +4304,10 @@ impl Fleet {
                     rlog("error", &format!("could not post to {channel}: {e}"));
                 }
             }
+            link::LinkFrame::Schedules { channel, thread_ts, label } => {
+                let text = crate::bridge::thread_lang::scoped(&channel, &thread_ts, self.schedules_text(Some(label.as_str()).filter(|l| !l.is_empty()))).await;
+                self.post(&channel, Some(&thread_ts), &text).await;
+            }
             link::LinkFrame::SetHome {
                 channel,
                 thread_ts,
@@ -4124,20 +4341,26 @@ impl Fleet {
                 self.assign_project(&channel, &thread_ts, &machine, path, thread_only, false)
                     .await
             }
-            link::LinkFrame::MachineVersion { version, build, triple, asks, up_secs } => {
+            link::LinkFrame::MachineVersion { version, build, triple, asks, schedules, up_secs } => {
                 let id = bridge_id.to_string();
                 // Home was told it was lost: say it is back, unless it has just started and says so itself
                 let back = self.presence.lock().await.take_back(&id, up_secs.is_some_and(|s| s < JUST_STARTED_SECS));
                 if let Some(line) = back {
                     self.post_home(&line).await;
                 }
-                self.catch_up.reported(&id, &version);
+                self.catch_up.reported(&id, &version, &build);
                 {
                     let mut able = self.ask_capable.lock().unwrap_or_else(|e| e.into_inner());
                     if asks {
                         able.insert(id.clone());
                     } else {
                         able.remove(&id);
+                    }
+                    let mut runs = self.schedule_capable.lock().unwrap_or_else(|e| e.into_inner());
+                    if schedules {
+                        runs.insert(id.clone());
+                    } else {
+                        runs.remove(&id);
                     }
                 }
                 // Stops owed to its threads: only now is it known to take them (the connect is too early)
@@ -4211,6 +4434,15 @@ impl Fleet {
             }
             // Off the link loop too: a channel's notes can come up this very link, and waiting
             // here for them would wait on ourselves
+            link::LinkFrame::Schedule { req_id, from_channel, from_thread, action, args } => {
+                let (fleet, machine) = (self.clone(), bridge_id.to_string());
+                tokio::spawn(async move {
+                    let result = fleet.schedule_tool(&from_channel, &from_thread, &action, &args).await;
+                    if !fleet.send_frame(&machine, &link::LinkFrame::AskAnswer { req_id, result }).await {
+                        rlog("info", &format!("{machine}: could not return the scheduled tasks answer (link dropped)"));
+                    }
+                });
+            }
             link::LinkFrame::ListChannels { req_id, channel_id } => {
                 let (fleet, machine) = (self.clone(), bridge_id.to_string());
                 tokio::spawn(async move {
@@ -4303,6 +4535,9 @@ impl Fleet {
                         rlog("info", &format!("{machine}: could not return a thread_activity answer (link dropped)"));
                     }
                 });
+            }
+            link::LinkFrame::ScheduleEvent { run_id, event, session_id } => {
+                self.schedule_event(bridge_id, &run_id, &event, &session_id).await;
             }
             link::LinkFrame::ActivityRead { req_id, activity } => {
                 if let Some(tx) = self.reads.lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id) {
@@ -4443,20 +4678,59 @@ impl Fleet {
         let Some(home) = self.home() else {
             return;
         };
-        let mine = env!("CARGO_PKG_VERSION");
-        let Some((id, from)) = self.catch_up.next(mine, &self.links.connected()) else {
+        let (mine, my_build) = (env!("CARGO_PKG_VERSION"), crate::build_label::LABEL);
+        let past = self.access().last_local.map(|l| l.past).unwrap_or_default();
+        let Some((id, from)) = self.catch_up.next(mine, my_build, &past, &self.links.connected()) else {
             return;
         };
+        let Some(mut r) = self.catch_up_rollout(&id, &from).await else {
+            let why = crate::t!(
+                "the gateway no longer holds its own build to hand out",
+                "ゲートウェイに、配る新しい版が残っていない"
+            );
+            rlog(
+                "error",
+                &format!("update: {id} is back on {from}, behind this gateway ({my_build}) — cannot catch it up: no copy of {my_build} to hand out"),
+            );
+            self.post_home(&catch_up_failure_line(&id, &from, my_build, &why)).await;
+            return;
+        };
+        r.catch_up = true;
         rlog(
             "info",
-            &format!("update: {id} is back on v{from}, behind this gateway (v{mine}) — updating it alone"),
+            &format!("update: {id} is back on {from}, behind this gateway ({}) — updating it alone", r.goal()),
         );
-        let r = crate::bridge::state::Rollout {
-            target: mine.to_string(),
-            machines: vec![crate::bridge::state::RolloutStep::new(&id, &from)],
-            ..Default::default()
-        };
         self.post_rollout(&home, "", r).await;
+    }
+
+    /// Where a machine behind the gateway gets the gateway's own build: the builds the last
+    /// `update local` handed out when the gateway runs one of them, else the release of the gateway's
+    /// version — **only when that release is what the gateway runs** (or the machine is on an older
+    /// version and the release says no build). `None` = nothing to hand out.
+    async fn catch_up_rollout(&self, id: &str, from: &str) -> Option<crate::bridge::state::Rollout> {
+        use crate::bridge::state::{Rollout, RolloutStep};
+        let (mine, my_build) = (env!("CARGO_PKG_VERSION"), crate::build_label::LABEL);
+        let machines = vec![RolloutStep::new(id, from)];
+        if let Some(l) = self.access().last_local.filter(|l| l.build == my_build) {
+            return Some(Rollout {
+                source: Rollout::LOCAL.to_string(),
+                target: mine.to_string(),
+                build: l.build,
+                files: l.files,
+                machines,
+                ..Default::default()
+            });
+        }
+        let tag = crate::setup::update::tag_of(mine);
+        // Tests never reach GitHub: no release says a build there
+        let build = if cfg!(test) { String::new() } else { crate::setup::update::release_build(&tag).await };
+        let release_is_mine = build == my_build;
+        // A release made before there were labels names no build: it still brings an older version up
+        let older_version = build.is_empty() && crate::setup::update::older(from, mine);
+        if !(release_is_mine || older_version) {
+            return None;
+        }
+        Some(Rollout { target: mine.to_string(), build, machines, ..Default::default() })
     }
 
     /// `rename-machine <from> <to>`: give a connected machine a new name.
@@ -4686,11 +4960,14 @@ impl Fleet {
     /// Clear `files/` of what nobody needs. **A rollout in progress keeps its builds** — the gateway
     /// restarts halfway through one, and the machines after it still need theirs.
     fn sweep_files(&self) {
-        let keep: Vec<String> = self
-            .access()
+        let access = self.access();
+        let keep: Vec<String> = access
             .update
-            .map(|r| r.files.into_values().collect())
-            .unwrap_or_default();
+            .map(|r| r.files.into_values().collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(access.last_local.into_iter().flat_map(|l| l.files.into_values()))
+            .collect();
         crate::files::Store::at(&self.dir).sweep(now_ms(), &keep);
     }
 
@@ -4817,9 +5094,15 @@ impl Fleet {
             if finished {
                 // A machine the rollout reached was told once; one it skipped as away was not
                 for s in r.machines.iter().filter(|s| s.state != crate::bridge::state::RolloutStep::OFFLINE) {
-                    self.catch_up.tried(&s.id, &r.target);
+                    self.catch_up.tried(&s.id, r.goal());
                 }
                 self.end_update(&r).await;
+                // One line per machine: who went from what to what, and how it ended
+                for s in &r.machines {
+                    let from = if s.from.is_empty() { "?" } else { s.from.as_str() };
+                    let note = if s.note.is_empty() { String::new() } else { format!(" ({})", s.note) };
+                    rlog("info", &format!("update: {} {from} → {}: {}{note}", s.id, r.goal(), s.state));
+                }
                 rlog("info", &format!("update: rollout to v{} finished", r.goal()));
             } else if r != before {
                 let saved = r.clone();
@@ -4841,8 +5124,11 @@ impl Fleet {
                     self.edit_access(|a| a.update = Some(saved)).await;
                 }
             }
+            // A catch-up that failed: its own post says so, and the progress message was taken down
+            // (see `tell_update_failures`) — editing it would bring the same words back twice
+            let failed_catch_up = r.catch_up && !r.not_updated().is_empty();
             let text = rollout_text(&r, &self.self_id, finished);
-            if text != shown && !r.progress_ts.is_empty() {
+            if text != shown && !r.progress_ts.is_empty() && !failed_catch_up {
                 if let Err(e) = self.api.update_message(&r.channel, &r.progress_ts, &text).await {
                     rlog("error", &format!("update: could not update the progress message: {e}"));
                 }
@@ -4860,7 +5146,8 @@ impl Fleet {
         connected: &[String],
         told: &mut std::collections::HashSet<String>,
     ) {
-        if !crate::bridge::quiet_updates() {
+        // A catch-up's failure is always its own post: nobody asked for it, so nobody is watching
+        if !crate::bridge::quiet_updates() && !r.catch_up {
             return;
         }
         let goal = r.goal().to_string();
@@ -4868,7 +5155,21 @@ impl Fleet {
             if !told.insert(format!("{goal}/{id}")) {
                 continue;
             }
-            self.post_home(&update_failure_line(&goal, &id, &why)).await;
+            let line = match r.catch_up {
+                true => {
+                    let from = r.machines.iter().find(|s| s.id == id).map(|s| s.from.clone()).unwrap_or_default();
+                    rlog("error", &format!("update: catching {id} up from {from} to {goal} failed: {why}"));
+                    catch_up_failure_line(&id, &from, &goal, &update_reason(&why))
+                }
+                false => update_failure_line(&goal, &id, &why),
+            };
+            self.post_home(&line).await;
+            // A catch-up is one machine: its "updating" message has nothing left to say
+            if r.catch_up && !r.progress_ts.is_empty() {
+                if let Err(e) = self.api.delete_message(&r.channel, &r.progress_ts).await {
+                    rlog("error", &format!("update: could not take the progress message down: {e}"));
+                }
+            }
             // Away now, and nobody said so (its drop was expected): count it lost, so its return is told
             if id != self.self_id && !connected.contains(&id) {
                 self.presence.lock().await.mark_lost(&id);
@@ -5139,8 +5440,8 @@ impl Fleet {
             use tokio_tungstenite::tungstenite::protocol::Message as M;
             tokio::select! {
                 outgoing = rx.recv() => match outgoing {
+                    // Sending proves nothing about the peer: the watch is not touched (see `IdleWatch`)
                     Some(text) => {
-                        watch.on_traffic();
                         if socket.send(M::Text(text.into())).await.is_err() {
                             break;
                         }
@@ -5150,7 +5451,7 @@ impl Fleet {
                 // **Receive only through `beat`.** Waiting on `next()` directly hangs forever on a half-open socket
                 incoming = beat(&mut socket, &mut watch) => match incoming {
                     Beat::Text(t) => self.on_machine_text(bridge_id, &t).await,
-                    Beat::Alive => {}
+                    Beat::Alive | Beat::Pong(_) => {}
                     Beat::Ping => {
                         if socket.send(M::Ping(Default::default())).await.is_err() {
                             break;
@@ -5371,7 +5672,8 @@ impl Fleet {
                 .get(thread)
                 .filter(|(ch, _)| ch == to_channel)
                 .map(|(_, r)| r.clone());
-            let online = self.thread_online(to_channel, thread).await;
+            // A machine that is only offline takes the follow-up later: it is held for it
+            let online = self.thread_online(to_channel, thread).await || self.offline_machine(to_channel, thread).await.is_some();
             // A thread further down the chain of this channel's asks: straight there, with the threads
             // in between only told (`AGENTGW_DIRECT_ASKS`). It does not take the exchange over: the answer
             // still goes to the thread that asked it
@@ -5430,19 +5732,27 @@ impl Fleet {
                 Some(_) => format!("{DIRECT_NOTE}\n{text}"),
                 None => text.to_string(),
             };
-            self.deliver_agent(AgentDelivery {
-                channel: to_channel.to_string(),
-                thread_ts: thread.to_string(),
-                ts: ts.clone(),
-                text,
-                origin_channel: Some(from_channel.to_string()),
-                origin_thread: Some(from_thread.to_string()),
-                kind: DeliveryKind::Ask,
-                needs_human: false,
-                quotes: quotes.clone(),
-                auto_title: auto.clone(),
-            })
-            .await?;
+            let held = self
+                .hand_ask(AgentDelivery {
+                    scheduled: None,
+                    channel: to_channel.to_string(),
+                    thread_ts: thread.to_string(),
+                    ts: ts.clone(),
+                    text,
+                    origin_channel: Some(from_channel.to_string()),
+                    origin_thread: Some(from_thread.to_string()),
+                    kind: DeliveryKind::Ask,
+                    needs_human: false,
+                    quotes: quotes.clone(),
+                    auto_title: auto.clone(),
+                }, None)
+                .await?;
+            if let Some((machine, until)) = held {
+                if let Some(middles) = &middles {
+                    self.tell_middles(middles, direct, from_channel, to_channel, &permalink).await;
+                }
+                return Ok(with_auto_title(held_result(thread, &permalink, &machine, until), auto));
+            }
             self.edit_ask(to_channel, thread, |r| {
                 r.outstanding = true;
                 r.last_kind = None;
@@ -5460,8 +5770,11 @@ impl Fleet {
         // One thread per issue: this channel already asked there for the same issue
         let same = self.same_issue(from_channel, to_channel, issue.as_deref(), new_thread).await?;
         // The request is handed over the moment it is posted: refuse **before** posting when that
-        // cannot happen, or the asker is told "failed" about a request that sits there anyway
-        self.agent_route(to_channel, "").await?;
+        // cannot happen, or the asker is told "failed" about a request that sits there anyway. A machine
+        // that is only offline is no reason: the request is held for it
+        if self.offline_machine(to_channel, "").await.is_none() {
+            self.agent_route(to_channel, "").await?;
+        }
         // The line in the asking thread comes first, so the request can point at **where** it was asked
         let (line, line_link) =
             crate::i18n::scoped(origin_lang, self.post_asked_line(from_channel, from_thread, to_channel, &title, false)).await?;
@@ -5498,7 +5811,8 @@ impl Fleet {
         let permalink = self.api.get_permalink(to_channel, &root).await.unwrap_or_default();
         crate::i18n::scoped(origin_lang, self.finish_asked_line(from_channel, &line, to_channel, &title, &permalink, false)).await;
         let delivered = self
-            .deliver_agent(AgentDelivery {
+            .hand_ask(AgentDelivery {
+                scheduled: None,
                 channel: to_channel.to_string(),
                 thread_ts: root.clone(),
                 ts: root.clone(),
@@ -5509,8 +5823,17 @@ impl Fleet {
                 needs_human: false,
                 quotes: quotes.clone(),
                 auto_title: auto.clone(),
-            })
+            }, None)
             .await;
+        if let Ok(Some((machine, until))) = &delivered {
+            // Nothing is owed until the request is there: no "no answer" watch on a held one
+            self.edit_ask(to_channel, &root, |r| r.outstanding = false).await;
+            let mut out = held_result(&root, &permalink, machine, *until);
+            if let Some(same) = same {
+                out["same_issue_thread"] = same;
+            }
+            return Ok(with_auto_title(out, auto));
+        }
         if let Err(why) = delivered {
             // The machine went between the check and the hand-over. The request is posted, so asking
             // again would make a second one; nothing is owed for a request that never arrived
@@ -5587,6 +5910,7 @@ impl Fleet {
         let permalink = self.api.get_permalink(channel, &ts).await.unwrap_or_default();
         let delivered = self
             .deliver_agent(AgentDelivery {
+                scheduled: None,
                 channel: channel.to_string(),
                 thread_ts: thread.clone(),
                 ts: ts.clone(),
@@ -5696,6 +6020,8 @@ impl Fleet {
                 .into());
         }
         let check = crate::bridge::asks::check_end(row.as_ref(), from_channel, from_thread)?;
+        // Requests still held for it are dropped with it (`close_tree`): the result says how many
+        let held_n = self.held.lock().unwrap_or_else(|e| e.into_inner()).of_thread(to_channel, to_thread).map_or(0, |x| x.0);
         // Ended already: nothing of its own to do, but whatever was left open below it still closes
         let top = (!check.ended).then_some(canceled);
         // Closed from another thread of the channel: marked, so a follow-up opens it again
@@ -5716,6 +6042,13 @@ impl Fleet {
         };
         if check.aside {
             out["reopens_on_follow_up"] = true.into();
+        }
+        if held_n > 0 {
+            out["held_dropped"] = held_n.into();
+            out["held_note"] = format!(
+                "{held_n} request(s) held for that thread (its machine is offline) were dropped and will not be handed over."
+            )
+            .into();
         }
         Ok(out)
     }
@@ -5857,6 +6190,19 @@ impl Fleet {
             }
         }
         drop(asks);
+        // What was still held for a closed thread is never handed over
+        {
+            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dropped = 0;
+            for s in &stops {
+                dropped += book.drop_thread(&s.channel, &s.thread, |_| true).len();
+            }
+            if dropped > 0 {
+                book.save(&self.dir);
+                drop(book);
+                rlog("info", &format!("ask {channel}:{thread}: closed; {dropped} held request(s) dropped"));
+            }
+        }
         // threads.json after the lock: the rows are already closed in memory, which is what replies check
         for n in notes {
             let _ = self.remember.send(n).await;
@@ -5949,6 +6295,7 @@ impl Fleet {
         use crate::bridge::asks::{AgentDelivery, DeliveryKind};
         let delivered = self
             .deliver_agent(AgentDelivery {
+                scheduled: None,
                 channel: s.channel.clone(),
                 thread_ts: s.thread.clone(),
                 ts,
@@ -6063,13 +6410,23 @@ impl Fleet {
             Delivery::Local => self.self_id.clone(),
             Delivery::Forward(b) => b,
             Delivery::Offline(b) => {
-                return Ok(serde_json::json!({
+                let mut out = serde_json::json!({
                     "state": "machine_offline",
                     "summary": format!("The machine for that thread ({b}) is not connected to the gateway now; its agent may still be working, but nothing can be read."),
                     "machine": b,
                     "exchange_ended": exchange_ended,
                     "asked": asked,
-                }));
+                });
+                let held = self.held.lock().unwrap_or_else(|e| e.into_inner()).of_thread(to_channel, to_thread);
+                if let Some((n, since)) = held {
+                    out["held"] = serde_json::json!({
+                        "count": n,
+                        "since": crate::clock::iso8601_shown(since),
+                        "until": crate::clock::iso8601_shown(since + self.hold_ms()),
+                        "note": "Requests the gateway holds for this thread; they are handed over when the machine is back.",
+                    });
+                }
+                return Ok(out);
             }
             Delivery::UnknownChannel => return Err("no channel given".into()),
         };
@@ -6090,15 +6447,18 @@ impl Fleet {
 
     /// Ask `machine` (this one included) what a thread's agent is doing; `None` without an answer in time.
     async fn read_activity_on(&self, machine: &str, channel: &str, thread_ts: &str) -> Option<serde_json::Value> {
+        let (channel, thread_ts) = (channel.to_string(), thread_ts.to_string());
+        self.read_on(machine, |req_id| link::LinkFrame::ReadActivity { req_id, channel, thread_ts }).await
+    }
+
+    /// Ask `machine` (this one included) a question answered with [`link::LinkFrame::ActivityRead`];
+    /// `None` without an answer in time.
+    async fn read_on(&self, machine: &str, frame: impl FnOnce(String) -> link::LinkFrame) -> Option<serde_json::Value> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let req_id = format!("activity-{}-{}", now_ms(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let req_id = format!("read-{}-{}", now_ms(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.reads.lock().unwrap_or_else(|e| e.into_inner()).insert(req_id.clone(), tx);
-        let frame = link::LinkFrame::ReadActivity {
-            req_id: req_id.clone(),
-            channel: channel.to_string(),
-            thread_ts: thread_ts.to_string(),
-        };
+        let frame = frame(req_id.clone());
         let got = if self.send_frame(machine, &frame).await {
             tokio::time::timeout(ACTIVITY_WAIT, rx).await.ok().and_then(Result::ok)
         } else {
@@ -6180,6 +6540,7 @@ impl Fleet {
             None => stop_ts(),
         };
         let d = crate::bridge::asks::AgentDelivery {
+            scheduled: None,
             channel: channel.to_string(),
             thread_ts: thread.to_string(),
             ts,
@@ -6250,6 +6611,171 @@ impl Fleet {
             Ok(())
         } else {
             Err(Delivery::offline_notice(&to, &self.links.connected()))
+        }
+    }
+
+    /// Hand a request (`ask_channel`, new or a follow-up) to the machine of its thread, **or hold it**
+    /// when that machine is offline. `Ok(None)` = handed over (or sent, and kept until the machine
+    /// confirms it read it); `Ok(Some((machine, until)))` = held for `machine` until `until` (ms).
+    pub(crate) async fn hand_ask(&self, d: crate::bridge::asks::AgentDelivery, until: Option<u64>) -> Result<Option<(String, u64)>, String> {
+        let now = now_ms();
+        let shown_until = until.unwrap_or(now + self.hold_ms());
+        // A scheduled task's run has no asking agent to tell it is held: its run log says so
+        let tell = d.scheduled.is_none();
+        if let Some(machine) = self.offline_machine(&d.channel, &d.thread_ts).await {
+            self.remember_route(&d.thread_ts, &machine).await;
+            rlog("info", &format!("ask {}:{} (message {}): {machine} is offline; held until it is back", d.channel, d.thread_ts, d.ts));
+            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            book.hold(&machine, d, now, tell, until);
+            book.save(&self.dir);
+            return Ok(Some((machine, shown_until)));
+        }
+        let (decision, to) = self.agent_route(&d.channel, &d.thread_ts).await?;
+        self.remember_route(&d.thread_ts, &to).await;
+        if matches!(decision, Delivery::Local) {
+            self.msg_tx.send(d.into()).await.map_err(|_| "this Bridge is shutting down".to_string())?;
+            return Ok(None);
+        }
+        let held = {
+            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let id = book.hold(&to, d, now, false, until);
+            book.save(&self.dir);
+            book.to_send_one(id)
+        };
+        let Some(held) = held else { return Ok(None) };
+        if self.send_held(&to, &held) {
+            return Ok(None);
+        }
+        // The link went between the look-up and the send: it stays held, and the asking agent is told so
+        rlog("info", &format!("ask {}:{}: {to} dropped as it was sent; held until it is back", held.delivery.channel, held.delivery.thread_ts));
+        if tell {
+            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            book.told(held.id);
+            book.save(&self.dir);
+        }
+        Ok(Some((to, shown_until)))
+    }
+
+    /// Where a message in `channel` (and `thread`, when given) goes now.
+    pub(super) async fn route_of(&self, channel: &str, thread: Option<&str>) -> Delivery {
+        let (routes, connected) = (self.access().bridges(), self.links.connected());
+        let thread_routes = self.thread_routes.lock().await.clone();
+        Delivery::decide(Some(channel), thread, &thread_routes, &routes, &self.self_id, |b| connected.iter().any(|c| c == b))
+    }
+
+    /// The machine of `channel`/`thread` when it is known and offline (a request for it can be held).
+    async fn offline_machine(&self, channel: &str, thread: &str) -> Option<String> {
+        match self.route_of(channel, Some(thread)).await {
+            Delivery::Offline(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Note which machine a thread goes to, the first time (deliveries to it follow).
+    async fn remember_route(&self, thread: &str, machine: &str) {
+        if !self.thread_routes.lock().await.contains_key(thread) {
+            self.thread_routes.lock().await.insert(thread.to_string(), machine.to_string());
+            let _ = self
+                .remember
+                .send(RouteNote::Thread { thread_ts: thread.to_string(), machine: machine.to_string() })
+                .await;
+        }
+    }
+
+    /// Write one kept request on `machine`'s link, followed by its numbered Ping.
+    fn send_held(&self, machine: &str, h: &held::Held) -> bool {
+        let Ok(msg) = serde_json::to_value(&h.delivery) else { return false };
+        if !self.links.send_to(machine, &link::LinkFrame::AgentMessage { msg }) {
+            return false;
+        }
+        let n = self.held.lock().unwrap_or_else(|e| e.into_inner()).sent(h.id);
+        self.links.ping_to(machine, n)
+    }
+
+    /// `machine` answered a numbered Ping: what was sent to it before that has been read.
+    pub(crate) fn on_pong(&self, machine: &str, payload: &[u8]) {
+        let Ok(bytes) = <[u8; 8]>::try_from(payload) else { return };
+        let n = u64::from_be_bytes(bytes);
+        let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let read = book.ponged(machine, n);
+        if !read.is_empty() {
+            book.save(&self.dir);
+            drop(book);
+            rlog("info", &format!("{machine}: read {} request(s) sent to it (ping {n})", read.len()));
+        }
+    }
+
+    /// A machine is (back) on a link: what was held for it, and what it did not confirm, goes now,
+    /// oldest first. The agents told their requests were held hear they were handed over, one notice
+    /// per thread. Returns those threads (channel, ts), so the "back" notice is not sent for them too.
+    pub(crate) async fn hand_held(&self, machine: &str) -> Vec<(String, String)> {
+        let items = self.held.lock().unwrap_or_else(|e| e.into_inner()).to_send(machine);
+        if items.is_empty() {
+            return Vec::new();
+        }
+        rlog("info", &format!("{machine}: handing over {} kept request(s)", items.len()));
+        for h in &items {
+            if !self.send_held(machine, h) {
+                // Gone again: the rest stays kept for the next link
+                return Vec::new();
+            }
+        }
+        let mut told = Vec::new();
+        // A scheduled task's run has no asking agent to tell: it is noted in the run log
+        for h in items.iter().filter(|h| h.delivery.scheduled.is_some()) {
+            self.schedule_handed(h);
+        }
+        let told_held: Vec<held::Held> = items.iter().filter(|h| h.told_held).cloned().collect();
+        {
+            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            book.handed(&told_held.iter().map(|h| h.id).collect::<Vec<_>>());
+            book.save(&self.dir);
+        }
+        for (ch, ts, origin, origin_thread, n) in held::by_thread(&told_held) {
+            // The exchange owes an answer again, now that its request is there
+            self.edit_ask(&ch, &ts, |r| {
+                if r.state != crate::bridge::state::AskState::Ended {
+                    r.outstanding = true;
+                }
+            })
+            .await;
+            let line = crate::bridge::asks::handed_line(machine, &ch, &ts, n);
+            self.tell_origin_about(&origin, &origin_thread, None, &line, Some((&ch, &ts))).await;
+            told.push((ch, ts));
+        }
+        told
+    }
+
+    /// How long a request is held for an offline machine (`AGENTGW_HOLD_HOURS`, 24 by default).
+    fn hold_ms(&self) -> u64 {
+        crate::bridge::asks::hold_ms(self.setting(&[crate::bridge::asks::HOLD_HOURS_KEY]).as_deref())
+    }
+
+    /// Give up the requests kept for [`Self::hold_ms`]: their agents hear so, one notice per thread.
+    pub(crate) async fn held_expire(&self, now: u64) {
+        // Every second: nothing to read (not even the setting) while nothing is held
+        if self.held.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return;
+        }
+        let hold_ms = self.hold_ms();
+        let gone = {
+            let mut book = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let gone = book.expire(now, hold_ms);
+            if !gone.is_empty() {
+                book.save(&self.dir);
+            }
+            gone
+        };
+        // A scheduled task's run that never got there: said where its result goes
+        let (scheduled, gone): (Vec<held::Held>, Vec<held::Held>) = gone.into_iter().partition(|h| h.delivery.scheduled.is_some());
+        for h in &scheduled {
+            self.schedule_gave_up(h).await;
+        }
+        for (ch, ts, origin, origin_thread, n) in held::by_thread(&gone) {
+            let machine = gone.iter().find(|h| h.delivery.channel == ch && h.delivery.thread_ts == ts).map(|h| h.machine.clone()).unwrap_or_default();
+            rlog("info", &format!("ask {ch}:{ts}: {n} request(s) for {machine} given up after being kept too long"));
+            let line = crate::bridge::asks::expired_line(&machine, &ch, &ts, n, hold_ms);
+            self.tell_origin_about(&origin, &origin_thread, None, &line, Some((&ch, &ts))).await;
         }
     }
 
@@ -6371,6 +6897,8 @@ impl Fleet {
     /// reply-kinds setting is on ([`reply_kinds`]), and leaves the request owed.
     async fn on_agent_reply(&self, channel: &str, thread: &str, ts: &str, text: String, needs_human: bool, outcome: &str, posted_in_asker: bool, kind: &str) {
         use crate::bridge::state::AskState;
+        // A scheduled task's run hears how it ended here too (the thread may also be an asked one)
+        self.schedule_reply(channel, thread, &text, outcome, kind).await;
         let found = self.asks.lock().await.get(thread).filter(|(ch, _)| ch == channel).map(|(_, r)| r.clone());
         let Some(row) = found else {
             rlog("info", &format!("ask: an answer from {channel}:{thread}, which nobody asked"));
@@ -6380,6 +6908,12 @@ impl Fleet {
         // the stall notices' to decide
         if outcome == "quiet_end" {
             self.on_quiet_end(channel, thread, &row, &text).await;
+            return;
+        }
+        // A reply cut off by the machine going offline ends nothing either: the asker hears what
+        // agentgw did about it, and the answer still comes as usual
+        if matches!(outcome, crate::bridge::turn::CUT_OFF_RESUMED | crate::bridge::turn::CUT_OFF_STOPPED) {
+            self.on_cut_off(channel, thread, &row, outcome == crate::bridge::turn::CUT_OFF_RESUMED).await;
             return;
         }
         // The asked Bridge redraws the progress copy in the asking thread for a progress report, a
@@ -6499,6 +7033,7 @@ impl Fleet {
         needs_human: bool,
     ) {
         let d = crate::bridge::asks::AgentDelivery {
+            scheduled: None,
             channel: row.channel.clone(),
             thread_ts: row.thread_ts.clone(),
             ts: posted,
@@ -6977,6 +7512,7 @@ impl Fleet {
         let line = self.api.post_markdown(ch, &said, Some(ts)).await.unwrap_or_else(|_| stop_ts());
         let delivered = self
             .deliver_agent(AgentDelivery {
+                scheduled: None,
                 channel: ch.to_string(),
                 thread_ts: ts.to_string(),
                 ts: line,
@@ -7049,7 +7585,10 @@ impl Fleet {
         }
     }
 
-    /// A machine dropped: the threads asking something of one of its threads hear so, once.
+    /// A machine dropped: the agents asking something of one of its threads hear so, once. **For the
+    /// asking agent only** (as a stall is): it decides whether to wait, ask elsewhere or tell its person,
+    /// and a line in its thread would be one more notice people there read past. The asks told are
+    /// kept, so their agents hear when the machine is back ([`Self::asks_machine_back`]).
     pub(crate) async fn asks_machine_left(&self, machine: &str) {
         let routes = self.thread_routes.lock().await.clone();
         let hit: Vec<(String, String, String, String)> = self
@@ -7062,12 +7601,38 @@ impl Fleet {
             .collect();
         for (ch, ts, origin, origin_thread) in hit {
             self.edit_ask(&ch, &ts, |r| r.outstanding = false).await;
-            let shown = crate::i18n::with(crate::bridge::thread_lang::of(&origin, &origin_thread, None).await, || crate::t!(
-                ":information_source: The machine for <#{ch}> went offline while working on this request.",
-                ":information_source: 依頼の処理中に <#{ch}> のマシンがオフラインになりました。"
-            ));
-            self.tell_origin(&origin, &origin_thread, Some(&shown), crate::bridge::asks::OFFLINE_LINE).await;
+            let for_agent = crate::bridge::asks::offline_line(machine, &ch, &ts);
+            if self.tell_origin_about(&origin, &origin_thread, None, &for_agent, Some((&ch, &ts))).await {
+                self.offline_told
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(machine.to_string())
+                    .or_default()
+                    .push((ch, ts, origin, origin_thread));
+            }
         }
+    }
+
+    /// A machine whose asks were told it went offline is back: their agents hear so, once. Not the
+    /// threads in `handed`: their agents were just told their held requests were handed over.
+    pub(crate) async fn asks_machine_back(&self, machine: &str, handed: &[(String, String)]) {
+        let told = self.offline_told.lock().unwrap_or_else(|e| e.into_inner()).remove(machine).unwrap_or_default();
+        for (ch, ts, origin, origin_thread) in told {
+            if handed.iter().any(|(c, t)| *c == ch && *t == ts) {
+                continue;
+            }
+            let for_agent = crate::bridge::asks::back_line(machine, &ch, &ts);
+            self.tell_origin_about(&origin, &origin_thread, None, &for_agent, Some((&ch, &ts))).await;
+        }
+    }
+
+    /// An asked thread's reply was cut off by its machine going offline: the asking agent hears what
+    /// agentgw did about it. Nothing is posted (the machine posts only in threads a person started).
+    pub(crate) async fn on_cut_off(&self, channel: &str, thread: &str, row: &crate::bridge::state::AskedFrom, resumed: bool) {
+        let machine = self.thread_routes.lock().await.get(thread).cloned().unwrap_or_else(|| "?".into());
+        rlog("info", &format!("ask: the reply in {channel}:{thread} was cut off on {machine} (resumed: {resumed}); telling {}:{}", row.channel, row.thread_ts));
+        let for_agent = crate::bridge::asks::cut_off_line(&machine, channel, thread, resumed);
+        self.tell_origin_about(&row.channel, &row.thread_ts, None, &for_agent, Some((channel, thread))).await;
     }
 
     async fn rewrite(&self, channel: &str, ts: &str, text: &str) {
@@ -7152,6 +7717,7 @@ impl LinkRead for WebSocket {
     async fn read_frame(&mut self) -> Frame {
         match self.recv().await {
             Some(Ok(Message::Text(t))) => Frame::Text(t.to_string()),
+            Some(Ok(Message::Pong(p))) => Frame::Pong(p.to_vec()),
             Some(Ok(Message::Close(_))) | None => {
                 Frame::Closed("closed by the other side".to_string())
             }
@@ -7176,9 +7742,16 @@ async fn on_socket(fleet: Arc<Fleet>, bridge_id: String, mut socket: WebSocket) 
     loop {
         tokio::select! {
             outgoing = rx.recv() => match outgoing {
+                // Sending proves nothing about the peer: the watch is not touched (see `IdleWatch`)
                 Some(text) => {
-                    watch.on_traffic();
-                    if socket.send(Message::Text(text.into())).await.is_err() {
+                    let sent = match text.strip_prefix(PING_MARK) {
+                        Some(n) => {
+                            let n: u64 = n.parse().unwrap_or(0);
+                            socket.send(Message::Ping(n.to_be_bytes().to_vec().into())).await
+                        }
+                        None => socket.send(Message::Text(text.into())).await,
+                    };
+                    if sent.is_err() {
                         break;
                     }
                 }
@@ -7187,6 +7760,7 @@ async fn on_socket(fleet: Arc<Fleet>, bridge_id: String, mut socket: WebSocket) 
             // **Receive only through `beat`.** Waiting on `recv()` directly hangs forever on a half-open socket
             incoming = beat(&mut socket, &mut watch) => match incoming {
                 Beat::Text(t) => fleet.on_machine_text(&bridge_id, &t).await,
+                Beat::Pong(p) => fleet.on_pong(&bridge_id, &p),
                 Beat::Alive => {}
                 Beat::Ping => {
                     if socket.send(Message::Ping(Default::default())).await.is_err() {
@@ -7569,15 +8143,35 @@ pub enum Idle {
 /// exit, and the reconnect beyond it is never reached (2026-08-03: a machine went silent for 74 minutes).
 /// For WebSocket Ping, both tungstenite and axum **only answer received Pings with Pong** and never
 /// send their own. TCP keepalive is off by default too. So the only way is to poke from our side.
-#[derive(Default)]
+///
+/// **Only what the peer sends proves it is alive.** What we send goes into the kernel's buffer
+/// whether or not anyone is there, so counting it kept a sleeping laptop "connected" for as long as
+/// we kept writing to it (2026-12-03: the stall watcher asks every open ask's machine every minute,
+/// and a slept Mac stayed linked for 52 minutes until TCP itself gave up). And the clock runs from
+/// **when the peer was last heard**, not from the last wake of the loop — a loop woken every 20
+/// seconds to send would otherwise restart a 30-second window forever.
 pub struct IdleWatch {
     pinged: bool,
+    heard_at: tokio::time::Instant,
+}
+
+impl Default for IdleWatch {
+    fn default() -> Self {
+        Self { pinged: false, heard_at: tokio::time::Instant::now() }
+    }
 }
 
 impl IdleWatch {
-    /// Something arrived / was sent. Alive.
+    /// Something arrived **from the peer**. Alive. Never call it for what we send.
     pub fn on_traffic(&mut self) {
         self.pinged = false;
+        self.heard_at = tokio::time::Instant::now();
+    }
+
+    /// When the current silent window closes: one window after the peer was last heard, two once it was pinged.
+    fn window_ends(&self, window_ms: u64) -> tokio::time::Instant {
+        let windows = if self.pinged { 2 } else { 1 };
+        self.heard_at + std::time::Duration::from_millis(window_ms * windows)
     }
 
     /// The window closed with no traffic.
@@ -7595,8 +8189,11 @@ impl IdleWatch {
 pub enum Frame {
     /// A payload.
     Text(String),
-    /// Not a payload (Pong etc.). Its content is irrelevant, but **the fact it arrived** proves liveness.
+    /// Not a payload (Ping etc.). Its content is irrelevant, but **the fact it arrived** proves liveness.
     Other,
+    /// The answer to one of our Pings, with the Ping's payload. Like [`Frame::Other`] it proves
+    /// liveness; the payload also says the peer has read everything we sent before that Ping.
+    Pong(Vec<u8>),
     /// The peer closed / broke. The reason is a line for humans.
     Closed(String),
 }
@@ -7618,6 +8215,8 @@ pub enum Beat {
     Text(String),
     /// Something other than a payload arrived. Alive.
     Alive,
+    /// The answer to one of our Pings (its payload). Alive, and everything sent before that Ping was read.
+    Pong(Vec<u8>),
     /// Silence continued. **The caller sends one Ping and waits for the next.**
     Ping,
     /// Disconnected, with a reason. The caller leaves the loop.
@@ -7633,7 +8232,7 @@ pub async fn beat<S: LinkRead>(socket: &mut S, watch: &mut IdleWatch) -> Beat {
 
 /// The body of [`beat`]. The window size is passable **only for tests** — callers use `beat`.
 async fn beat_within<S: LinkRead>(socket: &mut S, watch: &mut IdleWatch, window_ms: u64) -> Beat {
-    match tokio::time::timeout(std::time::Duration::from_millis(window_ms), socket.read_frame()).await {
+    match tokio::time::timeout_at(watch.window_ends(window_ms), socket.read_frame()).await {
         Ok(Frame::Text(t)) => {
             watch.on_traffic();
             Beat::Text(t)
@@ -7641,6 +8240,10 @@ async fn beat_within<S: LinkRead>(socket: &mut S, watch: &mut IdleWatch, window_
         Ok(Frame::Other) => {
             watch.on_traffic();
             Beat::Alive
+        }
+        Ok(Frame::Pong(payload)) => {
+            watch.on_traffic();
+            Beat::Pong(payload)
         }
         Ok(Frame::Closed(why)) => Beat::Gone(why),
         Err(_) => match watch.on_idle() {
@@ -7660,7 +8263,8 @@ where
         match self.next().await {
             Some(Ok(M::Text(t))) => Frame::Text(t.to_string()),
             Some(Ok(M::Close(_))) | None => Frame::Closed("closed by the other side".to_string()),
-            Some(Ok(_)) => Frame::Other, // tungstenite handles ping/pong and the like
+            Some(Ok(M::Pong(p))) => Frame::Pong(p.to_vec()),
+            Some(Ok(_)) => Frame::Other, // tungstenite answers pings itself
             Some(Err(e)) => Frame::Closed(e.to_string()),
         }
     }
@@ -8968,7 +9572,10 @@ mod tests {
             reads: Default::default(),
             closed_with: Default::default(),
             departed: Default::default(),
+            offline_told: Default::default(),
+            held: Default::default(),
             ask_capable: Default::default(),
+            schedule_capable: Default::default(),
             catch_up: Default::default(),
             resending: Default::default(),
             joins: JoinBook::settled_after(std::time::Duration::ZERO),
@@ -8976,6 +9583,7 @@ mod tests {
             perms: Default::default(),
             stalls: Default::default(),
             nudges: Default::default(),
+            schedules: Default::default(),
             boards: Default::default(),
         });
         (fleet, msg_rx)
@@ -9358,7 +9966,7 @@ mod tests {
             .map(|id| {
                 let (fleet, id) = (fleet.clone(), id.clone());
                 tokio::spawn(async move {
-                    let frame = link::LinkFrame::MachineVersion { version: "0.57.0".into(), build: String::new(), triple: String::new(), asks: false, up_secs: None };
+                    let frame = link::LinkFrame::MachineVersion { version: "0.57.0".into(), build: String::new(), triple: String::new(), asks: false, schedules: false, up_secs: None };
                     fleet.on_machine_frame(&id, frame).await;
                 })
             })
@@ -9428,29 +10036,216 @@ mod tests {
     fn catch_up_picks_each_machine_behind_once_per_version() {
         let c = CatchUp::default();
         let on = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        c.reported("mac", "0.73.0");
-        c.reported("pve", "0.73.2");
-        c.reported("win", "0.74.0");
-        c.reported("old", "");
+        c.reported("mac", "0.73.0", "");
+        c.reported("pve", "0.73.2", "");
+        c.reported("win", "0.74.0", "");
+        c.reported("old", "", "");
         // Away: nothing, and nothing is spent on it
-        assert_eq!(c.next("0.73.2", &on(&["pve", "win", "old"])), None);
-        assert_eq!(c.next("0.73.2", &on(&["mac", "pve", "win", "old"])), Some(("mac".into(), "0.73.0".into())));
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["pve", "win", "old"])), None);
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["mac", "pve", "win", "old"])), Some(("mac".into(), "0.73.0".into())));
         // Comes back still behind (the update failed): not again for the same version
         c.gone("mac");
-        c.reported("mac", "0.73.0");
-        assert_eq!(c.next("0.73.2", &on(&["mac", "pve"])), None);
+        c.reported("mac", "0.73.0", "");
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["mac", "pve"])), None);
         // A newer gateway tries again
-        assert_eq!(c.next("0.74.0", &on(&["mac", "pve"])), Some(("mac".into(), "0.73.0".into())));
-        assert_eq!(c.next("0.74.0", &on(&["mac", "pve"])), Some(("pve".into(), "0.73.2".into())));
+        assert_eq!(c.next("0.74.0", "", &[], &on(&["mac", "pve"])), Some(("mac".into(), "0.73.0".into())));
+        assert_eq!(c.next("0.74.0", "", &[], &on(&["mac", "pve"])), Some(("pve".into(), "0.73.2".into())));
         // A machine a rollout already told counts as tried
         let c = CatchUp::default();
-        c.reported("nuc", "0.73.0");
+        c.reported("nuc", "0.73.0", "");
         c.tried("nuc", "0.73.2");
-        assert_eq!(c.next("0.73.2", &on(&["nuc"])), None);
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["nuc"])), None);
         // A link that went away leaves nothing to judge it on
-        c.reported("pi", "0.70.0");
+        c.reported("pi", "0.70.0", "");
         c.gone("pi");
-        assert_eq!(c.next("0.73.2", &on(&["pi"])), None);
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["pi"])), None);
+    }
+
+    /// The same version on another build: behind only when the fleet ran that build before (a
+    /// deploy the machine was away for). One put on that machine alone to try it is left alone,
+    /// and a newer version never goes down.
+    #[test]
+    fn the_same_version_is_behind_only_on_a_build_the_fleet_ran_before() {
+        let past = vec!["0.80.0+b646ef8".to_string()];
+        assert!(behind("0.80.0", "0.80.0+b646ef8", "0.80.0", "0.80.0+44a9b05", &past));
+        assert!(!behind("0.80.0", "0.80.0+1234567", "0.80.0", "0.80.0+44a9b05", &past), "a build tried on one machine");
+        assert!(!behind("0.80.0", "0.80.0+44a9b05", "0.80.0", "0.80.0+44a9b05", &past), "level");
+        assert!(!behind("0.81.0", "0.81.0+b646ef8", "0.80.0", "0.80.0+44a9b05", &past), "newer version");
+        assert!(behind("0.79.0", "0.79.0+aaaaaaa", "0.80.0", "0.80.0+44a9b05", &[]), "older version, whatever build");
+        // Tried once per gateway build
+        let c = CatchUp::default();
+        let on = vec!["mbp".to_string()];
+        c.reported("mbp", "0.80.0", "0.80.0+b646ef8");
+        assert_eq!(c.next("0.80.0", "0.80.0+44a9b05", &past, &on), Some(("mbp".into(), "0.80.0+b646ef8".into())));
+        assert_eq!(c.next("0.80.0", "0.80.0+44a9b05", &past, &on), None);
+    }
+
+    /// The list of past builds keeps what each machine was on when a rollout reached it, each once,
+    /// never the goal, never a bare version.
+    #[test]
+    fn past_builds_remember_what_machines_ran() {
+        use crate::bridge::state::{Rollout, RolloutStep};
+        let r = Rollout {
+            target: "0.80.0".into(),
+            build: "0.80.0+44a9b05".into(),
+            machines: vec![
+                RolloutStep::new("dock", "0.80.0+b646ef8"),
+                RolloutStep::new("pve", "0.80.0+b646ef8"),
+                RolloutStep::new("win", "0.80.0+44a9b05"),
+                RolloutStep::new("old", "0.79.0"),
+            ],
+            ..Default::default()
+        };
+        let old = vec!["0.80.0+b646ef8".to_string(), "0.79.0+0000000".to_string()];
+        assert_eq!(past_builds(&old, &r), ["0.79.0+0000000", "0.80.0+b646ef8"]);
+    }
+
+    /// The words of a catch-up, and the fixed reasons people may see.
+    #[test]
+    fn catch_up_words() {
+        use crate::bridge::state::RolloutStep as S;
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert_eq!(
+                catch_up_text("3dm-mbpti", "0.80.0+b646ef8", "0.80.0+44a9b05", S::UPDATING, ""),
+                "3dm-mbpti's agentgw connected with an old build (0.80.0+b646ef8). Updating it to the new build (0.80.0+44a9b05)."
+            );
+            assert_eq!(
+                catch_up_text("3dm-mbpti", "0.80.0+b646ef8", "0.80.0+44a9b05", S::DONE, ""),
+                "Updated 3dm-mbpti's agentgw to the new build (0.80.0+44a9b05)."
+            );
+            assert_eq!(
+                catch_up_text("3dm-mbpti", "0.80.0+b646ef8", "0.80.0+44a9b05", S::FAILED, "checksum mismatch (expected a, got b)"),
+                "Could not update 3dm-mbpti's agentgw to the new build (0.80.0+44a9b05). Reason: the download's checksum did not match. It is still running the old build (0.80.0+b646ef8)."
+            );
+        });
+        crate::i18n::with(crate::i18n::Lang::Ja, || {
+            assert_eq!(
+                catch_up_text("3dm-mbpti", "0.80.0+b646ef8", "0.80.0+44a9b05", S::UPDATING, ""),
+                "3dm-mbpti の agentgw が古い版(0.80.0+b646ef8)でつながったので、新しい版(0.80.0+44a9b05)に入れ替えています"
+            );
+            assert_eq!(update_reason("download failed: curl: (7)"), "ゲートウェイから新しい版を落とせなかった");
+        });
+        let cases = [
+            ("checksum mismatch (expected a, got b)", "checksum"),
+            ("the download says \"agentgw 0.1.0+x\", not agentgw 0.80.0+y", "not the build"),
+            ("the download does not run: No such file", "would not run"),
+            ("this build is for x86_64, and this machine is aarch64", "kind of machine"),
+            ("no build for its kind of machine", "kind of machine"),
+            ("0.79.0+a is an older version than this machine's 0.80.0", "older version number"),
+            ("could not reach it", "could not reach it"),
+            ("download failed: 404", "could not fetch"),
+            ("cannot put the new binary in place: denied", "program file"),
+            ("did not come back on 0.80.0+a within 5 minutes", "5 minutes"),
+            ("went back to 0.80.0+a", "would not start"),
+            ("something odd", "something else"),
+        ];
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            for (raw, want) in cases {
+                let got = update_reason(raw);
+                assert!(got.contains(want), "{raw} → {got}");
+            }
+        });
+    }
+
+    /// A catch-up that failed says so once: a new post in home, and its "updating" message is
+    /// taken down rather than edited into the same words.
+    #[tokio::test]
+    async fn a_failed_catch_up_is_one_post() {
+        use crate::bridge::state::{Rollout, RolloutStep};
+        let dir = StateDir::at(std::env::temp_dir().join(format!("agentgw-catch-up-fail-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let api = Arc::new(crate::chat::fake::FakeChat::default());
+        let (fleet, _rx) = a_fleet_with(dir.clone(), api.clone());
+        fleet.edit_access(|a| a.home_channel = Some("C_HOME".into())).await;
+        let mut step = RolloutStep::new("pve", "0.80.0+old0000");
+        step.state = RolloutStep::FAILED.into();
+        step.note = "checksum mismatch (expected a, got b)".into();
+        let r = Rollout {
+            target: "0.80.0".into(),
+            build: "0.80.0+new0000".into(),
+            catch_up: true,
+            channel: "C_HOME".into(),
+            progress_ts: "111.222".into(),
+            machines: vec![step],
+            ..Default::default()
+        };
+        let mut told = std::collections::HashSet::new();
+        fleet.tell_update_failures(&r, &["pve".to_string()], &mut told).await;
+        fleet.tell_update_failures(&r, &["pve".to_string()], &mut told).await;
+        let calls = api.calls.lock().unwrap().clone();
+        let posts: Vec<&String> = calls.iter().filter(|c| c.contains("Could not update pve")).collect();
+        assert_eq!(posts.len(), 1, "{calls:?}");
+        assert!(calls.iter().any(|c| c == "delete C_HOME 111.222"), "{calls:?}");
+        let _ = std::fs::remove_dir_all(dir.path());
+    }
+
+    /// A machine back on a build the last `update local` replaced gets the kept build, from `files/`;
+    /// one on a build tried alone is left as it is. Ending a local rollout keeps its builds.
+    #[tokio::test]
+    async fn a_machine_back_on_a_deployed_over_build_gets_the_kept_one() {
+        use crate::bridge::state::{LocalBuilds, Rollout, RolloutStep};
+        let dir = StateDir::at(std::env::temp_dir().join(format!("agentgw-catch-up-local-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let (fleet, _rx) = a_fleet_in(dir.clone());
+        fleet.edit_access(|a| a.home_channel = Some("C_HOME".into())).await;
+        let mine = env!("CARGO_PKG_VERSION");
+        let my_build = crate::build_label::LABEL;
+        let old_build = format!("{mine}+0ld0ld0");
+        // The rollout that put this build everywhere ends: its builds are kept, and what the
+        // machines were on is remembered
+        let deployed = Rollout {
+            source: Rollout::LOCAL.into(),
+            target: mine.into(),
+            build: my_build.into(),
+            files: [("aarch64-apple-darwin".to_string(), "f1".to_string())].into(),
+            machines: vec![RolloutStep::new("dock", &old_build), RolloutStep::new("mbp", &old_build)],
+            ..Default::default()
+        };
+        fleet.end_update(&deployed).await;
+        let kept = Access::load(&dir).last_local.expect("the builds are kept");
+        assert_eq!(kept.build, my_build);
+        assert_eq!(kept.files.get("aarch64-apple-darwin").map(String::as_str), Some("f1"));
+        assert_eq!(kept.past, [old_build.clone()]);
+        let say = |build: &str| {
+            serde_json::to_string(&link::LinkFrame::MachineVersion {
+                version: mine.into(),
+                build: build.into(),
+                triple: "aarch64-apple-darwin".into(),
+                asks: true,
+                schedules: false,
+                up_secs: None,
+            })
+            .unwrap()
+        };
+        // A build tried on one machine alone: left as it is
+        let (_t, _trx) = fleet.attach("tryout").await;
+        fleet.on_machine_text("tryout", &say(&format!("{mine}+7e57ed0"))).await;
+        fleet.catch_up_one().await;
+        assert_eq!(Access::load(&dir).update, None);
+        // Back on the build the deploy replaced: the kept build, that machine alone
+        let (_m, _mrx) = fleet.attach("mbp").await;
+        fleet.on_machine_text("mbp", &say(&old_build)).await;
+        fleet.catch_up_one().await;
+        let r = Access::load(&dir).update.expect("a catch-up was written down");
+        assert!(r.catch_up);
+        assert_eq!(r.source, Rollout::LOCAL);
+        assert_eq!(r.build, my_build);
+        assert_eq!(r.files, kept.files);
+        assert_eq!(r.machines.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["mbp"]);
+        assert_eq!(r.machines[0].from, old_build);
+        // Ending the catch-up keeps the builds for the next one
+        fleet.end_update(&r).await;
+        assert_eq!(Access::load(&dir).last_local.map(|l| l.files), Some(kept.files.clone()));
+        // A release afterwards drops the builds, keeps the list
+        let rel = Rollout { target: mine.into(), machines: vec![RolloutStep::new("dock", my_build)], ..Default::default() };
+        fleet.end_update(&rel).await;
+        let after = Access::load(&dir).last_local.expect("the list stays");
+        assert!(after.files.is_empty() && after.build.is_empty());
+        assert!(after.past.contains(&old_build));
+        let _ = LocalBuilds::default();
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     /// A machine that links on an older version gets a rollout of its own, to the gateway's version
@@ -9468,6 +10263,7 @@ mod tests {
                 build: format!("{version}+abc"),
                 triple: "aarch64-apple-darwin".into(),
                 asks: true,
+                schedules: false,
                 up_secs: None,
             })
             .unwrap()
@@ -9484,11 +10280,12 @@ mod tests {
         fleet.catch_up_one().await;
         let r = Access::load(&dir).update.expect("a rollout was written down");
         assert_eq!(r.target, mine);
-        assert_eq!(r.build, "", "the version decides — a machine on a local build is never behind it");
+        assert_eq!(r.build, "", "no release says a build in tests: the version decides");
+        assert!(r.catch_up);
         assert_eq!(r.channel, "C_HOME");
         let ids: Vec<&str> = r.machines.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["mac"]);
-        assert_eq!(r.machines[0].from, "0.1.0");
+        assert_eq!(r.machines[0].from, "0.1.0+abc");
         // It came back still behind: not asked again
         fleet.end_update(&r).await;
         fleet.on_machine_text("mac", &say("0.1.0")).await;
@@ -10601,6 +11398,7 @@ mod tests {
                 build: String::new(),
                 triple: String::new(),
                 asks: false,
+                schedules: false,
                 up_secs: None,
             })
         );
@@ -10621,6 +11419,7 @@ mod tests {
             build: "0.65.0+e1a48c9".into(),
             triple: "x86_64-unknown-linux-musl".into(),
             asks: true,
+            schedules: false,
             up_secs: Some(3),
         };
         fleet.on_machine_frame("pve", frame).await;
@@ -10710,8 +11509,11 @@ mod tests {
             fleet.update_frame(&rel, "mac", &access),
             Some(link::LinkFrame::Update { version: "0.65.0".into(), build: "0.65.0+rel".into() })
         );
-        // Finishing it lets the builds go
+        // Finishing it **keeps** the builds, for a machine that was away (a catch-up)
         fleet.end_update(&r).await;
+        assert!(store.get(&e.id).is_some());
+        // The next rollout (a release here) lets them go
+        fleet.end_update(&rel).await;
         assert!(store.get(&e.id).is_none());
         let _ = std::fs::remove_dir_all(dir.path());
     }
@@ -10830,12 +11632,13 @@ mod tests {
             link::LinkFrame::Update { version: "0.56.0".into(), build: String::new() },
             link::LinkFrame::Update { version: "0.65.0".into(), build: "0.65.0+aaa".into() },
             link::LinkFrame::UpdateFailed { version: "0.56.0".into(), why: "404".into() },
-            link::LinkFrame::MachineVersion { version: "0.55.0".into(), build: String::new(), triple: String::new(), asks: false, up_secs: None },
+            link::LinkFrame::MachineVersion { version: "0.55.0".into(), build: String::new(), triple: String::new(), asks: false, schedules: false, up_secs: None },
             link::LinkFrame::MachineVersion {
                 version: "0.65.0".into(),
                 build: "0.65.0+aaa".into(),
                 triple: "aarch64-apple-darwin".into(),
                 asks: true,
+                schedules: false,
                 up_secs: Some(42),
             },
             link::LinkFrame::StartUpdate { channel: "D1".into(), thread_ts: "1.0".into(), version: None },
@@ -11028,6 +11831,35 @@ mod tests {
             panic!("2窓目は Gone のはず");
         };
         assert!(why.contains("no reply to ping"), "{why}");
+    }
+
+    /// **Our own sends keep nothing alive.** The link loop wakes for each frame it sends and starts
+    /// `beat` again; a peer that never answers must still be cut about two windows after it was
+    /// last heard, however often we write to it (2026-12-03: one ask read every minute kept a slept
+    /// Mac linked for 52 minutes).
+    #[tokio::test]
+    async fn sending_often_to_a_silent_peer_still_cuts_it() {
+        let mut s = SilentSocket;
+        let mut w = IdleWatch::default();
+        let window = 50;
+        let started = std::time::Instant::now();
+        let mut send_every = tokio::time::interval(std::time::Duration::from_millis(window / 3));
+        let mut pinged = false;
+        let why = loop {
+            tokio::select! {
+                _ = send_every.tick() => {} // a frame of ours goes out: the loop goes round again
+                b = beat_within(&mut s, &mut w, window) => match b {
+                    Beat::Ping => pinged = true,
+                    Beat::Gone(why) => break why,
+                    _ => panic!("nothing arrives from a silent peer"),
+                },
+            }
+            assert!(started.elapsed().as_millis() < 20 * window as u128, "never cut while we keep sending");
+        };
+        assert!(pinged, "pinged before being cut");
+        assert!(why.contains("no reply to ping"), "{why}");
+        let took = started.elapsed().as_millis();
+        assert!(took >= 2 * window as u128 && took < 4 * window as u128, "cut about two windows after last heard: {took}ms");
     }
 
     /// When something arrives, return the payload and **restart the watchman's count** — the key to not cutting a live link.
@@ -11274,6 +12106,7 @@ mod ask_tests {
             bot_token: "xoxb-test".to_string(),
             api: api.clone(),
             asks: AsyncMutex::new(crate::bridge::state::Threads::load(&dir).asked()),
+            held: std::sync::Mutex::new(held::HeldBook::load(&dir)),
             dir,
             cooldown: Default::default(),
             presence: Default::default(),
@@ -11290,7 +12123,9 @@ mod ask_tests {
             reads: Default::default(),
             closed_with: Default::default(),
             departed: Default::default(),
+            offline_told: Default::default(),
             ask_capable: Default::default(),
+            schedule_capable: Default::default(),
             catch_up: Default::default(),
             resending: Default::default(),
             joins: JoinBook::settled_after(std::time::Duration::ZERO),
@@ -11298,6 +12133,7 @@ mod ask_tests {
             perms: Default::default(),
             stalls: Default::default(),
             nudges: Default::default(),
+            schedules: Default::default(),
             boards: Default::default(),
         });
         Rig { fleet, api, msgs, _notes: notes }
@@ -11828,37 +12664,165 @@ mod ask_tests {
         assert!(started.elapsed() < std::time::Duration::from_millis(400), "{:?}", started.elapsed());
     }
 
-    #[tokio::test]
-    async fn an_ask_to_an_offline_machine_posts_nothing() {
-        let r = rig("offnoconfirm", FakeChat::in_channels(&[("C2", "lead")]));
-        {
-            let mut a = Access::load(&r.fleet.dir);
-            a.set_bridge("C2", "pve"); // not connected
-            a.save(&r.fleet.dir).unwrap();
-        }
-        let e = r.fleet.ask("C1", "1.1", "C2", None, "plan this", None, &[]).await.unwrap_err();
-        assert!(e.contains("offline"), "{e}");
-        assert!(calls(&r.api).iter().all(|c| !c.starts_with("post")), "{:?}", calls(&r.api));
-        assert!(r.fleet.asks.lock().await.is_empty());
+    /// A rig whose channel C2 is on the machine pve, which is not connected.
+    fn offline_rig(name: &str) -> Rig {
+        let r = rig(name, FakeChat::in_channels(&[("C2", "lead")]));
+        let mut a = Access::load(&r.fleet.dir);
+        a.set_bridge("C2", "pve");
+        a.save(&r.fleet.dir).unwrap();
+        r
     }
 
-    #[tokio::test]
-    async fn an_ask_posted_but_not_delivered_is_not_left_waiting() {
-        let r = rig("lostlink", FakeChat::in_channels(&[("C2", "lead")]));
-        {
-            let mut a = Access::load(&r.fleet.dir);
-            a.set_bridge("C2", "pve");
-            a.save(&r.fleet.dir).unwrap();
+    /// What a machine's link carried: the requests (by text) and the numbered Pings, in order.
+    fn wire(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(raw) = rx.try_recv() {
+            if let Some(n) = raw.strip_prefix(PING_MARK) {
+                out.push(format!("ping {n}"));
+            } else if let Some(link::LinkFrame::AgentMessage { msg }) = link::decode(&raw) {
+                out.push(format!("ask {}", msg["text"].as_str().unwrap_or_default()));
+            }
         }
-        let (tx, wire) = tokio::sync::mpsc::unbounded_channel::<String>();
-        drop(wire); // connected a moment ago, gone by the time the request goes out
-        r.fleet.links.register("pve", Conn::new(tx));
+        out
+    }
+
+    /// Test 1: a new request and a follow-up for an offline machine are held (posted in Slack, not
+    /// refused), and handed over in order, once, when it is back; the asker hears it once.
+    #[tokio::test]
+    async fn requests_for_an_offline_machine_are_held_and_handed_over_in_order_once() {
+        let mut r = offline_rig("held-order");
+        let out = r.fleet.ask("C1", "1.1", "C2", None, "first request", None, &[]).await.unwrap();
+        eprintln!("ask_channel result while pve is offline: {out}");
+        assert_eq!(out["status"], "held");
+        assert!(out["note"].as_str().unwrap().contains("The machine pve is offline"), "{out}");
+        let thread = out["thread_ts"].as_str().unwrap().to_string();
+        assert!(calls(&r.api).iter().any(|c| c.starts_with("post_md C2 - ") && c.contains("first request")), "posted in Slack");
+        assert!(!r.fleet.asks.lock().await[&thread].1.outstanding, "nothing is owed while it is held");
+        let follow = r.fleet.ask("C1", "1.1", "C2", Some(&thread), "second request", None, &[]).await.unwrap();
+        eprintln!("ask_channel result for the follow-up: {follow}");
+        assert_eq!(follow["status"], "held");
+        assert!(r.msgs.try_recv().is_err(), "nothing for the asker yet");
+        // pve is back
+        let (_conn, mut rx) = r.fleet.attach("pve").await;
+        let got = wire(&mut rx);
+        assert_eq!(got.iter().filter(|w| w.starts_with("ask")).cloned().collect::<Vec<_>>(), vec!["ask first request", "ask second request"]);
+        assert!(got.last().unwrap().starts_with("ping"), "{got:?}");
+        let m = r.msgs.try_recv().expect("the asker hears it was handed over");
+        eprintln!("handed-over notice to the asking agent: {}", m.text);
+        assert!(m.text.contains("The machine pve is back online") && m.text.contains("the 2 requests") && m.text.contains(&thread), "{}", m.text);
+        assert_eq!(m.from_agent.clone().unwrap().kind, DeliveryKind::Notice);
+        assert!(r.msgs.try_recv().is_err(), "one notice for the thread");
+        assert!(r.fleet.asks.lock().await[&thread].1.outstanding, "owed again, now that it is there");
+        // The machine read both: nothing goes on its next link
+        let last: u64 = got.last().unwrap().trim_start_matches("ping ").parse().unwrap();
+        r.fleet.on_pong("pve", &last.to_be_bytes());
+        let (_conn2, mut rx2) = r.fleet.attach("pve").await;
+        assert!(wire(&mut rx2).iter().all(|w| !w.starts_with("ask")), "handed over once");
+        assert!(r.msgs.try_recv().is_err());
+    }
+
+    /// Test 2: held past the limit, the request is given up: the asker hears so, nothing is posted,
+    /// and the machine never gets it.
+    #[tokio::test]
+    async fn a_request_held_too_long_is_given_up_and_the_asker_told() {
+        let mut r = offline_rig("held-expire");
+        let out = r.fleet.ask("C1", "1.1", "C2", None, "old request", None, &[]).await.unwrap();
+        let thread = out["thread_ts"].as_str().unwrap().to_string();
+        let since = r.fleet.held.lock().unwrap().of_thread("C2", &thread).unwrap().1;
+        r.fleet.held_expire(since + crate::bridge::asks::HOLD_MS - 1).await;
+        assert!(r.msgs.try_recv().is_err(), "not yet");
+        let before = calls(&r.api).len();
+        r.fleet.held_expire(since + crate::bridge::asks::HOLD_MS).await;
+        let m = r.msgs.try_recv().expect("the asker is told");
+        eprintln!("given-up notice to the asking agent: {}", m.text);
+        assert!(m.text.contains("The machine pve stayed offline for 24 hours") && m.text.contains(&thread), "{}", m.text);
+        assert!(calls(&r.api)[before..].iter().all(|c| !c.starts_with("post")), "nothing in Slack: {:?}", &calls(&r.api)[before..]);
+        let (_conn, mut rx) = r.fleet.attach("pve").await;
+        assert!(wire(&mut rx).is_empty(), "never handed over");
+    }
+
+    /// The hold comes from the gateway's `.env` when set there.
+    #[tokio::test]
+    async fn the_hold_can_be_set_in_the_gateway_env() {
+        assert_eq!(crate::bridge::asks::hold_ms(None), 24 * 3_600_000);
+        assert_eq!(crate::bridge::asks::hold_ms(Some("0.5")), 1_800_000);
+        assert_eq!(crate::bridge::asks::hold_ms(Some("0")), 24 * 3_600_000, "not a hold");
+        assert_eq!(crate::bridge::asks::hold_ms(Some("soon")), 24 * 3_600_000);
+        let mut r = offline_rig("held-env");
+        std::fs::write(r.fleet.dir.path().join(".env"), "AGENTGW_HOLD_HOURS=2\n").unwrap();
+        let out = r.fleet.ask("C1", "1.1", "C2", None, "short hold", None, &[]).await.unwrap();
+        let thread = out["thread_ts"].as_str().unwrap().to_string();
+        let since = r.fleet.held.lock().unwrap().of_thread("C2", &thread).unwrap().1;
+        r.fleet.held_expire(since + 2 * 3_600_000).await;
+        let m = r.msgs.try_recv().expect("given up after 2 hours");
+        assert!(m.text.contains("stayed offline for 2 hours"), "{}", m.text);
+    }
+
+    /// Test 3: what is held survives a gateway restart, and the count does not start again.
+    #[tokio::test]
+    async fn held_requests_survive_a_restart_without_a_longer_limit() {
+        let r = offline_rig("held-restart");
+        let out = r.fleet.ask("C1", "1.1", "C2", None, "kept request", None, &[]).await.unwrap();
+        let thread = out["thread_ts"].as_str().unwrap().to_string();
+        let since = r.fleet.held.lock().unwrap().of_thread("C2", &thread).unwrap().1;
+        let dir = r.fleet.dir.clone();
+        drop(r);
+        // A new gateway process on the same folder
+        let mut r = rig_at(dir, Arc::new(FakeChat::in_channels(&[("C2", "lead")])));
+        assert_eq!(r.fleet.held.lock().unwrap().of_thread("C2", &thread), Some((1, since)), "kept, same start");
+        r.fleet.held_expire(since + crate::bridge::asks::HOLD_MS).await;
+        assert!(r.msgs.try_recv().expect("given up on the original count").text.contains("stayed offline"));
+    }
+
+    /// Test 4: closing the exchange with `end_ask` drops what is held for it.
+    #[tokio::test]
+    async fn end_ask_drops_what_is_held_for_the_thread() {
+        let mut r = offline_rig("held-end");
+        let out = r.fleet.ask("C1", "1.1", "C2", None, "unwanted request", None, &[]).await.unwrap();
+        let thread = out["thread_ts"].as_str().unwrap().to_string();
+        let ended = r.fleet.end_ask("C1", "1.1", "C2", &thread, true).await.unwrap();
+        eprintln!("end_ask result: {ended}");
+        assert_eq!(ended["held_dropped"], 1);
+        assert!(r.fleet.held.lock().unwrap().is_empty());
+        while r.msgs.try_recv().is_ok() {}
+        let (_conn, mut rx) = r.fleet.attach("pve").await;
+        assert!(wire(&mut rx).iter().all(|w| !w.starts_with("ask")), "not handed over");
+        assert!(r.msgs.try_recv().is_err(), "no notice");
+    }
+
+    /// Test 5: a request written into a link that turns out dead (a laptop that went to sleep) is sent
+    /// again on the next link, until the machine confirms it; the machine takes it once.
+    #[tokio::test]
+    async fn a_request_not_confirmed_goes_again_on_the_next_link_and_is_taken_once() {
+        let mut r = offline_rig("held-resend");
         r.fleet.ask_capable.lock().unwrap().insert("pve".into());
-        let e = r.fleet.ask("C1", "1.1", "C2", None, "plan this", None, &[]).await.unwrap_err();
-        let asks = r.fleet.asks.lock().await;
-        let (thread, (_, row)) = asks.iter().next().expect("the request was posted");
-        assert!(!row.outstanding, "nothing is owed for a request that never arrived");
-        assert!(e.contains(thread.as_str()) && e.contains("follow-up"), "{e}");
+        let (conn1, mut rx1) = r.fleet.attach("pve").await;
+        let out = r.fleet.ask("C1", "1.1", "C2", None, "request on a dying link", None, &[]).await.unwrap();
+        assert_eq!(out["status"], "delivered", "the machine looked connected");
+        let first = wire(&mut rx1);
+        assert_eq!(first.iter().filter(|w| w.starts_with("ask")).count(), 1);
+        // No Pong: the link was dead. It goes, and the machine comes back on a new one
+        r.fleet.detach("pve", &conn1).await;
+        let (conn2, mut rx2) = r.fleet.attach("pve").await;
+        let second = wire(&mut rx2);
+        assert_eq!(second.iter().filter(|w| w.starts_with("ask")).cloned().collect::<Vec<_>>(), vec!["ask request on a dying link"]);
+        assert!(r.msgs.try_recv().is_err(), "the asker was told it was delivered: nothing more to say");
+        // Read this time
+        let n: u64 = second.last().unwrap().trim_start_matches("ping ").parse().unwrap();
+        r.fleet.on_pong("pve", &n.to_be_bytes());
+        r.fleet.detach("pve", &conn2).await;
+        let (_conn3, mut rx3) = r.fleet.attach("pve").await;
+        assert!(wire(&mut rx3).iter().all(|w| !w.starts_with("ask")), "confirmed: not sent again");
+        // The machine got it twice (once on each link): the second copy is dropped there
+        let d: crate::bridge::asks::AgentDelivery = serde_json::from_value(serde_json::json!({
+            "channel": "C2", "thread_ts": out["thread_ts"], "ts": out["thread_ts"], "text": "request on a dying link",
+            "origin_channel": "C1", "origin_thread": "1.1", "kind": "ask"
+        }))
+        .unwrap();
+        let (a, b): (InboundMsg, InboundMsg) = (d.clone().into(), d.into());
+        let mut seen = crate::bridge::inbound::RecentDeliveries::new();
+        assert!(!seen.seen(&a.channel, &crate::bridge::inbound::dedup_key(&a)), "the first copy is taken");
+        assert!(seen.seen(&b.channel, &crate::bridge::inbound::dedup_key(&b)), "the second is dropped");
     }
 
     #[tokio::test]
@@ -12723,15 +13687,65 @@ mod ask_tests {
         assert!(calls(&r.api)[before..].iter().all(|c| !c.contains("person is needed")), "{:?}", &calls(&r.api)[before..]);
     }
 
+    /// **The asking agent hears its machine is gone, and nothing is posted**: it decides what to do
+    /// (wait, ask elsewhere, tell its person), and the notice names the machine and the thread.
     #[tokio::test]
     async fn the_asker_hears_once_when_the_asked_machine_drops() {
         let (mut r, thread) = approved("dropped").await;
         r.fleet.thread_routes.lock().await.insert(thread.clone(), "pve".into());
+        let before = calls(&r.api).len();
         r.fleet.asks_machine_left("pve").await;
         r.fleet.asks_machine_left("pve").await;
         let m = r.msgs.try_recv().expect("told once");
-        assert!(m.text.contains("offline"), "{}", m.text);
+        eprintln!("offline notice to the asking agent: {}", m.text);
+        assert_eq!((m.channel.as_str(), m.thread_ts.as_deref()), ("C1", Some("1.1")));
+        assert!(m.text.contains("The machine pve has been offline") && m.text.contains(&thread), "{}", m.text);
+        let from = m.from_agent.clone().unwrap();
+        assert_eq!((from.kind, from.channel.as_deref(), from.thread_ts.as_deref()), (DeliveryKind::Notice, Some("C2"), Some(thread.as_str())));
         assert!(r.msgs.try_recv().is_err());
+        assert!(calls(&r.api)[before..].iter().all(|c| !c.starts_with("post")), "nothing posted: {:?}", &calls(&r.api)[before..]);
+    }
+
+    /// The agents told a machine went offline hear it is back — once, and only they.
+    #[tokio::test]
+    async fn the_asker_hears_when_the_machine_is_back() {
+        let (mut r, thread) = approved("back-online").await;
+        r.fleet.thread_routes.lock().await.insert(thread.clone(), "pve".into());
+        r.fleet.asks_machine_back("pve", &[]).await;
+        assert!(r.msgs.try_recv().is_err(), "not told it went offline, so nothing to take back");
+        r.fleet.asks_machine_left("pve").await;
+        let _ = r.msgs.try_recv();
+        let before = calls(&r.api).len();
+        r.fleet.asks_machine_back("pve", &[]).await;
+        r.fleet.asks_machine_back("pve", &[]).await;
+        let m = r.msgs.try_recv().expect("told it is back");
+        eprintln!("back-online notice to the asking agent: {}", m.text);
+        assert!(m.text.contains("The machine pve is back online") && m.text.contains(&thread), "{}", m.text);
+        assert_eq!(m.from_agent.clone().unwrap().kind, DeliveryKind::Notice);
+        assert!(r.msgs.try_recv().is_err(), "once");
+        assert!(calls(&r.api)[before..].iter().all(|c| !c.starts_with("post")), "{:?}", &calls(&r.api)[before..]);
+    }
+
+    /// A reply cut off by its machine going offline: the asking agent hears what agentgw did about it,
+    /// nothing is posted, and the request is still owed.
+    #[tokio::test]
+    async fn the_asker_hears_when_a_reply_was_cut_off() {
+        for (outcome, says) in [
+            (crate::bridge::turn::CUT_OFF_RESUMED, "agentgw asked the agent there to carry on"),
+            (crate::bridge::turn::CUT_OFF_STOPPED, "Send your request again"),
+        ] {
+            let (mut r, thread) = approved(outcome).await;
+            r.fleet.thread_routes.lock().await.insert(thread.clone(), "3dm-mbpti".into());
+            let before = calls(&r.api).len();
+            r.fleet.on_machine_frame("parent", reply_frame(&thread, outcome, "")).await;
+            let m = r.msgs.try_recv().expect("the asker is told");
+            eprintln!("{outcome} notice to the asking agent: {}", m.text);
+            assert!(m.text.contains("its machine 3dm-mbpti was offline") && m.text.contains(says) && m.text.contains(&thread), "{}", m.text);
+            let from = m.from_agent.clone().unwrap();
+            assert_eq!((from.kind, from.channel.as_deref(), from.thread_ts.as_deref()), (DeliveryKind::Notice, Some("C2"), Some(thread.as_str())));
+            assert!(r.fleet.asks.lock().await[&thread].1.outstanding, "the answer is still owed");
+            assert!(calls(&r.api)[before..].iter().all(|c| !c.starts_with("post")), "{:?}", &calls(&r.api)[before..]);
+        }
     }
 
     #[tokio::test]
@@ -12921,7 +13935,7 @@ mod ask_tests {
         let r = rig("old", FakeChat::in_channels(&[("C2", "pve")]));
         let (tx, _wire) = tokio::sync::mpsc::unbounded_channel::<String>();
         r.fleet.links.register("pve", Conn::new(tx));
-        let d = |t: &str| crate::bridge::asks::AgentDelivery {
+        let d = |t: &str| crate::bridge::asks::AgentDelivery { scheduled: None,
             channel: "C2".into(),
             thread_ts: t.into(),
             ts: t.into(),
@@ -12936,7 +13950,7 @@ mod ask_tests {
         r.fleet.thread_routes.lock().await.insert("2.1".into(), "pve".into());
         assert!(r.fleet.deliver_agent(d("2.1")).await.unwrap_err().contains("update"));
         r.fleet
-            .on_machine_frame("pve", link::LinkFrame::MachineVersion { version: "0.68.0".into(), build: String::new(), triple: String::new(), asks: true, up_secs: None })
+            .on_machine_frame("pve", link::LinkFrame::MachineVersion { version: "0.68.0".into(), build: String::new(), triple: String::new(), asks: true, schedules: false, up_secs: None })
             .await;
         assert!(r.fleet.deliver_agent(d("2.1")).await.is_ok());
     }
@@ -13096,6 +14110,17 @@ mod ask_tests {
         mode: &str,
         answer: Result<String, String>,
     ) -> (Rig, String, Arc<std::sync::Mutex<Vec<(String, bool, bool, String)>>>) {
+        perm_rig_from(name, mode, answer, "1.1").await
+    }
+
+    /// [`perm_rig`], asked from the thread `C1:asker_ts` (a test that sets the asking thread's
+    /// language keeps it to a thread of its own: the language book is the process's).
+    async fn perm_rig_from(
+        name: &str,
+        mode: &str,
+        answer: Result<String, String>,
+        asker_ts: &str,
+    ) -> (Rig, String, Arc<std::sync::Mutex<Vec<(String, bool, bool, String)>>>) {
         let dir = StateDir::at(std::env::temp_dir().join(format!("agentgw-perms-{name}-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(dir.path());
         let mut access = Access::load(&dir);
@@ -13114,7 +14139,7 @@ mod ask_tests {
                 }
             }
         });
-        let out = r.fleet.ask("C1", "1.1", "C2", None, "clean up the scratch output", None, &[]).await.unwrap();
+        let out = r.fleet.ask("C1", asker_ts, "C2", None, "clean up the scratch output", None, &[]).await.unwrap();
         let _ = r.msgs.try_recv();
         let thread = out["thread_ts"].as_str().unwrap().to_string();
         (r, thread, seen)
@@ -13307,23 +14332,106 @@ mod ask_tests {
         assert_eq!(r.fleet.perms.lock().unwrap()["w2"].class, crate::bridge::perm_class::Class::Lead);
     }
 
-    /// The Owner reads the notice in plain Japanese: what, where, why them, what pressing does,
-    /// and after the answer, who answered and why — no ids or inner names.
+    /// The Owner reads the notice in the language of the thread it goes to — here Japanese, though
+    /// the gateway's own words are English: what it is for, what runs, why the Owner, what pressing
+    /// does, and after the answer, who answered and why — no ids or inner names.
     #[tokio::test]
-    async fn the_owners_notice_reads_plainly_in_japanese() {
-        let _ja = crate::i18n::pin(crate::i18n::Lang::Ja);
-        let (r, thread, _) = perm_rig("ja", "on", Ok("denied".into())).await;
-        r.fleet.on_machine_frame("parent", perm_ask(&thread, "j1", "curl -X POST http://127.0.0.1:9/", crate::bridge::perm_class::Class::Owner)).await;
-        let notice = calls(&r.api).into_iter().find(|c| c.starts_with("post_blocks C1 1.1 ")).expect("the Owner is asked");
-        for part in ["のエージェントが、あなたの許可を待っています", "しようとしていること: `curl -X POST http://127.0.0.1:9/` (Bash で実行)",
-                     "あなたに聞く理由: curl は依頼元が決めてよいコマンドではありません", "「許可」か「拒否」を押してください", "30分たつと", "\"許可\"", "\"拒否\""] {
+    async fn the_owners_notice_reads_plainly_in_the_threads_japanese() {
+        let (r, thread, _) = perm_rig_from("ja", "on", Ok("denied".into()), "8.1").await;
+        crate::bridge::thread_lang::set("C1", "8.1", crate::i18n::Lang::Ja);
+        let mut f = perm_ask(&thread, "j1", "curl -X POST http://127.0.0.1:9/", crate::bridge::perm_class::Class::Owner);
+        if let link::LinkFrame::PermAsk { input, .. } = &mut f {
+            *input = serde_json::json!({"command": "curl -X POST http://127.0.0.1:9/", "description": "試験用のサーバーに送る"});
+        }
+        r.fleet.on_machine_frame("parent", f).await;
+        let notice = calls(&r.api).into_iter().find(|c| c.starts_with("post_blocks C1 8.1 ")).expect("the Owner is asked");
+        for part in ["の Claude が、Owner の許可を待っています", "何のための作業か: 試験用のサーバーに送る",
+                     "許可すると実行されるもの: `curl -X POST http://127.0.0.1:9/` (Bash)",
+                     "Owner に聞く理由: curl は依頼元が決めてよいコマンドではありません", "「許可」か「拒否」を押してください", "30分たつと",
+                     "この Claude のスレッドを開く", "\"許可\"", "\"拒否\""] {
             assert!(notice.contains(part), "missing {part}: {notice}");
         }
+        for word in ["あなた", "エージェント", "agent"] {
+            assert!(!notice.contains(word), "{word}: {notice}");
+        }
         assert!(!notice.contains("j1") || notice.contains("perm:owner-allow:j1"), "the id only in the button: {notice}");
-        r.fleet.answer_permission("parent", "C1", "1.1", "j1", false, "試験なので実行しない。").await.unwrap();
-        let rewritten = calls(&r.api).into_iter().find(|c| c.starts_with("update_md C1 ") && c.contains("あなたの許可を待っています")).expect("rewritten");
-        assert!(rewritten.contains("denied by <#C1> — 理由: 試験なので実行しない。実行されません"), "{rewritten}");
+        r.fleet.answer_permission("parent", "C1", "8.1", "j1", false, "試験なので実行しない。").await.unwrap();
+        let rewritten = calls(&r.api).into_iter().find(|c| c.starts_with("update_md C1 ") && c.contains("Owner の許可を待っています")).expect("rewritten");
+        assert!(rewritten.contains("<#C1> が拒否しました(理由: 試験なので実行しない)。実行されません"), "{rewritten}");
         assert!(!rewritten.contains("。。"), "one full stop: {rewritten}");
+    }
+
+    /// The stop of 2026-12-04 22:34 JST: scratch work with a here-document. It goes to the asking
+    /// agent, with what it is for and the whole command; the Owner hears nothing unless it waits 3 minutes.
+    #[tokio::test]
+    async fn an_unreadable_command_goes_to_the_asker_with_the_whole_of_it() {
+        let (mut r, thread, _) = perm_rig("heredoc", "on", Ok("x".into())).await;
+        let command = "mkdir -p /tmp/claude-1000/s/1/scratchpad/pv && cd /tmp/claude-1000/s/1/scratchpad/pv && cat > pv.js <<'E'\nconst kids = [];\nE\nnode pv.js";
+        let mut f = perm_ask(&thread, "h1", "mkdir -p /tmp/claude-1000/s/1/scratchpad/pv && cd …", crate::bridge::perm_class::Class::Lead);
+        if let link::LinkFrame::PermAsk { input, .. } = &mut f {
+            *input = serde_json::json!({"command": command, "description": "Render template slides and check layout"});
+        }
+        let before = calls(&r.api).len();
+        r.fleet.on_machine_frame("parent", f).await;
+        assert_eq!(r.fleet.perms.lock().unwrap()["h1"].class, crate::bridge::perm_class::Class::Lead, "the gateway agrees with the machine: the asker's");
+        let said = calls(&r.api)[before..].to_vec();
+        assert!(!said.iter().any(|c| c.starts_with("post_blocks")), "the Owner is not asked: {said:?}");
+        let told = r.msgs.try_recv().expect("the asker is told").text;
+        for part in ["it is yours to decide", "What it is for (the agent's own words): Render template slides and check layout", "a here-document", "const kids = [];", "confirmation_id: h1"] {
+            assert!(told.contains(part), "missing {part}: {told}");
+        }
+        assert_eq!(records(&r)[0]["unreadable"], "a here-document or process substitution");
+    }
+
+    /// The stop of 2026-12-04 22:36 JST: a confirmation found on the screen that agentgw does not
+    /// know. Held 30 seconds; gone by meanwhile, nobody hears of it. Still there, the asking agent
+    /// does, and the Owner 3 minutes after that.
+    #[tokio::test]
+    async fn a_screen_confirmation_is_held_and_one_that_goes_by_is_told_to_nobody() {
+        let (mut r, thread, _) = perm_rig("screen", "on", Ok("x".into())).await;
+        let screen = |conf: &str| {
+            let mut f = perm_ask(&thread, conf, "'+kids[j].className); } const flow=kids.filter(e=>e)", crate::bridge::perm_class::Class::Lead);
+            if let link::LinkFrame::PermAsk { tool, input, closed_too, .. } = &mut f {
+                *tool = String::new();
+                *input = serde_json::Value::Null;
+                *closed_too = true;
+            }
+            f
+        };
+        let before = calls(&r.api).len();
+        r.fleet.on_machine_frame("parent", screen("s1")).await;
+        let opened = r.fleet.perms.lock().unwrap()["s1"].opened_ms;
+        r.fleet.escalate_lead_perms(opened + perms::SCREEN_HOLD_MS - 1000).await;
+        r.fleet
+            .on_machine_frame("parent", link::LinkFrame::PermClosed { conf_id: "s1".into(), channel: "C2".into(), thread_ts: thread.clone(), by: String::new(), outcome: "moved_on".into() })
+            .await;
+        r.fleet.escalate_lead_perms(opened + perms::LEAD_WAIT_MS * 2).await;
+        assert!(calls(&r.api)[before..].is_empty(), "nothing posted: {:?}", &calls(&r.api)[before..]);
+        assert!(r.msgs.try_recv().is_err(), "nobody told");
+        let events: Vec<String> = records(&r).iter().map(|v| v["event"].as_str().unwrap().to_string()).collect();
+        assert_eq!(events, ["held", "closed"]);
+
+        // One that stays: the asker after the hold, the Owner 3 minutes after that
+        r.fleet.on_machine_frame("parent", screen("s2")).await;
+        let opened = r.fleet.perms.lock().unwrap()["s2"].opened_ms;
+        let told_at = opened + perms::SCREEN_HOLD_MS;
+        r.fleet.escalate_lead_perms(told_at).await;
+        let told = r.msgs.try_recv().expect("the asker is told").text;
+        assert!(told.contains("found on the agent's screen") && told.contains("confirmation_id: s2"), "{told}");
+        r.fleet.escalate_lead_perms(told_at + perms::LEAD_WAIT_MS - 1).await;
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("post_blocks")), "not yet");
+        r.fleet.escalate_lead_perms(told_at + perms::LEAD_WAIT_MS).await;
+        let notice = calls(&r.api).into_iter().find(|c| c.starts_with("post_blocks C1 1.1 ")).expect("the Owner is asked");
+        assert!(notice.contains("confirmation on Claude Code's screen"), "{notice}");
+
+        // Claude Code's own safety check is the Owner's at once
+        let mut f = screen("s3");
+        if let link::LinkFrame::PermAsk { shown, .. } = &mut f {
+            *shown = "Dangerous rm operation on working directory or its ancestor: /x".into();
+        }
+        let before = calls(&r.api).iter().filter(|c| c.starts_with("post_blocks")).count();
+        r.fleet.on_machine_frame("parent", f).await;
+        assert_eq!(calls(&r.api).iter().filter(|c| c.starts_with("post_blocks")).count(), before + 1, "asked at once");
     }
 
     #[tokio::test]
@@ -14162,5 +15270,210 @@ mod ask_tests {
         stall_env(&r, "AGENTGW_AUTO_CLOSE_ASKS=on\nAGENTGW_AUTO_CLOSE_ASK_DAYS=1.5\n");
         assert_eq!(r.fleet.sweep_round(now).await, 1, "the 2-day-old one, at 1.5 days");
         assert_eq!(open(&r).await, [owed.clone()]);
+    }
+
+    // ── Scheduled tasks ──────────────────────────────────────────────────
+
+    fn sched_log(r: &Rig) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(r.fleet.dir.path().join(schedules::RUNS_LOG))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    async fn add_task(r: &Rig, args: serde_json::Value) -> String {
+        let out = r.fleet.schedule_tool("C9", "9.9", "add", &args).await.unwrap();
+        out["task_id"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_quiet_run_posts_only_its_result_and_keeps_it() {
+        let mut r = rig("sched-quiet", FakeChat::in_channels(&[("C1", "ops")]));
+        let id = add_task(&r, serde_json::json!({"prompt": "ディスクの空きを調べる", "name": "空き容量", "channel": "C1", "mode": "result", "when": {"every": [{"minutes": 1}]}})).await;
+        assert_eq!(id, "S1");
+        let now = now_ms() + 61_000;
+        r.fleet.schedule_round(now).await;
+        let msg = r.msgs.try_recv().expect("the run is handed to this machine");
+        assert_eq!(msg.channel, "QS1-R1", "a quiet run has no Slack thread");
+        let mark = msg.from_agent.clone().unwrap().scheduled.unwrap();
+        assert_eq!(mark.folder_of.as_deref(), Some("C1"));
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("post")), "nothing posted before the result: {:?}", calls(&r.api));
+        let ts = msg.thread_ts.clone().unwrap_or(msg.ts.clone());
+        r.fleet.schedule_event("parent", "S1-R1", "started", "sid-1").await;
+        r.fleet.schedule_reply("QS1-R1", &ts, "途中です", "reply", "progress").await;
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("post")), "a progress report is not the result");
+        r.fleet.schedule_reply("QS1-R1", &ts, "空きは 40GB", "reply", "done").await;
+        let post = calls(&r.api).into_iter().find(|c| c.starts_with("post_md C1 - ")).expect("the result post");
+        assert!(post.contains("定期タスク「空き容量」の結果(") && post.contains("実行 ID S1-R1") && post.contains("空きは 40GB"), "{post}");
+        let log = sched_log(&r);
+        let done = log.iter().find(|e| e["event"] == "done").unwrap();
+        assert_eq!(done["result"], "空きは 40GB");
+        assert_eq!(done["session_id"], "sid-1");
+        // schedule_runs reads it back
+        let run = r.fleet.schedule_tool("C9", "9.9", "runs", &serde_json::json!({"run": "S1-R1"})).await.unwrap();
+        assert_eq!(run["state"], "done");
+        assert_eq!(run["session_id"], "sid-1");
+        assert_eq!(run["result"], "空きは 40GB");
+        let list = r.fleet.schedule_tool("C9", "9.9", "runs", &serde_json::json!({"task": "S1"})).await.unwrap();
+        assert_eq!(list["runs"][0]["run_id"], "S1-R1");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_posts_nothing_keeps_its_result_and_says_nothing() {
+        let mut r = rig("sched-none", FakeChat::in_channels(&[("C1", "ops")]));
+        add_task(&r, serde_json::json!({"prompt": "check", "channel": "C1", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        r.fleet.schedule_round(now_ms() + 61_000).await;
+        let msg = r.msgs.try_recv().unwrap();
+        let ts = msg.thread_ts.clone().unwrap_or(msg.ts.clone());
+        r.fleet.schedule_reply(&msg.channel, &ts, "all fine", "reply", "done").await;
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("post")), "{:?}", calls(&r.api));
+        assert_eq!(sched_log(&r).iter().find(|e| e["event"] == "done").unwrap()["result"], "all fine");
+    }
+
+    #[tokio::test]
+    async fn runs_over_the_cap_wait_for_a_free_slot() {
+        let mut r = rig("sched-cap", FakeChat::in_channels(&[("C1", "ops")]));
+        stall_env(&r, "AGENTGW_SCHEDULE_MAX=1\n");
+        add_task(&r, serde_json::json!({"prompt": "a", "name": "a", "channel": "C1", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        add_task(&r, serde_json::json!({"prompt": "b", "name": "b", "channel": "C1", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        let now = now_ms() + 61_000;
+        r.fleet.schedule_round(now).await;
+        let first = r.msgs.try_recv().unwrap();
+        assert!(r.msgs.try_recv().is_err(), "the second waits");
+        assert!(sched_log(&r).iter().any(|e| e["event"] == "waiting" && e["run_id"] == "S2-R1"));
+        let list = r.fleet.schedules_text(None).await;
+        assert!(list.contains("S2-R1"), "{list}");
+        let ts = first.thread_ts.clone().unwrap_or(first.ts.clone());
+        r.fleet.schedule_reply(&first.channel, &ts, "ok", "reply", "done").await;
+        let second = r.msgs.try_recv().expect("a slot came free");
+        assert_eq!(second.channel, "QS2-R1");
+    }
+
+    #[tokio::test]
+    async fn a_removed_tasks_run_still_frees_its_slot() {
+        let mut r = rig("sched-cap-removed", FakeChat::in_channels(&[("C1", "ops")]));
+        stall_env(&r, "AGENTGW_SCHEDULE_MAX=1\n");
+        add_task(&r, serde_json::json!({"prompt": "a", "name": "a", "channel": "C1", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        add_task(&r, serde_json::json!({"prompt": "b", "name": "b", "channel": "C1", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        r.fleet.schedule_round(now_ms() + 61_000).await;
+        let first = r.msgs.try_recv().unwrap();
+        r.fleet.schedule_tool("C9", "9.9", "remove", &serde_json::json!({"task": "S1"})).await.unwrap();
+        let ts = first.thread_ts.clone().unwrap_or(first.ts.clone());
+        r.fleet.schedule_reply(&first.channel, &ts, "ok", "reply", "done").await;
+        assert_eq!(r.msgs.try_recv().expect("the slot came free").channel, "QS2-R1");
+        assert!(!r.fleet.thread_routes.lock().await.contains_key(&ts), "a quiet run's route goes with it");
+    }
+
+    #[tokio::test]
+    async fn runs_held_for_an_offline_machine_keep_to_the_cap() {
+        let r = offline_rig("sched-held-cap");
+        stall_env(&r, "AGENTGW_SCHEDULE_MAX=1\n");
+        add_task(&r, serde_json::json!({"prompt": "a", "name": "a", "channel": "C2", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        add_task(&r, serde_json::json!({"prompt": "b", "name": "b", "channel": "C2", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        r.fleet.schedule_round(now_ms() + 61_000).await;
+        let log = sched_log(&r);
+        assert!(log.iter().any(|e| e["event"] == "held" && e["run_id"] == "S1-R1"), "{log:?}");
+        assert!(log.iter().any(|e| e["event"] == "waiting" && e["run_id"] == "S2-R1"), "the held run holds the slot: {log:?}");
+        let (_conn, mut rx) = r.fleet.attach("pve").await;
+        assert_eq!(wire(&mut rx).iter().filter(|w| w.starts_with("ask")).count(), 1, "only the run in the slot is handed over");
+    }
+
+    #[tokio::test]
+    async fn a_machine_too_old_for_scheduled_tasks_gets_no_runs() {
+        let r = offline_rig("sched-too-old");
+        let (_conn, mut rx) = r.fleet.attach("pve").await;
+        wire(&mut rx);
+        add_task(&r, serde_json::json!({"prompt": "調べる", "name": "a", "channel": "C2", "mode": "result", "when": {"every": [{"minutes": 1}]}})).await;
+        let now = now_ms() + 61_000;
+        r.fleet.schedule_round(now).await;
+        assert!(wire(&mut rx).iter().all(|w| !w.starts_with("ask")), "nothing sent to a machine that cannot run it");
+        let said = calls(&r.api);
+        assert!(said.iter().any(|c| c.contains("マシン pve の agentgw が古く")), "{said:?}");
+        r.fleet.ask_capable.lock().unwrap().insert("pve".into());
+        r.fleet.schedule_capable.lock().unwrap().insert("pve".into());
+        r.fleet.schedule_round(now + 60_000).await;
+        assert_eq!(wire(&mut rx).iter().filter(|w| w.starts_with("ask")).count(), 1, "sent once it says it can");
+    }
+
+    #[tokio::test]
+    async fn a_wait_past_the_next_run_is_skipped_and_said() {
+        let mut r = rig("sched-cap-skip", FakeChat::in_channels(&[("C1", "ops")]));
+        stall_env(&r, "AGENTGW_SCHEDULE_MAX=1\n");
+        add_task(&r, serde_json::json!({"prompt": "調べる", "name": "a", "channel": "C1", "mode": "result", "when": {"every": [{"minutes": 1}]}})).await;
+        add_task(&r, serde_json::json!({"prompt": "調べる", "name": "b", "channel": "C1", "mode": "result", "when": {"every": [{"minutes": 1}]}})).await;
+        let now = now_ms() + 61_000;
+        r.fleet.schedule_round(now).await;
+        let _first = r.msgs.try_recv().unwrap();
+        r.fleet.schedule_round(now + 120_000).await;
+        let said = calls(&r.api);
+        assert!(
+            said.iter().any(|c| c.contains("「b」の") && c.contains("上限(1つ)") && c.contains("実行 ID S2-R1")),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn names_and_ids_follow_the_rules() {
+        let r = rig("sched-names", FakeChat::in_channels(&[("C1", "ops")]));
+        let w = serde_json::json!({"every": [{"time": "09:00"}]});
+        let a = add_task(&r, serde_json::json!({"prompt": "後日確認をする", "channel": "C1", "when": w})).await;
+        let b = add_task(&r, serde_json::json!({"prompt": "後日確認をする", "channel": "C1", "when": w})).await;
+        let list = r.fleet.schedule_tool("C9", "9.9", "list", &serde_json::json!({})).await.unwrap();
+        assert_eq!(list["tasks"][0]["name"], "毎日 09:00 後日確認をする");
+        assert_eq!(list["tasks"][1]["name"], "毎日 09:00 後日確認をする (2)");
+        let dup = r.fleet.schedule_tool("C9", "9.9", "add", &serde_json::json!({"prompt": "x", "name": "毎日 09:00 後日確認をする", "channel": "C1", "when": w})).await;
+        assert!(dup.unwrap_err().contains(&a));
+        r.fleet.schedule_tool("C9", "9.9", "remove", &serde_json::json!({"task": b})).await.unwrap();
+        let c = add_task(&r, serde_json::json!({"prompt": "y", "name": "y", "channel": "C1", "when": w})).await;
+        assert_eq!(c, "S3", "a removed task's number is not used again");
+        assert!(r.fleet.schedule_tool("C9", "9.9", "enable", &serde_json::json!({"task": "y", "enabled": false})).await.is_ok(), "by name too");
+    }
+
+    #[tokio::test]
+    async fn the_list_groups_by_label() {
+        let r = rig("sched-labels", FakeChat::in_channels(&[("C1", "ops")]));
+        let w = serde_json::json!({"every": [{"time": "09:00"}]});
+        add_task(&r, serde_json::json!({"prompt": "a", "name": "a", "channel": "C1", "when": w, "labels": ["ops", "disk"]})).await;
+        add_task(&r, serde_json::json!({"prompt": "b", "name": "b", "channel": "C1", "when": w, "labels": ["OPS"]})).await;
+        add_task(&r, serde_json::json!({"prompt": "c", "name": "c", "channel": "C1", "when": w})).await;
+        let text = crate::i18n::scoped(crate::i18n::Lang::Ja, r.fleet.schedules_text(None)).await;
+        let disk = text.find("*disk*(1件)").expect(&text);
+        let ops = text.find("*ops*(2件)").expect(&text);
+        let none = text.find("*ラベル無し*(1件)").expect(&text);
+        assert!(disk < ops && ops < none, "{text}");
+        assert_eq!(text.matches("S1 a").count(), 2, "a task with two labels is under both: {text}");
+        assert!(text.contains("— ラベル ops・disk"), "{text}");
+        let one = crate::i18n::scoped(crate::i18n::Lang::Ja, r.fleet.schedules_text(Some("Ops"))).await;
+        assert!(one.starts_with("*ops*(2件)") && !one.contains("S3"), "{one}");
+        let missing = crate::i18n::scoped(crate::i18n::Lang::Ja, r.fleet.schedules_text(Some("x"))).await;
+        assert_eq!(missing, "ラベル「x」の定期タスクはありません。今あるラベル: disk・ops");
+        r.fleet.schedule_tool("C9", "9.9", "update", &serde_json::json!({"task": "S1", "labels": []})).await.unwrap();
+        let list = r.fleet.schedule_tool("C9", "9.9", "list", &serde_json::json!({"label": "disk"})).await.unwrap();
+        assert_eq!(list["tasks"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn post_to_is_checked_against_the_mode() {
+        let r = rig("sched-postto", FakeChat::in_channels(&[("C1", "ops"), ("C2", "lead")]));
+        let w = serde_json::json!({"every": [{"time": "09:00"}]});
+        let none = r.fleet.schedule_tool("C9", "9.9", "add", &serde_json::json!({"prompt": "x", "channel": "C1", "mode": "none", "post_to": {"channel": "C2"}, "when": w})).await;
+        assert!(none.unwrap_err().contains("mode none"));
+        let thread = r.fleet.schedule_tool("C9", "9.9", "add", &serde_json::json!({"prompt": "x", "channel": "C1", "post_to": {"channel": "C2", "thread_ts": "1.0"}, "when": w})).await;
+        assert!(thread.unwrap_err().contains("channel only"));
+        assert!(r.fleet.schedule_tool("C9", "9.9", "add", &serde_json::json!({"prompt": "x", "channel": "C1", "mode": "result", "post_to": {"channel": "C2", "thread_ts": "1.0"}, "when": w})).await.is_ok());
+        let off = r.fleet.schedule_tool("C9", "9.9", "add", &serde_json::json!({"prompt": "x", "channel": "C1", "mode": "result", "post_to": {"channel": "C7"}, "when": w})).await;
+        assert!(off.unwrap_err().contains("not in C7"));
+    }
+
+    #[tokio::test]
+    async fn a_new_thread_run_in_another_channel_works_with_the_place_s_folder() {
+        let mut r = rig("sched-newthread", FakeChat::in_channels(&[("C1", "ops"), ("C2", "lead")]));
+        add_task(&r, serde_json::json!({"prompt": "x", "name": "x", "channel": "C1", "post_to": {"channel": "C2"}, "when": {"every": [{"minutes": 1}]}})).await;
+        r.fleet.schedule_round(now_ms() + 61_000).await;
+        let msg = r.msgs.try_recv().unwrap();
+        assert_eq!(msg.channel, "C2");
+        assert_eq!(msg.from_agent.unwrap().scheduled.unwrap().folder_of.as_deref(), Some("C1"));
+        assert!(calls(&r.api).iter().any(|c| c.starts_with("post C2 - 定期タスク") || c.contains("Scheduled task \"x\"")), "{:?}", calls(&r.api));
     }
 }

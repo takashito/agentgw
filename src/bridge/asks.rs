@@ -30,6 +30,9 @@ pub struct AgentDelivery {
     /// The name for the thread, from the request's title. Unknown to an older machine, which skips it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_title: Option<crate::chat::AutoTitle>,
+    /// The scheduled task that sent it. Unknown to an older machine, which takes it as a plain task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<crate::chat::ScheduledMark>,
 }
 
 impl From<AgentDelivery> for crate::chat::InboundMsg {
@@ -57,6 +60,7 @@ impl From<AgentDelivery> for crate::chat::InboundMsg {
                 needs_human: d.needs_human,
                 quotes: d.quotes,
                 auto_title: d.auto_title,
+                scheduled: d.scheduled,
             }),
         }
     }
@@ -327,6 +331,85 @@ fn notify_targets_in(
 
 /// What the asking agent is told when the asked machine drops mid-request.
 pub const OFFLINE_LINE: &str = "The machine for that channel went offline while working on your request.";
+
+/// What the asking agent is told when the machine of a thread it asked has been away for
+/// [`crate::bridge::gateway::ASK_OFFLINE_GRACE_MS`]. Names the machine and the thread. English: read by the agent.
+pub fn offline_line(machine: &str, channel: &str, thread: &str) -> String {
+    format!(
+        "The machine {machine} has been offline for 2 minutes, so the thread you asked (channel {channel}, \
+         thread {thread}) has stopped. Wait for it, ask another channel, or tell your person. You will be told \
+         when the machine is back."
+    )
+}
+
+/// What the asking agent is told when that machine is back.
+pub fn back_line(machine: &str, channel: &str, thread: &str) -> String {
+    format!(
+        "The machine {machine} is back online. The thread you asked (channel {channel}, thread {thread}) can \
+         go on; its answer comes to you as usual."
+    )
+}
+
+/// How long the gateway holds a request for a machine that is offline before giving it up, by default.
+pub const HOLD_MS: u64 = 24 * 3_600_000;
+
+/// Hours to hold a request for an offline machine (the gateway's `.env`). Unset or unreadable: [`HOLD_MS`].
+pub const HOLD_HOURS_KEY: &str = "AGENTGW_HOLD_HOURS";
+
+/// The hold from the setting's value (whole or fractional hours above 0).
+pub fn hold_ms(setting: Option<&str>) -> u64 {
+    match setting.and_then(|v| v.trim().parse::<f64>().ok()).filter(|h| *h > 0.0) {
+        Some(h) => (h * 3_600_000.0) as u64,
+        None => HOLD_MS,
+    }
+}
+
+/// The `note` of an `ask_channel` result whose request is held: its machine is offline. `until` is
+/// when it is given up, as shown to people (the Owner's zone).
+pub fn held_note(machine: &str, until: &str) -> String {
+    format!(
+        "The machine {machine} is offline. The gateway holds this request and hands it over when {machine} is \
+         back online, until {until}; you are told when it does, or when it gives the request up. Do not ask \
+         again (that would send it twice)."
+    )
+}
+
+/// What the asking agent is told when the requests held for a thread it asked were handed over.
+pub fn handed_line(machine: &str, channel: &str, thread: &str, n: usize) -> String {
+    let (what, was) = if n == 1 { ("the request".to_string(), "was") } else { (format!("the {n} requests"), "were") };
+    format!(
+        "The machine {machine} is back online, and {what} held for the thread you asked (channel {channel}, \
+         thread {thread}) {was} handed over. Its answer comes to you as usual."
+    )
+}
+
+/// What the asking agent is told when the requests held for a thread it asked were given up: the
+/// machine stayed offline for `hold_ms`.
+pub fn expired_line(machine: &str, channel: &str, thread: &str, n: usize, hold_ms: u64) -> String {
+    let (what, was) = if n == 1 { ("the request".to_string(), "was") } else { (format!("the {n} requests"), "were") };
+    let hours = format!("{}", hold_ms as f64 / 3_600_000.0);
+    format!(
+        "The machine {machine} stayed offline for {hours} hours, so {what} held for the thread you asked \
+         (channel {channel}, thread {thread}) {was} given up and not handed over. Ask again once {machine} is back."
+    )
+}
+
+/// What the asking agent is told when the reply in a thread it asked was cut off by its machine
+/// going offline. `resumed`: agentgw asked the agent there to carry on.
+pub fn cut_off_line(machine: &str, channel: &str, thread: &str, resumed: bool) -> String {
+    let head = format!(
+        "The reply in the thread you asked (channel {channel}, thread {thread}) was cut off while its machine \
+         {machine} was offline."
+    );
+    if resumed {
+        format!("{head} agentgw asked the agent there to carry on; its answer comes to you as usual.")
+    } else {
+        format!(
+            "{head} agentgw could not ask the agent there to carry on. Send your request again with ask_channel \
+             and thread_ts {thread}."
+        )
+    }
+}
 
 /// What the asking agent is told when its request ended without a reply. English: read by the agent.
 pub fn dead_end_line(outcome: &str, detail: &str) -> String {
@@ -923,7 +1006,7 @@ pub fn pick_owner_post(
     if m.user != owner {
         return Err("the post is not the Owner's");
     }
-    let cut = |t: &str| truncate_chars(t, QUOTE_MAX_CHARS);
+    let cut = |t: &str| crate::text::truncate_chars(t, QUOTE_MAX_CHARS);
     Ok(crate::chat::OwnerQuote {
         user: m.user.clone(),
         channel: link.channel.clone(),
@@ -970,13 +1053,6 @@ pub fn is_gateway_notice(text: &str) -> bool {
     ];
     let t = text.trim_start();
     STARTS.iter().any(|p| t.starts_with(p)) || HAS.iter().any(|h| t.contains(h))
-}
-
-fn truncate_chars(t: &str, max: usize) -> String {
-    if t.chars().count() <= max {
-        return t.to_string();
-    }
-    t.chars().take(max).chain(['…']).collect()
 }
 
 /// [`notify_targets`] for a thread that is about to ask: itself, and the top of its chain.
@@ -1111,7 +1187,7 @@ mod frame_tests {
 
     #[test]
     fn an_agent_message_reaches_the_machine_as_a_delivery() {
-        let d = super::AgentDelivery {
+        let d = super::AgentDelivery { scheduled: None,
             channel: "C2".into(),
             thread_ts: "2.1".into(),
             ts: "2.1".into(),
@@ -1739,7 +1815,7 @@ mod owner_link_tests {
 
     #[test]
     fn quotes_ride_the_wire_and_reach_the_envelope() {
-        let d = AgentDelivery {
+        let d = AgentDelivery { scheduled: None,
             channel: "C2".into(),
             thread_ts: "2.1".into(),
             ts: "2.1".into(),

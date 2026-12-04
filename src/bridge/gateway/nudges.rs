@@ -240,7 +240,9 @@ impl Fleet {
                  {open} ask(s) you made are open, and the last progress the Owner saw here (your post, or the progress copy \
                  of an ask) was {quiet}. Post the list now — what is \
                  running, done, stopped, and waiting for an answer — reading each open ask with thread_activity. \
-                 If nothing changed, say so in one line. This comes after {m} minutes without progress shown here \
+                 Even when nothing changed or nothing is running, do not stop at one line: also write what is \
+                 still left in this thread — what remains to be done, who it is waiting on and for what, and whether \
+                 the thread can be closed once that is done. This comes after {m} minutes without progress shown here \
                  while the Owner is following and asks are open.",
                 now.saturating_sub(owner_ms) / 60_000
             );

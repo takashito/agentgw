@@ -139,6 +139,19 @@ pub(crate) struct LeadConf {
     pub tool_use_id: String,
     /// What the call runs, as the notice showed it: a screen that shows the same is the same stop.
     pub shown: String,
+    /// What the call runs, whole: a screen showing any line of it is the same stop (once the hook's
+    /// wait runs out, Claude Code asks the same on its screen, and the line it shows first may be
+    /// from the middle of a long command).
+    #[serde(default)]
+    pub full: String,
+}
+
+/// The part of a tool call [`perm_shown`] shows, whole and unmasked: only compared, never posted.
+fn perm_full(input: &serde_json::Value) -> String {
+    ["command", "file_path", "path", "url", "pattern"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(|v| v.as_str()).map(str::to_string))
+        .unwrap_or_default()
 }
 
 /// Where the prompts the gateway holds are kept, so an answer still finds them after a restart
@@ -146,6 +159,12 @@ pub(crate) struct LeadConf {
 const LEAD_CONFS_FILE: &str = "lead-confs.json";
 
 impl LeadConf {
+    /// A screen whose first line is `title` asks about this prompt's call.
+    fn on_screen(&self, title: &str) -> bool {
+        (!self.shown.is_empty() && notice_snippet(title).contains(&self.shown))
+            || (!self.full.is_empty() && crate::bridge::perm_class::screen_shows_command(title, &self.full))
+    }
+
     pub(crate) fn load(dir: &crate::state_dir::StateDir) -> HashMap<String, LeadConf> {
         std::fs::read_to_string(dir.path().join(LEAD_CONFS_FILE))
             .ok()
@@ -232,6 +251,33 @@ fn answers_from_state(
 /// **Once is deliberate** — failures a re-send fixes (congestion, an API blip, a one-off without a type) clear on the next try.
 /// The same failure twice is real, so tell a person rather than show a loop.
 pub(super) const TURN_FAILURE_RETRY_CAP: u32 = 1;
+
+/// What the agent is told when its machine slept mid-response and woke again. It goes to Claude,
+/// not to Slack, so it stays in English.
+pub(super) const CARRY_ON_AFTER_SLEEP: &str = "The machine went to sleep while you were working, so your last response was cut off (API error: computer_slept). It is awake again. Carry on with the task from where you stopped. If you had not yet replied in the thread, reply there now.";
+
+/// The thread's notice when its machine went offline mid-response (the ⚠️ is added by
+/// `post_error_frame`). Only for a thread a person started: in an asked thread the asking agent is
+/// told instead ([`CUT_OFF_RESUMED`] / [`CUT_OFF_STOPPED`]). `carried_on`: agentgw asked the agent to carry on.
+pub(super) fn slept_notice(machine: &str, carried_on: bool) -> String {
+    if carried_on {
+        crate::t!(
+            "The machine {machine} went offline and the reply stopped. It has resumed.",
+            "マシン {machine} がオフラインになり、返事が止まっていました。再開しました。"
+        )
+    } else {
+        crate::t!(
+            "The machine {machine} went offline and the reply stopped. Send your last message again.",
+            "マシン {machine} がオフラインになり、返事が止まっていました。最後の依頼をもう一度送ってください。"
+        )
+    }
+}
+
+/// What an asked thread reports up when its reply was cut off by its machine going offline and
+/// agentgw asked the agent to carry on. The gateway tells the asking agent; nothing is posted.
+pub const CUT_OFF_RESUMED: &str = "cut_off_resumed";
+/// Like [`CUT_OFF_RESUMED`], when agentgw could not ask the agent to carry on.
+pub const CUT_OFF_STOPPED: &str = "cut_off_stopped";
 
 /// Grace period before the usage-limit watch starts (don't hit start-up with a probe).
 const USAGE_MONITOR_STARTUP_DELAY_MS: u64 = 60_000;
@@ -416,6 +462,39 @@ impl Bridge {
         self.agent_exit(&channel, &key, &root, d.kind == "end_done", &ctx).await;
     }
 
+    /// The agent posted `ts` marked `owner_todo`: put it into the Owner's To-do list (off the loop).
+    pub(super) fn owner_todo_add(&self, channel: &str, root: &str, ts: &str, ctx: &LogCtx) {
+        let Some(todos) = self.owner_todos.clone() else {
+            ctx.info("bridge", "owner_todo ignored: Owner To-dos are off on this Bridge");
+            return;
+        };
+        let item = crate::bridge::owner_todos::Item { channel: channel.into(), thread_ts: root.into(), ts: ts.into() };
+        let now = self.deps.clock.now_ms();
+        tokio::spawn(async move {
+            let _ = todos.add(item, now).await;
+        });
+    }
+
+    /// The Owner wrote `ts` in a thread: the To-dos this put there before it are done.
+    pub(super) fn owner_todo_owner_wrote(&self, channel: &str, root: &str, ts: &str) {
+        let Some(todos) = self.owner_todos.clone() else { return };
+        if !todos.on_in(channel) {
+            return;
+        }
+        let (channel, root, ts) = (channel.to_string(), root.to_string(), ts.to_string());
+        tokio::spawn(async move { todos.owner_wrote(&channel, &root, &ts).await });
+    }
+
+    /// The thread ended: the To-dos this put there are done.
+    pub(super) fn owner_todo_thread_ended(&self, channel: &str, root: &str) {
+        let Some(todos) = self.owner_todos.clone() else { return };
+        if !todos.on_in(channel) {
+            return;
+        }
+        let (channel, root) = (channel.to_string(), root.to_string());
+        tokio::spawn(async move { todos.thread_ended(&channel, &root).await });
+    }
+
     /// Adds a reason and tells Slack, if that changed what the thread is doing.
     pub(super) fn presence_add(&self, key: &ThreadKey, why: Reason) {
         if why == Reason::Perm {
@@ -539,7 +618,13 @@ impl Bridge {
                 self.flush_queued(&ev.session_id, owning, key.as_ref(), &ctx);
             }
             "perm" => self.on_perm(&mut ev, key.as_ref(), &ctx).await,
-            "error" => self.on_turn_failure(&ev, key.as_ref(), &ctx),
+            "error" => {
+                self.on_turn_failure(&ev, key.as_ref(), &ctx);
+                // A scheduled run with no Slack thread is not sent again: it has failed, and its agent goes
+                if let Some(key) = key.as_ref().filter(|k| crate::chat::is_quiet(&k.split().0)) {
+                    self.end_quiet_run(&key.clone(), None, &ctx).await;
+                }
+            }
             "progress" => self.on_progress(key.as_ref(), &ev.payload),
             "narration" => self.on_narration(key.as_ref(), &ev.payload, &ctx),
             "stop" => {
@@ -552,6 +637,12 @@ impl Bridge {
                     self.note_activity(|b, now| b.turn_end(key, now));
                     self.report_plan(key);
                     self.report_quiet_end(key);
+                    // A scheduled run with no Slack thread ends with its turn: a result was sent up by
+                    // `reply`; a turn that wrote none is a failed run
+                    if crate::chat::is_quiet(&key.split().0) {
+                        let why = (!self.ledger.pending(key).is_empty()).then_some(crate::chat::SCHEDULED_NO_RESULT);
+                        self.end_quiet_run(&key.clone(), why, &ctx).await;
+                    }
                     if let (_, Some(thread)) = key.split() {
                         self.close_lead_conf_for_tool(&thread, None);
                     }
@@ -648,6 +739,34 @@ impl Bridge {
         if !ev.session_id.is_empty() && self.turn_hit_usage_limit(&ev.session_id, key, ctx) {
             self.tell_asker(key, "failed", "usage limit".into());
             self.settle_told(key);
+            return;
+        }
+        // A scheduled run with no Slack thread: nobody to tell here and nothing to send again. It
+        // fails with the reason (the caller closes its agent)
+        if crate::chat::is_quiet(&channel) {
+            self.tell_asker(key, "failed", reason.to_string());
+            self.settle_told(key);
+            return;
+        }
+        // The machine slept mid-response. By the time Claude Code reports it the machine is awake
+        // again, so ask the same agent to carry on — and **always say so**: read as a server fault,
+        // a laptop's sleep sent people looking for a broken Claude (2026-12-03)
+        if reason == crate::agent::COMPUTER_SLEPT {
+            let carried_on = if self.ledger.undisposed(key).is_empty() {
+                self.carry_on_after_sleep(key, ctx)
+            } else {
+                self.retry_turn_failure(key, reason, ctx)
+            };
+            // **Told to whoever sent the request**: the agent that asked for it (it is not watching
+            // this thread, and a person there would only read past a notice), or the person who
+            // started the thread — only they can send their message again
+            if self.asked_and_open(&thread_ts) {
+                let outcome = if carried_on { CUT_OFF_RESUMED } else { CUT_OFF_STOPPED };
+                ctx.info("bridge", &format!("the reply was cut off by the machine going offline; the gateway is told ({outcome})"));
+                self.send_agent_reply(key, &thread_ts, outcome, String::new(), String::new(), false, false);
+            } else {
+                self.post_error_frame(channel, thread_ts, slept_notice(&self.machine_name, carried_on));
+            }
             return;
         }
         // Retry-class failures clear with "deliver once more". If that delivery works, post nothing —
@@ -1148,6 +1267,36 @@ impl Bridge {
                 ids.join(",")
             ),
         );
+        self.touch_thread(key, true);
+        true
+    }
+
+    /// The machine slept mid-response and every message here was already answered: ask the same
+    /// agent, once, to carry on with the work it was doing. `false` when it can't hear right now
+    /// (the person is told to send their last message again).
+    fn carry_on_after_sleep(&mut self, key: &ThreadKey, ctx: &LogCtx) -> bool {
+        let (_, root) = key.split();
+        let entry = self.threads.get(&root.unwrap_or_default()).cloned();
+        let sid = entry.as_ref().and_then(|e| e.agent_id.clone());
+        let window = sid
+            .as_deref()
+            .map(|s| SessionId::from(s.to_string()).window_name())
+            .unwrap_or_default();
+        let state = self.workers.state_of(entry.as_ref(), &window, self.deps.agent.as_ref());
+        if state != crate::agent::WorkerState::Ready {
+            ctx.info("bridge", &format!("the machine slept mid-response in {key} — worker is {state:?}, not READY: not asking it to carry on"));
+            return false;
+        }
+        let target = sid
+            .as_deref()
+            .and_then(|s| self.workers.warm(s))
+            .and_then(|h| h.window_id.clone())
+            .unwrap_or(window);
+        if let Err(e) = self.deps.agent.deliver(&Window::of(&target), CARRY_ON_AFTER_SLEEP) {
+            ctx.error("bridge", &format!("the machine slept mid-response in {key} — asking the agent to carry on failed: {e}"));
+            return false;
+        }
+        ctx.info("bridge", &format!("the machine slept mid-response in {key} — asked the agent to carry on"));
         self.touch_thread(key, true);
         true
     }
@@ -1965,6 +2114,18 @@ impl Bridge {
         )
     }
 
+    /// A scheduled run with no Slack thread is over: say why it failed (`why`) to the gateway, if it
+    /// did, and close its agent.
+    async fn end_quiet_run(&mut self, key: &ThreadKey, why: Option<&str>, ctx: &LogCtx) {
+        let (channel, Some(thread)) = key.split() else { return };
+        if let Some(why) = why {
+            ctx.info("bridge", &format!("quiet scheduled run failed: {why}"));
+            self.tell_asker(key, "failed", why.to_string());
+            self.settle_told(key);
+        }
+        self.end_agent(&channel, key, &thread, ctx, None, None, true).await;
+    }
+
     /// Answer on the spot if standing rules decide it; otherwise ask on Slack and hold on to `respond`.
     /// If the thread can't be looked up or posting fails, decline (`{}`) and fall back to Claude Code's own path —
     /// better to leave options than to deny silently.
@@ -1988,6 +2149,17 @@ impl Bridge {
             let _ = respond.send(serde_json::json!({}));
             return;
         };
+        // A scheduled run with no Slack thread: nobody can see a prompt, so the run is refused the
+        // permission and stopped, and the gateway says why
+        if crate::chat::is_quiet(&channel) {
+            let _ = respond.send(crate::bridge::command::ToolPermission::decision_output(
+                "deny",
+                "This scheduled run has no person watching, so it cannot be given permission.",
+            ));
+            ctx.info("bridge", &format!("perm tool={tool} in a quiet scheduled run — denied, the run is stopped"));
+            self.end_quiet_run(&ThreadKey::new(&channel, &thread_ts), Some(crate::chat::SCHEDULED_PERMISSION), ctx).await;
+            return;
+        }
         // The question dialog carries its whole question in this payload, so there is nothing
         // worth asking about the tool itself: let it open and put **the question** in the
         // thread instead. Answering it there is what the person wanted to do anyway.
@@ -2530,27 +2702,32 @@ impl Bridge {
             self.needs_human(channel, thread_ts, prompt_ts, true, HumanNotice::screen(d));
             return;
         }
-        let same_command = self
-            .lead_confs
-            .get(thread_ts)
-            .is_some_and(|c| !c.shown.is_empty() && notice_snippet(&d.title).contains(&c.shown));
+        let same_command = self.lead_confs.get(thread_ts).is_some_and(|c| c.on_screen(&d.title));
         let restates = crate::bridge::perm_class::dialog_defers_to_tool(&d.title) || same_command;
         if restates && self.lead_confs.get(thread_ts).is_some_and(|c| !c.tool.is_empty()) {
             return; // the prompt the gateway already holds answers this screen too
         }
-        let why = if restates {
-            "a rule's confirmation on the screen, with no command to judge it by"
-        } else if d.title.starts_with("Dangerous") {
-            "Claude Code's own safety check"
-        } else {
-            "a confirmation on the screen that is not a known permission rule"
-        };
+        // Said in English: it goes over the link and into the logs; the gateway words its own notices
+        let mut v = crate::i18n::with(crate::i18n::Lang::En, || {
+            if restates {
+                Verdict { class: Class::Owner, why: "a rule's confirmation on the screen, with no command to judge it by".into() }
+            } else {
+                crate::bridge::perm_class::screen_verdict(&d.title)
+            }
+        });
+        // **Never weaker than the prompt it replaces.** While a prompt waits, the agent runs nothing
+        // else: a screen that comes up as its hook's wait runs out is Claude Code's own check of the
+        // same call, worded its own way (2026-12-04: "Compound command contains cd with write
+        // operation…" replaced the Owner's prompt for a command copying a sign-in file, and the
+        // asking agent allowed it)
+        if v.class == Class::Lead && self.lead_confs.get(thread_ts).is_some_and(|c| c.class == Class::Owner) {
+            v = Verdict { class: Class::Owner, why: "Claude Code's own safety check".into() };
+        }
         if let Some(old) = self.lead_confs.remove(thread_ts) {
             self.send_perm_closed(&old, thread_ts, "", "superseded");
             LeadConf::save(&self.deps.dir, &self.lead_confs);
         }
         let place = self.perm_place(channel, thread_ts, "");
-        let v = Verdict { class: Class::Owner, why: why.to_string() };
         self.send_perm_ask(req_id, channel, thread_ts, prompt_ts, "", &serde_json::Value::Null, &place, v, HumanNotice::screen(d), true, "", notice_snippet(&d.title));
     }
 
@@ -2609,6 +2786,7 @@ impl Bridge {
                 tool: tool.to_string(),
                 tool_use_id: tool_use_id.to_string(),
                 shown: if tool.is_empty() { String::new() } else { perm_shown(input) },
+                full: if tool.is_empty() { String::new() } else { perm_full(input) },
             },
         );
         LeadConf::save(&self.deps.dir, &self.lead_confs);
@@ -2699,7 +2877,7 @@ impl Bridge {
             return Err("only the Owner can allow this confirmation".into());
         }
         let from_tool = !conf.tool.is_empty();
-        let conf_shown = conf.shown.clone();
+        let conf_c = conf.clone();
         let label = if reason.is_empty() { by.to_string() } else { format!("{by} — {reason}") };
         // The prompt's hook, while it is still open: the agent's own way of being answered
         if let Some(req) = self
@@ -2736,7 +2914,7 @@ impl Bridge {
         let d = self.dialog_pending[&dreq].dialog.clone();
         // A screen about something else (a safety check that came up after the prompt) is not
         // what this answer was about — unless it only says no
-        let same_command = !conf_shown.is_empty() && notice_snippet(&d.title).contains(&conf_shown);
+        let same_command = conf_c.on_screen(&d.title);
         if allow && from_tool && !dialog_defers_to_tool(&d.title) && !same_command {
             return Err(format!("the agent's screen now shows a different confirmation: {}", notice_snippet(&d.title)));
         }
@@ -3268,6 +3446,12 @@ impl Bridge {
         // own person. No separate "a person is needed" notice goes up the chain for it — that only
         // repeated the reply, once per thread above.
         self.answer_asker(&key, &root, &d, posted_in_asker);
+        // A post asking the Owner to do something goes into their Slack To-do list
+        if d.kind == "reply"
+            && let Some(b) = d.body.as_ref().filter(|b| b.owner_todo && !b.ts.is_empty())
+        {
+            self.owner_todo_add(&d.channel_id, &root, &b.ts, &ctx);
+        }
         let before = self.ledger.pending(&key).len();
         if d.message_ids.is_empty() {
             self.ledger.dispose_all(&key); // no ids = the whole thread is done
@@ -4026,6 +4210,21 @@ pub(crate) fn outlives_turn(name: &str, input: &serde_json::Value) -> bool {
 
 /// The `kind` a `reply` / `edit_message` call gave: `progress`, `question` or `done`, or empty when it gave
 /// none or one of no meaning (read as `done`, so a reply is never kept from the asker by a typo).
+/// A yes/no argument. An agent whose tool list predates the argument sends it untyped, so the string
+/// "true" / "false" counts too. Any other value is logged (never dropped without a word) and read as no.
+fn flag_arg(args: &serde_json::Value, key: &str, ctx: &LogCtx) -> bool {
+    match &args[key] {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::String(v) if v.trim().eq_ignore_ascii_case("true") => true,
+        serde_json::Value::String(v) if v.trim().eq_ignore_ascii_case("false") => false,
+        other => {
+            ctx.error("bridge", &format!("{key}: unknown value {other}, read as false"));
+            false
+        }
+    }
+}
+
 fn reply_kind(args: &serde_json::Value) -> String {
     match args["kind"].as_str().map(|k| k.trim().to_ascii_lowercase()).as_deref() {
         Some(k @ ("progress" | "question" | "done")) => k.to_string(),
@@ -4082,7 +4281,7 @@ impl crate::mcp::ToolExecutor for ToolExec {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
         let (slack, dir, dispo, ask) = (self.slack.clone(), self.state_dir.clone(), self.dispo.clone(), self.ask.clone());
         Box::pin(async move {
-            if matches!(tool.as_str(), "ask_channel" | "end_ask" | "thread_activity" | "answer_permission" | "list_channels" | "set_channel_info" | "create_channel" | "join_channel" | "invite_to_channel") {
+            if matches!(tool.as_str(), "ask_channel" | "end_ask" | "thread_activity" | "answer_permission" | "list_channels" | "set_channel_info" | "create_channel" | "join_channel" | "invite_to_channel" | "schedule_add" | "schedule_remove" | "schedule_enable" | "schedule_update" | "schedule_list" | "schedule_runs") {
                 return execute_ask_tool(slack.as_ref(), &dir, &session_id, &tool, &args, ask.as_ref(), &dispo).await;
             }
             execute_tool(slack.as_ref(), &dir, &session_id, &tool, &args, &dispo).await
@@ -4163,6 +4362,12 @@ pub async fn execute_ask_tool(
         return Err("this session has no thread".into());
     };
     let (from_channel, from_thread) = (entry.channel_id.clone().unwrap_or_default(), root.clone());
+    // Scheduled tasks are kept by the gateway: the arguments go up as they are, and it checks them
+    if let Some(action) = tool.strip_prefix("schedule_") {
+        let (action, args) = (action.to_string(), args.clone());
+        let out = ask.ask(|req_id| LinkFrame::Schedule { req_id, from_channel, from_thread, action, args }).await?;
+        return Ok(out.to_string());
+    }
     if tool == "end_ask" {
         // A number, or a number written as text (an agent may quote it)
         let idle_days = match &args["idle_days"] {
@@ -4301,15 +4506,6 @@ fn check_attachment_sizes(paths: &[String], max_bytes: u64) -> Result<(), String
     }
     Ok(())
 }
-/// Whether the thread's root is gone. When it cannot be decided, lean toward "alive" —
-/// uncertainty is no reason to swallow a reply.
-pub async fn root_gone(slack: &dyn Chat, channel: &str, thread_ts: &str) -> bool {
-    match slack.replies(channel, thread_ts, 1).await {
-        Ok(msgs) => msgs.is_empty(),
-        Err(e) => e.contains("thread_not_found") || e.contains("message_not_found"),
-    }
-}
-
 /// Send a long body in pieces. Returns the ts of the **first** post (later pieces follow it).
 /// The limit and split mode can be changed in access.json (`textChunkLimit` / `chunkMode`).
 pub async fn post_chunked(
@@ -4387,7 +4583,7 @@ pub async fn execute_tool(
             // still cover the ledger, recording "decided not to send" rather than "lost"
             if let Some(t) = thread.as_deref()
                 && !s("channel_id").starts_with('D')
-                && root_gone(slack, &s("channel_id"), t).await
+                && slack.thread_root_gone(&s("channel_id"), t).await
             {
                 let c = dctx(Some(t));
                 c.info(
@@ -4467,6 +4663,7 @@ pub async fn execute_tool(
                         ts: ts.clone(),
                         needs_human: args["needs_human"].as_bool().unwrap_or(false),
                         kind: reply_kind(&args),
+                        owner_todo: flag_arg(&args, "owner_todo", &c),
                     }),
                 };
                 notify(dispo, d, &c).await;
@@ -4567,6 +4764,7 @@ pub async fn execute_tool(
                                 ts: s("message_ts"),
                                 needs_human: args["needs_human"].as_bool().unwrap_or(false),
                                 kind: reply_kind(&args),
+                                owner_todo: false,
                             }),
                         };
                         notify(dispo, d, &c).await;
@@ -4726,6 +4924,18 @@ mod tests {
         assert_eq!(k("done".into()), "done");
         assert_eq!(k("interim".into()), "", "unknown is read as done");
         assert_eq!(super::reply_kind(&serde_json::json!({})), "");
+    }
+
+    #[test]
+    fn a_flag_takes_a_bool_or_the_string_an_old_tool_list_sends() {
+        let ctx = crate::log::LogCtx::default();
+        let f = |v: serde_json::Value| super::flag_arg(&serde_json::json!({ "owner_todo": v }), "owner_todo", &ctx);
+        assert!(f(true.into()));
+        assert!(f("true".into()), "an agent with an old tool list sends the string");
+        assert!(f(" True ".into()));
+        assert!(!f(false.into()) && !f("false".into()));
+        assert!(!f("yes".into()) && !f(1.into()), "anything else is no (and logged)");
+        assert!(!super::flag_arg(&serde_json::json!({}), "owner_todo", &ctx));
     }
 
     fn q(multi: bool) -> crate::agent::Question {
@@ -5232,7 +5442,7 @@ mod tests {
     #[tokio::test]
     async fn a_reply_into_a_deleted_thread_is_suppressed_but_still_disposes() {
         let (mut api, dir, tx, mut rx) = harness();
-        api.msgs = Vec::new(); // the root cannot be looked up = it is gone
+        api.gone_roots = vec!["1.0".into()];
         let out = execute_tool(
                 &api,
                 &dir,

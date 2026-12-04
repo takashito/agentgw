@@ -345,9 +345,146 @@ pub async fn self_replace(tag: &str, build: &str) -> Result<(), String> {
         .map_err(|e| format!("the update stopped: {e}"))?
 }
 
+/// **A new build that will not start goes back to the old one.** The process that put the new
+/// binary in place writes this note before it restarts; each start of that build counts itself in
+/// it, and one that has stayed up [`TRIAL_SETTLED`] removes it. A build counted [`TRIAL_STARTS`]
+/// times without settling puts `agentgw.prev` back and exits, and the service manager starts the old
+/// one — a machine is never left restarting into a build that cannot run.
+pub const TRIAL_FILE: &str = "update-trial.json";
+pub const TRIAL_STARTS: u32 = 3;
+pub const TRIAL_SETTLED: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq)]
+pub struct Trial {
+    /// The build that was put in place.
+    pub build: String,
+    /// The build it replaced.
+    pub from: String,
+    #[serde(default)]
+    pub starts: u32,
+}
+
+/// Write the note, just before restarting into `build`.
+pub fn begin_trial(dir: &crate::state_dir::StateDir, build: &str) {
+    let t = Trial { build: build.to_string(), from: crate::build_label::LABEL.to_string(), starts: 0 };
+    if let Ok(text) = serde_json::to_string(&t) {
+        let _ = dir.write_atomic(TRIAL_FILE, &text);
+    }
+}
+
+/// What a start does about the note.
+#[derive(Debug, PartialEq)]
+pub enum TrialStart {
+    /// No note, or not about this build: carry on.
+    None,
+    /// This build is on trial: carry on, and call [`settle_trial`] once it has stayed up.
+    OnTrial,
+    /// Too many starts: the old binary is back. Exit, and the service starts it.
+    WentBack(Trial),
+}
+
+/// Count this start of `me` (this build's label). **First thing in `serve`.**
+pub fn start_trial(dir: &crate::state_dir::StateDir, me: &str) -> TrialStart {
+    let Ok(text) = std::fs::read_to_string(dir.join(TRIAL_FILE)) else {
+        return TrialStart::None;
+    };
+    let Ok(mut t) = serde_json::from_str::<Trial>(&text) else {
+        let _ = std::fs::remove_file(dir.join(TRIAL_FILE));
+        return TrialStart::None;
+    };
+    // The old build started (it went back, or the swap never happened): nothing on trial
+    if t.build != me {
+        let _ = std::fs::remove_file(dir.join(TRIAL_FILE));
+        return TrialStart::None;
+    }
+    t.starts += 1;
+    if t.starts <= TRIAL_STARTS {
+        if let Ok(text) = serde_json::to_string(&t) {
+            let _ = dir.write_atomic(TRIAL_FILE, &text);
+        }
+        return TrialStart::OnTrial;
+    }
+    let _ = std::fs::remove_file(dir.join(TRIAL_FILE));
+    match running_binary().and_then(|target| restore_prev(&target)) {
+        Ok(()) => TrialStart::WentBack(t),
+        // Nothing to go back to: keep trying this one (the service keeps starting it)
+        Err(_) => TrialStart::None,
+    }
+}
+
+/// This build stayed up: it is not on trial any more.
+pub fn settle_trial(dir: &crate::state_dir::StateDir, me: &str) {
+    let path = dir.join(TRIAL_FILE);
+    let ours = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Trial>(&t).ok())
+        .is_some_and(|t| t.build == me);
+    if ours {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Put the binary kept by the last replacement back at `target`.
+pub fn restore_prev(target: &Path) -> Result<(), String> {
+    let prev = target.with_file_name(if cfg!(windows) { "agentgw.prev.exe" } else { "agentgw.prev" });
+    if !prev.exists() {
+        return Err(format!("{} is not there", prev.display()));
+    }
+    if cfg!(windows) {
+        // The running .exe can be renamed, not overwritten
+        let aside = target.with_file_name(format!("agentgw.old-{}.exe", std::process::id()));
+        retry_while_held(|| std::fs::rename(target, &aside))
+            .map_err(|e| format!("cannot move the new binary aside: {e}"))?;
+        return retry_while_held(|| std::fs::rename(&prev, target)).map_err(|e| {
+            let _ = std::fs::rename(&aside, target);
+            format!("cannot put the old binary back: {e}")
+        });
+    }
+    std::fs::rename(&prev, target).map_err(|e| format!("cannot put the old binary back: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A build on trial counts its starts; another build's start clears the note; the old build
+    /// is put back only when there is one to put back.
+    #[test]
+    fn a_build_on_trial_counts_its_starts() {
+        let d = scratch("trial");
+        let dir = crate::state_dir::StateDir::at(d.clone());
+        assert_eq!(start_trial(&dir, "0.80.0+new"), TrialStart::None);
+        begin_trial(&dir, "0.80.0+new");
+        for _ in 0..TRIAL_STARTS {
+            assert_eq!(start_trial(&dir, "0.80.0+new"), TrialStart::OnTrial);
+        }
+        // One start too many, and no agentgw.prev beside the test binary: nothing to go back to
+        assert_eq!(start_trial(&dir, "0.80.0+new"), TrialStart::None);
+        assert!(!dir.join(TRIAL_FILE).exists());
+        // The old build starting means nothing is on trial
+        begin_trial(&dir, "0.80.0+new");
+        assert_eq!(start_trial(&dir, "0.80.0+old"), TrialStart::None);
+        assert!(!dir.join(TRIAL_FILE).exists());
+        // Staying up settles it
+        begin_trial(&dir, "0.80.0+new");
+        assert_eq!(start_trial(&dir, "0.80.0+new"), TrialStart::OnTrial);
+        settle_trial(&dir, "0.80.0+new");
+        assert!(!dir.join(TRIAL_FILE).exists());
+    }
+
+    /// Going back puts the kept binary where the new one was.
+    #[test]
+    fn going_back_puts_the_old_binary_in_place() {
+        let d = scratch("restore");
+        let target = d.join(if cfg!(windows) { "agentgw.exe" } else { "agentgw" });
+        let prev = d.join(if cfg!(windows) { "agentgw.prev.exe" } else { "agentgw.prev" });
+        assert!(restore_prev(&target).is_err(), "nothing kept");
+        std::fs::write(&target, "new").unwrap();
+        std::fs::write(&prev, "old").unwrap();
+        restore_prev(&target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        assert!(!prev.exists());
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("agentgw-update-{name}-{}", std::process::id()));
