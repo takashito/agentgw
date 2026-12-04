@@ -15629,7 +15629,7 @@ mod ask_tests {
         let api = Arc::new(FakeChat::in_channels(&[(test, "test"), (lead, "lead"), (owner, "owner")]));
         let r = rig_as(dir, api, tokio::sync::mpsc::channel(4).0, "dock");
         let daily = |t: &str| serde_json::json!({"every": [{"time": t}]});
-        let ja = crate::i18n::Lang::Ja;
+        let ja = if std::env::var("AGENTGW_SAMPLES_LANG").as_deref() == Ok("en") { crate::i18n::Lang::En } else { crate::i18n::Lang::Ja };
         let add = |args: serde_json::Value| {
             let f = r.fleet.clone();
             async move { f.schedule_tool(lead, "9.9", "add", &args).await.unwrap()["task_id"].as_str().unwrap().to_string() }

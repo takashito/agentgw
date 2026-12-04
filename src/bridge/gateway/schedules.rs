@@ -1908,7 +1908,7 @@ fn last_said(state: &str, at: &str) -> String {
     let (en, jp, going) = match state {
         "done" => ("finished", "終わりました", false),
         "failed" => ("failed", "失敗しました", false),
-        "gave_up" => ("could not run: its machine was offline", "マシンがオフラインで、動かせませんでした", false),
+        "gave_up" => ("could not run (its machine was offline)", "マシンがオフラインで、動かせませんでした", false),
         "skipped" | "replaced" => ("skipped", "見送りました", false),
         "ended" => ("stopped by a person before the end", "途中で人が止めました", false),
         "waiting" => ("waiting for a free slot on its machine", "いまマシンの空きを待っています", true),
