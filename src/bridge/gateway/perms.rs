@@ -293,7 +293,7 @@ impl Fleet {
         if mode == LeadMode::Observe {
             let whose = match class {
                 Class::Lead => {
-                    let asker = asker.as_ref().map(|(c, _)| format!("<#{c}>")).unwrap_or_else(|| crate::t!("the channel that asked", "依頼元").to_string());
+                    let asker = asker.as_ref().map(|(c, _)| super::asker_label(c, self.run_task_name(c).as_deref())).unwrap_or_else(|| crate::t!("the channel that asked", "依頼元").to_string());
                     crate::t!("{asker} could decide this ({why})", "{asker} が決められる確認です({why})")
                 }
                 Class::Owner => crate::t!("only the Owner can allow this ({why})", "Owner だけが許可できる確認です({why})"),
@@ -433,7 +433,7 @@ impl Fleet {
             let because = match (p.class, late) {
                 (Class::Owner, _) => why,
                 (Class::Lead, _) => {
-                    let asker = p.asker.as_ref().map(|(c, _)| format!("<#{c}>")).unwrap_or_default();
+                    let asker = p.asker.as_ref().map(|(c, _)| super::asker_label(c, self.run_task_name(c).as_deref())).unwrap_or_default();
                     crate::t!(
                         "the Claude in {asker} may decide it ({why}), but has not answered in 3 minutes, so you are asked too. The first answer counts.",
                         "{asker} の Claude が決めてよい確認です({why})。3分たっても答えが無いので、Owner にも聞いています。先に答えた方で決まります。"
@@ -578,7 +578,7 @@ impl Fleet {
             return Err("give a reason: it is kept in the record".into());
         }
         // Named by its channel alone: `allowed by #channel` (no role word — a channel is just a channel)
-        let by = format!("<#{from_channel}>");
+        let by = super::asker_label(from_channel, self.run_task_name(from_channel).as_deref());
         let who = format!("{from_channel}:{from_thread}");
         let note = self.decide_perm(conf_id, allow, true, &by, &who, reason).await?;
         Ok(serde_json::json!({"status": if allow {"allowed"} else {"denied"}, "result": note}))

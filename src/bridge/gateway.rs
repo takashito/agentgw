@@ -3052,10 +3052,6 @@ fn with_auto_title(mut out: serde_json::Value, auto: Option<crate::chat::AutoTit
     out
 }
 
-/// The line on top of an ask: what is asked, who asks, and a link to **where** it was asked.
-///
-/// The title shows only when the asking agent gave one: one made from the first line would only
-/// repeat the line right below it.
 /// The `ask_channel` result for a request held for an offline machine.
 fn held_result(thread: &str, permalink: &str, machine: &str, until: u64) -> serde_json::Value {
     let until = crate::clock::iso8601_shown(until);
@@ -3069,25 +3065,47 @@ fn held_result(thread: &str, permalink: &str, machine: &str, until: u64) -> serd
     })
 }
 
-fn ask_heading(title: Option<&str>, from_channel: &str, line_link: &str, follow_up: bool) -> String {
-    match (follow_up, title) {
-        (true, Some(title)) => crate::t!(
-            ":robot_face: **{title}** — follow-up from <#{from_channel}> ([link]({line_link}))",
-            ":robot_face: **{title}** — <#{from_channel}> からの追加の依頼([リンク]({line_link}))"
-        ),
-        (true, None) => crate::t!(
-            ":robot_face: follow-up from <#{from_channel}> ([link]({line_link}))",
-            ":robot_face: <#{from_channel}> からの追加の依頼([リンク]({line_link}))"
-        ),
-        (false, Some(title)) => crate::t!(
-            ":robot_face: **{title}** — request from <#{from_channel}> ([link]({line_link}))",
-            ":robot_face: **{title}** — <#{from_channel}> からの依頼([リンク]({line_link}))"
-        ),
-        (false, None) => crate::t!(
-            ":robot_face: request from <#{from_channel}> ([link]({line_link}))",
-            ":robot_face: <#{from_channel}> からの依頼([リンク]({line_link}))"
-        ),
+/// The line on top of an ask: what is asked, who asks, and a link to **where** it was asked (none
+/// when it could not be had). A scheduled task's run with no Slack thread is named by its task
+/// (`task_name`, `None` once the task is removed) and run ID instead: it has no channel to point at.
+fn ask_heading(title: Option<&str>, from_channel: &str, task_name: Option<&str>, line_link: &str, follow_up: bool) -> String {
+    let head = title.map(|t| format!("**{t}** — ")).unwrap_or_default();
+    let body = if let Some(run) = crate::chat::quiet_run(from_channel) {
+        match (follow_up, task_name) {
+            (false, Some(n)) => crate::t!("request from scheduled task \"{n}\" (run ID {run})", "定期タスク「{n}」からの依頼(実行 ID {run})"),
+            (false, None) => crate::t!("request from a scheduled task (run ID {run})", "定期タスクからの依頼(実行 ID {run})"),
+            (true, Some(n)) => crate::t!("follow-up from scheduled task \"{n}\" (run ID {run})", "定期タスク「{n}」からの追加の依頼(実行 ID {run})"),
+            (true, None) => crate::t!("follow-up from a scheduled task (run ID {run})", "定期タスクからの追加の依頼(実行 ID {run})"),
+        }
+    } else {
+        let (en, ja) = if line_link.is_empty() {
+            (String::new(), String::new())
+        } else {
+            (format!(" ([link]({line_link}))"), format!("([リンク]({line_link}))"))
+        };
+        if follow_up {
+            crate::t!("follow-up from <#{from_channel}>{en}", "<#{from_channel}> からの追加の依頼{ja}")
+        } else {
+            crate::t!("request from <#{from_channel}>{en}", "<#{from_channel}> からの依頼{ja}")
+        }
+    };
+    format!(":robot_face: {head}{body}")
+}
+
+/// Who asked, as the asked thread names them: `<#channel>`, or for a scheduled task's run with no
+/// Slack thread its task (`task_name`, `None` once the task is removed) and run ID.
+pub(super) fn asker_label(from_channel: &str, task_name: Option<&str>) -> String {
+    match (crate::chat::quiet_run(from_channel), task_name) {
+        (Some(run), Some(n)) => crate::t!("scheduled task \"{n}\" (run ID {run})", "定期タスク「{n}」(実行 ID {run})"),
+        (Some(run), None) => crate::t!("a scheduled task (run ID {run})", "定期タスク(実行 ID {run})"),
+        (None, _) => format!("<#{from_channel}>"),
     }
+}
+
+/// `text` with its first letter capitalised, to open a sentence.
+fn sentence_start(text: &str) -> String {
+    let mut c = text.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 /// `📤 Asked #ops: title` — once the request is posted, only the title links to it.
@@ -5666,10 +5684,11 @@ impl Fleet {
             None => thread_lang::detect(text).unwrap_or(origin_lang),
         };
         let named = crate::i18n::with(asked_lang, || owner_post_lines(&quotes));
-        // Into the asking agent's own channel: a split, not an ask. The threads stay unlinked
-        if to_channel == from_channel {
+        // Into the asking agent's own channel: a split, not an ask. The threads stay unlinked. A scheduled
+        // run with no Slack thread counts its task's channel as its own
+        if to_channel == from_channel || self.run_own_channel(from_channel).as_deref() == Some(to_channel) {
             let shown_title = given.map(str::to_string).or_else(|| (!title.is_empty()).then(|| title.clone()));
-            let hand = self.hand_over_task(from_channel, from_thread, to_thread, text, shown_title.as_deref(), &named, quotes, auto);
+            let hand = self.hand_over_task(to_channel, from_channel, from_thread, to_thread, text, shown_title.as_deref(), &named, quotes, auto);
             return crate::i18n::scoped(asked_lang, hand).await;
         }
         if let Some(thread) = to_thread {
@@ -5732,7 +5751,7 @@ impl Fleet {
             }
             let (line, line_link) =
                 crate::i18n::scoped(origin_lang, self.post_asked_line(from_channel, from_thread, to_channel, &title, true)).await?;
-            let heading = crate::i18n::with(asked_lang, || ask_heading(given, from_channel, &line_link, true));
+            let heading = crate::i18n::with(asked_lang, || ask_heading(given, from_channel, self.run_task_name(from_channel).as_deref(), &line_link, true));
             let shown = format!("{heading}{named}\n\n{text}");
             let ts = crate::bridge::turn::post_chunked(self.api.as_ref(), self.dir.path(), to_channel, &shown, Some(thread), true).await?;
             let permalink = self.api.get_permalink(to_channel, &ts).await.unwrap_or_default();
@@ -5789,7 +5808,7 @@ impl Fleet {
             crate::i18n::scoped(origin_lang, self.post_asked_line(from_channel, from_thread, to_channel, &title, false)).await?;
         // **One message**: the heading and the request together start the thread (a request split from
         // its heading reads like a reply). Only what does not fit continues inside the thread
-        let heading = crate::i18n::with(asked_lang, || ask_heading(given, from_channel, &line_link, false));
+        let heading = crate::i18n::with(asked_lang, || ask_heading(given, from_channel, self.run_task_name(from_channel).as_deref(), &line_link, false));
         let shown = format!("{heading}{named}\n\n{text}");
         let mut parts = self.chunks(&shown).into_iter();
         let root = self
@@ -5872,6 +5891,7 @@ impl Fleet {
     async fn hand_over_task(
         self: &Arc<Self>,
         channel: &str,
+        from_channel: &str,
         from_thread: &str,
         to_thread: Option<&str>,
         text: &str,
@@ -5882,7 +5902,10 @@ impl Fleet {
     ) -> Result<serde_json::Value, String> {
         use crate::bridge::asks::{AgentDelivery, DeliveryKind};
         let from_link = self.api.get_permalink(channel, from_thread).await.unwrap_or_default();
-        let heading = match title {
+        let heading = if crate::chat::is_quiet(from_channel) {
+            ask_heading(title, from_channel, self.run_task_name(from_channel).as_deref(), "", false)
+        } else {
+            match title {
             Some(t) => crate::t!(
                 ":robot_face: **{t}** — handed over from [another thread]({from_link}) of this channel",
                 ":robot_face: **{t}** — このチャンネルの[別のスレッド]({from_link})から渡された仕事"
@@ -5891,6 +5914,7 @@ impl Fleet {
                 ":robot_face: handed over from [another thread]({from_link}) of this channel",
                 ":robot_face: このチャンネルの[別のスレッド]({from_link})から渡された仕事"
             ),
+            }
         };
         let shown = format!("{heading}{named}\n\n{text}");
         let (thread, ts) = match to_thread {
@@ -5932,7 +5956,7 @@ impl Fleet {
                 auto_title: auto.clone(),
             })
             .await;
-        rlog("info", &format!("ask: {channel}:{from_thread} handed {channel}:{thread} a task of its own (not linked)"));
+        rlog("info", &format!("ask: {from_channel}:{from_thread} handed {channel}:{thread} a task of its own (not linked)"));
         if let Err(why) = delivered {
             return Err(format!(
                 "posted ({permalink}) but the machine for this channel went offline before it could take it. \
@@ -6183,7 +6207,9 @@ impl Fleet {
         {
             stops.push(Stop { channel: channel.into(), thread: thread.into(), from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled, cascaded: false, title: r.title.clone().unwrap_or_default(), owed: r.outstanding, asker_exited: false });
         }
-        for (ch, ts) in crate::bridge::asks::open_asks_below(&asks, channel, thread) {
+        // A scheduled run with no Slack thread ending stops nothing it asked: those carry on by themselves
+        let below = if crate::chat::is_quiet(channel) { Vec::new() } else { crate::bridge::asks::open_asks_below(&asks, channel, thread) };
+        for (ch, ts) in below {
             if let Some((_, r)) = asks.get(&ts).filter(|(c, _)| *c == ch) {
                 stops.push(Stop { channel: ch, thread: ts, from_channel: r.channel.clone(), from_thread: r.thread_ts.clone(), canceled: true, cascaded: true, title: r.title.clone().unwrap_or_default(), owed: r.outstanding, asker_exited: false });
             }
@@ -6243,6 +6269,7 @@ impl Fleet {
             // is finished too. Whether and when it picks up again, only where it can
             // In the closed thread's language
             let lang = crate::bridge::thread_lang::of(&s.channel, &s.thread, None).await;
+            let name = self.run_task_name(from_channel);
             let said = crate::i18n::with(lang, || match s.canceled {
                 _ if s.cascaded && s.asker_exited => crate::t!(
                     "The thread in <#{from_channel}> that asked for this was ended, so the Claude here has stopped too.",
@@ -6252,6 +6279,20 @@ impl Fleet {
                     "The thread in <#{from_channel}> that asked for this was closed, so the Claude here has stopped too.",
                     "依頼元の <#{from_channel}> のスレッドが閉じられたので、ここの Claude の作業も止めました。"
                 ),
+                false if crate::chat::is_quiet(from_channel) => {
+                    let who = sentence_start(&asker_label(from_channel, name.as_deref()));
+                    crate::t!(
+                        "{who} marked this request done, so the Claude here has stopped.",
+                        "{who}がこの依頼を完了にしたので、ここの Claude の作業を終えました。"
+                    )
+                }
+                true if crate::chat::is_quiet(from_channel) => {
+                    let who = sentence_start(&asker_label(from_channel, name.as_deref()));
+                    crate::t!(
+                        "{who} withdrew this request, so the Claude here has stopped.",
+                        "{who}がこの依頼を取り下げたので、ここの Claude の作業を止めました。"
+                    )
+                }
                 false => crate::t!(
                     "<#{from_channel}> marked this request done, so the Claude here has stopped.",
                     "<#{from_channel}> がこの依頼を完了にしたので、ここの Claude の作業を終えました。"
@@ -6261,7 +6302,8 @@ impl Fleet {
                     "<#{from_channel}> がこの依頼を取り下げたので、ここの Claude の作業を止めました。"
                 ),
             });
-            let said = if self.reopen_on() && (s.canceled || s.cascaded) {
+            // A scheduled run never sends a follow-up once it is over
+            let said = if self.reopen_on() && (s.canceled || s.cascaded) && !crate::chat::is_quiet(from_channel) {
                 let more = crate::i18n::with(lang, || {
                     crate::t!(
                         "It picks up where it stopped when <#{from_channel}> sends a follow-up.",
@@ -7026,6 +7068,20 @@ impl Fleet {
         self.hand_back(channel, thread, &row, posted, for_agent, kind, needs_human).await;
     }
 
+    /// Unlink every ask a quiet run (`channel`, a scheduled task's run with no Slack thread) made: each
+    /// asked thread carries on as a task of its own, and nothing more goes back to the run.
+    pub(super) async fn release_asks_of(&self, channel: &str) {
+        let released: Vec<(String, String)> = {
+            let mut asks = self.asks.lock().await;
+            let mine: Vec<String> = asks.iter().filter(|(_, (_, r))| r.channel == channel).map(|(ts, _)| ts.clone()).collect();
+            mine.into_iter().filter_map(|ts| asks.remove(&ts).map(|(ch, _)| (ch, ts))).collect()
+        };
+        for (ch, ts) in released {
+            rlog("info", &format!("ask: {ch}:{ts} unlinked from {channel}, whose scheduled run is over; it carries on by itself"));
+            let _ = self.remember.send(RouteNote::Asked { channel: ch, thread_ts: ts, asked_from: None }).await;
+        }
+    }
+
     /// Deliver an answer from the asked thread `channel`/`thread` to the agent that asked (`row`), riding on
     /// the post `ts` in the asking thread. A missed delivery is counted for later.
     #[allow(clippy::too_many_arguments)]
@@ -7039,6 +7095,11 @@ impl Fleet {
         kind: crate::chat::DeliveryKind,
         needs_human: bool,
     ) {
+        // A scheduled run that is over has nobody to hand it to: kept in the log only
+        if crate::chat::is_quiet(&row.channel) && !self.run_live(&row.channel) {
+            rlog("info", &format!("ask: an answer from {channel}:{thread} for {}, whose scheduled run is over; not delivered", row.channel));
+            return;
+        }
         let d = crate::bridge::asks::AgentDelivery {
             scheduled: None,
             channel: row.channel.clone(),
@@ -15373,6 +15434,63 @@ mod ask_tests {
         assert_eq!(done(&r), ["S1-R1"]);
         r.fleet.schedule_reply("C1", "5.5", "ok b and c", "reply", "done", &ts[1..]).await;
         assert_eq!(done(&r), ["S1-R1", "S2-R1", "S3-R1"]);
+    }
+
+    /// A run with no thread that asks its own channel starts a thread of its own there, tied to
+    /// nothing: the run ending stops none of it.
+    #[tokio::test]
+    async fn a_quiet_run_asking_its_own_channel_starts_an_unlinked_thread() {
+        let mut r = rig("sched-own-ask", FakeChat::in_channels(&[("C1", "ops")]));
+        add_task(&r, serde_json::json!({"prompt": "見回り", "name": "見回り", "channel": "C1", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        r.fleet.schedule_round(now_ms() + 61_000).await;
+        let msg = r.msgs.try_recv().unwrap();
+        let ts = msg.thread_ts.clone().unwrap_or(msg.ts.clone());
+        r.fleet.ask("QS1-R1", &ts, "C1", None, "3件を確かめる", Some("後日確認"), &[]).await.unwrap();
+        let said = calls(&r.api);
+        let heading = said.iter().find(|c| c.starts_with("post_md C1 - ")).expect("a new thread in its own channel");
+        assert!(heading.contains("定期タスク「見回り」からの依頼(実行 ID S1-R1)"), "{heading}");
+        assert!(!said.iter().any(|c| c.contains("<#Q") || c.contains("]()")), "{said:?}");
+        assert!(r.fleet.asks.lock().await.is_empty(), "nobody is waiting on it");
+        r.fleet.schedule_reply("QS1-R1", &ts, "頼んだ", "reply", "done", &[]).await;
+        r.fleet.schedule_round(now_ms() + 62_000).await;
+        assert!(!calls(&r.api).iter().any(|c| c.contains("止めました") || c.contains("has stopped")), "{:?}", calls(&r.api));
+    }
+
+    /// A run that asks another channel: the heading names the task, not a made-up channel; once the
+    /// run is over the asked thread carries on by itself, and a late answer goes nowhere.
+    #[tokio::test]
+    async fn a_quiet_runs_ask_elsewhere_outlives_the_run() {
+        let mut r = rig("sched-ask-out", FakeChat::in_channels(&[("C1", "ops"), ("C2", "pve")]));
+        add_task(&r, serde_json::json!({"prompt": "見回り", "name": "見回り", "channel": "C1", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        r.fleet.schedule_round(now_ms() + 61_000).await;
+        let msg = r.msgs.try_recv().unwrap();
+        let ts = msg.thread_ts.clone().unwrap_or(msg.ts.clone());
+        let out = r.fleet.ask("QS1-R1", &ts, "C2", None, "3件を確かめる", Some("後日確認"), &[]).await.unwrap();
+        let root = out["thread_ts"].as_str().unwrap().to_string();
+        r.fleet.ask("QS1-R1", &ts, "C2", Some(&root), "もう1件", None, &[]).await.unwrap();
+        let said = calls(&r.api);
+        assert!(said.iter().any(|c| c.starts_with("post_md C2 - ") && c.contains("定期タスク「見回り」からの依頼(実行 ID S1-R1)")), "{said:?}");
+        assert!(said.iter().any(|c| c.starts_with("post_md C2 ") && c.contains("定期タスク「見回り」からの追加の依頼(実行 ID S1-R1)")), "{said:?}");
+        assert!(!said.iter().any(|c| c.contains("<#Q") || c.contains("]()")), "{said:?}");
+        while r.msgs.try_recv().is_ok() {}
+        // The run ends: the asked thread is not stopped
+        r.fleet.schedule_reply("QS1-R1", &ts, "頼んだ", "reply", "done", &[]).await;
+        assert!(r.fleet.asks.lock().await.contains_key(&root), "still open until the next round");
+        // A late answer before the round: not delivered anywhere
+        r.fleet.on_agent_reply("C2", &root, "7.7", "済みました".into(), false, "done", false, "reply").await;
+        assert!(r.msgs.try_recv().is_err(), "nobody to hand it to");
+        // The next round unties it
+        r.fleet.schedule_round(now_ms() + 62_000).await;
+        assert!(!r.fleet.asks.lock().await.contains_key(&root), "no requester any more");
+        assert!(!calls(&r.api).iter().any(|c| c.contains("止めました") || c.contains("has stopped")), "{:?}", calls(&r.api));
+    }
+
+    #[test]
+    fn a_heading_without_a_link_has_no_empty_link() {
+        let h = crate::i18n::with(crate::i18n::Lang::En, || ask_heading(None, "C1", None, "", false));
+        assert_eq!(h, ":robot_face: request from <#C1>");
+        let h = crate::i18n::with(crate::i18n::Lang::En, || ask_heading(Some("x"), "QS3-R2", None, "https://l", true));
+        assert_eq!(h, ":robot_face: **x** — follow-up from a scheduled task (run ID S3-R2)");
     }
 
     #[tokio::test]

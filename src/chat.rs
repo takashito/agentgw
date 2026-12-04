@@ -147,6 +147,11 @@ pub fn is_quiet(channel: &str) -> bool {
     channel.starts_with('Q') && channel.contains('-')
 }
 
+/// The run ID behind a quiet run's channel ([`quiet_channel`]), or `None` for a real conversation.
+pub fn quiet_run(channel: &str) -> Option<&str> {
+    channel.strip_prefix('Q').filter(|_| is_quiet(channel))
+}
+
 /// A thread name the gateway made from a request's title (`ask_channel`), for the machine to give
 /// the thread **only if it has no name yet** and no person named it. `apply: false` is the
 /// "observe" setting: the machine only logs the name it would have given.

@@ -642,6 +642,7 @@ impl Fleet {
 
     /// One look: start the runs that came due, skip those missed for too long, give up on waits.
     pub(crate) async fn schedule_round(&self, now: u64) {
+        self.release_ended_runs_asks().await;
         struct Due {
             task: Task,
             run_id: String,
@@ -732,6 +733,44 @@ impl Fleet {
 
     fn task_by_id(&self, id: &str) -> Option<Task> {
         self.schedule_book().tasks.iter().find(|t| t.id == id).cloned()
+    }
+
+    /// The task behind a quiet run's channel ([`crate::chat::quiet_run`]), while it is registered.
+    fn task_of_run(&self, channel: &str) -> Option<Task> {
+        let run = crate::chat::quiet_run(channel)?;
+        let (task, _) = run.rsplit_once("-R")?;
+        self.task_by_id(task)
+    }
+
+    /// The name of the task behind a quiet run's channel, for the lines that name who asked.
+    pub(super) fn run_task_name(&self, channel: &str) -> Option<String> {
+        self.task_of_run(channel).map(|t| t.name)
+    }
+
+    /// A quiet run's own channel: the one its task runs with (or the one its existing thread is in).
+    /// An ask from the run into it is a task of that channel's own, linked to nothing.
+    pub(super) fn run_own_channel(&self, channel: &str) -> Option<String> {
+        match self.task_of_run(channel)?.place {
+            Place::Channel { channel } | Place::Thread { channel, .. } => Some(channel),
+            Place::Machine { .. } => None,
+        }
+    }
+
+    /// Whether a quiet run's channel still has its run under way (waiting, held or running).
+    pub(super) fn run_live(&self, channel: &str) -> bool {
+        crate::chat::quiet_run(channel).is_some_and(|run| self.schedule_book().runs.iter().any(|r| r.run_id == run))
+    }
+
+    /// Unlink the asks made by quiet runs that are over: the asked threads carry on as tasks of their
+    /// own (a run ending never stops what it asked for), and their later answers reach nobody.
+    async fn release_ended_runs_asks(&self) {
+        let ended: std::collections::BTreeSet<String> = {
+            let asks = self.asks.lock().await;
+            asks.values().map(|(_, r)| r.channel.clone()).filter(|c| crate::chat::is_quiet(c)).collect()
+        };
+        for channel in ended.into_iter().filter(|c| !self.run_live(c)) {
+            self.release_asks_of(&channel).await;
+        }
     }
 
     /// Whether a task's posts are in Japanese: an existing thread's language, otherwise the
