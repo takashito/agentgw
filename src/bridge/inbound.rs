@@ -119,7 +119,10 @@ pub fn envelope_guarded(
     // from_channel / from_thread — nothing to answer to), with a line saying so. Its words are still
     // another agent's, so they cannot draw the envelope's own tags
     let task = msg.from_agent.as_ref().is_some_and(|o| o.kind == crate::chat::DeliveryKind::Task);
+    // A scheduled task's instruction: a task with its own line instead of TASK_NOTE
+    let scheduled = msg.from_agent.as_ref().and_then(|o| o.scheduled.clone());
     Envelope {
+        scheduled: scheduled.clone(),
         loop_guard,
         thread_title: Some(title.unwrap_or_default().to_string()),
         // What people in the thread speak, so the agent writes in it (`thread_lang`)
@@ -150,7 +153,9 @@ pub fn envelope_guarded(
         }),
         // Only a person's bare `done` that got this far: the agent is running and decides (see
         // `handle_command`)
-        note: if task {
+        note: if scheduled.is_some() {
+            None
+        } else if task {
             Some(crate::agent::TASK_NOTE)
         } else {
             (msg.from_agent.is_none() && crate::bridge::command::Message::new(&msg.text, None).is("done"))
@@ -989,10 +994,7 @@ impl Bridge {
             Dispatch::Deliver => {
                 // **Queue first, hand over second.** The queue is the record of what has not been
                 // confirmed; a delivery that never reports leaves the message there for the next tick
-                self.pending
-                    .entry(root_ts.clone())
-                    .or_default()
-                    .push(msg.clone());
+                self.queue_pending(&key, &root_ts, msg.clone(), &ctx(None));
                 self.start_delivery(&target, &key, &root_ts, &ctx(None));
                 ctx(entry.as_ref().and_then(|e| e.agent_id.as_deref())).info(
                     "bridge",
@@ -1004,10 +1006,7 @@ impl Bridge {
                 handed_off = true;
             }
             Dispatch::Queue => {
-                self.pending
-                    .entry(root_ts.clone())
-                    .or_default()
-                    .push(msg.clone());
+                self.queue_pending(&key, &root_ts, msg.clone(), &ctx(None));
                 ctx(None).info("bridge", "worker still starting — queued");
             }
         }
@@ -1894,6 +1893,37 @@ impl Bridge {
     /// Delivery sleeps (up to 1.2 s, pressing Enter until the input box empties), and the loop answers
     /// hooks — the `PreToolUse` budget is 3 s — so it cannot be done here. One per window: a second text
     /// arriving mid-delivery would interleave in the agent's input box.
+    /// Put `msg` at the end of its thread's queue. A scheduled task's instruction **replaces** an earlier
+    /// run of the same task still waiting there (not the one being handed over right now), so a long
+    /// turn does not pile up the same instruction: the newer run stands for both.
+    fn queue_pending(&mut self, key: &ThreadKey, root_ts: &str, msg: InboundMsg, ctx: &LogCtx) {
+        let task_of = |m: &InboundMsg| m.from_agent.as_ref().and_then(|o| o.scheduled.as_ref()).map(|s| s.id);
+        if let Some(id) = task_of(&msg) {
+            let in_flight: Vec<String> = self.delivering.values().map(|d| d.msg_ts.clone()).collect();
+            let mut dropped = Vec::new();
+            if let Some(q) = self.pending.get_mut(root_ts) {
+                q.retain(|m| {
+                    let same = task_of(m) == Some(id) && !in_flight.contains(&m.ts);
+                    if same {
+                        dropped.push(m.ts.clone());
+                    }
+                    !same
+                });
+            }
+            if !dropped.is_empty() {
+                for ts in &dropped {
+                    self.pending_envelopes.remove(ts);
+                }
+                self.ledger.disposed(key, &dropped);
+                ctx.info(
+                    "bridge",
+                    &format!("scheduled task {id}: run {} replaces the waiting one(s) [{}]", msg.ts, dropped.join(",")),
+                );
+            }
+        }
+        self.pending.entry(root_ts.to_string()).or_default().push(msg);
+    }
+
     pub(super) fn start_delivery(
         &mut self,
         window: &str,

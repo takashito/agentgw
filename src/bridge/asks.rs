@@ -30,6 +30,9 @@ pub struct AgentDelivery {
     /// The name for the thread, from the request's title. Unknown to an older machine, which skips it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_title: Option<crate::chat::AutoTitle>,
+    /// The scheduled task that sent it. Unknown to an older machine, which takes it as a plain task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<crate::chat::ScheduledMark>,
 }
 
 impl From<AgentDelivery> for crate::chat::InboundMsg {
@@ -57,6 +60,7 @@ impl From<AgentDelivery> for crate::chat::InboundMsg {
                 needs_human: d.needs_human,
                 quotes: d.quotes,
                 auto_title: d.auto_title,
+                scheduled: d.scheduled,
             }),
         }
     }

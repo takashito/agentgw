@@ -78,6 +78,18 @@ pub struct AgentOrigin {
     pub quotes: OwnerQuotes,
     /// The name the gateway gives the asked thread from the request's title, when that is on.
     pub auto_title: Option<AutoTitle>,
+    /// Set when a scheduled task sent this (its kind is then [`DeliveryKind::Task`]).
+    pub scheduled: Option<ScheduledMark>,
+}
+
+/// Which scheduled task sent a delivery, and for which run. Lets the agent tell it from a person's
+/// answer, and lets the machine keep only the newest run of a task waiting in a thread's queue.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScheduledMark {
+    pub id: u64,
+    pub name: String,
+    /// The run's time as shown to people, "Dec 5 09:00 JST".
+    pub run: String,
 }
 
 /// A thread name the gateway made from a request's title (`ask_channel`), for the machine to give

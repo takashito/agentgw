@@ -5679,6 +5679,7 @@ impl Fleet {
             };
             let held = self
                 .hand_ask(AgentDelivery {
+                    scheduled: None,
                     channel: to_channel.to_string(),
                     thread_ts: thread.to_string(),
                     ts: ts.clone(),
@@ -5756,6 +5757,7 @@ impl Fleet {
         crate::i18n::scoped(origin_lang, self.finish_asked_line(from_channel, &line, to_channel, &title, &permalink, false)).await;
         let delivered = self
             .hand_ask(AgentDelivery {
+                scheduled: None,
                 channel: to_channel.to_string(),
                 thread_ts: root.clone(),
                 ts: root.clone(),
@@ -5853,6 +5855,7 @@ impl Fleet {
         let permalink = self.api.get_permalink(channel, &ts).await.unwrap_or_default();
         let delivered = self
             .deliver_agent(AgentDelivery {
+                scheduled: None,
                 channel: channel.to_string(),
                 thread_ts: thread.clone(),
                 ts: ts.clone(),
@@ -6237,6 +6240,7 @@ impl Fleet {
         use crate::bridge::asks::{AgentDelivery, DeliveryKind};
         let delivered = self
             .deliver_agent(AgentDelivery {
+                scheduled: None,
                 channel: s.channel.clone(),
                 thread_ts: s.thread.clone(),
                 ts,
@@ -6478,6 +6482,7 @@ impl Fleet {
             None => stop_ts(),
         };
         let d = crate::bridge::asks::AgentDelivery {
+            scheduled: None,
             channel: channel.to_string(),
             thread_ts: thread.to_string(),
             ts,
@@ -6952,6 +6957,7 @@ impl Fleet {
         needs_human: bool,
     ) {
         let d = crate::bridge::asks::AgentDelivery {
+            scheduled: None,
             channel: row.channel.clone(),
             thread_ts: row.thread_ts.clone(),
             ts: posted,
@@ -7430,6 +7436,7 @@ impl Fleet {
         let line = self.api.post_markdown(ch, &said, Some(ts)).await.unwrap_or_else(|_| stop_ts());
         let delivered = self
             .deliver_agent(AgentDelivery {
+                scheduled: None,
                 channel: ch.to_string(),
                 thread_ts: ts.to_string(),
                 ts: line,
