@@ -4507,6 +4507,41 @@ mod tests {
         assert!(agent.answered.lock().unwrap().is_empty());
     }
 
+    /// 2026-12-04 22:36 JST: the hook's wait for a long command ran out, Claude Code asked the same
+    /// on its screen, and the screen's first line was from the middle of the command. Same stop:
+    /// no new prompt, and the one the gateway holds still answers it. (And a here-document is the
+    /// asking agent's, not the Owner's.)
+    #[tokio::test]
+    async fn a_screen_showing_a_line_from_the_middle_of_the_held_command_is_the_same_stop() {
+        let (d, _slack, agent, _clock) = flow_deps("lead-same-heredoc");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        on_hook_user_prompt_for_test(&mut b, &sid).await;
+        settle().await;
+        let command = "mkdir -p /tmp/claude-1000/s/1/pv && cd /tmp/claude-1000/s/1/pv && cat > pv.js <<'E'\nconst kids = [...s.children];\n        if (a.width) probs.push('overlap: '+kids[i].className+' / '+kids[j].className); }\nE\nnode pv.js";
+        let (ev, _rx) = perm_with(&sid, command);
+        b.on_hook(ev).await;
+        let (first, _) = perm_frames(&mut up);
+        assert_eq!(first[0].1, crate::bridge::perm_class::Class::Lead, "{first:?}");
+        *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+            title: "if (a.width) probs.push('overlap: '+kids[i].className+' / '+kids[j].className); }".into(),
+            footer: "Esc to cancel".into(),
+            options: vec!["Yes".into(), "No".into()],
+            details: vec![String::new(), String::new()],
+            asked: false,
+            selected: 0,
+        });
+        let window = b.workers.window_for(&sid);
+        b.offer_dialog(&window, "C_ADMIN", ROOT, &LogCtx::default()).await;
+        let (asks, rest) = perm_frames(&mut up);
+        assert!(asks.is_empty(), "not a new prompt: {asks:?}");
+        assert!(!rest.iter().any(|f| f.contains("superseded")), "{rest:?}");
+        assert_eq!(b.lead_confs.get(ROOT).map(|c| c.id.clone()), Some(first[0].0.clone()));
+    }
+
     #[tokio::test]
     async fn a_press_by_anyone_but_the_owner_does_nothing() {
         let (mut b, _up, sid) = asked_thread("not-owner").await;

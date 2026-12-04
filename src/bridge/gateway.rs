@@ -14110,6 +14110,17 @@ mod ask_tests {
         mode: &str,
         answer: Result<String, String>,
     ) -> (Rig, String, Arc<std::sync::Mutex<Vec<(String, bool, bool, String)>>>) {
+        perm_rig_from(name, mode, answer, "1.1").await
+    }
+
+    /// [`perm_rig`], asked from the thread `C1:asker_ts` (a test that sets the asking thread's
+    /// language keeps it to a thread of its own: the language book is the process's).
+    async fn perm_rig_from(
+        name: &str,
+        mode: &str,
+        answer: Result<String, String>,
+        asker_ts: &str,
+    ) -> (Rig, String, Arc<std::sync::Mutex<Vec<(String, bool, bool, String)>>>) {
         let dir = StateDir::at(std::env::temp_dir().join(format!("agentgw-perms-{name}-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(dir.path());
         let mut access = Access::load(&dir);
@@ -14128,7 +14139,7 @@ mod ask_tests {
                 }
             }
         });
-        let out = r.fleet.ask("C1", "1.1", "C2", None, "clean up the scratch output", None, &[]).await.unwrap();
+        let out = r.fleet.ask("C1", asker_ts, "C2", None, "clean up the scratch output", None, &[]).await.unwrap();
         let _ = r.msgs.try_recv();
         let thread = out["thread_ts"].as_str().unwrap().to_string();
         (r, thread, seen)
@@ -14321,23 +14332,106 @@ mod ask_tests {
         assert_eq!(r.fleet.perms.lock().unwrap()["w2"].class, crate::bridge::perm_class::Class::Lead);
     }
 
-    /// The Owner reads the notice in plain Japanese: what, where, why them, what pressing does,
-    /// and after the answer, who answered and why — no ids or inner names.
+    /// The Owner reads the notice in the language of the thread it goes to — here Japanese, though
+    /// the gateway's own words are English: what it is for, what runs, why the Owner, what pressing
+    /// does, and after the answer, who answered and why — no ids or inner names.
     #[tokio::test]
-    async fn the_owners_notice_reads_plainly_in_japanese() {
-        let _ja = crate::i18n::pin(crate::i18n::Lang::Ja);
-        let (r, thread, _) = perm_rig("ja", "on", Ok("denied".into())).await;
-        r.fleet.on_machine_frame("parent", perm_ask(&thread, "j1", "curl -X POST http://127.0.0.1:9/", crate::bridge::perm_class::Class::Owner)).await;
-        let notice = calls(&r.api).into_iter().find(|c| c.starts_with("post_blocks C1 1.1 ")).expect("the Owner is asked");
-        for part in ["のエージェントが、あなたの許可を待っています", "しようとしていること: `curl -X POST http://127.0.0.1:9/` (Bash で実行)",
-                     "あなたに聞く理由: curl は依頼元が決めてよいコマンドではありません", "「許可」か「拒否」を押してください", "30分たつと", "\"許可\"", "\"拒否\""] {
+    async fn the_owners_notice_reads_plainly_in_the_threads_japanese() {
+        let (r, thread, _) = perm_rig_from("ja", "on", Ok("denied".into()), "8.1").await;
+        crate::bridge::thread_lang::set("C1", "8.1", crate::i18n::Lang::Ja);
+        let mut f = perm_ask(&thread, "j1", "curl -X POST http://127.0.0.1:9/", crate::bridge::perm_class::Class::Owner);
+        if let link::LinkFrame::PermAsk { input, .. } = &mut f {
+            *input = serde_json::json!({"command": "curl -X POST http://127.0.0.1:9/", "description": "試験用のサーバーに送る"});
+        }
+        r.fleet.on_machine_frame("parent", f).await;
+        let notice = calls(&r.api).into_iter().find(|c| c.starts_with("post_blocks C1 8.1 ")).expect("the Owner is asked");
+        for part in ["の Claude が、Owner の許可を待っています", "何のための作業か: 試験用のサーバーに送る",
+                     "許可すると実行されるもの: `curl -X POST http://127.0.0.1:9/` (Bash)",
+                     "Owner に聞く理由: curl は依頼元が決めてよいコマンドではありません", "「許可」か「拒否」を押してください", "30分たつと",
+                     "この Claude のスレッドを開く", "\"許可\"", "\"拒否\""] {
             assert!(notice.contains(part), "missing {part}: {notice}");
         }
+        for word in ["あなた", "エージェント", "agent"] {
+            assert!(!notice.contains(word), "{word}: {notice}");
+        }
         assert!(!notice.contains("j1") || notice.contains("perm:owner-allow:j1"), "the id only in the button: {notice}");
-        r.fleet.answer_permission("parent", "C1", "1.1", "j1", false, "試験なので実行しない。").await.unwrap();
-        let rewritten = calls(&r.api).into_iter().find(|c| c.starts_with("update_md C1 ") && c.contains("あなたの許可を待っています")).expect("rewritten");
-        assert!(rewritten.contains("denied by <#C1> — 理由: 試験なので実行しない。実行されません"), "{rewritten}");
+        r.fleet.answer_permission("parent", "C1", "8.1", "j1", false, "試験なので実行しない。").await.unwrap();
+        let rewritten = calls(&r.api).into_iter().find(|c| c.starts_with("update_md C1 ") && c.contains("Owner の許可を待っています")).expect("rewritten");
+        assert!(rewritten.contains("<#C1> が拒否しました(理由: 試験なので実行しない)。実行されません"), "{rewritten}");
         assert!(!rewritten.contains("。。"), "one full stop: {rewritten}");
+    }
+
+    /// The stop of 2026-12-04 22:34 JST: scratch work with a here-document. It goes to the asking
+    /// agent, with what it is for and the whole command; the Owner hears nothing unless it waits 3 minutes.
+    #[tokio::test]
+    async fn an_unreadable_command_goes_to_the_asker_with_the_whole_of_it() {
+        let (mut r, thread, _) = perm_rig("heredoc", "on", Ok("x".into())).await;
+        let command = "mkdir -p /tmp/claude-1000/s/1/scratchpad/pv && cd /tmp/claude-1000/s/1/scratchpad/pv && cat > pv.js <<'E'\nconst kids = [];\nE\nnode pv.js";
+        let mut f = perm_ask(&thread, "h1", "mkdir -p /tmp/claude-1000/s/1/scratchpad/pv && cd …", crate::bridge::perm_class::Class::Lead);
+        if let link::LinkFrame::PermAsk { input, .. } = &mut f {
+            *input = serde_json::json!({"command": command, "description": "Render template slides and check layout"});
+        }
+        let before = calls(&r.api).len();
+        r.fleet.on_machine_frame("parent", f).await;
+        assert_eq!(r.fleet.perms.lock().unwrap()["h1"].class, crate::bridge::perm_class::Class::Lead, "the gateway agrees with the machine: the asker's");
+        let said = calls(&r.api)[before..].to_vec();
+        assert!(!said.iter().any(|c| c.starts_with("post_blocks")), "the Owner is not asked: {said:?}");
+        let told = r.msgs.try_recv().expect("the asker is told").text;
+        for part in ["it is yours to decide", "What it is for (the agent's own words): Render template slides and check layout", "a here-document", "const kids = [];", "confirmation_id: h1"] {
+            assert!(told.contains(part), "missing {part}: {told}");
+        }
+        assert_eq!(records(&r)[0]["unreadable"], "a here-document or process substitution");
+    }
+
+    /// The stop of 2026-12-04 22:36 JST: a confirmation found on the screen that agentgw does not
+    /// know. Held 30 seconds; gone by meanwhile, nobody hears of it. Still there, the asking agent
+    /// does, and the Owner 3 minutes after that.
+    #[tokio::test]
+    async fn a_screen_confirmation_is_held_and_one_that_goes_by_is_told_to_nobody() {
+        let (mut r, thread, _) = perm_rig("screen", "on", Ok("x".into())).await;
+        let screen = |conf: &str| {
+            let mut f = perm_ask(&thread, conf, "'+kids[j].className); } const flow=kids.filter(e=>e)", crate::bridge::perm_class::Class::Lead);
+            if let link::LinkFrame::PermAsk { tool, input, closed_too, .. } = &mut f {
+                *tool = String::new();
+                *input = serde_json::Value::Null;
+                *closed_too = true;
+            }
+            f
+        };
+        let before = calls(&r.api).len();
+        r.fleet.on_machine_frame("parent", screen("s1")).await;
+        let opened = r.fleet.perms.lock().unwrap()["s1"].opened_ms;
+        r.fleet.escalate_lead_perms(opened + perms::SCREEN_HOLD_MS - 1000).await;
+        r.fleet
+            .on_machine_frame("parent", link::LinkFrame::PermClosed { conf_id: "s1".into(), channel: "C2".into(), thread_ts: thread.clone(), by: String::new(), outcome: "moved_on".into() })
+            .await;
+        r.fleet.escalate_lead_perms(opened + perms::LEAD_WAIT_MS * 2).await;
+        assert!(calls(&r.api)[before..].is_empty(), "nothing posted: {:?}", &calls(&r.api)[before..]);
+        assert!(r.msgs.try_recv().is_err(), "nobody told");
+        let events: Vec<String> = records(&r).iter().map(|v| v["event"].as_str().unwrap().to_string()).collect();
+        assert_eq!(events, ["held", "closed"]);
+
+        // One that stays: the asker after the hold, the Owner 3 minutes after that
+        r.fleet.on_machine_frame("parent", screen("s2")).await;
+        let opened = r.fleet.perms.lock().unwrap()["s2"].opened_ms;
+        let told_at = opened + perms::SCREEN_HOLD_MS;
+        r.fleet.escalate_lead_perms(told_at).await;
+        let told = r.msgs.try_recv().expect("the asker is told").text;
+        assert!(told.contains("found on the agent's screen") && told.contains("confirmation_id: s2"), "{told}");
+        r.fleet.escalate_lead_perms(told_at + perms::LEAD_WAIT_MS - 1).await;
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("post_blocks")), "not yet");
+        r.fleet.escalate_lead_perms(told_at + perms::LEAD_WAIT_MS).await;
+        let notice = calls(&r.api).into_iter().find(|c| c.starts_with("post_blocks C1 1.1 ")).expect("the Owner is asked");
+        assert!(notice.contains("confirmation on Claude Code's screen"), "{notice}");
+
+        // Claude Code's own safety check is the Owner's at once
+        let mut f = screen("s3");
+        if let link::LinkFrame::PermAsk { shown, .. } = &mut f {
+            *shown = "Dangerous rm operation on working directory or its ancestor: /x".into();
+        }
+        let before = calls(&r.api).iter().filter(|c| c.starts_with("post_blocks")).count();
+        r.fleet.on_machine_frame("parent", f).await;
+        assert_eq!(calls(&r.api).iter().filter(|c| c.starts_with("post_blocks")).count(), before + 1, "asked at once");
     }
 
     #[tokio::test]

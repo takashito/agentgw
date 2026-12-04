@@ -35,7 +35,8 @@ impl Verdict {
 }
 
 /// Where the agent works, to place the paths it names.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Place {
     /// The user's home folder (no trailing slash).
     pub home: String,
@@ -77,21 +78,34 @@ pub fn dialog_defers_to_tool(title: &str) -> bool {
     (t.starts_with("Rule ") && t.contains("overrides auto mode")) || t.starts_with("Do you want to proceed")
 }
 
-/// Why a confirmation found on the agent's screen is the Owner's, from its first line.
-pub fn screen_why(title: &str) -> String {
+/// Who decides a confirmation found on the agent's screen, and why, from its first line. Claude
+/// Code's own safety checks, and a rule's confirmation with no command to judge it by, are the
+/// Owner's; any other is the asking agent's (the gateway waits a little first, as most go by alone).
+pub fn screen_verdict(title: &str) -> Verdict {
     if title.trim_start().starts_with("Dangerous") {
-        crate::t!("Claude Code's own safety check", "Claude Code 自身の安全確認です")
+        Verdict::owner(crate::t!("Claude Code's own safety check", "Claude Code 自身の安全確認です"))
     } else if dialog_defers_to_tool(title) {
-        crate::t!(
+        Verdict::owner(crate::t!(
             "a rule's confirmation on the screen, with no command to judge it by",
             "画面に出た確認で、判断の材料になるコマンドが分かりません"
-        )
+        ))
     } else {
-        crate::t!(
-            "a confirmation on the screen that is not a known permission rule",
-            "画面に出た、見知らぬ確認です"
-        )
+        Verdict::lead(crate::t!(
+            "a confirmation on Claude Code's screen that agentgw cannot tell what it is for",
+            "Claude Code の画面に出た確認で、agentgw には何の確認か分からないため"
+        ))
     }
+}
+
+/// Whether a confirmation on the screen is about `command`: its first line, as shown, is some line
+/// of the command (the hook's wait ran out and Claude Code asks the same thing itself — the line it
+/// shows first need not be the command's first).
+pub fn screen_shows_command(title: &str, command: &str) -> bool {
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = flat(title);
+    let t = t.trim_end_matches('\u{2026}').trim_end_matches("...").trim();
+    // Too short to tell one command from another
+    t.chars().count() >= 12 && flat(command).contains(t)
 }
 
 /// The rows of a permission dialog that mean "yes, once" and "no". None when the screen has no
@@ -398,7 +412,7 @@ fn bash(line: &str, place: &Place) -> Verdict {
     }
     let toks = match bash_tokens(line) {
         Ok(t) => t,
-        Err(what) => return Verdict::owner(crate::t!("cannot be read: {what}", "読み解けない形です({what})")),
+        Err(_) => return unreadable(line, place),
     };
     let first_words: Vec<&str> = toks
         .split(|t| *t == Tok::Sep)
@@ -422,7 +436,7 @@ fn bash(line: &str, place: &Place) -> Verdict {
                 Tok::Word(w) => words.push(w),
                 Tok::Redirect(op) => {
                     let Some(Tok::Word(target)) = iter.next() else {
-                        return Verdict::owner(crate::t!("cannot be read: a redirect without a target", "読み解けない形です(出力先の無いリダイレクト)"));
+                        return unreadable(line, place);
                     };
                     if let Some(v) = redirect(op, target, place) {
                         return v;
@@ -447,6 +461,60 @@ fn bash(line: &str, place: &Place) -> Verdict {
         return Verdict::owner(crate::t!("empty command", "コマンドが空です"));
     }
     Verdict::lead(whys.join(&crate::t!("; ", "。")))
+}
+
+/// A command written in a way this reader will not follow (a here-document, a substitution, a
+/// group…). The asking agent reads the whole of it and decides — unless a secret file, Claude's
+/// settings or a deletion shows anywhere in its text: those stay the Owner's. **The reason names no
+/// shell form**: the Owner cannot judge by one; the form goes to the asking agent and the log
+/// ([`unreadable_form`]).
+fn unreadable(line: &str, place: &Place) -> Verdict {
+    if unreadable_is_risky(line, place) {
+        return Verdict::owner(crate::t!(
+            "the command is written in a way agentgw cannot fully read, and it mentions a secret file, Claude's settings or a deletion",
+            "コマンドの書き方が込み入っていて agentgw では読み切れず、中に秘密のファイル・Claude の設定・消す操作のどれかが含まれているため"
+        ));
+    }
+    Verdict::lead(crate::t!(
+        "the command is written in a way agentgw cannot read well enough to tell whether it is safe",
+        "コマンドの書き方が込み入っていて、agentgw では安全かを読み切れないため"
+    ))
+}
+
+/// Words that delete, in a command this reader could not follow.
+const DELETE_WORDS: [&str; 6] = ["rm", "rmdir", "unlink", "shred", "-delete", "truncate"];
+
+/// Whether any word of an unreadable command names a secret file or Claude's settings, or deletes.
+/// Read as plain words (nothing is parsed), so a mention in a here-document's text counts too.
+fn unreadable_is_risky(line: &str, place: &Place) -> bool {
+    let words: Vec<&str> = line
+        .split(|c: char| c.is_whitespace() || ";|&()<>{}`\"'=,".contains(c))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let deletes = words.iter().any(|w| DELETE_WORDS.contains(&w.rsplit('/').next().unwrap_or(w)))
+        || words.windows(2).any(|p| p[0] == "git" && p[1] == "clean");
+    deletes
+        || words.iter().filter(|w| path_like(w)).any(|w| {
+            is_secret(w) || is_harness_config(&absolute(w, place).unwrap_or_else(|| w.to_string()))
+        })
+}
+
+/// The shell form that made a Bash command unreadable, for the asking agent and the log (never for
+/// the Owner). None for any other tool, or a command that reads.
+pub fn unreadable_form(tool: &str, input: &Value) -> Option<&'static str> {
+    if tool != "Bash" {
+        return None;
+    }
+    let line = input.get("command").and_then(|v| v.as_str()).unwrap_or_default();
+    match bash_tokens(line) {
+        Err(what) => Some(what),
+        Ok(toks) => {
+            let dangling = toks.iter().enumerate().any(|(i, t)| {
+                matches!(t, Tok::Redirect(_)) && !matches!(toks.get(i + 1), Some(Tok::Word(_)))
+            });
+            dangling.then_some("a redirect without a target")
+        }
+    }
 }
 
 /// A redirect is fine into `/dev/null` or a scratch file; a read from a secret, or a write
@@ -823,13 +891,10 @@ mod tests {
             "cat ~/.claude/.credentials.json",
             "grep token ~/.config/gh/hosts.yml",
             "sudo ls",
-            "echo $(whoami)",
-            "echo `whoami`",
             "bash -c 'rm -rf /'",
             "eval ls",
             "FOO=1 cargo test",
             "rm -rf $DIR/x",
-            "cat <<EOF > x\nhi\nEOF",
             "echo hi > ~/notes.txt",
             "find . -delete",
             "find . -exec rm {} \\;",
@@ -839,7 +904,6 @@ mod tests {
             "ssh user@host ls",
             "m365 logout",
             "chmod 600 ~/x",
-            "(cd /tmp && ls)",
             "",
         ] {
             assert_eq!(bash_class(cmd), Class::Owner, "{cmd:?}");
@@ -898,6 +962,52 @@ mod tests {
         assert_eq!(ps_class("Get-Content $x"), Class::Owner);
         assert_eq!(ps_class("echo hi > C:\\x.txt"), Class::Owner);
         assert_eq!(classify("PowerShell", &json!({}), &place()).class, Class::Owner);
+    }
+
+    /// A command this reader will not follow goes to the asking agent, which reads the whole of it —
+    /// unless a secret file, Claude's settings or a deletion shows in its text.
+    #[test]
+    fn unreadable_commands_go_to_the_asker_unless_risky() {
+        // The stop of 2026-12-04 22:34 JST, in short: scratch work with a here-document
+        let heredoc = "mkdir -p /tmp/claude-1000/s/1/scratchpad/pv && cd /tmp/claude-1000/s/1/scratchpad/pv && fc-list | head -3; cat > pv.js <<'E'\nconst { chromium } = require('playwright');\nE\nnode pv.js";
+        for cmd in [heredoc, "echo $(whoami)", "echo `whoami`", "cat <<EOF > x\nhi\nEOF", "(cd /tmp && ls)", "diff <(ls a) <(ls b)"] {
+            let v = classify("Bash", &json!({"command": cmd}), &place());
+            assert_eq!(v.class, Class::Lead, "{cmd:?}");
+            assert!(!v.why.contains("here-document"), "the Owner never sees the shell form: {}", v.why);
+            assert!(unreadable_form("Bash", &json!({"command": cmd})).is_some(), "{cmd:?}");
+        }
+        for cmd in [
+            "cat <<EOF > ~/.env\nX=1\nEOF",
+            "cat <<EOF > /home/u/dev/proj/.claude/settings.json\n{}\nEOF",
+            "python3 - <<'P'\nimport os\nP\nrm -rf /tmp/claude-1000/x",
+            "(cd /x && /bin/rm -r y)",
+            "echo $(cat ~/.ssh/id_rsa)",
+            "x=$(ls) && git clean -fdx",
+        ] {
+            let v = classify("Bash", &json!({"command": cmd}), &place());
+            assert_eq!(v.class, Class::Owner, "{cmd:?}");
+        }
+        assert_eq!(unreadable_form("Bash", &json!({"command": "ls -la"})), None);
+        assert_eq!(unreadable_form("Read", &json!({"file_path": "/x"})), None);
+        crate::i18n::with(crate::i18n::Lang::Ja, || {
+            assert_eq!(
+                classify("Bash", &json!({"command": heredoc}), &place()).why,
+                "コマンドの書き方が込み入っていて、agentgw では安全かを読み切れないため"
+            );
+        });
+    }
+
+    #[test]
+    fn screen_confirmations() {
+        assert_eq!(screen_verdict("Dangerous rm operation on working directory or its ancestor: /x").class, Class::Owner);
+        assert_eq!(screen_verdict("Rule Bash(rm -rf ~/x/*) from shared project settings overrides auto mode.").class, Class::Owner);
+        assert_eq!(screen_verdict("'+kids[j].className); } const flow=kids.filter(e=>e)").class, Class::Lead);
+        // The screen of 2026-12-04 22:36 JST showed a line from the middle of the held command
+        let command = "cat > pv.js <<'E'\nconst kids=[...s.children];\n        if (a.width) probs.push('overlap: '+kids[i].className+' / '+kids[j].className); }\nE";
+        assert!(screen_shows_command("probs.push('overlap: '+kids[i].className+' / '+kids[j].className); }", command));
+        assert!(screen_shows_command("probs.push('overlap: '+kids[i].className\u{2026}", command));
+        assert!(!screen_shows_command("Dangerous rm operation on working directory", command));
+        assert!(!screen_shows_command("}", command), "too short to tell");
     }
 
     #[test]

@@ -139,6 +139,19 @@ pub(crate) struct LeadConf {
     pub tool_use_id: String,
     /// What the call runs, as the notice showed it: a screen that shows the same is the same stop.
     pub shown: String,
+    /// What the call runs, whole: a screen showing any line of it is the same stop (once the hook's
+    /// wait runs out, Claude Code asks the same on its screen, and the line it shows first may be
+    /// from the middle of a long command).
+    #[serde(default)]
+    pub full: String,
+}
+
+/// The part of a tool call [`perm_shown`] shows, whole and unmasked: only compared, never posted.
+fn perm_full(input: &serde_json::Value) -> String {
+    ["command", "file_path", "path", "url", "pattern"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(|v| v.as_str()).map(str::to_string))
+        .unwrap_or_default()
 }
 
 /// Where the prompts the gateway holds are kept, so an answer still finds them after a restart
@@ -146,6 +159,12 @@ pub(crate) struct LeadConf {
 const LEAD_CONFS_FILE: &str = "lead-confs.json";
 
 impl LeadConf {
+    /// A screen whose first line is `title` asks about this prompt's call.
+    fn on_screen(&self, title: &str) -> bool {
+        (!self.shown.is_empty() && notice_snippet(title).contains(&self.shown))
+            || (!self.full.is_empty() && crate::bridge::perm_class::screen_shows_command(title, &self.full))
+    }
+
     pub(crate) fn load(dir: &crate::state_dir::StateDir) -> HashMap<String, LeadConf> {
         std::fs::read_to_string(dir.path().join(LEAD_CONFS_FILE))
             .ok()
@@ -2665,27 +2684,24 @@ impl Bridge {
             self.needs_human(channel, thread_ts, prompt_ts, true, HumanNotice::screen(d));
             return;
         }
-        let same_command = self
-            .lead_confs
-            .get(thread_ts)
-            .is_some_and(|c| !c.shown.is_empty() && notice_snippet(&d.title).contains(&c.shown));
+        let same_command = self.lead_confs.get(thread_ts).is_some_and(|c| c.on_screen(&d.title));
         let restates = crate::bridge::perm_class::dialog_defers_to_tool(&d.title) || same_command;
         if restates && self.lead_confs.get(thread_ts).is_some_and(|c| !c.tool.is_empty()) {
             return; // the prompt the gateway already holds answers this screen too
         }
-        let why = if restates {
-            "a rule's confirmation on the screen, with no command to judge it by"
-        } else if d.title.starts_with("Dangerous") {
-            "Claude Code's own safety check"
-        } else {
-            "a confirmation on the screen that is not a known permission rule"
-        };
+        // Said in English: it goes over the link and into the logs; the gateway words its own notices
+        let v = crate::i18n::with(crate::i18n::Lang::En, || {
+            if restates {
+                Verdict { class: Class::Owner, why: "a rule's confirmation on the screen, with no command to judge it by".into() }
+            } else {
+                crate::bridge::perm_class::screen_verdict(&d.title)
+            }
+        });
         if let Some(old) = self.lead_confs.remove(thread_ts) {
             self.send_perm_closed(&old, thread_ts, "", "superseded");
             LeadConf::save(&self.deps.dir, &self.lead_confs);
         }
         let place = self.perm_place(channel, thread_ts, "");
-        let v = Verdict { class: Class::Owner, why: why.to_string() };
         self.send_perm_ask(req_id, channel, thread_ts, prompt_ts, "", &serde_json::Value::Null, &place, v, HumanNotice::screen(d), true, "", notice_snippet(&d.title));
     }
 
@@ -2744,6 +2760,7 @@ impl Bridge {
                 tool: tool.to_string(),
                 tool_use_id: tool_use_id.to_string(),
                 shown: if tool.is_empty() { String::new() } else { perm_shown(input) },
+                full: if tool.is_empty() { String::new() } else { perm_full(input) },
             },
         );
         LeadConf::save(&self.deps.dir, &self.lead_confs);
@@ -2834,7 +2851,7 @@ impl Bridge {
             return Err("only the Owner can allow this confirmation".into());
         }
         let from_tool = !conf.tool.is_empty();
-        let conf_shown = conf.shown.clone();
+        let conf_c = conf.clone();
         let label = if reason.is_empty() { by.to_string() } else { format!("{by} — {reason}") };
         // The prompt's hook, while it is still open: the agent's own way of being answered
         if let Some(req) = self
@@ -2871,7 +2888,7 @@ impl Bridge {
         let d = self.dialog_pending[&dreq].dialog.clone();
         // A screen about something else (a safety check that came up after the prompt) is not
         // what this answer was about — unless it only says no
-        let same_command = !conf_shown.is_empty() && notice_snippet(&d.title).contains(&conf_shown);
+        let same_command = conf_c.on_screen(&d.title);
         if allow && from_tool && !dialog_defers_to_tool(&d.title) && !same_command {
             return Err(format!("the agent's screen now shows a different confirmation: {}", notice_snippet(&d.title)));
         }
