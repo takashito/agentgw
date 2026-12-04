@@ -294,7 +294,9 @@ impl Fleet {
             let whose = match class {
                 Class::Lead => {
                     let asker = asker.as_ref().map(|(c, _)| super::asker_label(c, self.run_task_name(c).as_deref())).unwrap_or_else(|| crate::t!("the channel that asked", "依頼元").to_string());
-                    crate::t!("{asker} could decide this ({why})", "{asker} が決められる確認です({why})")
+                    // No space after a closing bracket in Japanese: `…(実行 ID S1-R1)が`
+                    let sp = if asker.ends_with(')') { "" } else { " " };
+                    crate::t!("{asker} could decide this ({why})", "{asker}{sp}が決められる確認です({why})")
                 }
                 Class::Owner => crate::t!("only the Owner can allow this ({why})", "Owner だけが許可できる確認です({why})"),
             };
@@ -434,9 +436,10 @@ impl Fleet {
                 (Class::Owner, _) => why,
                 (Class::Lead, _) => {
                     let asker = p.asker.as_ref().map(|(c, _)| super::asker_label(c, self.run_task_name(c).as_deref())).unwrap_or_default();
+                    let sp = if asker.ends_with(')') { "" } else { " " };
                     crate::t!(
                         "the Claude in {asker} may decide it ({why}), but has not answered in 3 minutes, so you are asked too. The first answer counts.",
-                        "{asker} の Claude が決めてよい確認です({why})。3分たっても答えが無いので、Owner にも聞いています。先に答えた方で決まります。"
+                        "{asker}{sp}の Claude が決めてよい確認です({why})。3分たっても答えが無いので、Owner にも聞いています。先に答えた方で決まります。"
                     )
                 }
             };
