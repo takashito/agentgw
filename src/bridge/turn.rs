@@ -4032,6 +4032,21 @@ pub(crate) fn outlives_turn(name: &str, input: &serde_json::Value) -> bool {
 
 /// The `kind` a `reply` / `edit_message` call gave: `progress`, `question` or `done`, or empty when it gave
 /// none or one of no meaning (read as `done`, so a reply is never kept from the asker by a typo).
+/// A yes/no argument. An agent whose tool list predates the argument sends it untyped, so the string
+/// "true" / "false" counts too. Any other value is logged (never dropped without a word) and read as no.
+fn flag_arg(args: &serde_json::Value, key: &str, ctx: &LogCtx) -> bool {
+    match &args[key] {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::String(v) if v.trim().eq_ignore_ascii_case("true") => true,
+        serde_json::Value::String(v) if v.trim().eq_ignore_ascii_case("false") => false,
+        other => {
+            ctx.error("bridge", &format!("{key}: unknown value {other}, read as false"));
+            false
+        }
+    }
+}
+
 fn reply_kind(args: &serde_json::Value) -> String {
     match args["kind"].as_str().map(|k| k.trim().to_ascii_lowercase()).as_deref() {
         Some(k @ ("progress" | "question" | "done")) => k.to_string(),
@@ -4473,7 +4488,7 @@ pub async fn execute_tool(
                         ts: ts.clone(),
                         needs_human: args["needs_human"].as_bool().unwrap_or(false),
                         kind: reply_kind(&args),
-                        owner_todo: args["owner_todo"].as_bool().unwrap_or(false),
+                        owner_todo: flag_arg(&args, "owner_todo", &c),
                     }),
                 };
                 notify(dispo, d, &c).await;
@@ -4734,6 +4749,18 @@ mod tests {
         assert_eq!(k("done".into()), "done");
         assert_eq!(k("interim".into()), "", "unknown is read as done");
         assert_eq!(super::reply_kind(&serde_json::json!({})), "");
+    }
+
+    #[test]
+    fn a_flag_takes_a_bool_or_the_string_an_old_tool_list_sends() {
+        let ctx = crate::log::LogCtx::default();
+        let f = |v: serde_json::Value| super::flag_arg(&serde_json::json!({ "owner_todo": v }), "owner_todo", &ctx);
+        assert!(f(true.into()));
+        assert!(f("true".into()), "an agent with an old tool list sends the string");
+        assert!(f(" True ".into()));
+        assert!(!f(false.into()) && !f("false".into()));
+        assert!(!f("yes".into()) && !f(1.into()), "anything else is no (and logged)");
+        assert!(!super::flag_arg(&serde_json::json!({}), "owner_todo", &ctx));
     }
 
     fn q(multi: bool) -> crate::agent::Question {

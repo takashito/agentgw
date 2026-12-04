@@ -189,8 +189,11 @@ impl Bridge {
         line: Option<String>,
         done: bool,
     ) {
-        // The Owner's To-dos from this thread are done with it
-        self.owner_todo_thread_ended(channel, root_ts);
+        // The Owner's To-dos from this thread are done when the thread is (`done`). A plain `exit` only
+        // stops the agent — the next message resumes it, e.g. to load a new tool list after a deploy
+        if done {
+            self.owner_todo_thread_ended(channel, root_ts);
+        }
         let farewell = Some(crate::bridge::worker::Farewell {
             channel: channel.to_string(),
             thread_ts: root_ts.to_string(),

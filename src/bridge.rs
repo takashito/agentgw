@@ -7138,6 +7138,10 @@ mod tests {
         b.on_disposition(reply_dispo(&sid, "1782000000.000500", false, true)).await;
         settle().await;
         let key = ThreadKey::new("C1", ROOT);
+        // A plain exit (the agent restarts on the next message) leaves the To-do open
+        b.agent_exit("C1", &key, ROOT, false, &LogCtx::default()).await;
+        settle().await;
+        assert_eq!(todo_calls(&web).last().cloned(), Some((Call::Add, "1782000000.000500".to_string())));
         b.agent_exit("C1", &key, ROOT, true, &LogCtx::default()).await;
         settle().await;
         assert_eq!(todo_calls(&web).last().cloned(), Some((Call::Complete, "1782000000.000500".to_string())));
