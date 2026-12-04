@@ -303,7 +303,8 @@ pub struct Bridge {
     /// the asking task, which moves it closer when Slack did not answer.
     owner_zone_due_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
     usage_at_risk: bool,
-    usage_warned_pct: u32,
+    /// The highest warning (80 / 90) already given, per `/usage` row name. 0 = none in this window
+    usage_warned: HashMap<String, u32>,
     /// The silence watch (`armWatchdog` / `showStall`). `thread_key` → [`Stall`].
     stall: HashMap<ThreadKey, Stall>,
     /// Why each thread counts as busy, and what Slack was last told. **The only writer** of the
@@ -578,7 +579,7 @@ impl Bridge {
             limit_told: HashMap::new(),
             owner_zone_due_ms: Default::default(),
             usage_at_risk: false,
-            usage_warned_pct: 0,
+            usage_warned: HashMap::new(),
             stall: HashMap::new(),
             presence: Default::default(),
             presence_tx,
@@ -3320,6 +3321,32 @@ mod tests {
         );
     }
 
+    /// A post agentgw could not read: the thread is told once, in its language, and the agent gets nothing.
+    #[tokio::test]
+    async fn an_unreadable_post_is_told_to_its_thread_not_the_agent() {
+        for (lang, want) in [
+            (crate::i18n::Lang::En, "This post did not reach Claude (agentgw could not read it). Please post it again."),
+            (crate::i18n::Lang::Ja, "この書き込みは Claude に届いていません(agentgw が中身を読めませんでした)。もう一度書いてください。"),
+        ] {
+            let (d, slack, agent, _clock) = flow_deps("unreadable");
+            let (mut b, _fx) = Bridge::for_test(d);
+            b.on_inbound(&channel_msg("1782000000.000100", "U_OWNER", "<@U_BOT> fix the tests")).await;
+            let before = agent.delivered.lock().unwrap().len();
+            let mut lost = channel_msg("1782000000.000200", "U_OWNER", crate::chat::UNREADABLE_POST);
+            lost.thread_ts = Some("1782000000.000100".into());
+            crate::i18n::scoped(lang, async {
+                b.on_inbound(&lost).await;
+                // Slack sends the same post again: still one notice
+                b.on_inbound(&lost).await;
+            })
+            .await;
+            let notices: Vec<String> = slack.calls().into_iter().filter(|c| c.starts_with("post ")).collect();
+            println!("{lang:?}: {notices:?}");
+            assert_eq!(notices, [format!("post C1 1782000000.000100 {want}")]);
+            assert_eq!(agent.delivered.lock().unwrap().len(), before, "the agent gets nothing");
+        }
+    }
+
     #[tokio::test]
     async fn a_stranger_cannot_start_work() {
         let (d, slack, agent, _clock) = flow_deps("stranger");
@@ -5704,6 +5731,82 @@ mod tests {
         *agent.usage.lock().unwrap() = Some(vec![row("2")]);
         b.on_usage_probe(Ok(String::new())).await;
         assert_eq!(b.limited_until_ms, 0, "nothing at its limit — no gate");
+    }
+
+    /// **The week warns too.** Only the session row was read, so the week hit its limit at 23:23 on
+    /// 2026-12-04 with the session at 63% and no warning at all. Each row keeps its own step.
+    #[tokio::test]
+    async fn the_weekly_limit_warns_once_per_step_on_its_own() {
+        let rows = |session: &str, week: &str| {
+            vec![
+                crate::agent::UsageRow {
+                    label: "Current session".into(),
+                    pct: session.into(),
+                    reset: "Dec 5, 2am (Asia/Tokyo)".into(),
+                },
+                crate::agent::UsageRow {
+                    label: "Current week (all models)".into(),
+                    pct: week.into(),
+                    reset: "Dec 8, 3pm (Asia/Tokyo)".into(),
+                },
+            ]
+        };
+        let (d, slack, agent, _clock) = flow_deps("week-warn");
+        let (mut b, _fx) = Bridge::for_test(d);
+        running_thread(&mut b, &agent).await;
+        let warnings = |s: &FakeChat| -> Vec<String> {
+            s.calls().into_iter().filter(|c| c.starts_with("post ") && c.contains("\u{26a0}\u{fe0f}")).collect()
+        };
+        let probe = |session: &'static str, week: &'static str| {
+            *agent.usage.lock().unwrap() = Some(rows(session, week));
+        };
+
+        probe("63", "85");
+        b.on_usage_probe(Ok(String::new())).await;
+        settle().await;
+        let got = warnings(&slack);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains("85%") && (got[0].contains("weekly limit") || got[0].contains("週の上限")), "{got:?}");
+
+        // The same reading again: nothing new
+        b.on_usage_probe(Ok(String::new())).await;
+        settle().await;
+        assert_eq!(warnings(&slack).len(), 1);
+
+        // 92%: the 90% step, once
+        probe("63", "92");
+        b.on_usage_probe(Ok(String::new())).await;
+        settle().await;
+        let got = warnings(&slack);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[1].contains("92%"), "{got:?}");
+
+        // The week rolls over: its steps re-arm, the session's are untouched
+        probe("63", "10");
+        b.on_usage_probe(Ok(String::new())).await;
+        assert_eq!(b.usage_warned.get("Current week (all models)"), Some(&0));
+        probe("63", "81");
+        b.on_usage_probe(Ok(String::new())).await;
+        settle().await;
+        assert_eq!(warnings(&slack).len(), 3, "80% again in the new week");
+        assert_eq!(b.usage_warned.get("Current session"), Some(&0), "the session never crossed");
+    }
+
+    /// Two rows crossing in one check make one post, not two.
+    #[tokio::test]
+    async fn rows_crossing_together_make_one_post() {
+        let (d, slack, agent, _clock) = flow_deps("week-warn-both");
+        let (mut b, _fx) = Bridge::for_test(d);
+        running_thread(&mut b, &agent).await;
+        *agent.usage.lock().unwrap() = Some(vec![
+            crate::agent::UsageRow { label: "Current session".into(), pct: "82".into(), reset: "Dec 5, 2am (Asia/Tokyo)".into() },
+            crate::agent::UsageRow { label: "Current week (all models)".into(), pct: "81".into(), reset: "Dec 8, 3pm (Asia/Tokyo)".into() },
+        ]);
+        b.on_usage_probe(Ok(String::new())).await;
+        settle().await;
+        let got: Vec<String> = slack.calls().into_iter().filter(|c| c.starts_with("post ") && c.contains("\u{26a0}\u{fe0f}")).collect();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains("82%") && got[0].contains("81%"), "{got:?}");
     }
 
     /// A new thread handed to a warm pool agent whose delivery fails is not lost: it waits in

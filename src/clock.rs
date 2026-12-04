@@ -80,6 +80,15 @@ pub fn zone_label() -> String {
     shown_zone().0
 }
 
+/// The shown zone's short name at `ms` (`JST`), for times written in Japanese. Where the zone
+/// database has no short name it gives the offset (`+09`).
+pub fn zone_abbrev_at(ms: u64) -> String {
+    let tz = shown_zone().1;
+    jiff::Timestamp::from_millisecond(ms as i64)
+        .map(|t| t.to_zoned(tz).strftime("%Z").to_string())
+        .unwrap_or_else(|_| zone_label())
+}
+
 /// The zone to hand to the Claude Code agentgw starts, as its `TZ`. `None` = leave its own.
 pub fn tz_env() -> Option<String> {
     if cfg!(test) {
@@ -305,6 +314,12 @@ impl WallClock {
     fn claude_like(&self) -> String {
         let fmt = if self.0.minute() == 0 { "%b %-d, %-I%P" } else { "%b %-d, %-I:%M%P" };
         self.format(fmt).to_string()
+    }
+
+    /// [`Self::claude_like`] with the shown zone, as a reset clause reads after
+    /// [`reset_text_here`]: `Dec 7, 9pm (Asia/Tokyo)`. For a wall clock in the shown zone.
+    pub fn claude_like_here(&self) -> String {
+        format!("{} ({})", self.claude_like(), zone_label())
     }
 
     /// Epoch ms → the wall clock at `offset_ms` east of UTC.

@@ -439,6 +439,11 @@ impl Claude {
     ///   real machine 2026-09-22: an older `dismissedAt` is no longer read and the modal came back,
     ///   holding a queued message for minutes; answering "Don't show again" writes `dismissed`.
     ///
+    /// - `hasCompletedOnboarding` — the first-run screens (text style, then security notes). Signing
+    ///   out sets it back to `false` and `claude auth login` does not restore it, so every agent started
+    ///   after a sign-in again stopped at the text-style screen (2026-12-04). Measured on 2.1.336 with a
+    ///   throwaway `CLAUDE_CONFIG_DIR`: this key alone keeps both screens away.
+    ///
     /// Returns what it wrote, for the log. These are Claude Code's own keys and it may rename them
     /// again — when that happens the dialog simply shows up as before, and the startup-screen
     /// watcher is still there to answer it.
@@ -486,6 +491,10 @@ impl Claude {
         if let Some(next) = Self::with_auto_mode_dismissed(&updated) {
             updated = next;
             written.push("auto mode environment setup dismissed".to_string());
+        }
+        if let Some(next) = Self::with_onboarding_done(&updated) {
+            updated = next;
+            written.push("onboarding marked done".to_string());
         }
         if written.is_empty() {
             return Ok(Vec::new());
@@ -565,6 +574,19 @@ impl Claude {
         setup
             .as_object_mut()?
             .insert("dismissed".into(), serde_json::Value::Bool(true));
+        Some(updated)
+    }
+
+    /// `config` with `hasCompletedOnboarding = true`, or `None` if it already says so. Nothing else is
+    /// written: without a `theme` Claude Code uses its default, the one its own screen has selected.
+    pub fn with_onboarding_done(config: &serde_json::Value) -> Option<serde_json::Value> {
+        if config["hasCompletedOnboarding"] == serde_json::Value::Bool(true) {
+            return None;
+        }
+        let mut updated = config.clone();
+        updated
+            .as_object_mut()?
+            .insert("hasCompletedOnboarding".into(), serde_json::Value::Bool(true));
         Some(updated)
     }
 
@@ -1029,6 +1051,10 @@ impl Claude {
         // until the screen goes away
         let mut confirm_answered = false;
         let mut browser_answered = false;
+        // The first-run screens come one after another, so the latch is the screen answered last
+        // (cleared when another screen shows) and a cap on the presses in case one does not go away
+        let mut onboarding_answered: Option<&'static str> = None;
+        let mut onboarding_presses = 0;
         while std::time::Instant::now() < deadline {
             // **Do not watch a window we cannot read.** If the window is gone (the agent exited), no screen to answer
             // will appear. Reading on would pile up one error line per round
@@ -1039,7 +1065,11 @@ impl Claude {
                     return SpawnOutcome::Exited;
                 }
             };
-            match Pane::new(&pane).spawn_screen() {
+            let screen = Pane::new(&pane).spawn_screen();
+            if screen != SpawnScreen::Onboarding {
+                onboarding_answered = None;
+            }
+            match screen {
                 // A screen that firing does not clear. Firing would send the input box's contents, so back out without firing
                 SpawnScreen::LoginRequired => {
                     ctx.error(
@@ -1112,6 +1142,18 @@ impl Claude {
                         browser_answered = true;
                         answered = true;
                         ctx.info("spawn", &format!("{w}: browser-tools prompt seen — kept off"));
+                    }
+                }
+                SpawnScreen::Onboarding => {
+                    let which = Pane::new(&pane).onboarding_step();
+                    if onboarding_answered != Some(which) && onboarding_presses < ONBOARDING_PRESSES_MAX {
+                        if let Err(e) = self.tmux.send_enter(w) {
+                            ctx.error("spawn", &format!("{w}: onboarding screen Enter failed: {e}"));
+                        }
+                        onboarding_answered = Some(which);
+                        onboarding_presses += 1;
+                        answered = true;
+                        ctx.info("spawn", &format!("{w}: onboarding screen ({which}) — Enter (keeps the default)"));
                     }
                 }
                 SpawnScreen::None_ => {}
@@ -1921,9 +1963,11 @@ impl crate::agent::Agent for Claude {
     }
 }
 
-/// Deadline for giving up on the headless probe (`ms = 60_000`).
 /// Down presses allowed on the trust dialog before giving up (No, then Yes, has needed one).
 const TRUST_MOVES_MAX: u32 = 3;
+/// Enter presses on the first-run screens in one watch (two screens on 2.1.336; room for a third)
+const ONBOARDING_PRESSES_MAX: u32 = 5;
+/// Deadline for giving up on the headless probe (`ms = 60_000`).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// `claude auth status` is a local check; it answers in well under a second.
 const AUTH_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -3288,6 +3332,21 @@ mod tests {
         assert_eq!(Claude::with_imports_of(&config, "/mnt/dev/ops/it", "/mnt/dev/ops/it"), None, "not a link");
     }
 
+    /// Signing out sets `hasCompletedOnboarding` back to `false` and four agents started after the
+    /// next sign-in stopped at the text-style screen (2026-12-04). Writing `true` keeps it away.
+    #[test]
+    fn onboarding_is_marked_done_without_touching_anything_else() {
+        let out = serde_json::json!({"hasCompletedOnboarding": false, "lastOnboardingVersion": "2.1.300", "numStartups": 9});
+        let updated = Claude::with_onboarding_done(&out).expect("needs writing");
+        assert_eq!(updated["hasCompletedOnboarding"], true);
+        assert_eq!(updated["lastOnboardingVersion"], "2.1.300", "siblings kept");
+        assert_eq!(updated["numStartups"], 9);
+        assert!(updated.get("theme").is_none(), "the theme is left to Claude Code's default");
+        let fresh = Claude::with_onboarding_done(&serde_json::json!({})).expect("needs writing");
+        assert_eq!(fresh["hasCompletedOnboarding"], true);
+        assert_eq!(Claude::with_onboarding_done(&updated), None, "already done");
+    }
+
     /// The modal came back on a real machine although `dismissedAt` was set: the current Claude Code
     /// reads `dismissed`. Writing it keeps the queue moving instead of holding a message on a modal.
     #[test]
@@ -3383,6 +3442,29 @@ mod tests {
             1,
             "trust に撃つ Enter は1回だけ: {keys:?}"
         );
+    }
+
+    /// After a sign-out the first-run screens came back and four agents waited on the first one
+    /// (2026-12-04). Enter once on each screen — not again while the same one is still drawn.
+    #[tokio::test]
+    async fn the_first_run_screens_get_one_enter_each() {
+        use crate::agent::screen::tests::{SECURITY_NOTES_PANE, THEME_PANE};
+        let (keys, c) = claude_showing(vec![THEME_PANE, THEME_PANE, SECURITY_NOTES_PANE, SECURITY_NOTES_PANE, ""]);
+        let out = c
+            .watch_spawn_screens(&Window::of("1-1"), WATCH_MS, 1, &LogCtx::default())
+            .await;
+        assert_eq!(out, SpawnOutcome::Answered);
+        let keys = keys.lock().unwrap();
+        assert_eq!(keys.iter().filter(|k| k.ends_with("Enter")).count(), 2, "{keys:?}");
+        assert_eq!(keys.len(), 2, "nothing but the two Enters: {keys:?}");
+    }
+
+    #[tokio::test]
+    async fn a_first_run_screen_that_stays_gets_a_single_enter() {
+        use crate::agent::screen::tests::THEME_PANE;
+        let (keys, c) = claude_showing(vec![THEME_PANE]);
+        c.watch_spawn_screens(&Window::of("1-1"), WATCH_MS, 1, &LogCtx::default()).await;
+        assert_eq!(keys.lock().unwrap().len(), 1, "{:?}", keys.lock().unwrap());
     }
 
     #[tokio::test]

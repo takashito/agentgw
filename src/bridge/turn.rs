@@ -1450,42 +1450,32 @@ impl Bridge {
             );
             return;
         };
-        let session = rows
-            .iter()
-            .find(|r| r.label.to_lowercase().contains("current session"));
-        let pct = session
-            .and_then(|r| r.pct.parse::<f64>().ok())
-            .unwrap_or(0.0);
-        let reset_text = session.map(|r| r.reset.clone()).unwrap_or_default();
-
-        // Usage went down = the window rolled over. Reset the warning latch
-        if (pct as u32) < self.usage_warned_pct {
-            ctx.info(
-                "bridge",
-                &format!(
-                    "usage-monitor: usage dropped {}%→{}% (window reset) — re-arming warnings",
-                    self.usage_warned_pct, pct as u32
-                ),
-            );
-            self.usage_warned_pct = 0;
-        }
-        // Projection (how soon the limit will be hit). It also sets the interval
+        // Projection (how soon the limit will be hit) of each row with a known window. It also sets
+        // the interval: a week heading for its limit is checked as often as a session is
         let w = crate::clock::WallClock::now_here();
-        let projection = crate::clock::WallClock::parse_reset_here(&reset_text, &w)
-            .map(|reset| UsageProjection::of(pct, &reset, &w, 300));
-        self.usage_at_risk = projection
-            .as_ref()
-            .is_some_and(|p| p.enough_data && p.at_risk);
+        let projections: Vec<Option<UsageProjection>> = rows
+            .iter()
+            .map(|r| {
+                let pct = r.pct.parse::<f64>().ok()?;
+                let window = crate::agent::UsageRow::window_minutes(&r.label, 300)?;
+                let reset = crate::clock::WallClock::parse_reset_here(&r.reset, &w)?;
+                Some(UsageProjection::of(pct, &reset, &w, window))
+            })
+            .collect();
+        self.usage_at_risk = projections.iter().flatten().any(|p| p.enough_data && p.at_risk);
         ctx.info(
             "bridge",
             &format!(
-                "usage-monitor: session {}% used, reset={}, atRisk={}",
-                pct as u32,
-                if reset_text.is_empty() {
-                    "?"
-                } else {
-                    &reset_text
-                },
+                "usage-monitor: {}, atRisk={}",
+                rows.iter()
+                    .map(|r| format!(
+                        "{} {}% used, reset={}",
+                        r.label,
+                        r.pct,
+                        if r.reset.is_empty() { "?" } else { &r.reset }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; "),
                 self.usage_at_risk
             ),
         );
@@ -1519,39 +1509,67 @@ impl Bridge {
             self.limited_until_ms = 0;
         }
 
-        let crossed =
-            crate::bridge::command::UsageWatch::newly_crossed(pct as u32, self.usage_warned_pct);
-        let Some(highest) = crossed.iter().max().copied() else {
+        // Warnings, **row by row**: only the session row used to be read, so the week ran into its
+        // limit (with the session at 63%) without a single warning (2026-12-04)
+        let mut crossed: Vec<UsageWarning> = Vec::new();
+        let mut steps: Vec<String> = Vec::new();
+        for (r, projection) in rows.iter().zip(projections) {
+            if crate::agent::UsageRow::window_minutes(&r.label, 300).is_none() {
+                continue;
+            }
+            let pct = r.pct.parse::<f64>().unwrap_or(0.0) as u32;
+            let warned = self.usage_warned.entry(r.label.clone()).or_insert(0);
+            // Usage went down = this row's window rolled over. Re-arm its warnings (only its own)
+            if pct < *warned {
+                ctx.info(
+                    "bridge",
+                    &format!(
+                        "usage-monitor: {} dropped {}%→{pct}% (window reset) — re-arming its warnings",
+                        r.label, *warned
+                    ),
+                );
+                *warned = 0;
+            }
+            let new = crate::bridge::command::UsageWatch::newly_crossed(pct, *warned);
+            let Some(highest) = new.iter().max().copied() else {
+                continue;
+            };
+            *warned = highest;
+            steps.push(format!(
+                "{} {}%",
+                r.label,
+                new.iter().map(u32::to_string).collect::<Vec<_>>().join("/")
+            ));
+            crossed.push(UsageWarning {
+                label: r.label.clone(),
+                pct,
+                reset: r.reset.clone(),
+                projected_hit: projection
+                    .filter(|p| p.enough_data && p.at_risk)
+                    .and_then(|p| p.projected_hit),
+            });
+        }
+        if crossed.is_empty() {
             return;
-        };
-        let text = usage_warning_notice(
-            pct as u32,
-            &reset_text,
-            projection
-                .filter(|p| p.enough_data && p.at_risk)
-                .and_then(|p| p.projected_hit),
-        );
-        // Once each, only to threads holding a live agent
+        }
+        // Once each, only to threads holding a live agent — one post for every row crossed this time
         let targets: Vec<ThreadKey> = self.live_thread_keys();
         ctx.info(
             "bridge",
             &format!(
-                "usage-monitor: crossed {}% — warning {} live thread(s)",
-                crossed
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join("/"),
+                "usage-monitor: crossed {} — warning {} live thread(s)",
+                steps.join(", "),
                 targets.len()
             ),
         );
         for key in targets {
             let (channel, thread) = key.split();
             if let Some(t) = thread {
-                self.post(&channel, &t, text.clone(), &key);
+                let lang = crate::bridge::thread_lang::of(&channel, &t, None).await;
+                let text = crate::i18n::with(lang, || usage_warning_notice(&crossed, now));
+                self.post(&channel, &t, text, &key);
             }
         }
-        self.usage_warned_pct = highest;
     }
 
     /// Keys of threads holding a live agent. Where limit warnings go (`liveThreads`).
@@ -4067,24 +4085,117 @@ fn limited_notice_at(reset: WallClock, zone: &str) -> String {
     )
 }
 
-/// The limit is near (crossed 80% / 90%). Sent once to each live thread.
-/// `reset` is the reset clause `/usage` printed (shown as is); `projected_hit` is when the limit
-/// is expected to be hit at this pace.
-fn usage_warning_notice(pct: u32, reset: &str, projected_hit: Option<WallClock>) -> String {
-    let mut lines = vec![crate::t!(
-        "⚠️ You're close to your usage limit — current session *{pct}% used*",
-        "⚠️ 利用上限が近づいています — 今のセッションで *{pct}%* 使用"
-    )];
-    if !reset.is_empty() {
-        let reset = crate::clock::reset_text_here(reset);
-        lines.push(crate::t!("Resets {reset}", "リセット: {reset}"));
+/// A row of `/usage` that newly crossed 80% / 90%.
+pub(crate) struct UsageWarning {
+    /// The row's name as `/usage` prints it (`Current session`, `Current week (all models)`)
+    pub label: String,
+    pub pct: u32,
+    /// The reset clause `/usage` printed
+    pub reset: String,
+    /// When the limit is expected to be hit at this pace, if before the reset
+    pub projected_hit: Option<WallClock>,
+}
+
+/// Which limit a `/usage` row is, in words: the 5-hour limit, the weekly limit (with what a weekly
+/// row other than "all models" is about), or the row's own name.
+fn limit_name(label: &str) -> String {
+    let l = label.to_ascii_lowercase();
+    if l.contains("current session") {
+        return crate::t!("5-hour limit", "5時間の上限");
     }
-    if let Some(hit) = projected_hit {
-        let at = hit.reset_like_here();
-        lines.push(crate::t!(
-            "At this pace you'll hit the limit around {at}.",
-            "このペースだと {at} ごろに上限に達します。"
-        ));
+    if l.contains("current week") {
+        let inner = label
+            .find('(')
+            .zip(label.rfind(')'))
+            .filter(|(a, b)| a < b)
+            .map(|(a, b)| label[a + 1..b].trim().to_string())
+            .filter(|x| !x.eq_ignore_ascii_case("all models") && !x.is_empty());
+        return match inner {
+            Some(x) => {
+                // "Sonnet only" reads "Sonnet だけ" in Japanese
+                let ja = x
+                    .strip_suffix(" only")
+                    .map(|m| format!("{m} だけ"))
+                    .unwrap_or_else(|| x.clone());
+                crate::t!("weekly limit ({x})", "週の上限({ja})")
+            }
+            None => crate::t!("weekly limit", "週の上限"),
+        };
+    }
+    label.to_string()
+}
+
+/// A time for Japanese text: `12/8 15:00 JST`.
+fn ja_time(clock: &WallClock, at_ms: u64) -> String {
+    format!("{} {}", clock.format("%-m/%-d %H:%M"), crate::clock::zone_abbrev_at(at_ms))
+}
+
+/// When a row resets. English keeps `/usage`'s own clause in the shown zone; Japanese writes it as
+/// `12/8 15:00 JST`, falling back to the clause when it cannot be read.
+fn reset_shown(reset: &str, now_ms: u64) -> String {
+    match crate::i18n::lang() {
+        crate::i18n::Lang::Ja => match WallClock::parse_reset_epoch(reset, now_ms) {
+            Some(ms) => ja_time(&WallClock::here(ms), ms),
+            None => crate::clock::reset_text_here(reset),
+        },
+        crate::i18n::Lang::En => crate::clock::reset_text_here(reset),
+    }
+}
+
+fn hit_shown(hit: &WallClock, now_ms: u64) -> String {
+    match crate::i18n::lang() {
+        crate::i18n::Lang::Ja => ja_time(hit, now_ms),
+        crate::i18n::Lang::En => hit.claude_like_here(),
+    }
+}
+
+/// The limit is near (rows crossed 80% / 90%). Sent once to each live thread, one post for all
+/// the rows crossed in one check.
+fn usage_warning_notice(rows: &[UsageWarning], now_ms: u64) -> String {
+    if let [row] = rows {
+        let (name, pct) = (limit_name(&row.label), row.pct);
+        let mut lines = vec![crate::t!(
+            "⚠️ You're close to your usage limit — {name} *{pct}% used*",
+            "⚠️ 利用上限が近づいています — {name}の *{pct}%* を使用"
+        )];
+        if !row.reset.is_empty() {
+            let reset = reset_shown(&row.reset, now_ms);
+            lines.push(crate::t!("Resets {reset}", "リセット: {reset}"));
+        }
+        if let Some(hit) = &row.projected_hit {
+            let at = hit_shown(hit, now_ms);
+            lines.push(crate::t!(
+                "At this pace you'll hit the limit around {at}.",
+                "このペースだと {at} ごろに上限に達します。"
+            ));
+        }
+        return lines.join("\n");
+    }
+    let mut lines = vec![crate::t!("⚠️ You're close to your usage limit", "⚠️ 利用上限が近づいています")];
+    for row in rows {
+        let pct = row.pct;
+        let name = limit_name(&row.label);
+        let name = match crate::i18n::lang() {
+            // At the start of a line in English
+            crate::i18n::Lang::En => {
+                let mut c = name.chars();
+                c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+            }
+            crate::i18n::Lang::Ja => name,
+        };
+        let mut line = crate::t!("{name} *{pct}% used*", "{name}の *{pct}%* を使用");
+        if !row.reset.is_empty() {
+            let reset = reset_shown(&row.reset, now_ms);
+            line.push_str(&crate::t!(" — resets {reset}", " — リセット: {reset}"));
+        }
+        if let Some(hit) = &row.projected_hit {
+            let at = hit_shown(hit, now_ms);
+            line.push_str(&crate::t!(
+                ". At this pace you'll hit the limit around {at}.",
+                "。このペースだと {at} ごろに上限に達します。"
+            ));
+        }
+        lines.push(line);
     }
     lines.join("\n")
 }
@@ -4998,6 +5109,38 @@ mod tests {
         assert!(!p.enough_data);
         // Also not taken when the whole window hasn't elapsed (reset exactly one window ahead)
         assert!(!UsageProjection::of(40.0, &reset, &now, 300).enough_data);
+    }
+
+    #[test]
+    fn usage_warnings_name_the_limit_and_write_japanese_times_with_the_zone() {
+        let week = UsageWarning {
+            label: "Current week (all models)".into(),
+            pct: 85,
+            reset: "Dec 8, 3pm (Asia/Tokyo)".into(),
+            projected_hit: WallClock::new(2026, 12, 7, 21, 0),
+        };
+        let now = 1_796_400_000_000; // 2026-12-05
+        let ja = crate::i18n::with(crate::i18n::Lang::Ja, || usage_warning_notice(std::slice::from_ref(&week), now));
+        let mut lines = ja.lines();
+        assert_eq!(lines.next(), Some("⚠️ 利用上限が近づいています — 週の上限の *85%* を使用"));
+        let reset = lines.next().unwrap();
+        assert!(reset.starts_with("リセット: 12/8 ") || reset.starts_with("リセット: 12/9 "), "{ja}");
+        let pace = lines.next().unwrap();
+        assert!(pace.starts_with("このペースだと 12/7 21:00 ") && pace.ends_with(" ごろに上限に達します。"), "{ja}");
+        let en = crate::i18n::with(crate::i18n::Lang::En, || usage_warning_notice(std::slice::from_ref(&week), now));
+        assert!(en.starts_with("⚠️ You're close to your usage limit — weekly limit *85% used*\nResets "), "{en}");
+        assert!(en.contains("\nAt this pace you'll hit the limit around Dec 7, 9pm ("), "{en}");
+
+        let other = UsageWarning { label: "Current week (Sonnet only)".into(), pct: 90, reset: String::new(), projected_hit: None };
+        let ja = crate::i18n::with(crate::i18n::Lang::Ja, || usage_warning_notice(std::slice::from_ref(&other), now));
+        assert_eq!(ja, "⚠️ 利用上限が近づいています — 週の上限(Sonnet だけ)の *90%* を使用");
+
+        let session = UsageWarning { label: "Current session".into(), pct: 82, reset: String::new(), projected_hit: None };
+        let both = crate::i18n::with(crate::i18n::Lang::En, || usage_warning_notice(&[session, other], now));
+        assert_eq!(
+            both,
+            "⚠️ You're close to your usage limit\n5-hour limit *82% used*\nWeekly limit (Sonnet only) *90% used*"
+        );
     }
 
     #[test]
