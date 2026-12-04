@@ -640,6 +640,8 @@ pub mod fake {
         pub set_info: Mutex<std::collections::HashMap<String, (Option<String>, Option<String>)>>,
         /// Channels `channel_gone` says are gone.
         pub gone: Vec<String>,
+        /// Thread roots `thread_root_gone` says were deleted.
+        pub gone_roots: Vec<String>,
         /// The workspace's members, for `user_brief` and `find_users`.
         pub users: Vec<UserBrief>,
         /// No thread has a session yet: `rename_session` answers `not_authorized` until a status
@@ -810,8 +812,8 @@ pub mod fake {
         async fn message_at(&self, _c: &str, _t: &str) -> Option<MessageAt> {
             None
         }
-        async fn thread_root_gone(&self, _c: &str, _t: &str) -> bool {
-            false
+        async fn thread_root_gone(&self, _c: &str, t: &str) -> bool {
+            self.gone_roots.iter().any(|g| g == t)
         }
         async fn bot_channels(&self) -> Result<Vec<(String, String)>, String> {
             self.record("bot_channels".to_string())?;
