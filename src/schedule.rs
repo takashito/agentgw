@@ -493,6 +493,9 @@ impl Timing {
     fn rule_text(&self, r: &Rule, short: bool) -> String {
         let z = if short && self.is_jst() { String::new() } else { self.zone_suffix() };
         match r {
+            Rule::At { time, weekdays, .. } if is_workdays(weekdays) => {
+                crate::t!("weekdays {}{}", "平日 {}{}", hms(*time), z)
+            }
             Rule::At { time, weekdays, .. } if !weekdays.is_empty() => {
                 crate::t!("every {} {}{}", "毎週 {} {}{}", day_list(weekdays), hms(*time), z)
             }
@@ -508,7 +511,13 @@ impl Timing {
                 } else {
                     crate::t!(" ({}–{}{})", "({}〜{}{})", hms(*from), hms(*to), z)
                 };
-                let days = if weekdays.is_empty() { String::new() } else { crate::t!(" on {}", " {}", day_list(weekdays)) };
+                let days = if weekdays.is_empty() {
+                    String::new()
+                } else if is_workdays(weekdays) {
+                    crate::t!(" on weekdays", " 平日")
+                } else {
+                    crate::t!(" on {}", " {}", day_list(weekdays))
+                };
                 format!("{}{}{}", interval_text(*secs), days, span)
             }
         }
@@ -543,7 +552,13 @@ impl Timing {
             ex.extend(self.except_times.iter().map(span_text));
             ex.extend(self.except_at.iter().map(|(a, b)| at_span_text(*a, *b)));
             if !ex.is_empty() {
-                s += &crate::t!(" (except {})", "({}を除く)", ex.join(&crate::t!(", ", "・")));
+                let ex = ex.join(&crate::t!(", ", "・"));
+                // One pair of brackets: "6時間ごと(08:00〜20:00 JST・土日を除く)"
+                if let Some(open) = s.strip_suffix(')') {
+                    s = format!("{open}{})", crate::t!(", except {}", "・{}を除く", ex));
+                } else {
+                    s += &crate::t!(" (except {})", "({}を除く)", ex);
+                }
             }
         }
         parts.clear();
@@ -628,7 +643,9 @@ fn hms(secs: u32) -> String {
 /// "every 15 min" / "15分ごと", "every 10 min 30 s" / "10分30秒ごと".
 fn interval_text(secs: u32) -> String {
     let (m, s) = (secs / 60, secs % 60);
-    if s == 0 {
+    if s == 0 && m % 60 == 0 {
+        crate::t!("every {} h", "{}時間ごと", m / 60)
+    } else if s == 0 {
         crate::t!("every {} min", "{}分ごと", m)
     } else {
         crate::t!("every {} min {} s", "{}分{}秒ごと", m, s)
@@ -660,6 +677,14 @@ fn day_name(w: Weekday) -> &'static str {
     } else {
         ["月", "火", "水", "木", "金", "土", "日"][i]
     }
+}
+
+/// Monday to Friday, and only those.
+fn is_workdays(ws: &[Weekday]) -> bool {
+    let mut v: Vec<i8> = ws.iter().map(|w| w.to_monday_zero_offset()).collect();
+    v.sort();
+    v.dedup();
+    v == [0, 1, 2, 3, 4]
 }
 
 fn day_list(ws: &[Weekday]) -> String {

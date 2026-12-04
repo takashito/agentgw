@@ -3071,12 +3071,17 @@ fn held_result(thread: &str, permalink: &str, machine: &str, until: u64) -> serd
 fn ask_heading(title: Option<&str>, from_channel: &str, task_name: Option<&str>, line_link: &str, follow_up: bool) -> String {
     let head = title.map(|t| format!("**{t}** — ")).unwrap_or_default();
     let body = if let Some(run) = crate::chat::quiet_run(from_channel) {
-        match (follow_up, task_name) {
-            (false, Some(n)) => crate::t!("request from the scheduled task **{n}** (run ID {run})", "定期タスク **{n}** からの依頼(実行 ID {run})"),
-            (false, None) => crate::t!("request from a scheduled task (run ID {run})", "定期タスクからの依頼(実行 ID {run})"),
-            (true, Some(n)) => crate::t!("follow-up from the scheduled task **{n}** (run ID {run})", "定期タスク **{n}** からの追加の依頼(実行 ID {run})"),
-            (true, None) => crate::t!("follow-up from a scheduled task (run ID {run})", "定期タスクからの追加の依頼(実行 ID {run})"),
-        }
+        // The title on its own line, then who asks; the run ID last, in brackets
+        let who = match (follow_up, task_name) {
+            (false, Some(n)) => crate::t!("A request from the scheduled task \"{n}\" (run ID {run})", "定期タスク「{n}」からの依頼です(実行 ID {run})"),
+            (false, None) => crate::t!("A request from a scheduled task (run ID {run})", "定期タスクからの依頼です(実行 ID {run})"),
+            (true, Some(n)) => crate::t!("A follow-up from the scheduled task \"{n}\" (run ID {run})", "定期タスク「{n}」からの追加の依頼です(実行 ID {run})"),
+            (true, None) => crate::t!("A follow-up from a scheduled task (run ID {run})", "定期タスクからの追加の依頼です(実行 ID {run})"),
+        };
+        return match title {
+            Some(t) => format!(":alarm_clock: **{t}**\n{who}"),
+            None => format!(":alarm_clock: {who}"),
+        };
     } else {
         let (en, ja) = if line_link.is_empty() {
             (String::new(), String::new())
@@ -15383,7 +15388,7 @@ mod ask_tests {
         assert!(!calls(&r.api).iter().any(|c| c.starts_with("post")), "a progress report is not the result");
         r.fleet.schedule_reply("QS1-R1", &ts, "空きは 40GB", "reply", "done", &[]).await;
         let post = calls(&r.api).into_iter().find(|c| c.starts_with("post_blocks C1 - ")).expect("the result post");
-        assert!(post.contains("⏰ 空き容量 の結果") && post.contains("実行 ID S1-R1") && post.contains("空きは 40GB"), "{post}");
+        assert!(post.contains("⏰ 空き容量の結果") && post.contains("実行 ID S1-R1") && post.contains("空きは 40GB"), "{post}");
         let log = sched_log(&r);
         let done = log.iter().find(|e| e["event"] == "done").unwrap();
         assert_eq!(done["result"], "空きは 40GB");
@@ -15457,7 +15462,7 @@ mod ask_tests {
         r.fleet.ask("QS1-R1", &ts, "C1", None, "3件を確かめる", Some("後日確認"), &[]).await.unwrap();
         let said = calls(&r.api);
         let heading = said.iter().find(|c| c.starts_with("post_md C1 - ")).expect("a new thread in its own channel");
-        assert!(heading.contains("定期タスク **見回り** からの依頼(実行 ID S1-R1)"), "{heading}");
+        assert!(heading.contains("定期タスク「見回り」からの依頼です(実行 ID S1-R1)"), "{heading}");
         assert!(!said.iter().any(|c| c.contains("<#Q") || c.contains("]()")), "{said:?}");
         assert!(r.fleet.asks.lock().await.is_empty(), "nobody is waiting on it");
         r.fleet.schedule_reply("QS1-R1", &ts, "頼んだ", "reply", "done", &[]).await;
@@ -15478,8 +15483,8 @@ mod ask_tests {
         let root = out["thread_ts"].as_str().unwrap().to_string();
         r.fleet.ask("QS1-R1", &ts, "C2", Some(&root), "もう1件", None, &[]).await.unwrap();
         let said = calls(&r.api);
-        assert!(said.iter().any(|c| c.starts_with("post_md C2 - ") && c.contains("定期タスク **見回り** からの依頼(実行 ID S1-R1)")), "{said:?}");
-        assert!(said.iter().any(|c| c.starts_with("post_md C2 ") && c.contains("定期タスク **見回り** からの追加の依頼(実行 ID S1-R1)")), "{said:?}");
+        assert!(said.iter().any(|c| c.starts_with("post_md C2 - ") && c.contains("定期タスク「見回り」からの依頼です(実行 ID S1-R1)")), "{said:?}");
+        assert!(said.iter().any(|c| c.starts_with("post_md C2 ") && c.contains("定期タスク「見回り」からの追加の依頼です(実行 ID S1-R1)")), "{said:?}");
         assert!(!said.iter().any(|c| c.contains("<#Q") || c.contains("]()")), "{said:?}");
         while r.msgs.try_recv().is_ok() {}
         // The run ends: the asked thread is not stopped
@@ -15499,7 +15504,7 @@ mod ask_tests {
         let h = crate::i18n::with(crate::i18n::Lang::En, || ask_heading(None, "C1", None, "", false));
         assert_eq!(h, ":robot_face: request from <#C1>");
         let h = crate::i18n::with(crate::i18n::Lang::En, || ask_heading(Some("x"), "QS3-R2", None, "https://l", true));
-        assert_eq!(h, ":robot_face: **x** — follow-up from a scheduled task (run ID S3-R2)");
+        assert_eq!(h, ":alarm_clock: **x**\nA follow-up from a scheduled task (run ID S3-R2)");
     }
 
     #[tokio::test]
@@ -15560,7 +15565,7 @@ mod ask_tests {
         r.fleet.schedule_round(now + 120_000).await;
         let said = calls(&r.api);
         assert!(
-            said.iter().any(|c| c.contains("b の回を1つ見送りました") && c.contains("定期タスクの数(1つ)") && c.contains("実行 ID S2-R1")),
+            said.iter().any(|c| c.contains("bの 12月5日") && c.contains("の回を見送りました") && c.contains("定期タスクの数(1つ)") && c.contains("実行 ID S2-R1")),
             "{said:?}"
         );
     }
@@ -15590,12 +15595,12 @@ mod ask_tests {
         add_task(&r, serde_json::json!({"prompt": "b", "name": "b", "channel": "C1", "when": w, "labels": ["OPS"]})).await;
         add_task(&r, serde_json::json!({"prompt": "c", "name": "c", "channel": "C1", "when": w})).await;
         let text = crate::i18n::scoped(crate::i18n::Lang::Ja, r.fleet.schedules_text(None)).await;
-        assert!(text.starts_with("定期タスク(3件): a, b, c"), "{text}");
+        assert!(text.starts_with("定期タスク(3件): a、b、c"), "{text}");
         assert_eq!(text.matches("番号 S1").count(), 1, "each task once: {text}");
         assert!(text.contains("番号 S1・ラベル ops・disk"), "{text}");
         assert!(!text.contains('*'), "no raw markup: {text}");
         let one = crate::i18n::scoped(crate::i18n::Lang::Ja, r.fleet.schedules_text(Some("Ops"))).await;
-        assert!(one.starts_with("ラベル「ops」の定期タスク(2件)") && !one.contains("番号 S3"), "{one}");
+        assert!(one.starts_with("定期タスク(2件)") && one.contains("ラベル ops の物だけ") && !one.contains("番号 S3"), "{one}");
         let missing = crate::i18n::scoped(crate::i18n::Lang::Ja, r.fleet.schedules_text(Some("x"))).await;
         assert!(missing.starts_with("ラベル「x」の定期タスクはありません。今あるラベル: disk・ops\n"), "{missing}");
         r.fleet.schedule_tool("C9", "9.9", "update", &serde_json::json!({"task": "S1", "labels": []})).await.unwrap();
@@ -15664,7 +15669,7 @@ mod ask_tests {
         put("失敗の知らせ(理由にチャンネル)", n.text(), n.blocks());
         let n = crate::i18n::with(ja, || s::failed_line("ディスクの空きの見回り", &t, due, "S3-R7", "Claude がエラーで止まりました"));
         put("失敗の知らせ", n.text(), n.blocks());
-        let why = crate::i18n::with(ja, || format!("結果を出す <{}|スレッド> が消えていました", link(&thread)));
+        let why = crate::i18n::with(ja, || format!("結果を出すスレッド(<#{test}>)が消えていました"));
         let n = crate::i18n::with(ja, || s::failed_line("明日の天気をスレッドに投稿", &t, due, "S2-R5", &why));
         put("失敗の知らせ(理由にスレッドのリンク)", n.text(), n.blocks());
         let n = crate::i18n::with(ja, || s::offline_line("証明書の期限の確認", &t, due, "S6-R12", "nucbox"));

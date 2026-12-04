@@ -242,6 +242,21 @@ fn late_tail(t: &Timing, late_at: Option<u64>) -> String {
     late_at.map_or(String::new(), |at| crate::t!(" (ran late, at {})", "({} に遅れて動きました)", t.late_label(at)))
 }
 
+/// "次の回: 12月6日 09:00 JST", when the task has one after `due`.
+fn next_line(t: &Timing, due: u64) -> Option<Vec<look::Seg>> {
+    t.next_after(due).map(|n| vec![text(crate::t!("Next run: {}", "次の回: {}", t.run_label(n)))])
+}
+
+/// A notice that a run did not go as it should: the mark, the name, what happened, then the reason
+/// and the next run on their own lines.
+fn trouble(mark: &str, name: &str, what: String, why: Vec<look::Seg>, t: &Timing, due: u64, run_id: &str) -> Notice {
+    let mut reason = vec![text(crate::t!("Reason: ", "理由: "))];
+    reason.extend(why);
+    let mut lines = vec![vec![text(format!("{mark} ")), bold(name), text(what)], reason];
+    lines.extend(next_line(t, due));
+    Notice { lines, quote: None, markdown: None, foot: id_foot(run_id) }
+}
+
 /// The first post of a run's thread: the name, the run, and what it was told to do.
 pub fn heading(name: &str, prompt: &str, t: &Timing, due: u64, run_id: &str, late_at: Option<u64>) -> Notice {
     let run = t.run_label(due);
@@ -263,7 +278,7 @@ pub fn result_post(name: &str, t: &Timing, due: u64, run_id: &str, late_at: Opti
     let late = late_tail(t, late_at);
     Notice {
         lines: vec![
-            vec![text("⏰ "), bold(name), text(crate::t!(" — result", " の結果"))],
+            vec![text("⏰ "), bold(name), text(crate::t!(" — result", "の結果"))],
             vec![text(crate::t!("Scheduled task, the {run} run{late}", "定期タスクの {run} の回{late}"))],
         ],
         quote: None,
@@ -272,75 +287,34 @@ pub fn result_post(name: &str, t: &Timing, due: u64, run_id: &str, late_at: Opti
     }
 }
 
-/// A run that failed. `why` is one of the fixed reasons (it may hold `<#C…>` and `<url|words>`).
+/// A run that failed. `why` is one of the fixed reasons (it may hold `<#C…>`).
 pub fn failed_line(name: &str, t: &Timing, due: u64, run_id: &str, why: &str) -> Notice {
     let run = t.run_label(due);
-    let mut reason = vec![text(crate::t!("Reason: ", "理由: "))];
-    reason.extend(look::segs_of(why));
-    Notice {
-        lines: vec![
-            vec![text("⚠️ "), bold(name), text(crate::t!(" failed", " が失敗しました"))],
-            vec![text(crate::t!("The {run} run", "{run} の回"))],
-            reason,
-        ],
-        quote: None,
-        markdown: None,
-        foot: id_foot(run_id),
-    }
+    trouble("⚠️", name, crate::t!(": the {run} run failed", "の {run} の回が失敗しました"), look::segs_of(why), t, due, run_id)
 }
 
 /// A run that could not start: its machine stayed offline.
 pub fn offline_line(name: &str, t: &Timing, due: u64, run_id: &str, machine: &str) -> Notice {
     let run = t.run_label(due);
-    Notice {
-        lines: vec![
-            vec![text("⚠️ "), bold(name), text(crate::t!(" could not run", " を動かせませんでした"))],
-            vec![text(crate::t!("The {run} run", "{run} の回"))],
-            vec![text(crate::t!(
-                "Reason: the machine {machine} stayed offline",
-                "理由: マシン {machine} がオフラインのままでした"
-            ))],
-        ],
-        quote: None,
-        markdown: None,
-        foot: id_foot(run_id),
-    }
+    let why = crate::t!("the machine {machine} stayed offline", "マシン {machine} がオフラインのままでした");
+    trouble("⚠️", name, crate::t!(": could not run the {run} run", "の {run} の回を動かせませんでした"), vec![text(why)], t, due, run_id)
 }
 
 /// A run missed while the gateway was stopped for too long.
 pub fn skipped_line(name: &str, t: &Timing, due: u64, run_id: &str) -> Notice {
     let run = t.run_label(due);
-    Notice {
-        lines: vec![
-            vec![text("⏭️ "), bold(name), text(crate::t!(": skipped one run", " の回を1つ見送りました"))],
-            vec![text(crate::t!("The {run} run", "{run} の回"))],
-            vec![text(crate::t!(
-                "Reason: agentgw had been stopped for more than 12 hours",
-                "理由: agentgw が12時間より長く止まっていました"
-            ))],
-        ],
-        quote: None,
-        markdown: None,
-        foot: id_foot(run_id),
-    }
+    let why = crate::t!("agentgw had been stopped for more than 12 hours", "agentgw が12時間より長く止まっていました");
+    trouble("⏭️", name, crate::t!(": skipped the {run} run", "の {run} の回を見送りました"), vec![text(why)], t, due, run_id)
 }
 
 /// A run that waited for a free slot until its task's next run.
 pub fn limit_line(name: &str, t: &Timing, due: u64, run_id: &str, machine: &str, max: usize) -> Notice {
     let run = t.run_label(due);
-    Notice {
-        lines: vec![
-            vec![text("⏭️ "), bold(name), text(crate::t!(": skipped one run", " の回を1つ見送りました"))],
-            vec![text(crate::t!("The {run} run", "{run} の回"))],
-            vec![text(crate::t!(
-                "Reason: the machine {machine} was already running as many scheduled tasks as it may ({max}) until the next run",
-                "理由: マシン {machine} で同時に動かせる定期タスクの数({max}つ)が、次の回の時刻まで埋まっていました"
-            ))],
-        ],
-        quote: None,
-        markdown: None,
-        foot: id_foot(run_id),
-    }
+    let why = crate::t!(
+        "the machine {machine} was already running as many scheduled tasks as it may ({max}) until the next run",
+        "マシン {machine} で同時に動かせる定期タスクの数({max}つ)が、次の回の時刻まで埋まっていました"
+    );
+    trouble("⏭️", name, crate::t!(": skipped the {run} run", "の {run} の回を見送りました"), vec![text(why)], t, due, run_id)
 }
 
 /// Why a run failed, from how its machine reported it (`outcome`, `text`), as one fixed line.
@@ -390,8 +364,8 @@ fn too_old(machine: &str) -> String {
     )
 }
 
-fn thread_gone(link: &str) -> String {
-    crate::t!("the <{link}|thread> the result goes to was deleted", "結果を出す <{link}|スレッド> が消えていました")
+fn thread_gone(channel: &str) -> String {
+    crate::t!("the thread in <#{channel}> the result goes to was deleted", "結果を出すスレッド(<#{channel}>)が消えていました")
 }
 
 fn cannot_post(channel: &str) -> String {
@@ -1323,10 +1297,9 @@ impl Fleet {
         if let Some(th) = &thread
             && self.api.thread_root_gone(&channel, th).await
         {
-            let link = self.api.get_permalink(&channel, th).await.unwrap_or_else(|_| th.clone());
             self.log_run(ids, "failed", serde_json::json!({"result": result, "detail": format!("the thread {channel}/{th} is gone")}));
             self.set_last(ids.0, ids.1, "failed", "");
-            self.home_notice(&fail(crate::i18n::with(lang, || thread_gone(&link)))).await;
+            self.home_notice(&fail(crate::i18n::with(lang, || thread_gone(&channel)))).await;
             return;
         }
         let post = crate::i18n::with(lang, || result_post(&task.name, &t, run.due_ms, &run.run_id, late_at, text));
@@ -1730,7 +1703,8 @@ impl Fleet {
         Ok(())
     }
 
-    /// One task of the list, in the current language: its name, what it does, and its fields.
+    /// One task of the list, in the current language: its name and how it stands, what it does,
+    /// and its fields.
     async fn list_item(&self, t: &Task, now: u64, last_at: &HashMap<String, u64>) -> look::Item {
         use look::{Seg, channel, link, text};
         let timing = t.when.timing();
@@ -1740,10 +1714,9 @@ impl Fleet {
             async move { self.api.get_permalink(&ch, &ts).await.unwrap_or_default() }
         };
         let is_dm = |ch: &str| crate::chat::slack::SlackId::is_dm(ch);
-        // "#ch のスレッド": the thread as a link with words, after its channel
-        let thread_of = |ch: &str, url: String| -> Vec<Seg> {
-            let words = crate::t!("thread", "スレッド");
-            let mut v = if is_dm(ch) { vec![text(crate::t!("a DM ", "DM の "))] } else { vec![channel(ch), text(crate::t!(" ", " の "))] };
+        // "#ch の[スレッド]": the thread as a link with words, after its channel
+        let thread_of = |ch: &str, url: String, words: String| -> Vec<Seg> {
+            let mut v = if is_dm(ch) { vec![text(crate::t!("a DM, ", "DM の"))] } else { vec![channel(ch), text(crate::t!(", ", "の"))] };
             v.push(if url.is_empty() { text(words) } else { link(url, words) });
             v
         };
@@ -1754,53 +1727,61 @@ impl Fleet {
         // Where it runs
         let runs: Vec<Seg> = match &t.place {
             Place::Machine { machine, folder } => {
-                vec![text(crate::t!("machine {machine}, folder ", "マシン {machine} のフォルダ ")), Seg::Code(folder.clone())]
+                let short = folder.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(folder).to_string();
+                vec![text(crate::t!("the {short} folder on the machine {machine}", "マシン {machine} の {short} フォルダ"))]
             }
             Place::Channel { channel: ch } => {
-                let mut v = vec![text(crate::t!("the same setup as ", ""))];
+                let mut v = vec![text(crate::t!("the folder of ", ""))];
                 v.extend(place_of(ch));
-                v.push(text(crate::t!("{}", " と同じ設定{}", on_machine(&machine))));
+                v.push(text(crate::t!("{}", "のフォルダ{}", on_machine(&machine))));
                 v
             }
             Place::Thread { channel: ch, thread_ts } => {
-                let mut v = vec![text(crate::t!("carrying on the conversation of ", ""))];
-                v.extend(thread_of(ch, permalink(ch, thread_ts).await));
-                v.push(text(crate::t!("{}", " の会話の続き{}", on_machine(&machine))));
+                let mut v = vec![text(crate::t!("carrying on ", ""))];
+                v.extend(thread_of(ch, permalink(ch, thread_ts).await, crate::t!("a thread's conversation", "スレッドの会話")));
+                v.push(text(crate::t!("{}", "の続き{}", on_machine(&machine))));
                 v
             }
         };
 
         // Where the results go
+        let one = || crate::t!("one post with the result", "結果を1件投稿する");
+        let ja = crate::i18n::lang() == Lang::Ja;
+        let same_thread = |ch: &str, ts: &str| matches!(&t.place, Place::Thread { channel, thread_ts } if channel == ch && thread_ts == ts);
         let posts: Vec<Seg> = match (t.mode, &t.post_to, &t.place) {
-            (Mode::None, ..) => vec![text(crate::t!("not posted (kept in the run record only)", "出さない(実行の記録にだけ残す)"))],
+            (Mode::None, ..) => vec![text(crate::t!(
+                "not posted to Slack (the result is kept; ask Claude to see it)",
+                "Slack には出さない(結果は記録に残り、Claude に聞けば見られる)"
+            ))],
             (Mode::Result, Some(PostTo { channel: ch, thread_ts: Some(ts) }), _) | (Mode::Result, None, Place::Thread { channel: ch, thread_ts: ts }) => {
-                let mut v = vec![text(crate::t!("one post with the result, in ", ""))];
-                v.extend(thread_of(ch, permalink(ch, ts).await));
-                v.push(text(crate::t!("", " に、結果を1件投稿する")));
-                v
+                if same_thread(ch, ts) {
+                    vec![text(crate::t!("{}, in the same thread", "同じスレッドに{}", one()))]
+                } else {
+                    let mut v = vec![text(if ja { String::new() } else { format!("{}, in ", one()) })];
+                    v.extend(thread_of(ch, permalink(ch, ts).await, crate::t!("a thread", "スレッド")));
+                    v.push(text(if ja { format!("に{}", one()) } else { String::new() }));
+                    v
+                }
             }
             (Mode::Result, Some(PostTo { channel: ch, thread_ts: None }), _) | (Mode::Result, None, Place::Channel { channel: ch }) => {
-                let mut v = vec![text(crate::t!("one post with the result, in ", ""))];
+                let mut v = vec![text(if ja { String::new() } else { format!("{}, in ", one()) })];
                 v.extend(place_of(ch));
-                v.push(text(crate::t!("", " に、結果を1件投稿する")));
+                v.push(text(if ja { format!("に{}", one()) } else { String::new() }));
                 v
             }
-            (Mode::Result, None, Place::Machine { .. }) => vec![text(crate::t!("one post with the result, in the Owner's DM", "Owner への DM に、結果を1件投稿する"))],
-            (Mode::Thread, _, Place::Thread { channel: ch, thread_ts }) => {
-                let mut v = vec![text(crate::t!("works on in ", ""))];
-                v.extend(thread_of(ch, permalink(ch, thread_ts).await));
-                v.push(text(crate::t!(", where people see the work", " で続けて作業する(作業の様子も見える)")));
-                v
+            (Mode::Result, None, Place::Machine { .. }) => vec![text(crate::t!("{}, in the Owner's DM", "Owner への DM に{}", one()))],
+            (Mode::Thread, _, Place::Thread { .. }) => {
+                vec![text(crate::t!("works on in the same thread, where the work shows", "同じスレッドで続けて作業する(作業の様子も見える)"))]
             }
             (Mode::Thread, Some(PostTo { channel: ch, .. }), _) | (Mode::Thread, None, Place::Channel { channel: ch }) => {
-                let mut v = vec![text(crate::t!("a new thread each run, in ", "毎回、"))];
+                let mut v = vec![text(crate::t!("a new thread each run, in ", "毎回 "))];
                 v.extend(place_of(ch));
-                v.push(text(crate::t!(" (people see the work)", " に新しいスレッドを立てて作業する(作業の様子も見える)")));
+                v.push(text(crate::t!(", where the work shows", "に新しいスレッドを立てて作業する(作業の様子も見える)")));
                 v
             }
             (Mode::Thread, None, Place::Machine { .. }) => vec![text(crate::t!(
-                "a new thread each run, in the Owner's DM (people see the work)",
-                "毎回、Owner への DM に新しいスレッドを立てて作業する(作業の様子も見える)"
+                "a new thread each run, in the Owner's DM, where the work shows",
+                "毎回 Owner への DM に新しいスレッドを立てて作業する(作業の様子も見える)"
             ))],
         };
 
@@ -1808,9 +1789,8 @@ impl Fleet {
         let last: Vec<Seg> = match &t.last_run {
             None => vec![text(crate::t!("not run yet", "まだ動いていません"))],
             Some(l) => {
-                let at = last_at.get(&l.run_id).map(|ms| crate::schedule::jst_label(*ms)).unwrap_or_default();
-                let said = last_said(&l.state, &at);
-                let mut v = vec![text(said)];
+                let at = last_at.get(&l.run_id).map(|ms| crate::schedule::jst_label(ms - ms % 60_000)).unwrap_or_default();
+                let mut v = vec![text(last_said(&l.state, &at))];
                 if !l.link.is_empty() {
                     let words = if t.mode == Mode::Thread { crate::t!("open the thread", "スレッドを開く") } else { crate::t!("see the result", "結果を見る") };
                     v.push(text(crate::t!(" (", "(")));
@@ -1822,18 +1802,18 @@ impl Fleet {
         };
 
         let state = if timing.as_ref().is_ok_and(|w| w.finished(now)) {
-            crate::t!("(all its runs are over)", "(予定の回は全部終わりました)")
-        } else if t.enabled {
-            String::new()
+            crate::t!("☑️ All its runs are over", "☑️ 予定の回は全部終わりました")
+        } else if !t.enabled {
+            crate::t!("⏸️ Stopped", "⏸️ 止めています")
         } else {
-            crate::t!("(stopped)", "(止めています)")
+            t.last_run.as_ref().map(|l| last_mark(&l.state)).unwrap_or_default()
         };
         let mut foot = vec![crate::t!("ID {}", "番号 {}", t.id)];
         if !t.labels.is_empty() {
             foot.push(crate::t!("label {}", "ラベル {}", t.labels.join(&crate::t!(", ", "・"))));
         }
         if let Some(l) = &t.last_run {
-            foot.push(crate::t!("last run ID {}", "前回の実行 ID {}", l.run_id));
+            foot.push(crate::t!("last run ID {}", "最後の実行 ID {}", l.run_id));
         }
         look::Item {
             name: t.name.clone(),
@@ -1841,9 +1821,9 @@ impl Fleet {
             what: look::what_of(&t.prompt),
             fields: vec![
                 (crate::t!("When", "いつ"), vec![text(when)]),
-                (crate::t!("Runs", "動く場所"), runs),
+                (crate::t!("Runs in", "動く場所"), runs),
                 (crate::t!("Results", "結果の出し先"), posts),
-                (crate::t!("Last run", "前回"), last),
+                (crate::t!("Last result", "最後の結果"), last),
             ],
             foot: foot.join(&crate::t!(" · ", "・")),
         }
@@ -1880,6 +1860,7 @@ impl Fleet {
         let now = now_ms();
         let has = |t: &Task, l: &str| t.labels.iter().any(|x| x.to_lowercase() == l.to_lowercase());
         let one = |s: String| vec![(s.clone(), serde_json::json!([{"type": "section", "text": {"type": "plain_text", "text": s}}]))];
+        let mut sub = None;
         let (heading, picked): (String, Vec<&Task>) = match label.map(str::trim).filter(|l| !l.is_empty()) {
             Some(want) => {
                 let Some(l) = labels.iter().find(|l| l.to_lowercase() == want.to_lowercase()) else {
@@ -1895,7 +1876,8 @@ impl Fleet {
                 };
                 let group: Vec<&Task> = tasks.iter().filter(|t| has(t, l)).collect();
                 let n = group.len();
-                (crate::t!("Scheduled tasks with the label \"{l}\" ({n})", "ラベル「{l}」の定期タスク({n}件)"), group)
+                sub = Some(crate::t!("Only those with the label {l}", "ラベル {l} の物だけ"));
+                (crate::t!("Scheduled tasks ({n})", "定期タスク({n}件)"), group)
             }
             None => {
                 if tasks.is_empty() {
@@ -1910,7 +1892,7 @@ impl Fleet {
         for t in picked {
             items.push(self.list_item(t, now, &last_at).await);
         }
-        look::list_posts(&heading, &items)
+        look::list_posts(&heading, sub.as_deref(), &items)
     }
 
     /// The list's posts as text (the notification, then the blocks), for tests.
@@ -1920,26 +1902,39 @@ impl Fleet {
     }
 }
 
-/// How the last run went, as a sentence with its time: "12月5日 09:00 JST: 終わりました".
+/// How the last run went, as a sentence with its time: "12月5日 09:00 JST に終わりました".
 fn last_said(state: &str, at: &str) -> String {
-    let (en, ja, going) = match state {
+    let ja = crate::i18n::lang() == Lang::Ja;
+    let (en, jp, going) = match state {
         "done" => ("finished", "終わりました", false),
         "failed" => ("failed", "失敗しました", false),
         "gave_up" => ("could not run: its machine was offline", "マシンがオフラインで、動かせませんでした", false),
         "skipped" | "replaced" => ("skipped", "見送りました", false),
         "ended" => ("stopped by a person before the end", "途中で人が止めました", false),
-        "waiting" => ("waiting for a free slot on its machine", "マシンの空きを待っています", true),
-        "held" => ("waiting for its machine to come online", "マシンがオンラインになるのを待っています", true),
-        _ => ("running", "動いています", true),
+        "waiting" => ("waiting for a free slot on its machine", "いまマシンの空きを待っています", true),
+        "held" => ("waiting for its machine to come online", "いまマシンがオンラインになるのを待っています", true),
+        _ => ("running now", "いま動いています", true),
     };
-    let ja_lang = crate::i18n::lang() == Lang::Ja;
-    match (at.is_empty(), going, ja_lang) {
-        (true, _, true) => ja.to_string(),
+    match (at.is_empty(), going, ja) {
+        (true, _, true) => jp.to_string(),
         (true, _, false) => sentence(en),
-        (false, false, true) => format!("{at}: {ja}"),
-        (false, false, false) => format!("{at}: {}", sentence(en)),
-        (false, true, true) => format!("{ja}({at} から)"),
+        (false, false, true) => format!("{at} に{jp}"),
+        (false, false, false) => format!("{} at {at}", sentence(en)),
+        (false, true, true) => format!("{jp}({at} から)"),
         (false, true, false) => format!("{} (since {at})", sentence(en)),
+    }
+}
+
+/// The mark after a task's name in the list, from how its last run went.
+fn last_mark(state: &str) -> String {
+    match state {
+        "done" => crate::t!("✅ Last run finished", "✅ 前回は終わりました"),
+        "failed" => crate::t!("⚠️ Last run failed", "⚠️ 前回は失敗しました"),
+        "gave_up" => crate::t!("⚠️ Last run could not start", "⚠️ 前回は動かせませんでした"),
+        "skipped" | "replaced" => crate::t!("⏭️ Last run skipped", "⏭️ 前回は見送りました"),
+        "ended" => crate::t!("Last run stopped by a person", "前回は人が止めました"),
+        "waiting" | "held" => crate::t!("⏳ Waiting to run", "⏳ 動くのを待っています"),
+        _ => crate::t!("⏳ Running now", "⏳ いま動いています"),
     }
 }
 
@@ -1974,7 +1969,7 @@ mod tests {
         with(Lang::Ja, || {
             assert_eq!(
                 shown(heading("後日確認", "## 後日確認の Issue を見る\n詳しく", &t, run, "S12-R5", None)),
-                "⏰ 後日確認\n定期タスクの 12月5日 09:00 JST の回です\n> 後日確認の Issue を見る\n[定期タスク・実行 ID S12-R5]"
+                "⏰ 後日確認\n定期タスクの 12月5日 09:00 JST の回です\n[定期タスク・実行 ID S12-R5]"
             );
             assert_eq!(
                 shown(heading("x", "", &t, run, "S1-R1", Some(run + 72 * 60_000))),
@@ -1982,29 +1977,29 @@ mod tests {
             );
             assert_eq!(
                 shown(result_post("後日確認", &t, run, "S12-R5", None, " **晴れ** \n")),
-                "⏰ 後日確認 の結果\n定期タスクの 12月5日 09:00 JST の回\n\n**晴れ**\n[定期タスク・実行 ID S12-R5]"
+                "⏰ 後日確認の結果\n定期タスクの 12月5日 09:00 JST の回\n晴れ\n[定期タスク・実行 ID S12-R5]"
             );
             assert_eq!(
                 shown(failed_line("後日確認", &t, run, "S12-R5", "<#C1> に投稿できませんでした")),
-                "⚠️ 後日確認 が失敗しました\n12月5日 09:00 JST の回\n理由: <#C1> に投稿できませんでした\n[定期タスク・実行 ID S12-R5]"
+                "⚠️ 後日確認の 12月5日 09:00 JST の回が失敗しました\n理由: <#C1> に投稿できませんでした\n次の回: 1月1日 00:00 JST\n[定期タスク・実行 ID S12-R5]"
             );
             assert_eq!(
                 shown(offline_line("後日確認", &t, run, "S12-R5", "nucbox")),
-                "⚠️ 後日確認 を動かせませんでした\n12月5日 09:00 JST の回\n理由: マシン nucbox がオフラインのままでした\n[定期タスク・実行 ID S12-R5]"
+                "⚠️ 後日確認の 12月5日 09:00 JST の回を動かせませんでした\n理由: マシン nucbox がオフラインのままでした\n次の回: 1月1日 00:00 JST\n[定期タスク・実行 ID S12-R5]"
             );
             assert_eq!(
                 shown(skipped_line("x", &t, run, "S12-R5")),
-                "⏭️ x の回を1つ見送りました\n12月5日 09:00 JST の回\n理由: agentgw が12時間より長く止まっていました\n[定期タスク・実行 ID S12-R5]"
+                "⏭️ xの 12月5日 09:00 JST の回を見送りました\n理由: agentgw が12時間より長く止まっていました\n次の回: 1月1日 00:00 JST\n[定期タスク・実行 ID S12-R5]"
             );
             assert_eq!(
                 shown(limit_line("x", &t, run, "S12-R5", "nucbox", 3)),
-                "⏭️ x の回を1つ見送りました\n12月5日 09:00 JST の回\n理由: マシン nucbox で同時に動かせる定期タスクの数(3つ)が、次の回の時刻まで埋まっていました\n[定期タスク・実行 ID S12-R5]"
+                "⏭️ xの 12月5日 09:00 JST の回を見送りました\n理由: マシン nucbox で同時に動かせる定期タスクの数(3つ)が、次の回の時刻まで埋まっていました\n次の回: 1月1日 00:00 JST\n[定期タスク・実行 ID S12-R5]"
             );
         });
         with(Lang::En, || {
             assert_eq!(
                 shown(heading("check", "Look at the issues", &t, run, "S12-R5", None)),
-                "⏰ check\nScheduled task, the Dec 5 09:00 JST run\n> Look at the issues\n[Scheduled task · run ID S12-R5]"
+                "⏰ check\nScheduled task, the Dec 5 09:00 JST run\n[Scheduled task · run ID S12-R5]"
             )
         });
     }
@@ -2032,7 +2027,7 @@ mod tests {
             assert_eq!(reason("failed", "authentication_failed", "pve"), "Claude のサインインが切れています");
             assert_eq!(reason("failed", "server_error", "pve"), "Claude がエラーで止まりました");
             assert_eq!(unregistered("pve"), "マシン pve が agentgw に登録されていません");
-            assert_eq!(thread_gone("L"), "結果を出す <L|スレッド> が消えていました");
+            assert_eq!(thread_gone("C1"), "結果を出すスレッド(<#C1>)が消えていました");
         });
     }
 

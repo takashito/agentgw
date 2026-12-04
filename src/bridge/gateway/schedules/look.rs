@@ -129,12 +129,8 @@ impl Notice {
     /// The notification text.
     pub fn text(&self) -> String {
         let mut out: Vec<String> = self.lines.iter().map(|l| plain(l)).collect();
-        if let Some(q) = &self.quote {
-            out.push(format!("> {q}"));
-        }
         if let Some(m) = &self.markdown {
-            out.push(String::new());
-            out.push(m.clone());
+            out.push(unmarked(m));
         }
         out.join("\n")
     }
@@ -162,11 +158,29 @@ impl Notice {
     }
 }
 
+/// Standard Markdown with its marks taken out, for a notification: `**`, `__`, `#` headings,
+/// and `- ` bullets as "・".
+pub fn unmarked(md: &str) -> String {
+    md.lines()
+        .map(|l| {
+            let l = l.replace("**", "").replace("__", "");
+            let t = l.trim_start();
+            let t = t.trim_start_matches('#').trim_start();
+            match t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+                Some(rest) => format!("・{rest}"),
+                None => t.to_string(),
+            }
+        })
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// One task in the list, with every place already turned into words and links.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Item {
     pub name: String,
-    /// "(止めています)" and the like, after the name; empty when it is on.
+    /// How it stands, after the name: "✅ 前回は終わりました", "⏸ 止めています".
     pub state: String,
     /// The instruction's first line.
     pub what: String,
@@ -179,12 +193,16 @@ pub struct Item {
 const TASKS_PER_POST: usize = 15;
 
 /// The list as posts: (notification text, blocks) for each, the heading on the first.
-pub fn list_posts(heading: &str, items: &[Item]) -> Vec<(String, Value)> {
+/// `sub` is a small line under the heading (what the list was narrowed to).
+pub fn list_posts(heading: &str, sub: Option<&str>, items: &[Item]) -> Vec<(String, Value)> {
     let mut posts = Vec::new();
     for (n, chunk) in items.chunks(TASKS_PER_POST).enumerate() {
         let mut blocks = Vec::new();
         if n == 0 {
             blocks.push(json!({"type": "header", "text": {"type": "plain_text", "text": heading, "emoji": true}}));
+            if let Some(sub) = sub {
+                blocks.push(foot(sub));
+            }
         }
         for (i, it) in chunk.iter().enumerate() {
             if i > 0 || n > 0 {
@@ -192,9 +210,8 @@ pub fn list_posts(heading: &str, items: &[Item]) -> Vec<(String, Value)> {
             }
             let mut head = vec![bold(&it.name)];
             if !it.state.is_empty() {
-                head.push(text(format!("  {}", it.state)));
+                head.push(text(format!("   {}", it.state)));
             }
-            head.push(text("\n"));
             let mut rich = vec![section(&head)];
             if !it.what.is_empty() {
                 rich.push(json!({"type": "rich_text_quote", "elements": [{"type": "text", "text": it.what}]}));
@@ -215,7 +232,8 @@ pub fn list_posts(heading: &str, items: &[Item]) -> Vec<(String, Value)> {
             }
         }
         let names: Vec<&str> = chunk.iter().map(|i| i.name.as_str()).collect();
-        let text = if n == 0 { format!("{heading}: {}", names.join(", ")) } else { names.join(", ") };
+        let names = names.join(&crate::t!(", ", "、"));
+        let text = if n == 0 { format!("{heading}: {names}") } else { names };
         posts.push((text, Value::Array(blocks)));
     }
     if posts.is_empty() {
@@ -261,7 +279,8 @@ mod tests {
         assert_eq!(blocks.len(), 3);
         let empty = Notice { lines: vec![vec![text(""), bold("x"), text("")]], ..Default::default() };
         assert!(!empty.blocks().to_string().contains(r#""text":"""#), "Slack refuses empty text: {}", empty.blocks());
-        assert_eq!(n.text(), "⚠️ x が失敗しました\n理由: <#C1>\n> do it\n\n**r**");
+        assert_eq!(n.text(), "⚠️ x が失敗しました\n理由: <#C1>\nr");
+        assert_eq!(unmarked("## 天気\n- **晴れ**\n\n出どころ"), "天気\n・晴れ\n出どころ");
         let item = Item {
             name: "n".into(),
             state: String::new(),
@@ -269,7 +288,7 @@ mod tests {
             fields: vec![("いつ".into(), vec![text("毎日 09:00 JST")])],
             foot: "S1".into(),
         };
-        let posts = list_posts("定期タスク(16件)", &vec![item; 16]);
+        let posts = list_posts("定期タスク(16件)", None, &vec![item; 16]);
         assert_eq!(posts.len(), 2);
         for (_, b) in &posts {
             let blocks: Vec<slack_morphism::prelude::SlackBlock> = serde_json::from_value(b.clone()).unwrap();
