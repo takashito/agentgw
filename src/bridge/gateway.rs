@@ -427,6 +427,10 @@ pub mod link {
             /// read as `done`; a machine from before kinds never sends it).
             #[serde(default, skip_serializing_if = "String::is_empty")]
             kind: String,
+            /// The messages this reply answers (a scheduled task's runs in the thread are closed by
+            /// these). Empty from an older machine, or when the reply names none.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            covers: Vec<String>,
         },
         /// machine → gateway: a person is needed in this asked thread (`ts` is the message to link to).
         NeedsHuman {
@@ -4404,7 +4408,12 @@ impl Fleet {
                 outcome,
                 posted_in_asker,
                 kind,
-            } => self.on_agent_reply(&channel, &thread_ts, &ts, text, needs_human, &outcome, posted_in_asker, &kind).await,
+                covers,
+            } => {
+                // A scheduled task's run hears how it ended here too (the thread may also be an asked one)
+                self.schedule_reply(&channel, &thread_ts, &text, &outcome, &kind, &covers).await;
+                self.on_agent_reply(&channel, &thread_ts, &ts, text, needs_human, &outcome, posted_in_asker, &kind).await
+            }
             link::LinkFrame::AskEnded { channel, thread_ts, how, done } => self.on_ask_ended(&channel, &thread_ts, &how, done).await,
             link::LinkFrame::Farewell { channel, thread_ts, line, done } => self.on_farewell(&channel, &thread_ts, &line, done).await,
             link::LinkFrame::NeedsHuman { channel, thread_ts, ts, closed_too, what, todo } => {
@@ -6897,8 +6906,6 @@ impl Fleet {
     /// reply-kinds setting is on ([`reply_kinds`]), and leaves the request owed.
     async fn on_agent_reply(&self, channel: &str, thread: &str, ts: &str, text: String, needs_human: bool, outcome: &str, posted_in_asker: bool, kind: &str) {
         use crate::bridge::state::AskState;
-        // A scheduled task's run hears how it ended here too (the thread may also be an asked one)
-        self.schedule_reply(channel, thread, &text, outcome, kind).await;
         let found = self.asks.lock().await.get(thread).filter(|(ch, _)| ch == channel).map(|(_, r)| r.clone());
         let Some(row) = found else {
             rlog("info", &format!("ask: an answer from {channel}:{thread}, which nobody asked"));
@@ -12871,6 +12878,7 @@ mod ask_tests {
             outcome: outcome.into(),
             posted_in_asker: false,
             kind: String::new(),
+            covers: Vec::new(),
         }
     }
 
@@ -15301,9 +15309,9 @@ mod ask_tests {
         assert!(!calls(&r.api).iter().any(|c| c.starts_with("post")), "nothing posted before the result: {:?}", calls(&r.api));
         let ts = msg.thread_ts.clone().unwrap_or(msg.ts.clone());
         r.fleet.schedule_event("parent", "S1-R1", "started", "sid-1").await;
-        r.fleet.schedule_reply("QS1-R1", &ts, "途中です", "reply", "progress").await;
+        r.fleet.schedule_reply("QS1-R1", &ts, "途中です", "reply", "progress", &[]).await;
         assert!(!calls(&r.api).iter().any(|c| c.starts_with("post")), "a progress report is not the result");
-        r.fleet.schedule_reply("QS1-R1", &ts, "空きは 40GB", "reply", "done").await;
+        r.fleet.schedule_reply("QS1-R1", &ts, "空きは 40GB", "reply", "done", &[]).await;
         let post = calls(&r.api).into_iter().find(|c| c.starts_with("post_md C1 - ")).expect("the result post");
         assert!(post.contains("定期タスク「空き容量」の結果(") && post.contains("実行 ID S1-R1") && post.contains("空きは 40GB"), "{post}");
         let log = sched_log(&r);
@@ -15326,7 +15334,7 @@ mod ask_tests {
         r.fleet.schedule_round(now_ms() + 61_000).await;
         let msg = r.msgs.try_recv().unwrap();
         let ts = msg.thread_ts.clone().unwrap_or(msg.ts.clone());
-        r.fleet.schedule_reply(&msg.channel, &ts, "all fine", "reply", "done").await;
+        r.fleet.schedule_reply(&msg.channel, &ts, "all fine", "reply", "done", &[]).await;
         assert!(!calls(&r.api).iter().any(|c| c.starts_with("post")), "{:?}", calls(&r.api));
         assert_eq!(sched_log(&r).iter().find(|e| e["event"] == "done").unwrap()["result"], "all fine");
     }
@@ -15345,9 +15353,26 @@ mod ask_tests {
         let list = r.fleet.schedules_text(None).await;
         assert!(list.contains("S2-R1"), "{list}");
         let ts = first.thread_ts.clone().unwrap_or(first.ts.clone());
-        r.fleet.schedule_reply(&first.channel, &ts, "ok", "reply", "done").await;
+        r.fleet.schedule_reply(&first.channel, &ts, "ok", "reply", "done", &[]).await;
         let second = r.msgs.try_recv().expect("a slot came free");
         assert_eq!(second.channel, "QS2-R1");
+    }
+
+    /// Several runs under way in one existing thread: a reply closes the runs whose messages it
+    /// answers, and only those (one reply answering two left the second running for good).
+    #[tokio::test]
+    async fn a_reply_closes_each_run_it_answers_in_a_shared_thread() {
+        let mut r = rig("sched-shared-thread", FakeChat::in_channels(&[("C1", "ops")]));
+        for n in ["a", "b", "c"] {
+            add_task(&r, serde_json::json!({"prompt": n, "name": n, "channel": "C1", "thread_ts": "5.5", "when": {"every": [{"minutes": 1}]}})).await;
+        }
+        r.fleet.schedule_round(now_ms() + 61_000).await;
+        let ts: Vec<String> = (0..3).map(|_| r.msgs.try_recv().unwrap().ts).collect();
+        let done = |r: &Rig| sched_log(r).iter().filter(|e| e["event"] == "done").map(|e| e["run_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        r.fleet.schedule_reply("C1", "5.5", "ok a", "reply", "done", &ts[..1]).await;
+        assert_eq!(done(&r), ["S1-R1"]);
+        r.fleet.schedule_reply("C1", "5.5", "ok b and c", "reply", "done", &ts[1..]).await;
+        assert_eq!(done(&r), ["S1-R1", "S2-R1", "S3-R1"]);
     }
 
     #[tokio::test]
@@ -15360,7 +15385,7 @@ mod ask_tests {
         let first = r.msgs.try_recv().unwrap();
         r.fleet.schedule_tool("C9", "9.9", "remove", &serde_json::json!({"task": "S1"})).await.unwrap();
         let ts = first.thread_ts.clone().unwrap_or(first.ts.clone());
-        r.fleet.schedule_reply(&first.channel, &ts, "ok", "reply", "done").await;
+        r.fleet.schedule_reply(&first.channel, &ts, "ok", "reply", "done", &[]).await;
         assert_eq!(r.msgs.try_recv().expect("the slot came free").channel, "QS2-R1");
         assert!(!r.fleet.thread_routes.lock().await.contains_key(&ts), "a quiet run's route goes with it");
     }

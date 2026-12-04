@@ -864,7 +864,7 @@ impl Bridge {
                         }
                     }
                 }
-                self.send_agent_reply_as(key, root, outcome, text, ts, needs_human, posted_in_asker, &kind);
+                self.send_agent_reply_as(key, root, outcome, text, ts, needs_human, posted_in_asker, &kind, d.message_ids.clone());
                 // A progress report goes back but answers nothing: what was asked stays owed (as after
                 // an acknowledgement), so a reboot still wakes the thread for it and the gateway still
                 // counts the request as owed (a stop after it is a stop)
@@ -1082,12 +1082,24 @@ impl Bridge {
 
     #[allow(clippy::too_many_arguments)]
     fn send_agent_reply(&self, key: &ThreadKey, root: &str, outcome: &str, text: String, ts: String, needs_human: bool, posted_in_asker: bool) {
-        self.send_agent_reply_as(key, root, outcome, text, ts, needs_human, posted_in_asker, "");
+        self.send_agent_reply_as(key, root, outcome, text, ts, needs_human, posted_in_asker, "", Vec::new());
     }
 
-    /// [`Self::send_agent_reply`] for a reply the agent gave a `kind` (`progress` / `question` / `done`).
+    /// [`Self::send_agent_reply`] for a reply the agent gave a `kind` (`progress` / `question` / `done`),
+    /// naming the messages it answers (`covers`).
     #[allow(clippy::too_many_arguments)]
-    fn send_agent_reply_as(&self, key: &ThreadKey, root: &str, outcome: &str, text: String, ts: String, needs_human: bool, posted_in_asker: bool, kind: &str) {
+    fn send_agent_reply_as(
+        &self,
+        key: &ThreadKey,
+        root: &str,
+        outcome: &str,
+        text: String,
+        ts: String,
+        needs_human: bool,
+        posted_in_asker: bool,
+        kind: &str,
+        covers: Vec<String>,
+    ) {
         let Some(up) = &self.ask_gateway else { return };
         let (channel, _) = key.split();
         let frame = crate::bridge::gateway::link::LinkFrame::AgentReply {
@@ -1099,6 +1111,7 @@ impl Bridge {
             outcome: outcome.to_string(),
             posted_in_asker,
             kind: kind.to_string(),
+            covers,
         };
         if up.send(frame).is_err() {
             LogCtx::default().error("bridge", &format!("could not send the answer for {key} to the gateway"));

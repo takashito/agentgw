@@ -1163,6 +1163,7 @@ mod frame_tests {
                 outcome: "reply".into(),
                 posted_in_asker: true,
                 kind: "progress".into(),
+                covers: vec!["2.1".into()],
             },
         ] {
             assert_eq!(decode(&encode(&f)), Some(f));

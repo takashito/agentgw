@@ -1419,6 +1419,7 @@ mod tests {
             outcome: crate::bridge::turn::CUT_OFF_RESUMED.into(),
             posted_in_asker: false,
             kind: String::new(),
+            covers: Vec::new(),
         };
         up_tx.send(report).unwrap();
         let l = Arc::new(RelayLink::new(

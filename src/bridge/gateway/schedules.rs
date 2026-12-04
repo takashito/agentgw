@@ -184,6 +184,9 @@ pub struct Run {
     pub channel: String,
     #[serde(default)]
     pub thread_ts: String,
+    /// The message the instruction was handed as, so a reply naming it closes this run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub msg_ts: String,
     #[serde(default)]
     pub counted: bool,
     pub state: RunState,
@@ -715,6 +718,7 @@ impl Fleet {
                 machine: String::new(),
                 channel: String::new(),
                 thread_ts: String::new(),
+                msg_ts: String::new(),
                 counted: false,
                 state: RunState::Waiting,
                 session_id: String::new(),
@@ -934,6 +938,7 @@ impl Fleet {
             crate::bridge::thread_lang::set(&at, &root, lang);
             (at, root.clone(), root)
         };
+        run.msg_ts = ts.clone();
         let d = crate::bridge::asks::AgentDelivery {
             channel: channel.clone(),
             thread_ts: root.clone(),
@@ -1134,10 +1139,19 @@ impl Fleet {
     }
 
     /// How a run's thread answered (`AgentReply`). Only a run's own thread is read here; anything
-    /// else is left to the asks.
-    pub(super) async fn schedule_reply(&self, channel: &str, thread: &str, text: &str, outcome: &str, kind: &str) {
-        let found = self.schedule_book().runs.iter().find(|r| r.channel == channel && r.thread_ts == thread && r.state == RunState::Running).cloned();
-        let Some(run) = found else { return };
+    /// else is left to the asks. Several runs can be under way in one existing thread: the reply
+    /// settles each run whose message it `covers`, or the oldest one when it names none of them.
+    pub(super) async fn schedule_reply(&self, channel: &str, thread: &str, text: &str, outcome: &str, kind: &str, covers: &[String]) {
+        let running: Vec<Run> =
+            self.schedule_book().runs.iter().filter(|r| r.channel == channel && r.thread_ts == thread && r.state == RunState::Running).cloned().collect();
+        let named: Vec<Run> = running.iter().filter(|r| !r.msg_ts.is_empty() && covers.contains(&r.msg_ts)).cloned().collect();
+        let runs = if named.is_empty() { running.into_iter().take(1).collect() } else { named };
+        for run in runs {
+            self.reply_settles(run, channel, thread, text, outcome, kind).await;
+        }
+    }
+
+    async fn reply_settles(&self, run: Run, channel: &str, thread: &str, text: &str, outcome: &str, kind: &str) {
         let Some(task) = self.task_by_id(&run.task_id) else {
             self.close_run(&run.run_id).await;
             if run.counted {
