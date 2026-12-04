@@ -1721,6 +1721,31 @@ fn content_from_raw(m: &serde_json::Value) -> Option<SlackMessageContent> {
 /// Give a post whose content was lost ([`lost_content`]) its text back, read once more from Slack as
 /// plain JSON. When that fails, say so as an error naming the post — a person's post is about to be
 /// dropped, and this is the line that tells.
+/// One post's text and files, read from Slack as plain JSON ([`content_from_raw`]).
+async fn fetch_content(
+    client: &SlackHyperClient,
+    token: &SlackApiToken,
+    channel: &str,
+    ts: &str,
+) -> Result<SlackMessageContent, String> {
+    let params = [
+        ("channel", Some(channel)),
+        ("ts", Some(ts)),
+        ("limit", Some("1")),
+        ("inclusive", Some("true")),
+    ];
+    let page: serde_json::Value = client
+        .open_session(token)
+        .http_session_api
+        .http_get("conversations.replies", &params, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    messages_of(&page)
+        .find(|m| str_of(m, "ts") == Some(ts))
+        .and_then(content_from_raw)
+        .ok_or_else(|| "the post is not in the reply".to_string())
+}
+
 async fn read_back_lost_content(
     event: &mut SlackPushEventCallback,
     client: &SlackHyperClient,
@@ -1738,26 +1763,7 @@ async fn read_back_lost_content(
     let token = state.read().await.get_user_state::<ReadBackToken>().map(|t| t.0.clone());
     let read = match token {
         None => Err("no bot token in listener state".to_string()),
-        Some(token) => {
-            let params = [
-                ("channel", Some(channel.as_str())),
-                ("ts", Some(ts.as_str())),
-                ("limit", Some("1")),
-                ("inclusive", Some("true")),
-            ];
-            client
-                .open_session(&token)
-                .http_session_api
-                .http_get("conversations.replies", &params, None)
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|page: serde_json::Value| {
-                    messages_of(&page)
-                        .find(|m| str_of(m, "ts") == Some(ts.as_str()))
-                        .and_then(content_from_raw)
-                        .ok_or_else(|| "the post is not in the reply".to_string())
-                })
-        }
+        Some(token) => fetch_content(client, &token, &channel, &ts).await,
     };
     match read {
         Ok(content) => {
@@ -3165,6 +3171,33 @@ mod tests {
         assert_eq!(m.text, text);
         assert_eq!(m.user.as_deref(), Some("U1"));
         assert_eq!(m.thread_ts.as_deref(), Some("171.001"));
+    }
+
+    /// A real post, end to end against Slack: the event as Slack sent it (a file holding one message
+    /// event) loses its content in the library, is read back over the Web API, and folds into a
+    /// message for the Bridge. Run by hand: `READBACK_EVENT=<file> SLACK_BOT_TOKEN=… cargo test
+    /// -- --ignored read_back_a_real_post`. Reads only; posts nothing.
+    #[tokio::test]
+    #[ignore]
+    async fn read_back_a_real_post() {
+        let path = std::env::var("READBACK_EVENT").expect("READBACK_EVENT");
+        let token = std::env::var("SLACK_BOT_TOKEN").expect("SLACK_BOT_TOKEN");
+        let mut ev: SlackMessageEvent =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(lost_content(&ev), "the library should lose this post's content");
+        assert!(inbound_of(SlackEventCallbackBody::Message(ev.clone())).is_none());
+        let client = SlackClient::new(SlackClientHyperConnector::new().unwrap());
+        let channel = ev.origin.channel.as_ref().unwrap().to_string();
+        let ts = ev.origin.ts.to_string();
+        let content = fetch_content(&client, &SlackApiToken::new(token.into()), &channel, &ts)
+            .await
+            .expect("read back");
+        ev.content = Some(content);
+        let m = inbound_of(SlackEventCallbackBody::Message(ev)).expect("now answerable");
+        assert!(!m.is_bot);
+        assert!(!m.text.trim().is_empty());
+        println!("folded: ts={} thread={:?} user={:?} text_chars={}", m.ts, m.thread_ts, m.user, m.text.chars().count());
+        println!("last line: {}", m.text.lines().last().unwrap_or_default());
     }
 
     /// Only a person's post whose content went missing is read back — not deletes, system messages or the bot.

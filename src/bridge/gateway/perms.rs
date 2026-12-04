@@ -322,8 +322,16 @@ impl Fleet {
     fn verdict(&self, tool: &str, input: &serde_json::Value, place: &Place, shown: &str, class: Class, why: String) -> (Class, String) {
         let powershell_checked = self.setting(&POWERSHELL_KEY).is_some_and(|v| v.trim().eq_ignore_ascii_case("on"));
         let mine = if tool.is_empty() {
-            // A screen confirmation: what it says is its first line, as the machine showed it
-            perm_class::screen_verdict(shown)
+            // A screen confirmation: what it says is its first line, as the machine showed it. One the
+            // machine holds as the Owner's is Claude Code's own check of a call only the Owner may
+            // allow (it took the place of that call's prompt)
+            match perm_class::screen_verdict(shown) {
+                v if v.class == Class::Lead && class == Class::Owner => perm_class::Verdict {
+                    class: Class::Owner,
+                    why: crate::t!("Claude Code's own safety check", "Claude Code 自身の安全確認です"),
+                },
+                v => v,
+            }
         } else if tool == "PowerShell" && !powershell_checked {
             perm_class::Verdict {
                 class: Class::Owner,
