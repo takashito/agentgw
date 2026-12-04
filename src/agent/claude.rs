@@ -19,16 +19,94 @@ use crate::chat::ThreadKey;
 use crate::clock::WallClock;
 use std::time::Duration;
 
+/// The most entries a conversation excerpt keeps (the newest).
+const EXCERPT_ENTRIES: usize = 50;
+/// The most characters a conversation excerpt keeps, in all.
+const EXCERPT_CHARS: usize = 20_000;
+
+/// An excerpt of one Claude Code session's record (`~/.claude/projects/*/<sid>.jsonl`), for a scheduled
+/// run's `schedule_runs`: the instructions given, what Claude wrote, and the tools it used with their
+/// arguments cut short. Tool output (file contents, command output) is left out. The newest
+/// [`EXCERPT_ENTRIES`] entries, [`EXCERPT_CHARS`] characters at most.
+pub fn transcript_excerpt(session_id: &str) -> Result<serde_json::Value, String> {
+    if session_id.is_empty() || !session_id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return Err("not a session ID".into());
+    }
+    let root = std::path::Path::new(&crate::state_dir::home_env().ok_or("no home folder")?).join(".claude/projects");
+    let path = std::fs::read_dir(&root)
+        .map_err(|e| format!("cannot read {}: {e}", root.display()))?
+        .flatten()
+        .map(|e| e.path().join(format!("{session_id}.jsonl")))
+        .find(|p| p.is_file())
+        .ok_or("the conversation record is not on this machine (Claude Code may have removed it)")?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read the record: {e}"))?;
+    Ok(serde_json::json!({ "path": path.to_string_lossy(), "entries": excerpt_of(&text) }))
+}
+
+fn excerpt_of(jsonl: &str) -> Vec<serde_json::Value> {
+    let cut = |s: &str, n: usize| -> String {
+        if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n).collect::<String>()) }
+    };
+    let mut out = Vec::new();
+    for line in jsonl.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let at = v["timestamp"].as_str().unwrap_or_default().to_string();
+        let content = &v["message"]["content"];
+        match v["type"].as_str() {
+            Some("user") => {
+                let text = match content {
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    serde_json::Value::Array(parts) => {
+                        let t: Vec<&str> = parts.iter().filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).collect();
+                        (!t.is_empty()).then(|| t.join("\n"))
+                    }
+                    _ => None,
+                };
+                if let Some(t) = text {
+                    out.push(serde_json::json!({"at": at, "who": "prompt", "text": cut(&t, 4000)}));
+                }
+            }
+            Some("assistant") => {
+                for p in content.as_array().into_iter().flatten() {
+                    match p["type"].as_str() {
+                        Some("text") => out.push(serde_json::json!({"at": at, "who": "claude", "text": cut(p["text"].as_str().unwrap_or_default(), 4000)})),
+                        Some("tool_use") => out.push(serde_json::json!({
+                            "at": at,
+                            "who": "tool",
+                            "name": p["name"],
+                            "input": cut(&p["input"].to_string(), 200),
+                        })),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut keep: Vec<serde_json::Value> = out.into_iter().rev().take(EXCERPT_ENTRIES).collect();
+    let mut total = 0;
+    keep.retain(|e| {
+        total += e.to_string().chars().count();
+        total <= EXCERPT_CHARS
+    });
+    keep.reverse();
+    keep
+}
+
 /// A fresh ID per spawn. claude refuses to start with an ID that was already used (measured in the spike).
 pub enum SessionMode {
     New(String),
     Resume(String),
+    /// A copy of the conversation `from`, under the new ID `new` (`--fork-session`): the copy knows the
+    /// conversation so far, and nothing it does goes into the original.
+    Fork { from: String, new: String },
 }
 
 impl SessionMode {
     fn session_id(&self) -> &str {
         match self {
             SessionMode::New(s) | SessionMode::Resume(s) => s,
+            SessionMode::Fork { new, .. } => new,
         }
     }
 
@@ -36,6 +114,7 @@ impl SessionMode {
         match self {
             SessionMode::New(s) => format!("--session-id {s}"),
             SessionMode::Resume(s) => format!("--resume {s}"),
+            SessionMode::Fork { from, new } => format!("--resume {from} --fork-session --session-id {new}"),
         }
     }
 }
@@ -277,7 +356,7 @@ impl Claude {
     fn spawn_prompt(&self, envelope: &str, mode: &SessionMode) -> String {
         let prefix = match mode {
             SessionMode::New(_) => NEW_PENDING_PREFIX,
-            SessionMode::Resume(_) => RESUME_PENDING_PREFIX,
+            SessionMode::Resume(_) | SessionMode::Fork { .. } => RESUME_PENDING_PREFIX,
         };
         format!("{prefix}\n\n{envelope}")
     }
@@ -314,6 +393,7 @@ impl Claude {
             ));
         }
         let mode = match &req.resume_from {
+            Some(id) if req.fork => SessionMode::Fork { from: id.as_str().to_string(), new: req.session_id.as_str().to_string() },
             Some(id) => SessionMode::Resume(id.as_str().to_string()),
             None => SessionMode::New(req.session_id.as_str().to_string()),
         };
@@ -2429,6 +2509,7 @@ mod tests {
             cwd: "/repo".to_string(),
             prompt: prompt.map(str::to_string),
             resume_from: None,
+            fork: false,
             window: "1-1".to_string(),
             state,
             hooks_file: "/st/h.json".to_string(),
@@ -3614,5 +3695,25 @@ mod tests {
         assert!(dirty.join("unsaved.txt").exists(), "unsaved work was destroyed");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod excerpt_tests {
+    #[test]
+    fn an_excerpt_keeps_words_and_tool_names_not_tool_output() {
+        let jsonl = [
+            r#"{"type":"user","timestamp":"t1","message":{"content":"check the queue"}}"#,
+            r#"{"type":"assistant","timestamp":"t2","message":{"content":[{"type":"text","text":"Looking."},{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}"#,
+            r#"{"type":"user","timestamp":"t3","message":{"content":[{"type":"tool_result","content":"secret file list"}]}}"#,
+            r#"{"type":"assistant","timestamp":"t4","message":{"content":[{"type":"text","text":"Two items left."}]}}"#,
+        ]
+        .join("\n");
+        let e = super::excerpt_of(&jsonl);
+        assert_eq!(e.len(), 4, "{e:?}");
+        assert_eq!(e[0]["who"], "prompt");
+        assert_eq!(e[2]["name"], "Bash");
+        assert!(!serde_json::to_string(&e).unwrap().contains("secret file list"), "tool output is left out");
+        assert!(super::transcript_excerpt("../etc/passwd").is_err());
     }
 }

@@ -283,7 +283,13 @@ pub mod link {
         /// `machines`, asked from a machine — same reason as [`LinkFrame::Routes`].
         Machines { channel: String, thread_ts: String },
         /// `schedules`, asked from a machine: the gateway posts the list there.
-        Schedules { channel: String, thread_ts: String },
+        Schedules {
+            channel: String,
+            thread_ts: String,
+            /// One label: only its tasks (empty = all).
+            #[serde(default, skip_serializing_if = "String::is_empty")]
+            label: String,
+        },
         /// machine → gateway: an agent asks the agent in another channel for something (`ask_channel`).
         /// `to_thread` is a follow-up in a thread it asked before. Answered with [`LinkFrame::AskAnswer`].
         AskChannel {
@@ -342,6 +348,12 @@ pub mod link {
         ReadActivity { req_id: String, channel: String, thread_ts: String },
         /// machine → gateway: the answer (see `bridge::activity::ActivityBook::snapshot`).
         ActivityRead { req_id: String, activity: serde_json::Value },
+        /// gateway → machine: an excerpt of one Claude Code session's conversation record (a scheduled
+        /// run's, for `schedule_runs`). Answered with [`LinkFrame::ActivityRead`].
+        ReadTranscript { req_id: String, session_id: String },
+        /// machine → gateway: one scheduled run reached its agent (`started`, with the Claude Code
+        /// session it is in) or was replaced by a newer run of its task waiting in the same thread.
+        ScheduleEvent { run_id: String, event: String, #[serde(default, skip_serializing_if = "String::is_empty")] session_id: String },
         /// machine → gateway: the channels an agent may ask (`list_channels`). Answered with [`LinkFrame::AskAnswer`].
         ListChannels {
             req_id: String,
@@ -4215,7 +4227,7 @@ impl Fleet {
             F::ProjectSet { channel, thread_ts, .. }
             | F::Routes { channel, thread_ts }
             | F::Machines { channel, thread_ts }
-            | F::Schedules { channel, thread_ts }
+            | F::Schedules { channel, thread_ts, .. }
             | F::SetHome { channel, thread_ts }
             | F::PwdOn { channel, thread_ts, .. }
             | F::StartUpdate { channel, thread_ts, .. }
@@ -4286,8 +4298,8 @@ impl Fleet {
                     rlog("error", &format!("could not post to {channel}: {e}"));
                 }
             }
-            link::LinkFrame::Schedules { channel, thread_ts } => {
-                let text = self.schedules_text().await;
+            link::LinkFrame::Schedules { channel, thread_ts, label } => {
+                let text = crate::bridge::thread_lang::scoped(&channel, &thread_ts, self.schedules_text(Some(label.as_str()).filter(|l| !l.is_empty()))).await;
                 self.post(&channel, Some(&thread_ts), &text).await;
             }
             link::LinkFrame::SetHome {
@@ -4511,6 +4523,9 @@ impl Fleet {
                         rlog("info", &format!("{machine}: could not return a thread_activity answer (link dropped)"));
                     }
                 });
+            }
+            link::LinkFrame::ScheduleEvent { run_id, event, session_id } => {
+                self.schedule_event(bridge_id, &run_id, &event, &session_id).await;
             }
             link::LinkFrame::ActivityRead { req_id, activity } => {
                 if let Some(tx) = self.reads.lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id) {
@@ -6420,15 +6435,18 @@ impl Fleet {
 
     /// Ask `machine` (this one included) what a thread's agent is doing; `None` without an answer in time.
     async fn read_activity_on(&self, machine: &str, channel: &str, thread_ts: &str) -> Option<serde_json::Value> {
+        let (channel, thread_ts) = (channel.to_string(), thread_ts.to_string());
+        self.read_on(machine, |req_id| link::LinkFrame::ReadActivity { req_id, channel, thread_ts }).await
+    }
+
+    /// Ask `machine` (this one included) a question answered with [`link::LinkFrame::ActivityRead`];
+    /// `None` without an answer in time.
+    async fn read_on(&self, machine: &str, frame: impl FnOnce(String) -> link::LinkFrame) -> Option<serde_json::Value> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let req_id = format!("activity-{}-{}", now_ms(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let req_id = format!("read-{}-{}", now_ms(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.reads.lock().unwrap_or_else(|e| e.into_inner()).insert(req_id.clone(), tx);
-        let frame = link::LinkFrame::ReadActivity {
-            req_id: req_id.clone(),
-            channel: channel.to_string(),
-            thread_ts: thread_ts.to_string(),
-        };
+        let frame = frame(req_id.clone());
         let got = if self.send_frame(machine, &frame).await {
             tokio::time::timeout(ACTIVITY_WAIT, rx).await.ok().and_then(Result::ok)
         } else {
@@ -6862,7 +6880,7 @@ impl Fleet {
     async fn on_agent_reply(&self, channel: &str, thread: &str, ts: &str, text: String, needs_human: bool, outcome: &str, posted_in_asker: bool, kind: &str) {
         use crate::bridge::state::AskState;
         // A scheduled task's run hears how it ended here too (the thread may also be an asked one)
-        self.schedule_reply(channel, thread, &text, outcome).await;
+        self.schedule_reply(channel, thread, &text, outcome, kind).await;
         let found = self.asks.lock().await.get(thread).filter(|(ch, _)| ch == channel).map(|(_, r)| r.clone());
         let Some(row) = found else {
             rlog("info", &format!("ask: an answer from {channel}:{thread}, which nobody asked"));
@@ -13892,7 +13910,7 @@ mod ask_tests {
         let r = rig("old", FakeChat::in_channels(&[("C2", "pve")]));
         let (tx, _wire) = tokio::sync::mpsc::unbounded_channel::<String>();
         r.fleet.links.register("pve", Conn::new(tx));
-        let d = |t: &str| crate::bridge::asks::AgentDelivery {
+        let d = |t: &str| crate::bridge::asks::AgentDelivery { scheduled: None,
             channel: "C2".into(),
             thread_ts: t.into(),
             ts: t.into(),
@@ -15133,5 +15151,165 @@ mod ask_tests {
         stall_env(&r, "AGENTGW_AUTO_CLOSE_ASKS=on\nAGENTGW_AUTO_CLOSE_ASK_DAYS=1.5\n");
         assert_eq!(r.fleet.sweep_round(now).await, 1, "the 2-day-old one, at 1.5 days");
         assert_eq!(open(&r).await, [owed.clone()]);
+    }
+
+    // ── Scheduled tasks ──────────────────────────────────────────────────
+
+    fn sched_log(r: &Rig) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(r.fleet.dir.path().join(schedules::RUNS_LOG))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    async fn add_task(r: &Rig, args: serde_json::Value) -> String {
+        let out = r.fleet.schedule_tool("C9", "9.9", "add", &args).await.unwrap();
+        out["task_id"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_quiet_run_posts_only_its_result_and_keeps_it() {
+        let mut r = rig("sched-quiet", FakeChat::in_channels(&[("C1", "ops")]));
+        let id = add_task(&r, serde_json::json!({"prompt": "ディスクの空きを調べる", "name": "空き容量", "channel": "C1", "mode": "result", "when": {"every": [{"minutes": 1}]}})).await;
+        assert_eq!(id, "S1");
+        let now = now_ms() + 61_000;
+        r.fleet.schedule_round(now).await;
+        let msg = r.msgs.try_recv().expect("the run is handed to this machine");
+        assert_eq!(msg.channel, "QS1-R1", "a quiet run has no Slack thread");
+        let mark = msg.from_agent.clone().unwrap().scheduled.unwrap();
+        assert!(mark.quiet);
+        assert_eq!(mark.folder_of.as_deref(), Some("C1"));
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("post")), "nothing posted before the result: {:?}", calls(&r.api));
+        let ts = msg.thread_ts.clone().unwrap_or(msg.ts.clone());
+        r.fleet.schedule_event("parent", "S1-R1", "started", "sid-1").await;
+        r.fleet.schedule_reply("QS1-R1", &ts, "途中です", "reply", "progress").await;
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("post")), "a progress report is not the result");
+        r.fleet.schedule_reply("QS1-R1", &ts, "空きは 40GB", "reply", "done").await;
+        let post = calls(&r.api).into_iter().find(|c| c.starts_with("post_md C1 - ")).expect("the result post");
+        assert!(post.contains("定期タスク「空き容量」の結果(") && post.contains("実行 ID S1-R1") && post.contains("空きは 40GB"), "{post}");
+        let log = sched_log(&r);
+        let done = log.iter().find(|e| e["event"] == "done").unwrap();
+        assert_eq!(done["result"], "空きは 40GB");
+        assert_eq!(done["session_id"], "sid-1");
+        // schedule_runs reads it back
+        let run = r.fleet.schedule_tool("C9", "9.9", "runs", &serde_json::json!({"run": "S1-R1"})).await.unwrap();
+        assert_eq!(run["state"], "done");
+        assert_eq!(run["session_id"], "sid-1");
+        assert_eq!(run["result"], "空きは 40GB");
+        let list = r.fleet.schedule_tool("C9", "9.9", "runs", &serde_json::json!({"task": "S1"})).await.unwrap();
+        assert_eq!(list["runs"][0]["run_id"], "S1-R1");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_posts_nothing_keeps_its_result_and_says_nothing() {
+        let mut r = rig("sched-none", FakeChat::in_channels(&[("C1", "ops")]));
+        add_task(&r, serde_json::json!({"prompt": "check", "channel": "C1", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        r.fleet.schedule_round(now_ms() + 61_000).await;
+        let msg = r.msgs.try_recv().unwrap();
+        let ts = msg.thread_ts.clone().unwrap_or(msg.ts.clone());
+        r.fleet.schedule_reply(&msg.channel, &ts, "all fine", "reply", "done").await;
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("post")), "{:?}", calls(&r.api));
+        assert_eq!(sched_log(&r).iter().find(|e| e["event"] == "done").unwrap()["result"], "all fine");
+    }
+
+    #[tokio::test]
+    async fn runs_over_the_cap_wait_for_a_free_slot() {
+        let mut r = rig("sched-cap", FakeChat::in_channels(&[("C1", "ops")]));
+        stall_env(&r, "AGENTGW_SCHEDULE_MAX=1\n");
+        add_task(&r, serde_json::json!({"prompt": "a", "name": "a", "channel": "C1", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        add_task(&r, serde_json::json!({"prompt": "b", "name": "b", "channel": "C1", "mode": "none", "when": {"every": [{"minutes": 1}]}})).await;
+        let now = now_ms() + 61_000;
+        r.fleet.schedule_round(now).await;
+        let first = r.msgs.try_recv().unwrap();
+        assert!(r.msgs.try_recv().is_err(), "the second waits");
+        assert!(sched_log(&r).iter().any(|e| e["event"] == "waiting" && e["run_id"] == "S2-R1"));
+        let list = r.fleet.schedules_text(None).await;
+        assert!(list.contains("S2-R1"), "{list}");
+        let ts = first.thread_ts.clone().unwrap_or(first.ts.clone());
+        r.fleet.schedule_reply(&first.channel, &ts, "ok", "reply", "done").await;
+        let second = r.msgs.try_recv().expect("a slot came free");
+        assert_eq!(second.channel, "QS2-R1");
+    }
+
+    #[tokio::test]
+    async fn a_wait_past_the_next_run_is_skipped_and_said() {
+        let mut r = rig("sched-cap-skip", FakeChat::in_channels(&[("C1", "ops")]));
+        stall_env(&r, "AGENTGW_SCHEDULE_MAX=1\n");
+        add_task(&r, serde_json::json!({"prompt": "調べる", "name": "a", "channel": "C1", "mode": "result", "when": {"every": [{"minutes": 1}]}})).await;
+        add_task(&r, serde_json::json!({"prompt": "調べる", "name": "b", "channel": "C1", "mode": "result", "when": {"every": [{"minutes": 1}]}})).await;
+        let now = now_ms() + 61_000;
+        r.fleet.schedule_round(now).await;
+        let _first = r.msgs.try_recv().unwrap();
+        r.fleet.schedule_round(now + 120_000).await;
+        let said = calls(&r.api);
+        assert!(
+            said.iter().any(|c| c.contains("「b」の") && c.contains("上限(1つ)") && c.contains("実行 ID S2-R1")),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn names_and_ids_follow_the_rules() {
+        let r = rig("sched-names", FakeChat::in_channels(&[("C1", "ops")]));
+        let w = serde_json::json!({"every": [{"time": "09:00"}]});
+        let a = add_task(&r, serde_json::json!({"prompt": "後日確認をする", "channel": "C1", "when": w})).await;
+        let b = add_task(&r, serde_json::json!({"prompt": "後日確認をする", "channel": "C1", "when": w})).await;
+        let list = r.fleet.schedule_tool("C9", "9.9", "list", &serde_json::json!({})).await.unwrap();
+        assert_eq!(list["tasks"][0]["name"], "毎日 09:00 後日確認をする");
+        assert_eq!(list["tasks"][1]["name"], "毎日 09:00 後日確認をする (2)");
+        let dup = r.fleet.schedule_tool("C9", "9.9", "add", &serde_json::json!({"prompt": "x", "name": "毎日 09:00 後日確認をする", "channel": "C1", "when": w})).await;
+        assert!(dup.unwrap_err().contains(&a));
+        r.fleet.schedule_tool("C9", "9.9", "remove", &serde_json::json!({"task": b})).await.unwrap();
+        let c = add_task(&r, serde_json::json!({"prompt": "y", "name": "y", "channel": "C1", "when": w})).await;
+        assert_eq!(c, "S3", "a removed task's number is not used again");
+        assert!(r.fleet.schedule_tool("C9", "9.9", "enable", &serde_json::json!({"task": "y", "enabled": false})).await.is_ok(), "by name too");
+    }
+
+    #[tokio::test]
+    async fn the_list_groups_by_label() {
+        let r = rig("sched-labels", FakeChat::in_channels(&[("C1", "ops")]));
+        let w = serde_json::json!({"every": [{"time": "09:00"}]});
+        add_task(&r, serde_json::json!({"prompt": "a", "name": "a", "channel": "C1", "when": w, "labels": ["ops", "disk"]})).await;
+        add_task(&r, serde_json::json!({"prompt": "b", "name": "b", "channel": "C1", "when": w, "labels": ["OPS"]})).await;
+        add_task(&r, serde_json::json!({"prompt": "c", "name": "c", "channel": "C1", "when": w})).await;
+        let text = crate::i18n::scoped(crate::i18n::Lang::Ja, r.fleet.schedules_text(None)).await;
+        let disk = text.find("*disk*(1件)").expect(&text);
+        let ops = text.find("*ops*(2件)").expect(&text);
+        let none = text.find("*ラベル無し*(1件)").expect(&text);
+        assert!(disk < ops && ops < none, "{text}");
+        assert_eq!(text.matches("S1 a").count(), 2, "a task with two labels is under both: {text}");
+        assert!(text.contains("— ラベル ops・disk"), "{text}");
+        let one = crate::i18n::scoped(crate::i18n::Lang::Ja, r.fleet.schedules_text(Some("Ops"))).await;
+        assert!(one.starts_with("*ops*(2件)") && !one.contains("S3"), "{one}");
+        let missing = crate::i18n::scoped(crate::i18n::Lang::Ja, r.fleet.schedules_text(Some("x"))).await;
+        assert_eq!(missing, "ラベル「x」の定期タスクはありません。今あるラベル: disk・ops");
+        r.fleet.schedule_tool("C9", "9.9", "update", &serde_json::json!({"task": "S1", "labels": []})).await.unwrap();
+        let list = r.fleet.schedule_tool("C9", "9.9", "list", &serde_json::json!({"label": "disk"})).await.unwrap();
+        assert_eq!(list["tasks"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn post_to_is_checked_against_the_mode() {
+        let r = rig("sched-postto", FakeChat::in_channels(&[("C1", "ops"), ("C2", "lead")]));
+        let w = serde_json::json!({"every": [{"time": "09:00"}]});
+        let none = r.fleet.schedule_tool("C9", "9.9", "add", &serde_json::json!({"prompt": "x", "channel": "C1", "mode": "none", "post_to": {"channel": "C2"}, "when": w})).await;
+        assert!(none.unwrap_err().contains("mode none"));
+        let thread = r.fleet.schedule_tool("C9", "9.9", "add", &serde_json::json!({"prompt": "x", "channel": "C1", "post_to": {"channel": "C2", "thread_ts": "1.0"}, "when": w})).await;
+        assert!(thread.unwrap_err().contains("channel only"));
+        assert!(r.fleet.schedule_tool("C9", "9.9", "add", &serde_json::json!({"prompt": "x", "channel": "C1", "mode": "result", "post_to": {"channel": "C2", "thread_ts": "1.0"}, "when": w})).await.is_ok());
+        let off = r.fleet.schedule_tool("C9", "9.9", "add", &serde_json::json!({"prompt": "x", "channel": "C1", "mode": "result", "post_to": {"channel": "C7"}, "when": w})).await;
+        assert!(off.unwrap_err().contains("not in C7"));
+    }
+
+    #[tokio::test]
+    async fn a_new_thread_run_in_another_channel_works_with_the_place_s_folder() {
+        let mut r = rig("sched-newthread", FakeChat::in_channels(&[("C1", "ops"), ("C2", "lead")]));
+        add_task(&r, serde_json::json!({"prompt": "x", "name": "x", "channel": "C1", "post_to": {"channel": "C2"}, "when": {"every": [{"minutes": 1}]}})).await;
+        r.fleet.schedule_round(now_ms() + 61_000).await;
+        let msg = r.msgs.try_recv().unwrap();
+        assert_eq!(msg.channel, "C2");
+        assert_eq!(msg.from_agent.unwrap().scheduled.unwrap().folder_of.as_deref(), Some("C1"));
+        assert!(calls(&r.api).iter().any(|c| c.starts_with("post C2 - 定期タスク") || c.contains("Scheduled task \"x\"")), "{:?}", calls(&r.api));
     }
 }

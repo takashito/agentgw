@@ -1194,7 +1194,7 @@ mod frame_tests {
 
     #[test]
     fn an_agent_message_reaches_the_machine_as_a_delivery() {
-        let d = super::AgentDelivery {
+        let d = super::AgentDelivery { scheduled: None,
             channel: "C2".into(),
             thread_ts: "2.1".into(),
             ts: "2.1".into(),
@@ -1822,7 +1822,7 @@ mod owner_link_tests {
 
     #[test]
     fn quotes_ride_the_wire_and_reach_the_envelope() {
-        let d = AgentDelivery {
+        let d = AgentDelivery { scheduled: None,
             channel: "C2".into(),
             thread_ts: "2.1".into(),
             ts: "2.1".into(),

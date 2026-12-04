@@ -188,6 +188,8 @@ pub enum Cmd {
     Machines,
     /// `schedules` — the scheduled tasks, one line each. **The gateway answers it** (it keeps them).
     Schedules,
+    /// `schedules <label>`: the tasks with that label.
+    SchedulesOf(String),
     /// `update [version]` — the gateway, then every machine one at a time. `None` = the latest release.
     /// **The gateway runs it**; wherever it is typed, it is passed up.
     Update(Option<String>),
@@ -287,6 +289,12 @@ impl Cmd {
                 _ => None,
             }));
         }
+        // `schedules <label>`: one word (labels are one word)
+        if let Some(args) = msg.verb_args("schedules")
+            && let [label] = args.as_slice()
+        {
+            return Some(Cmd::SchedulesOf(label.clone()));
+        }
         Self::owner(msg).map(Cmd::Owner)
     }
 
@@ -313,7 +321,7 @@ impl Cmd {
             Cmd::Route(_) => "route",
             Cmd::Routes => "route",
             Cmd::Machines => "machines",
-            Cmd::Schedules => "schedules",
+            Cmd::Schedules | Cmd::SchedulesOf(_) => "schedules",
             Cmd::Update(_) => "update",
             Cmd::RenameMachine(_) => "rename-machine",
             Cmd::Owner(oc) => return format!("owner-command '{}'", oc.verb),
@@ -996,12 +1004,14 @@ impl Bridge {
                 }
             }
             // Same: only the gateway keeps the scheduled tasks
-            Cmd::Schedules => {
+            Cmd::Schedules | Cmd::SchedulesOf(_) => {
                 ctx.info("bridge", &format!("slack-events: schedules command msg={}", msg.ts));
+                let label = if let Cmd::SchedulesOf(l) = &cmd { l.clone() } else { String::new() };
                 if !self.ask_the_gateway(
                     crate::bridge::gateway::link::LinkFrame::Schedules {
                         channel: msg.channel.clone(),
                         thread_ts: root_ts.to_string(),
+                        label,
                     },
                     &ctx,
                 ) {

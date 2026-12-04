@@ -612,6 +612,19 @@ impl Bridge {
                     self.note_activity(|b, now| b.turn_end(key, now));
                     self.report_plan(key);
                     self.report_quiet_end(key);
+                    // A scheduled run with no Slack thread ends with its turn: a result was sent up by
+                    // `reply`; a turn that wrote none is a failed run
+                    if let (channel, Some(thread)) = key.split()
+                        && crate::chat::is_quiet(&channel)
+                    {
+                        if !self.ledger.pending(key).is_empty() {
+                            ctx.info("bridge", "quiet scheduled run ended without a result");
+                            self.tell_asker(key, "failed", crate::chat::SCHEDULED_NO_RESULT.to_string());
+                            self.settle_told(key);
+                        }
+                        let key = key.clone();
+                        self.end_agent(&channel, &key, &thread, &ctx, None, None, true).await;
+                    }
                     if let (_, Some(thread)) = key.split() {
                         self.close_lead_conf_for_tool(&thread, None);
                     }
@@ -2081,6 +2094,20 @@ impl Bridge {
             let _ = respond.send(serde_json::json!({}));
             return;
         };
+        // A scheduled run with no Slack thread: nobody can see a prompt, so the run is refused the
+        // permission and stopped, and the gateway says why
+        if crate::chat::is_quiet(&channel) {
+            let _ = respond.send(crate::bridge::command::ToolPermission::decision_output(
+                "deny",
+                "This scheduled run has no person watching, so it cannot be given permission.",
+            ));
+            ctx.info("bridge", &format!("perm tool={tool} in a quiet scheduled run — denied, the run is stopped"));
+            let key = ThreadKey::new(&channel, &thread_ts);
+            self.tell_asker(&key, "failed", crate::chat::SCHEDULED_PERMISSION.to_string());
+            self.settle_told(&key);
+            self.end_agent(&channel, &key, &thread_ts, ctx, None, None, true).await;
+            return;
+        }
         // The question dialog carries its whole question in this payload, so there is nothing
         // worth asking about the tool itself: let it open and put **the question** in the
         // thread instead. Answering it there is what the person wanted to do anyway.
@@ -4103,7 +4130,7 @@ impl crate::mcp::ToolExecutor for ToolExec {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
         let (slack, dir, dispo, ask) = (self.slack.clone(), self.state_dir.clone(), self.dispo.clone(), self.ask.clone());
         Box::pin(async move {
-            if matches!(tool.as_str(), "ask_channel" | "end_ask" | "thread_activity" | "answer_permission" | "list_channels" | "set_channel_info" | "create_channel" | "join_channel" | "invite_to_channel" | "schedule_add" | "schedule_remove" | "schedule_enable" | "schedule_list") {
+            if matches!(tool.as_str(), "ask_channel" | "end_ask" | "thread_activity" | "answer_permission" | "list_channels" | "set_channel_info" | "create_channel" | "join_channel" | "invite_to_channel" | "schedule_add" | "schedule_remove" | "schedule_enable" | "schedule_update" | "schedule_list" | "schedule_runs") {
                 return execute_ask_tool(slack.as_ref(), &dir, &session_id, &tool, &args, ask.as_ref(), &dispo).await;
             }
             execute_tool(slack.as_ref(), &dir, &session_id, &tool, &args, &dispo).await

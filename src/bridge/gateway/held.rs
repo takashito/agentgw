@@ -158,12 +158,12 @@ impl HeldBook {
         }
     }
 
-    /// Drop the runs of the scheduled task `task` still kept and not yet written to a link: a newer
-    /// run stands for them. Returns what was dropped.
-    pub fn drop_scheduled(&mut self, task: u64) -> Vec<Held> {
-        let (gone, kept): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.items)
-            .into_iter()
-            .partition(|h| h.sent.is_none() && h.delivery.scheduled.as_ref().is_some_and(|m| m.id == task));
+    /// Drop the runs of the scheduled task `task` for thread `thread` still kept and not yet written to
+    /// a link: a newer run stands for them. Returns what was dropped.
+    pub fn drop_scheduled(&mut self, task: &str, thread: &str) -> Vec<Held> {
+        let (gone, kept): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.items).into_iter().partition(|h| {
+            h.sent.is_none() && h.delivery.thread_ts == thread && h.delivery.scheduled.as_ref().is_some_and(|m| m.task_id == task)
+        });
         self.items = kept;
         gone
     }
@@ -199,7 +199,7 @@ mod tests {
     use crate::chat::DeliveryKind;
 
     fn ask(thread: &str, ts: &str) -> AgentDelivery {
-        AgentDelivery {
+        AgentDelivery { scheduled: None,
             channel: "C2".into(),
             thread_ts: thread.into(),
             ts: ts.into(),
