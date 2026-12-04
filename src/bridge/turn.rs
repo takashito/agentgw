@@ -2690,13 +2690,21 @@ impl Bridge {
             return; // the prompt the gateway already holds answers this screen too
         }
         // Said in English: it goes over the link and into the logs; the gateway words its own notices
-        let v = crate::i18n::with(crate::i18n::Lang::En, || {
+        let mut v = crate::i18n::with(crate::i18n::Lang::En, || {
             if restates {
                 Verdict { class: Class::Owner, why: "a rule's confirmation on the screen, with no command to judge it by".into() }
             } else {
                 crate::bridge::perm_class::screen_verdict(&d.title)
             }
         });
+        // **Never weaker than the prompt it replaces.** While a prompt waits, the agent runs nothing
+        // else: a screen that comes up as its hook's wait runs out is Claude Code's own check of the
+        // same call, worded its own way (2026-12-04: "Compound command contains cd with write
+        // operation…" replaced the Owner's prompt for a command copying a sign-in file, and the
+        // asking agent allowed it)
+        if v.class == Class::Lead && self.lead_confs.get(thread_ts).is_some_and(|c| c.class == Class::Owner) {
+            v = Verdict { class: Class::Owner, why: "Claude Code's own safety check".into() };
+        }
         if let Some(old) = self.lead_confs.remove(thread_ts) {
             self.send_perm_closed(&old, thread_ts, "", "superseded");
             LeadConf::save(&self.deps.dir, &self.lead_confs);
@@ -4387,15 +4395,6 @@ fn check_attachment_sizes(paths: &[String], max_bytes: u64) -> Result<(), String
     }
     Ok(())
 }
-/// Whether the thread's root is gone. When it cannot be decided, lean toward "alive" —
-/// uncertainty is no reason to swallow a reply.
-pub async fn root_gone(slack: &dyn Chat, channel: &str, thread_ts: &str) -> bool {
-    match slack.replies(channel, thread_ts, 1).await {
-        Ok(msgs) => msgs.is_empty(),
-        Err(e) => e.contains("thread_not_found") || e.contains("message_not_found"),
-    }
-}
-
 /// Send a long body in pieces. Returns the ts of the **first** post (later pieces follow it).
 /// The limit and split mode can be changed in access.json (`textChunkLimit` / `chunkMode`).
 pub async fn post_chunked(
@@ -4473,7 +4472,7 @@ pub async fn execute_tool(
             // still cover the ledger, recording "decided not to send" rather than "lost"
             if let Some(t) = thread.as_deref()
                 && !s("channel_id").starts_with('D')
-                && root_gone(slack, &s("channel_id"), t).await
+                && slack.thread_root_gone(&s("channel_id"), t).await
             {
                 let c = dctx(Some(t));
                 c.info(
@@ -5300,7 +5299,7 @@ mod tests {
     #[tokio::test]
     async fn a_reply_into_a_deleted_thread_is_suppressed_but_still_disposes() {
         let (mut api, dir, tx, mut rx) = harness();
-        api.msgs = Vec::new(); // the root cannot be looked up = it is gone
+        api.gone_roots = vec!["1.0".into()];
         let out = execute_tool(
                 &api,
                 &dir,

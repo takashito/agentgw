@@ -4533,6 +4533,40 @@ mod tests {
         assert!(agent.answered.lock().unwrap().is_empty());
     }
 
+    /// 2026-12-04 23:50 JST: the Owner's prompt for a command copying a sign-in file ran out, and
+    /// Claude Code asked about the same call in its own words ("Compound command contains cd with
+    /// write operation…"). The screen stays the Owner's: the asking agent cannot allow it.
+    #[tokio::test]
+    async fn a_screen_replacing_the_owners_prompt_stays_the_owners() {
+        let (d, _slack, agent, _clock) = flow_deps("lead-owner-screen");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        on_hook_user_prompt_for_test(&mut b, &sid).await;
+        settle().await;
+        let (ev, _rx) = perm_with(&sid, "P=/tmp/claude-1000/x; mkdir -p $P/cfg && cd $P\ncp ~/.claude/.credentials.json cfg/.credentials.json\npython3 - <<'EOF'\nprint(1)\nEOF");
+        b.on_hook(ev).await;
+        let (first, _) = perm_frames(&mut up);
+        assert_eq!(first[0].1, crate::bridge::perm_class::Class::Owner, "{first:?}");
+        *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+            title: "Compound command contains cd with write operation - manual approval required to prevent path resolution bypass".into(),
+            footer: "Esc to cancel".into(),
+            options: vec!["Yes".into(), "No".into()],
+            details: vec![String::new(), String::new()],
+            asked: false,
+            selected: 0,
+        });
+        let window = b.workers.window_for(&sid);
+        b.offer_dialog(&window, "C_ADMIN", ROOT, &LogCtx::default()).await;
+        let (asks, _) = perm_frames(&mut up);
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert_eq!(asks[0].1, crate::bridge::perm_class::Class::Owner);
+        b.on_perm_click(gateway_says(&asks[0].0, true, true)).await;
+        assert!(agent.answered.lock().unwrap().is_empty(), "the asker's allow is refused");
+    }
+
     /// 2026-12-04 22:36 JST: the hook's wait for a long command ran out, Claude Code asked the same
     /// on its screen, and the screen's first line was from the middle of the command. Same stop:
     /// no new prompt, and the one the gateway holds still answers it. (And a here-document is the
