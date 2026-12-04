@@ -191,6 +191,8 @@ pub enum FromRelay {
     ReadProject { req_id: String, channel: String },
     /// Say what one of this machine's threads is doing, for the gateway (`thread_activity`).
     ReadActivity { req_id: String, channel: String, thread_ts: String },
+    /// An excerpt of a Claude Code session's record, for the gateway (`schedule_runs`).
+    ReadTranscript { req_id: String, session_id: String },
     /// Answer a permission prompt the gateway holds for this thread (the Lead's answer, or the
     /// Owner's press on the gateway's notice).
     PermDecision {
@@ -461,6 +463,7 @@ impl FromRelay {
             F::AgentMessage { msg } => FromRelay::AgentMessage(serde_json::from_value(msg).ok()?),
             F::ReadProject { req_id, channel } => FromRelay::ReadProject { req_id, channel },
             F::ReadActivity { req_id, channel, thread_ts } => FromRelay::ReadActivity { req_id, channel, thread_ts },
+            F::ReadTranscript { req_id, session_id } => FromRelay::ReadTranscript { req_id, session_id },
             F::PermDecision { req_id, conf_id, channel, thread_ts, allow, lead, by, reason } => {
                 FromRelay::PermDecision { req_id, conf_id, channel, thread_ts, allow, lead, by, reason }
             }
@@ -471,6 +474,9 @@ impl FromRelay {
             | F::ThreadActivity { .. }
             | F::ActivityRead { .. }
             | F::ListChannels { .. }
+            | F::Schedule { .. }
+            | F::Schedules { .. }
+            | F::ScheduleEvent { .. }
             | F::SetChannelInfo { .. }
             | F::CreateChannel { .. }
             | F::JoinChannel { .. }

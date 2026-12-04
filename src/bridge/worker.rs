@@ -944,6 +944,7 @@ impl Bridge {
                 // A pool agent is nobody's conversation yet, so it was never moved
                 moved_from: None,
                 resume_from: nominated.clone().map(SessionId::from),
+                fork: false,
                 window: SessionId::from(sid.clone()).window_name(),
                 // Reaching here means no pool entry = no window either
                 state: crate::agent::WorkerState::Absent,
