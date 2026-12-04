@@ -71,8 +71,10 @@ fn plain(line: &[Seg]) -> String {
     line.iter().map(Seg::plain).collect()
 }
 
+/// A line as a `rich_text_section`. Slack refuses an empty text element, so those are left out.
 fn section(line: &[Seg]) -> Value {
-    json!({"type": "rich_text_section", "elements": line.iter().map(Seg::element).collect::<Vec<_>>()})
+    let kept = line.iter().filter(|s| !matches!(s, Seg::Text(t) | Seg::Bold(t) | Seg::Code(t) if t.is_empty()));
+    json!({"type": "rich_text_section", "elements": kept.map(Seg::element).collect::<Vec<_>>()})
 }
 
 fn foot(s: &str) -> Value {
@@ -257,6 +259,8 @@ mod tests {
         };
         let blocks: Vec<slack_morphism::prelude::SlackBlock> = serde_json::from_value(n.blocks()).unwrap();
         assert_eq!(blocks.len(), 3);
+        let empty = Notice { lines: vec![vec![text(""), bold("x"), text("")]], ..Default::default() };
+        assert!(!empty.blocks().to_string().contains(r#""text":"""#), "Slack refuses empty text: {}", empty.blocks());
         assert_eq!(n.text(), "⚠️ x が失敗しました\n理由: <#C1>\n> do it\n\n**r**");
         let item = Item {
             name: "n".into(),
