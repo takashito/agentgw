@@ -136,14 +136,15 @@ impl Notice {
     }
 
     pub fn blocks(&self) -> Value {
-        let mut rich = Vec::new();
+        // One section with line breaks: separate sections could add a blank line between them
+        let mut all = Vec::new();
         for (i, l) in self.lines.iter().enumerate() {
-            let mut l = l.clone();
-            if i + 1 < self.lines.len() {
-                l.push(text("\n"));
+            if i > 0 {
+                all.push(text("\n"));
             }
-            rich.push(section(&l));
+            all.extend(l.iter().cloned());
         }
+        let mut rich = vec![section(&all)];
         if let Some(q) = &self.quote {
             rich.push(json!({"type": "rich_text_quote", "elements": [{"type": "text", "text": q}]}));
         }

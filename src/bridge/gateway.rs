@@ -15655,8 +15655,9 @@ mod ask_tests {
         for (text, blocks) in crate::i18n::scoped(ja, r.fleet.schedules_posts(Some("followup"))).await {
             put("一覧をラベルで絞った時(@agentgw schedules followup)", text, blocks);
         }
-        let t = crate::schedule::When { at: vec!["2030-01-01 00:00".into()], ..Default::default() }.timing().unwrap();
-        let due = now_ms() - now_ms() % 60_000;
+        let t: crate::schedule::When = serde_json::from_value(serde_json::json!({"every": [{"time": "08:30"}]})).unwrap();
+        let t = t.timing().unwrap();
+        let due = t.next_after(now_ms()).unwrap();
         let n = crate::i18n::with(ja, || s::heading("ディスクの空きの見回り", "各マシンのディスクの空きを調べ、9割を超えた所があれば原因を探して報告する", &t, due, "S3-R8", None));
         put("新しいスレッドの最初の投稿", n.text(), n.blocks());
         let n = crate::i18n::with(ja, || s::heading("ディスクの空きの見回り", "各マシンのディスクの空きを調べる", &t, due, "S3-R9", Some(due + 72 * 60_000)));
