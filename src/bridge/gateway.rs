@@ -3072,9 +3072,9 @@ fn ask_heading(title: Option<&str>, from_channel: &str, task_name: Option<&str>,
     let head = title.map(|t| format!("**{t}** — ")).unwrap_or_default();
     let body = if let Some(run) = crate::chat::quiet_run(from_channel) {
         match (follow_up, task_name) {
-            (false, Some(n)) => crate::t!("request from scheduled task \"{n}\" (run ID {run})", "定期タスク「{n}」からの依頼(実行 ID {run})"),
+            (false, Some(n)) => crate::t!("request from the scheduled task **{n}** (run ID {run})", "定期タスク **{n}** からの依頼(実行 ID {run})"),
             (false, None) => crate::t!("request from a scheduled task (run ID {run})", "定期タスクからの依頼(実行 ID {run})"),
-            (true, Some(n)) => crate::t!("follow-up from scheduled task \"{n}\" (run ID {run})", "定期タスク「{n}」からの追加の依頼(実行 ID {run})"),
+            (true, Some(n)) => crate::t!("follow-up from the scheduled task **{n}** (run ID {run})", "定期タスク **{n}** からの追加の依頼(実行 ID {run})"),
             (true, None) => crate::t!("follow-up from a scheduled task (run ID {run})", "定期タスクからの追加の依頼(実行 ID {run})"),
         }
     } else {
@@ -4327,8 +4327,13 @@ impl Fleet {
                 }
             }
             link::LinkFrame::Schedules { channel, thread_ts, label } => {
-                let text = crate::bridge::thread_lang::scoped(&channel, &thread_ts, self.schedules_text(Some(label.as_str()).filter(|l| !l.is_empty()))).await;
-                self.post(&channel, Some(&thread_ts), &text).await;
+                let posts = crate::bridge::thread_lang::scoped(&channel, &thread_ts, self.schedules_posts(Some(label.as_str()).filter(|l| !l.is_empty()))).await;
+                for (text, blocks) in posts {
+                    if let Err(e) = self.api.post_blocks(&channel, &text, blocks, Some(&thread_ts)).await {
+                        rlog("error", &format!("could not post the scheduled tasks to {channel}: {e}"));
+                        break;
+                    }
+                }
             }
             link::LinkFrame::SetHome {
                 channel,
@@ -12164,13 +12169,17 @@ mod ask_tests {
     }
 
     fn rig_at_with(dir: StateDir, api: Arc<FakeChat>, to_self: Sender<crate::bridge::machine::FromRelay>) -> Rig {
+        rig_as(dir, api, to_self, "parent")
+    }
+
+    fn rig_as(dir: StateDir, api: Arc<FakeChat>, to_self: Sender<crate::bridge::machine::FromRelay>, self_id: &str) -> Rig {
         let (msg_tx, msgs) = tokio::sync::mpsc::channel(8);
         let (remember, notes) = tokio::sync::mpsc::channel(32);
         let fleet = Arc::new(Fleet {
             homes: Default::default(),
             links: LinkServer::new(),
             token: "s3cret".to_string(),
-            self_id: "parent".to_string(),
+            self_id: self_id.to_string(),
             bot_token: "xoxb-test".to_string(),
             api: api.clone(),
             asks: AsyncMutex::new(crate::bridge::state::Threads::load(&dir).asked()),
@@ -15373,8 +15382,8 @@ mod ask_tests {
         r.fleet.schedule_reply("QS1-R1", &ts, "途中です", "reply", "progress", &[]).await;
         assert!(!calls(&r.api).iter().any(|c| c.starts_with("post")), "a progress report is not the result");
         r.fleet.schedule_reply("QS1-R1", &ts, "空きは 40GB", "reply", "done", &[]).await;
-        let post = calls(&r.api).into_iter().find(|c| c.starts_with("post_md C1 - ")).expect("the result post");
-        assert!(post.contains("定期タスク「空き容量」の結果(") && post.contains("実行 ID S1-R1") && post.contains("空きは 40GB"), "{post}");
+        let post = calls(&r.api).into_iter().find(|c| c.starts_with("post_blocks C1 - ")).expect("the result post");
+        assert!(post.contains("⏰ 空き容量 の結果") && post.contains("実行 ID S1-R1") && post.contains("空きは 40GB"), "{post}");
         let log = sched_log(&r);
         let done = log.iter().find(|e| e["event"] == "done").unwrap();
         assert_eq!(done["result"], "空きは 40GB");
@@ -15448,7 +15457,7 @@ mod ask_tests {
         r.fleet.ask("QS1-R1", &ts, "C1", None, "3件を確かめる", Some("後日確認"), &[]).await.unwrap();
         let said = calls(&r.api);
         let heading = said.iter().find(|c| c.starts_with("post_md C1 - ")).expect("a new thread in its own channel");
-        assert!(heading.contains("定期タスク「見回り」からの依頼(実行 ID S1-R1)"), "{heading}");
+        assert!(heading.contains("定期タスク **見回り** からの依頼(実行 ID S1-R1)"), "{heading}");
         assert!(!said.iter().any(|c| c.contains("<#Q") || c.contains("]()")), "{said:?}");
         assert!(r.fleet.asks.lock().await.is_empty(), "nobody is waiting on it");
         r.fleet.schedule_reply("QS1-R1", &ts, "頼んだ", "reply", "done", &[]).await;
@@ -15469,8 +15478,8 @@ mod ask_tests {
         let root = out["thread_ts"].as_str().unwrap().to_string();
         r.fleet.ask("QS1-R1", &ts, "C2", Some(&root), "もう1件", None, &[]).await.unwrap();
         let said = calls(&r.api);
-        assert!(said.iter().any(|c| c.starts_with("post_md C2 - ") && c.contains("定期タスク「見回り」からの依頼(実行 ID S1-R1)")), "{said:?}");
-        assert!(said.iter().any(|c| c.starts_with("post_md C2 ") && c.contains("定期タスク「見回り」からの追加の依頼(実行 ID S1-R1)")), "{said:?}");
+        assert!(said.iter().any(|c| c.starts_with("post_md C2 - ") && c.contains("定期タスク **見回り** からの依頼(実行 ID S1-R1)")), "{said:?}");
+        assert!(said.iter().any(|c| c.starts_with("post_md C2 ") && c.contains("定期タスク **見回り** からの追加の依頼(実行 ID S1-R1)")), "{said:?}");
         assert!(!said.iter().any(|c| c.contains("<#Q") || c.contains("]()")), "{said:?}");
         while r.msgs.try_recv().is_ok() {}
         // The run ends: the asked thread is not stopped
@@ -15551,7 +15560,7 @@ mod ask_tests {
         r.fleet.schedule_round(now + 120_000).await;
         let said = calls(&r.api);
         assert!(
-            said.iter().any(|c| c.contains("「b」の") && c.contains("上限(1つ)") && c.contains("実行 ID S2-R1")),
+            said.iter().any(|c| c.contains("b の回を1つ見送りました") && c.contains("定期タスクの数(1つ)") && c.contains("実行 ID S2-R1")),
             "{said:?}"
         );
     }
@@ -15574,26 +15583,99 @@ mod ask_tests {
     }
 
     #[tokio::test]
-    async fn the_list_groups_by_label() {
+    async fn the_list_shows_labels_small_and_filters_by_them() {
         let r = rig("sched-labels", FakeChat::in_channels(&[("C1", "ops")]));
         let w = serde_json::json!({"every": [{"time": "09:00"}]});
         add_task(&r, serde_json::json!({"prompt": "a", "name": "a", "channel": "C1", "when": w, "labels": ["ops", "disk"]})).await;
         add_task(&r, serde_json::json!({"prompt": "b", "name": "b", "channel": "C1", "when": w, "labels": ["OPS"]})).await;
         add_task(&r, serde_json::json!({"prompt": "c", "name": "c", "channel": "C1", "when": w})).await;
         let text = crate::i18n::scoped(crate::i18n::Lang::Ja, r.fleet.schedules_text(None)).await;
-        let disk = text.find("*disk*(1件)").expect(&text);
-        let ops = text.find("*ops*(2件)").expect(&text);
-        let none = text.find("*ラベル無し*(1件)").expect(&text);
-        assert!(disk < ops && ops < none, "{text}");
-        assert_eq!(text.matches("S1 a").count(), 2, "a task with two labels is under both: {text}");
-        assert!(text.contains("— ラベル ops・disk"), "{text}");
+        assert!(text.starts_with("定期タスク(3件): a, b, c"), "{text}");
+        assert_eq!(text.matches("番号 S1").count(), 1, "each task once: {text}");
+        assert!(text.contains("番号 S1・ラベル ops・disk"), "{text}");
+        assert!(!text.contains('*'), "no raw markup: {text}");
         let one = crate::i18n::scoped(crate::i18n::Lang::Ja, r.fleet.schedules_text(Some("Ops"))).await;
-        assert!(one.starts_with("*ops*(2件)") && !one.contains("S3"), "{one}");
+        assert!(one.starts_with("ラベル「ops」の定期タスク(2件)") && !one.contains("番号 S3"), "{one}");
         let missing = crate::i18n::scoped(crate::i18n::Lang::Ja, r.fleet.schedules_text(Some("x"))).await;
-        assert_eq!(missing, "ラベル「x」の定期タスクはありません。今あるラベル: disk・ops");
+        assert!(missing.starts_with("ラベル「x」の定期タスクはありません。今あるラベル: disk・ops\n"), "{missing}");
         r.fleet.schedule_tool("C9", "9.9", "update", &serde_json::json!({"task": "S1", "labels": []})).await.unwrap();
         let list = r.fleet.schedule_tool("C9", "9.9", "list", &serde_json::json!({"label": "disk"})).await.unwrap();
         assert_eq!(list["tasks"].as_array().unwrap().len(), 0);
+    }
+
+    /// Not a check: writes the posts scheduled tasks make, built by the code that makes them, to the
+    /// file `AGENTGW_SAMPLES_OUT` (JSON), for posting to a test channel and reviewing how they look.
+    /// `AGENTGW_SAMPLES_CHANNELS` = test channel, Lead's channel, Owner's channel (IDs, comma-separated);
+    /// `AGENTGW_SAMPLES_THREAD` = a thread in the test channel.
+    #[tokio::test]
+    #[ignore]
+    async fn sample_posts_for_review() {
+        use crate::bridge::gateway::schedules as s;
+        let out = std::env::var("AGENTGW_SAMPLES_OUT").expect("AGENTGW_SAMPLES_OUT");
+        let chans = std::env::var("AGENTGW_SAMPLES_CHANNELS").expect("AGENTGW_SAMPLES_CHANNELS");
+        let ch: Vec<&str> = chans.split(',').collect();
+        let (test, lead, owner) = (ch[0], ch[1], ch[2]);
+        let thread = std::env::var("AGENTGW_SAMPLES_THREAD").expect("AGENTGW_SAMPLES_THREAD");
+        let dir = StateDir::at(std::env::temp_dir().join(format!("agentgw-samples-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        let mut access = Access::load(&dir);
+        access.owner = "U_OWNER".into();
+        access.save(&dir).unwrap();
+        let api = Arc::new(FakeChat::in_channels(&[(test, "test"), (lead, "lead"), (owner, "owner")]));
+        let r = rig_as(dir, api, tokio::sync::mpsc::channel(4).0, "dock");
+        let daily = |t: &str| serde_json::json!({"every": [{"time": t}]});
+        let ja = crate::i18n::Lang::Ja;
+        let add = |args: serde_json::Value| {
+            let f = r.fleet.clone();
+            async move { f.schedule_tool(lead, "9.9", "add", &args).await.unwrap()["task_id"].as_str().unwrap().to_string() }
+        };
+        let a = add(serde_json::json!({"name": "後日確認の見回り", "prompt": "ラベル「後日確認」の付いた Issue を見て、確かめる時期が来た物を確かめて片付ける。\n詳しい手順は…", "channel": lead, "mode": "none", "labels": ["followup"], "when": daily("09:00")})).await;
+        let b = add(serde_json::json!({"name": "明日の天気をスレッドに投稿", "prompt": "明日の東京の天気を気象庁の予報で調べて、短くまとめる", "channel": test, "thread_ts": thread, "mode": "result", "when": daily("21:00")})).await;
+        let c = add(serde_json::json!({"name": "ディスクの空きの見回り", "prompt": "各マシンのディスクの空きを調べ、9割を超えた所があれば原因を探して報告する", "channel": test, "when": {"every": [{"time": "08:30", "weekdays": ["mon", "tue", "wed", "thu", "fri"]}]}, "labels": ["見回り"]})).await;
+        let d = add(serde_json::json!({"name": "週次の振り返り", "prompt": "この1週間に閉じた Issue をまとめ、来週の注意点を3つ挙げる", "machine": "dock", "folder": "/home/takashi/dev/agentops", "mode": "result", "enabled": false, "when": {"every": [{"time": "18:00", "weekdays": ["fri"]}]}})).await;
+        let e = add(serde_json::json!({"name": "ロンドン市場の朝の確認", "prompt": "ロンドンの朝の為替を確かめて、前の日から大きく動いた物を挙げる", "channel": test, "post_to": {"channel": owner}, "mode": "result", "when": {"every": [{"time": "08:00"}], "time_zone": "Europe/London"}})).await;
+        let f = add(serde_json::json!({"name": "証明書の期限の確認", "prompt": "社内のサイトの証明書の期限を確かめる", "channel": test, "mode": "result", "when": {"every": [{"minutes": 360, "from": "08:00", "to": "20:00"}], "except_weekdays": ["sat", "sun"]}})).await;
+        let link = |ts: &str| format!("https://slack/{test}/{ts}");
+        r.fleet.test_last(&b, 3, "done", &link("1.3"));
+        r.fleet.test_last(&c, 7, "failed", "");
+        r.fleet.test_last(&d, 2, "skipped", "");
+        r.fleet.test_last(&e, 1, "running", "");
+        r.fleet.test_last(&f, 12, "gave_up", "");
+        let _ = a;
+        let mut posts: Vec<serde_json::Value> = Vec::new();
+        let mut put = |what: &str, text: String, blocks: serde_json::Value| posts.push(serde_json::json!({"what": what, "text": text, "blocks": blocks}));
+        for (i, (text, blocks)) in crate::i18n::scoped(ja, r.fleet.schedules_posts(None)).await.into_iter().enumerate() {
+            put(&format!("一覧(@agentgw schedules){}", if i > 0 { "の続き" } else { "" }), text, blocks);
+        }
+        for (text, blocks) in crate::i18n::scoped(ja, r.fleet.schedules_posts(Some("followup"))).await {
+            put("一覧をラベルで絞った時(@agentgw schedules followup)", text, blocks);
+        }
+        let t = crate::schedule::When { at: vec!["2030-01-01 00:00".into()], ..Default::default() }.timing().unwrap();
+        let due = now_ms() - now_ms() % 60_000;
+        let n = crate::i18n::with(ja, || s::heading("ディスクの空きの見回り", "各マシンのディスクの空きを調べ、9割を超えた所があれば原因を探して報告する", &t, due, "S3-R8", None));
+        put("新しいスレッドの最初の投稿", n.text(), n.blocks());
+        let n = crate::i18n::with(ja, || s::heading("ディスクの空きの見回り", "各マシンのディスクの空きを調べる", &t, due, "S3-R9", Some(due + 72 * 60_000)));
+        put("新しいスレッドの最初の投稿(遅れて動いた時)", n.text(), n.blocks());
+        let body = "**明日 12月6日(日)の東京の天気**\n- 天気: くもり 一時 雨\n- 気温: 最高 19℃/最低 9℃\n- 降水確率: 50%\n\n出どころ: 気象庁の東京都の天気予報";
+        let n = crate::i18n::with(ja, || s::result_post("明日の天気をスレッドに投稿", &t, due, "S2-R4", None, body));
+        put("結果の投稿", n.text(), n.blocks());
+        let why = crate::i18n::with(ja, || format!("<#{owner}> に投稿できませんでした"));
+        let n = crate::i18n::with(ja, || s::failed_line("ロンドン市場の朝の確認", &t, due, "S5-R2", &why));
+        put("失敗の知らせ(理由にチャンネル)", n.text(), n.blocks());
+        let n = crate::i18n::with(ja, || s::failed_line("ディスクの空きの見回り", &t, due, "S3-R7", "Claude がエラーで止まりました"));
+        put("失敗の知らせ", n.text(), n.blocks());
+        let why = crate::i18n::with(ja, || format!("結果を出す <{}|スレッド> が消えていました", link(&thread)));
+        let n = crate::i18n::with(ja, || s::failed_line("明日の天気をスレッドに投稿", &t, due, "S2-R5", &why));
+        put("失敗の知らせ(理由にスレッドのリンク)", n.text(), n.blocks());
+        let n = crate::i18n::with(ja, || s::offline_line("証明書の期限の確認", &t, due, "S6-R12", "nucbox"));
+        put("マシンがオフラインで動かせなかった知らせ", n.text(), n.blocks());
+        let n = crate::i18n::with(ja, || s::skipped_line("週次の振り返り", &t, due, "S4-R2"));
+        put("見送りの知らせ(agentgw が止まっていた)", n.text(), n.blocks());
+        let n = crate::i18n::with(ja, || s::limit_line("証明書の期限の確認", &t, due, "S6-R13", "dock", 3));
+        put("見送りの知らせ(同時に動かせる数の上限)", n.text(), n.blocks());
+        let h = crate::i18n::with(ja, || ask_heading(Some("後日確認の3件"), "QS1-R4", Some("後日確認の見回り"), "", false));
+        put("定期タスクからの依頼の頭(標準 Markdown で投稿)", format!("{h}\n\n3件の Issue の状態を確かめてください"), serde_json::Value::Null);
+        std::fs::write(&out, serde_json::to_string_pretty(&posts).unwrap()).unwrap();
     }
 
     #[tokio::test]
@@ -15617,6 +15699,6 @@ mod ask_tests {
         let msg = r.msgs.try_recv().unwrap();
         assert_eq!(msg.channel, "C2");
         assert_eq!(msg.from_agent.unwrap().scheduled.unwrap().folder_of.as_deref(), Some("C1"));
-        assert!(calls(&r.api).iter().any(|c| c.starts_with("post C2 - 定期タスク") || c.contains("Scheduled task \"x\"")), "{:?}", calls(&r.api));
+        assert!(calls(&r.api).iter().any(|c| c.starts_with("post_blocks C2 - ⏰ x")), "{:?}", calls(&r.api));
     }
 }

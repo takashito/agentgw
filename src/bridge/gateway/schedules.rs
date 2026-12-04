@@ -231,66 +231,116 @@ fn timing_of(when: Option<&When>) -> Timing {
 
 // ── The approved lines ──────────────────────────────────────────────────
 
-fn id_tail(run_id: &str) -> String {
-    crate::t!(" (run ID {})", "(実行 ID {})", run_id)
+pub mod look;
+use look::{Notice, bold, text};
+
+fn id_foot(run_id: &str) -> String {
+    crate::t!("Scheduled task · run ID {}", "定期タスク・実行 ID {}", run_id)
 }
 
 fn late_tail(t: &Timing, late_at: Option<u64>) -> String {
-    late_at.map_or(String::new(), |at| crate::t!(" (ran late at {})", "({} に遅れて動きました)", t.late_label(at)))
+    late_at.map_or(String::new(), |at| crate::t!(" (ran late, at {})", "({} に遅れて動きました)", t.late_label(at)))
 }
 
-/// The first post of a run's thread.
-pub fn heading(name: &str, t: &Timing, due: u64, run_id: &str, late_at: Option<u64>) -> String {
-    let run = t.run_label(due);
-    let (id, late) = (id_tail(run_id), late_tail(t, late_at));
-    crate::t!("Scheduled task \"{name}\" {run}{id}{late}", "定期タスク「{name}」 {run}{id}{late}")
-}
-
-/// The first line of a result's post.
-pub fn result_heading(name: &str, t: &Timing, due: u64, run_id: &str, late_at: Option<u64>) -> String {
+/// The first post of a run's thread: the name, the run, and what it was told to do.
+pub fn heading(name: &str, prompt: &str, t: &Timing, due: u64, run_id: &str, late_at: Option<u64>) -> Notice {
     let run = t.run_label(due);
     let late = late_tail(t, late_at);
-    crate::t!(
-        "Result of scheduled task \"{name}\" ({run}, run ID {run_id}){late}",
-        "定期タスク「{name}」の結果({run}・実行 ID {run_id}){late}"
-    )
+    Notice {
+        lines: vec![
+            vec![text("⏰ "), bold(name)],
+            vec![text(crate::t!("Scheduled task, the {run} run{late}", "定期タスクの {run} の回です{late}"))],
+        ],
+        quote: Some(look::what_of(prompt)).filter(|q| !q.is_empty()),
+        markdown: None,
+        foot: id_foot(run_id),
+    }
 }
 
-/// A run that failed. `why` is one of the fixed reasons.
-pub fn failed_line(name: &str, t: &Timing, due: u64, run_id: &str, why: &str) -> String {
-    let at = t.time_label(due);
-    let id = id_tail(run_id);
-    crate::t!("Scheduled task \"{name}\" failed at {at}: {why}{id}", "定期タスク「{name}」が {at} に失敗しました: {why}{id}")
+/// A result's post: the name, the run, then the result as the agent wrote it.
+pub fn result_post(name: &str, t: &Timing, due: u64, run_id: &str, late_at: Option<u64>, result: &str) -> Notice {
+    let run = t.run_label(due);
+    let late = late_tail(t, late_at);
+    Notice {
+        lines: vec![
+            vec![text("⏰ "), bold(name), text(crate::t!(" — result", " の結果"))],
+            vec![text(crate::t!("Scheduled task, the {run} run{late}", "定期タスクの {run} の回{late}"))],
+        ],
+        quote: None,
+        markdown: Some(result.trim().to_string()),
+        foot: id_foot(run_id),
+    }
+}
+
+/// A run that failed. `why` is one of the fixed reasons (it may hold `<#C…>` and `<url|words>`).
+pub fn failed_line(name: &str, t: &Timing, due: u64, run_id: &str, why: &str) -> Notice {
+    let run = t.run_label(due);
+    let mut reason = vec![text(crate::t!("Reason: ", "理由: "))];
+    reason.extend(look::segs_of(why));
+    Notice {
+        lines: vec![
+            vec![text("⚠️ "), bold(name), text(crate::t!(" failed", " が失敗しました"))],
+            vec![text(crate::t!("The {run} run", "{run} の回"))],
+            reason,
+        ],
+        quote: None,
+        markdown: None,
+        foot: id_foot(run_id),
+    }
 }
 
 /// A run that could not start: its machine stayed offline.
-pub fn offline_line(name: &str, t: &Timing, due: u64, run_id: &str, machine: &str) -> String {
-    let at = t.time_label(due);
-    let id = id_tail(run_id);
-    crate::t!(
-        "Could not run scheduled task \"{name}\" at {at}. The machine {machine} is not connected.{id}",
-        "定期タスク「{name}」を {at} に動かせませんでした。マシン {machine} がつながっていません{id}"
-    )
+pub fn offline_line(name: &str, t: &Timing, due: u64, run_id: &str, machine: &str) -> Notice {
+    let run = t.run_label(due);
+    Notice {
+        lines: vec![
+            vec![text("⚠️ "), bold(name), text(crate::t!(" could not run", " を動かせませんでした"))],
+            vec![text(crate::t!("The {run} run", "{run} の回"))],
+            vec![text(crate::t!(
+                "Reason: the machine {machine} stayed offline",
+                "理由: マシン {machine} がオフラインのままでした"
+            ))],
+        ],
+        quote: None,
+        markdown: None,
+        foot: id_foot(run_id),
+    }
 }
 
 /// A run missed while the gateway was stopped for too long.
-pub fn skipped_line(name: &str, t: &Timing, due: u64, run_id: &str) -> String {
+pub fn skipped_line(name: &str, t: &Timing, due: u64, run_id: &str) -> Notice {
     let run = t.run_label(due);
-    let id = id_tail(run_id);
-    crate::t!(
-        "Did not run the {run} run of scheduled task \"{name}\": agentgw had been stopped for more than 12 hours.{id}",
-        "定期タスク「{name}」の {run} の回は動かしませんでした。agentgw が12時間より長く止まっていました{id}"
-    )
+    Notice {
+        lines: vec![
+            vec![text("⏭️ "), bold(name), text(crate::t!(": skipped one run", " の回を1つ見送りました"))],
+            vec![text(crate::t!("The {run} run", "{run} の回"))],
+            vec![text(crate::t!(
+                "Reason: agentgw had been stopped for more than 12 hours",
+                "理由: agentgw が12時間より長く止まっていました"
+            ))],
+        ],
+        quote: None,
+        markdown: None,
+        foot: id_foot(run_id),
+    }
 }
 
 /// A run that waited for a free slot until its task's next run.
-pub fn limit_line(name: &str, t: &Timing, due: u64, run_id: &str, machine: &str, max: usize) -> String {
+pub fn limit_line(name: &str, t: &Timing, due: u64, run_id: &str, machine: &str, max: usize) -> Notice {
     let run = t.run_label(due);
-    let id = id_tail(run_id);
-    crate::t!(
-        "Did not run the {run} run of scheduled task \"{name}\": the scheduled tasks running on the machine {machine} were at the limit ({max}), and no slot came free before the next run.{id}",
-        "定期タスク「{name}」の {run} の回は動かしませんでした。マシン {machine} で動いている定期タスクが上限({max}つ)に達していて、次の回の時刻まで空きませんでした{id}"
-    )
+    Notice {
+        lines: vec![
+            vec![text("⏭️ "), bold(name), text(crate::t!(": skipped one run", " の回を1つ見送りました"))],
+            vec![text(crate::t!("The {run} run", "{run} の回"))],
+            vec![text(crate::t!(
+                "Reason: the machine {machine} was already running as many scheduled tasks as it may ({max}) until the next run",
+                "理由: マシン {machine} で同時に動かせる定期タスクの数({max}つ)が、次の回の時刻まで埋まっていました"
+            ))],
+        ],
+        quote: None,
+        markdown: None,
+        foot: id_foot(run_id),
+    }
 }
 
 /// Why a run failed, from how its machine reported it (`outcome`, `text`), as one fixed line.
@@ -341,7 +391,7 @@ fn too_old(machine: &str) -> String {
 }
 
 fn thread_gone(link: &str) -> String {
-    crate::t!("the thread {link} the result goes to was deleted", "結果を出すスレッド {link} が消えていました")
+    crate::t!("the <{link}|thread> the result goes to was deleted", "結果を出す <{link}|スレッド> が消えていました")
 }
 
 fn cannot_post(channel: &str) -> String {
@@ -495,19 +545,6 @@ fn state_of(events: &[&serde_json::Value]) -> &'static str {
         }
     }
     "running"
-}
-
-/// A run's state as the list shows it.
-fn state_label(state: &str) -> String {
-    match state {
-        "done" => crate::t!("done", "終わった"),
-        "failed" => crate::t!("failed", "失敗"),
-        "gave_up" => crate::t!("could not run", "動かせなかった"),
-        "skipped" | "replaced" => crate::t!("skipped", "見送り"),
-        "waiting" => crate::t!("waiting for a slot", "空き待ち"),
-        "ended" => crate::t!("ended", "終わった"),
-        _ => crate::t!("running", "動いている"),
-    }
 }
 
 impl Fleet {
@@ -817,27 +854,42 @@ impl Fleet {
         }
     }
 
-    /// Post `text` where a task tells people about itself: home for a task that posts nothing;
+    /// Post a notice where a task tells people about itself: home for a task that posts nothing;
     /// otherwise the run's thread (`run`) when it has one, else where its results or new threads go —
     /// home again when that place refuses the post.
-    async fn say_for(&self, task: &Task, run: Option<(&str, &str)>, text: &str) {
+    async fn say_for(&self, task: &Task, run: Option<(&str, &str)>, notice: &Notice) {
         if task.mode == Mode::None {
-            self.post_home(text).await;
+            self.home_notice(notice).await;
             return;
         }
         if let Some((ch, th)) = run {
-            self.post(ch, Some(th), text).await;
+            self.post_notice(ch, Some(th), notice).await;
             return;
         }
         let Some((ch, th)) = self.result_place(task).await else {
-            self.post_home(text).await;
+            self.home_notice(notice).await;
             return;
         };
         // A new-thread task's notices go to the channel its threads go in, not into an old thread
         let th = if task.mode == Mode::Thread && !matches!(task.place, Place::Thread { .. }) { None } else { th };
-        if let Err(e) = self.api.post_message_no_unfurl(&ch, text, th.as_deref()).await {
+        if let Err(e) = self.api.post_blocks(&ch, &notice.text(), notice.blocks(), th.as_deref()).await {
             rlog("error", &format!("schedule: could not post to {ch} ({e}); saying it at home"));
-            self.post_home(text).await;
+            self.home_notice(notice).await;
+        }
+    }
+
+    /// Post a notice; a refused post is logged.
+    async fn post_notice(&self, channel: &str, thread: Option<&str>, notice: &Notice) {
+        if let Err(e) = self.api.post_blocks(channel, &notice.text(), notice.blocks(), thread).await {
+            rlog("error", &format!("schedule: could not post to {channel}: {e}"));
+        }
+    }
+
+    /// A notice to home (logged when there is no home).
+    async fn home_notice(&self, notice: &Notice) {
+        match self.home() {
+            Some(home) => self.post_notice(&home, None, notice).await,
+            None => rlog("info", &format!("home notice not posted (no home channel set yet): {}", notice.text())),
         }
     }
 
@@ -944,7 +996,7 @@ impl Fleet {
             (crate::chat::quiet_channel(&run.run_id), ts.clone(), ts)
         } else if let Place::Thread { channel, thread_ts } = &task.place {
             mark.resume_only = true;
-            let text = crate::i18n::with(lang, || heading(&task.name, &t, run.due_ms, &run.run_id, late_at));
+            let text = crate::i18n::with(lang, || heading(&task.name, &task.prompt, &t, run.due_ms, &run.run_id, late_at));
             let Some(ts) = self.post_heading(task, &run, channel, Some(thread_ts), &text).await else { return };
             (channel.clone(), thread_ts.clone(), ts)
         } else {
@@ -961,7 +1013,7 @@ impl Fleet {
                     return;
                 }
             };
-            let text = crate::i18n::with(lang, || heading(&task.name, &t, run.due_ms, &run.run_id, late_at));
+            let text = crate::i18n::with(lang, || heading(&task.name, &task.prompt, &t, run.due_ms, &run.run_id, late_at));
             let Some(root) = self.post_heading(task, &run, &at, None, &text).await else { return };
             match &task.place {
                 Place::Machine { folder, .. } => {
@@ -1042,8 +1094,8 @@ impl Fleet {
     }
 
     /// Post a run's heading; on failure the run fails (said at home: the place refused the post).
-    async fn post_heading(&self, task: &Task, run: &Run, channel: &str, thread: Option<&str>, text: &str) -> Option<String> {
-        match self.api.post_message_no_unfurl(channel, text, thread).await {
+    async fn post_heading(&self, task: &Task, run: &Run, channel: &str, thread: Option<&str>, notice: &Notice) -> Option<String> {
+        match self.api.post_blocks(channel, &notice.text(), notice.blocks(), thread).await {
             Ok(ts) => Some(ts),
             Err(e) => {
                 let why = crate::i18n::with(lang_of(run.ja), || cannot_post(channel));
@@ -1051,7 +1103,7 @@ impl Fleet {
                 self.log_run((&task.id, &run.run_id, &task.name), "failed", serde_json::json!({"detail": format!("could not post the heading to {channel}: {e}")}));
                 self.set_last(&task.id, &run.run_id, "failed", "");
                 let line = crate::i18n::with(lang_of(run.ja), || failed_line(&task.name, &t, run.due_ms, &run.run_id, &why));
-                self.post_home(&line).await;
+                self.home_notice(&line).await;
                 None
             }
         }
@@ -1144,7 +1196,7 @@ impl Fleet {
             None => {
                 let t = timing_of(None);
                 let line = crate::i18n::with(lang_of(ja), || offline_line(&m.name, &t, due, &m.run_id, &h.machine));
-                self.post_home(&line).await;
+                self.home_notice(&line).await;
             }
         }
     }
@@ -1265,7 +1317,7 @@ impl Fleet {
         let Some((channel, thread)) = self.result_place(task).await else {
             self.log_run(ids, "failed", serde_json::json!({"result": result, "detail": "no DM to the Owner for the result"}));
             self.set_last(ids.0, ids.1, "failed", "");
-            self.post_home(&fail(crate::i18n::with(lang, || reason("failed", "", "")))).await;
+            self.home_notice(&fail(crate::i18n::with(lang, || reason("failed", "", "")))).await;
             return;
         };
         if let Some(th) = &thread
@@ -1274,12 +1326,11 @@ impl Fleet {
             let link = self.api.get_permalink(&channel, th).await.unwrap_or_else(|_| th.clone());
             self.log_run(ids, "failed", serde_json::json!({"result": result, "detail": format!("the thread {channel}/{th} is gone")}));
             self.set_last(ids.0, ids.1, "failed", "");
-            self.post_home(&fail(crate::i18n::with(lang, || thread_gone(&link)))).await;
+            self.home_notice(&fail(crate::i18n::with(lang, || thread_gone(&link)))).await;
             return;
         }
-        let head = crate::i18n::with(lang, || result_heading(&task.name, &t, run.due_ms, &run.run_id, late_at));
-        let body = format!("{head}\n\n{}", text.trim());
-        match self.api.post_markdown(&channel, &body, thread.as_deref()).await {
+        let post = crate::i18n::with(lang, || result_post(&task.name, &t, run.due_ms, &run.run_id, late_at, text));
+        match self.api.post_blocks(&channel, &post.text(), post.blocks(), thread.as_deref()).await {
             Ok(ts) => {
                 let link = self.api.get_permalink(&channel, &ts).await.unwrap_or_default();
                 self.log_run(
@@ -1292,7 +1343,7 @@ impl Fleet {
             Err(e) => {
                 self.log_run(ids, "failed", serde_json::json!({"result": result, "detail": format!("could not post the result to {channel}: {e}")}));
                 self.set_last(ids.0, ids.1, "failed", "");
-                self.post_home(&fail(crate::i18n::with(lang, || cannot_post(&channel)))).await;
+                self.home_notice(&fail(crate::i18n::with(lang, || cannot_post(&channel)))).await;
             }
         }
     }
@@ -1679,126 +1730,222 @@ impl Fleet {
         Ok(())
     }
 
-    /// One line of the list, in the current language: "S12 name — daily 09:00 JST — new thread
-    /// (#agentops) — on — last S12-R5 (done)".
-    async fn list_line(&self, t: &Task, now: u64) -> String {
+    /// One task of the list, in the current language: its name, what it does, and its fields.
+    async fn list_item(&self, t: &Task, now: u64, last_at: &HashMap<String, u64>) -> look::Item {
+        use look::{Seg, channel, link, text};
         let timing = t.when.timing();
         let when = timing.as_ref().map(|w| w.describe(now)).unwrap_or_else(|e| e.clone());
-        let link = |ch: &str, ts: &str| {
+        let permalink = |ch: &str, ts: &str| {
             let (ch, ts) = (ch.to_string(), ts.to_string());
-            async move { self.api.get_permalink(&ch, &ts).await.unwrap_or(ts) }
+            async move { self.api.get_permalink(&ch, &ts).await.unwrap_or_default() }
         };
-        let chan = |ch: &str| {
-            if crate::chat::slack::SlackId::is_dm(ch) { crate::t!("a DM", "DM") } else { format!("<#{ch}>") }
+        let is_dm = |ch: &str| crate::chat::slack::SlackId::is_dm(ch);
+        // "#ch のスレッド": the thread as a link with words, after its channel
+        let thread_of = |ch: &str, url: String| -> Vec<Seg> {
+            let words = crate::t!("thread", "スレッド");
+            let mut v = if is_dm(ch) { vec![text(crate::t!("a DM ", "DM の "))] } else { vec![channel(ch), text(crate::t!(" ", " の "))] };
+            v.push(if url.is_empty() { text(words) } else { link(url, words) });
+            v
         };
-        // Where the posts go
-        let target = match (&t.post_to, &t.place, t.mode) {
-            (_, _, Mode::None) => String::new(),
-            (Some(PostTo { channel, thread_ts: Some(ts) }), ..) => {
-                let l = link(channel, ts).await;
-                crate::t!("thread {l}", "スレッド {l}")
+        let place_of = |ch: &str| -> Vec<Seg> { if is_dm(ch) { vec![text(crate::t!("the Owner's DM", "Owner への DM"))] } else { vec![channel(ch)] } };
+        let machine = self.task_machine(t).await;
+        let on_machine = |m: &Option<String>| m.as_ref().map_or(String::new(), |m| crate::t!(" (machine {m})", "(マシン {m})"));
+
+        // Where it runs
+        let runs: Vec<Seg> = match &t.place {
+            Place::Machine { machine, folder } => {
+                vec![text(crate::t!("machine {machine}, folder ", "マシン {machine} のフォルダ ")), Seg::Code(folder.clone())]
             }
-            (Some(PostTo { channel, .. }), ..) => chan(channel),
-            (None, Place::Thread { channel, thread_ts }, Mode::Thread) => {
-                let l = link(channel, thread_ts).await;
-                crate::t!("carries on thread {l}", "スレッド {l} の続き")
+            Place::Channel { channel: ch } => {
+                let mut v = vec![text(crate::t!("the same setup as ", ""))];
+                v.extend(place_of(ch));
+                v.push(text(crate::t!("{}", " と同じ設定{}", on_machine(&machine))));
+                v
             }
-            (None, Place::Thread { channel, thread_ts }, _) => {
-                let l = link(channel, thread_ts).await;
-                crate::t!("thread {l}", "スレッド {l}")
+            Place::Thread { channel: ch, thread_ts } => {
+                let mut v = vec![text(crate::t!("carrying on the conversation of ", ""))];
+                v.extend(thread_of(ch, permalink(ch, thread_ts).await));
+                v.push(text(crate::t!("{}", " の会話の続き{}", on_machine(&machine))));
+                v
             }
-            (None, Place::Channel { channel }, _) => chan(channel),
-            (None, Place::Machine { .. }, _) => crate::t!("the Owner's DM", "Owner への DM"),
         };
-        // Where it runs, when that is not where it posts
-        let runs_at = match (&t.place, &t.post_to) {
-            (Place::Machine { machine, folder }, Some(_)) => crate::t!(", runs in {folder} on {machine}", "・{machine} の {folder} で動く"),
-            (Place::Channel { channel }, Some(p)) if p.channel != *channel => {
-                crate::t!(", runs with <#{channel}>'s settings", "・<#{channel}> の設定で動く")
+
+        // Where the results go
+        let posts: Vec<Seg> = match (t.mode, &t.post_to, &t.place) {
+            (Mode::None, ..) => vec![text(crate::t!("not posted (kept in the run record only)", "出さない(実行の記録にだけ残す)"))],
+            (Mode::Result, Some(PostTo { channel: ch, thread_ts: Some(ts) }), _) | (Mode::Result, None, Place::Thread { channel: ch, thread_ts: ts }) => {
+                let mut v = vec![text(crate::t!("one post with the result, in ", ""))];
+                v.extend(thread_of(ch, permalink(ch, ts).await));
+                v.push(text(crate::t!("", " に、結果を1件投稿する")));
+                v
             }
-            _ => String::new(),
+            (Mode::Result, Some(PostTo { channel: ch, thread_ts: None }), _) | (Mode::Result, None, Place::Channel { channel: ch }) => {
+                let mut v = vec![text(crate::t!("one post with the result, in ", ""))];
+                v.extend(place_of(ch));
+                v.push(text(crate::t!("", " に、結果を1件投稿する")));
+                v
+            }
+            (Mode::Result, None, Place::Machine { .. }) => vec![text(crate::t!("one post with the result, in the Owner's DM", "Owner への DM に、結果を1件投稿する"))],
+            (Mode::Thread, _, Place::Thread { channel: ch, thread_ts }) => {
+                let mut v = vec![text(crate::t!("works on in ", ""))];
+                v.extend(thread_of(ch, permalink(ch, thread_ts).await));
+                v.push(text(crate::t!(", where people see the work", " で続けて作業する(作業の様子も見える)")));
+                v
+            }
+            (Mode::Thread, Some(PostTo { channel: ch, .. }), _) | (Mode::Thread, None, Place::Channel { channel: ch }) => {
+                let mut v = vec![text(crate::t!("a new thread each run, in ", "毎回、"))];
+                v.extend(place_of(ch));
+                v.push(text(crate::t!(" (people see the work)", " に新しいスレッドを立てて作業する(作業の様子も見える)")));
+                v
+            }
+            (Mode::Thread, None, Place::Machine { .. }) => vec![text(crate::t!(
+                "a new thread each run, in the Owner's DM (people see the work)",
+                "毎回、Owner への DM に新しいスレッドを立てて作業する(作業の様子も見える)"
+            ))],
         };
-        let mode = match t.mode {
-            Mode::None => crate::t!("nothing posted", "投稿しない"),
-            Mode::Result => crate::t!("result message ({target}{runs_at})", "結果メッセージ({target}{runs_at})"),
-            Mode::Thread => crate::t!("new thread ({target}{runs_at})", "新規スレッド({target}{runs_at})"),
-        };
-        let state = if timing.as_ref().is_ok_and(|w| w.finished(now)) {
-            crate::t!("finished", "終わった")
-        } else if t.enabled {
-            crate::t!("on", "有効")
-        } else {
-            crate::t!("off", "無効")
-        };
-        let last = match &t.last_run {
-            None => crate::t!("not run yet", "まだ動いていない"),
+
+        // The last run
+        let last: Vec<Seg> = match &t.last_run {
+            None => vec![text(crate::t!("not run yet", "まだ動いていません"))],
             Some(l) => {
-                let s = state_label(&l.state);
-                let s = if l.link.is_empty() { s } else { format!("{s}{}{}", crate::t!(", ", "・"), l.link) };
-                crate::t!("last {} ({})", "直近 {}({})", l.run_id, s)
+                let at = last_at.get(&l.run_id).map(|ms| crate::schedule::jst_label(*ms)).unwrap_or_default();
+                let said = last_said(&l.state, &at);
+                let mut v = vec![text(said)];
+                if !l.link.is_empty() {
+                    let words = if t.mode == Mode::Thread { crate::t!("open the thread", "スレッドを開く") } else { crate::t!("see the result", "結果を見る") };
+                    v.push(text(crate::t!(" (", "(")));
+                    v.push(link(l.link.clone(), words));
+                    v.push(text(crate::t!(")", ")")));
+                }
+                v
             }
         };
-        let labels = if t.labels.is_empty() {
+
+        let state = if timing.as_ref().is_ok_and(|w| w.finished(now)) {
+            crate::t!("(all its runs are over)", "(予定の回は全部終わりました)")
+        } else if t.enabled {
             String::new()
         } else {
-            crate::t!(" — labels {}", " — ラベル {}", t.labels.join(&crate::t!(", ", "・")))
+            crate::t!("(stopped)", "(止めています)")
         };
-        format!("{} {} — {when} — {mode} — {state} — {last}{labels}", t.id, t.name)
+        let mut foot = vec![crate::t!("ID {}", "番号 {}", t.id)];
+        if !t.labels.is_empty() {
+            foot.push(crate::t!("label {}", "ラベル {}", t.labels.join(&crate::t!(", ", "・"))));
+        }
+        if let Some(l) = &t.last_run {
+            foot.push(crate::t!("last run ID {}", "前回の実行 ID {}", l.run_id));
+        }
+        look::Item {
+            name: t.name.clone(),
+            state,
+            what: look::what_of(&t.prompt),
+            fields: vec![
+                (crate::t!("When", "いつ"), vec![text(when)]),
+                (crate::t!("Runs", "動く場所"), runs),
+                (crate::t!("Results", "結果の出し先"), posts),
+                (crate::t!("Last run", "前回"), last),
+            ],
+            foot: foot.join(&crate::t!(" · ", "・")),
+        }
     }
 
-    /// The answer to `schedules` (with a label: that label's tasks only): one line per task, oldest
-    /// first, under a heading per label once any task has one.
-    pub(super) async fn schedules_text(&self, label: Option<&str>) -> String {
+    /// Set a task's last run as if it had gone that way (for the samples).
+    #[cfg(test)]
+    pub(super) fn test_last(&self, task_id: &str, run: u64, state: &str, link: &str) {
+        let run_id = format!("{task_id}-R{run}");
+        self.log_run((task_id, &run_id, ""), state, serde_json::json!({}));
+        self.set_last(task_id, &run_id, state, link);
+    }
+
+    /// One task on one line, in the current language (for the agent's tool results).
+    async fn list_line(&self, t: &Task, now: u64) -> String {
+        self.list_item(t, now, &self.last_event_times()).await.line()
+    }
+
+    /// When each run last had something happen, from the run log.
+    fn last_event_times(&self) -> HashMap<String, u64> {
+        let mut at = HashMap::new();
+        for e in self.read_run_log() {
+            if let (Some(id), Some(ms)) = (e["run_id"].as_str().filter(|s| !s.is_empty()), e["at_ms"].as_u64()) {
+                at.insert(id.to_string(), ms);
+            }
+        }
+        at
+    }
+
+    /// The answer to `schedules` (with a label: that label's tasks only) as posts, oldest task first.
+    pub(super) async fn schedules_posts(&self, label: Option<&str>) -> Vec<(String, serde_json::Value)> {
         let tasks = self.schedule_book().tasks.clone();
         let labels = self.all_labels();
         let now = now_ms();
         let has = |t: &Task, l: &str| t.labels.iter().any(|x| x.to_lowercase() == l.to_lowercase());
-        if let Some(want) = label.map(str::trim).filter(|l| !l.is_empty()) {
-            let Some(l) = labels.iter().find(|l| l.to_lowercase() == want.to_lowercase()) else {
-                return if labels.is_empty() {
-                    crate::t!(
-                        "No scheduled tasks have the label \"{want}\". No scheduled task has a label yet.",
-                        "ラベル「{want}」の定期タスクはありません。ラベルの付いた定期タスクはまだありません"
-                    )
-                } else {
-                    let list = labels.join(&crate::t!(", ", "・"));
-                    crate::t!("No scheduled tasks have the label \"{want}\". Labels now: {list}", "ラベル「{want}」の定期タスクはありません。今あるラベル: {list}")
+        let one = |s: String| vec![(s.clone(), serde_json::json!([{"type": "section", "text": {"type": "plain_text", "text": s}}]))];
+        let (heading, picked): (String, Vec<&Task>) = match label.map(str::trim).filter(|l| !l.is_empty()) {
+            Some(want) => {
+                let Some(l) = labels.iter().find(|l| l.to_lowercase() == want.to_lowercase()) else {
+                    return one(if labels.is_empty() {
+                        crate::t!(
+                            "No scheduled tasks have the label \"{want}\". No scheduled task has a label yet.",
+                            "ラベル「{want}」の定期タスクはありません。ラベルの付いた定期タスクはまだありません"
+                        )
+                    } else {
+                        let list = labels.join(&crate::t!(", ", "・"));
+                        crate::t!("No scheduled tasks have the label \"{want}\". Labels now: {list}", "ラベル「{want}」の定期タスクはありません。今あるラベル: {list}")
+                    });
                 };
-            };
-            let group: Vec<&Task> = tasks.iter().filter(|t| has(t, l)).collect();
-            return self.group_text(l, &group, now).await;
-        }
-        if tasks.is_empty() {
-            return crate::t!("No scheduled tasks are registered.", "登録してある定期タスクはありません");
-        }
-        if labels.is_empty() {
-            let mut lines = Vec::new();
-            for t in &tasks {
-                lines.push(format!("• {}", self.list_line(t, now).await));
+                let group: Vec<&Task> = tasks.iter().filter(|t| has(t, l)).collect();
+                let n = group.len();
+                (crate::t!("Scheduled tasks with the label \"{l}\" ({n})", "ラベル「{l}」の定期タスク({n}件)"), group)
             }
-            return lines.join("\n");
+            None => {
+                if tasks.is_empty() {
+                    return one(crate::t!("No scheduled tasks are registered.", "登録してある定期タスクはありません"));
+                }
+                let n = tasks.len();
+                (crate::t!("Scheduled tasks ({n})", "定期タスク({n}件)"), tasks.iter().collect())
+            }
+        };
+        let last_at = self.last_event_times();
+        let mut items = Vec::new();
+        for t in picked {
+            items.push(self.list_item(t, now, &last_at).await);
         }
-        let mut parts = Vec::new();
-        for l in &labels {
-            let group: Vec<&Task> = tasks.iter().filter(|t| has(t, l)).collect();
-            parts.push(self.group_text(l, &group, now).await);
-        }
-        let none: Vec<&Task> = tasks.iter().filter(|t| t.labels.is_empty()).collect();
-        if !none.is_empty() {
-            parts.push(self.group_text(&crate::t!("No label", "ラベル無し"), &none, now).await);
-        }
-        parts.join("\n\n")
+        look::list_posts(&heading, &items)
     }
 
-    /// One heading ("*label* (3)") and its tasks' lines.
-    async fn group_text(&self, heading: &str, tasks: &[&Task], now: u64) -> String {
-        let n = tasks.len();
-        let mut lines = vec![crate::t!("*{heading}* ({n})", "*{heading}*({n}件)")];
-        for t in tasks {
-            lines.push(format!("• {}", self.list_line(t, now).await));
-        }
-        lines.join("\n")
+    /// The list's posts as text (the notification, then the blocks), for tests.
+    #[cfg(test)]
+    pub(super) async fn schedules_text(&self, label: Option<&str>) -> String {
+        self.schedules_posts(label).await.into_iter().map(|(t, b)| format!("{t}\n{b}")).collect::<Vec<_>>().join("\n")
     }
+}
+
+/// How the last run went, as a sentence with its time: "12月5日 09:00 JST: 終わりました".
+fn last_said(state: &str, at: &str) -> String {
+    let (en, ja, going) = match state {
+        "done" => ("finished", "終わりました", false),
+        "failed" => ("failed", "失敗しました", false),
+        "gave_up" => ("could not run: its machine was offline", "マシンがオフラインで、動かせませんでした", false),
+        "skipped" | "replaced" => ("skipped", "見送りました", false),
+        "ended" => ("stopped by a person before the end", "途中で人が止めました", false),
+        "waiting" => ("waiting for a free slot on its machine", "マシンの空きを待っています", true),
+        "held" => ("waiting for its machine to come online", "マシンがオンラインになるのを待っています", true),
+        _ => ("running", "動いています", true),
+    };
+    let ja_lang = crate::i18n::lang() == Lang::Ja;
+    match (at.is_empty(), going, ja_lang) {
+        (true, _, true) => ja.to_string(),
+        (true, _, false) => sentence(en),
+        (false, false, true) => format!("{at}: {ja}"),
+        (false, false, false) => format!("{at}: {}", sentence(en)),
+        (false, true, true) => format!("{ja}({at} から)"),
+        (false, true, false) => format!("{} (since {at})", sentence(en)),
+    }
+}
+
+fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1814,36 +1961,52 @@ mod tests {
         When { at: vec!["2030-01-01 00:00".into()], time_zone: Some("Europe/London".into()), ..Default::default() }.timing().unwrap()
     }
 
+    /// A notice as its notification reads, with the small line under it.
+    fn shown(n: Notice) -> String {
+        format!("{}\n[{}]", n.text(), n.foot)
+    }
+
     #[test]
     fn the_approved_lines() {
         // 2026-12-05 09:00 JST
         let run = 1_796_428_800_000u64;
         let t = jst();
         with(Lang::Ja, || {
-            assert_eq!(heading("後日確認", &t, run, "S12-R5", None), "定期タスク「後日確認」 12月5日 09:00 JST(実行 ID S12-R5)");
             assert_eq!(
-                heading("x", &t, run, "S1-R1", Some(run + 72 * 60_000)),
-                "定期タスク「x」 12月5日 09:00 JST(実行 ID S1-R1)(10:12 JST に遅れて動きました)"
-            );
-            assert_eq!(result_heading("後日確認", &t, run, "S12-R5", None), "定期タスク「後日確認」の結果(12月5日 09:00 JST・実行 ID S12-R5)");
-            assert_eq!(
-                failed_line("後日確認", &t, run, "S12-R5", "Claude がエラーで止まりました"),
-                "定期タスク「後日確認」が 09:00 JST に失敗しました: Claude がエラーで止まりました(実行 ID S12-R5)"
+                shown(heading("後日確認", "## 後日確認の Issue を見る\n詳しく", &t, run, "S12-R5", None)),
+                "⏰ 後日確認\n定期タスクの 12月5日 09:00 JST の回です\n> 後日確認の Issue を見る\n[定期タスク・実行 ID S12-R5]"
             );
             assert_eq!(
-                offline_line("後日確認", &t, run, "S12-R5", "nucbox"),
-                "定期タスク「後日確認」を 09:00 JST に動かせませんでした。マシン nucbox がつながっていません(実行 ID S12-R5)"
+                shown(heading("x", "", &t, run, "S1-R1", Some(run + 72 * 60_000))),
+                "⏰ x\n定期タスクの 12月5日 09:00 JST の回です(10:12 JST に遅れて動きました)\n[定期タスク・実行 ID S1-R1]"
             );
             assert_eq!(
-                skipped_line("x", &t, run, "S12-R5"),
-                "定期タスク「x」の 12月5日 09:00 JST の回は動かしませんでした。agentgw が12時間より長く止まっていました(実行 ID S12-R5)"
+                shown(result_post("後日確認", &t, run, "S12-R5", None, " **晴れ** \n")),
+                "⏰ 後日確認 の結果\n定期タスクの 12月5日 09:00 JST の回\n\n**晴れ**\n[定期タスク・実行 ID S12-R5]"
             );
             assert_eq!(
-                limit_line("x", &t, run, "S12-R5", "nucbox", 3),
-                "定期タスク「x」の 12月5日 09:00 JST の回は動かしませんでした。マシン nucbox で動いている定期タスクが上限(3つ)に達していて、次の回の時刻まで空きませんでした(実行 ID S12-R5)"
+                shown(failed_line("後日確認", &t, run, "S12-R5", "<#C1> に投稿できませんでした")),
+                "⚠️ 後日確認 が失敗しました\n12月5日 09:00 JST の回\n理由: <#C1> に投稿できませんでした\n[定期タスク・実行 ID S12-R5]"
+            );
+            assert_eq!(
+                shown(offline_line("後日確認", &t, run, "S12-R5", "nucbox")),
+                "⚠️ 後日確認 を動かせませんでした\n12月5日 09:00 JST の回\n理由: マシン nucbox がオフラインのままでした\n[定期タスク・実行 ID S12-R5]"
+            );
+            assert_eq!(
+                shown(skipped_line("x", &t, run, "S12-R5")),
+                "⏭️ x の回を1つ見送りました\n12月5日 09:00 JST の回\n理由: agentgw が12時間より長く止まっていました\n[定期タスク・実行 ID S12-R5]"
+            );
+            assert_eq!(
+                shown(limit_line("x", &t, run, "S12-R5", "nucbox", 3)),
+                "⏭️ x の回を1つ見送りました\n12月5日 09:00 JST の回\n理由: マシン nucbox で同時に動かせる定期タスクの数(3つ)が、次の回の時刻まで埋まっていました\n[定期タスク・実行 ID S12-R5]"
             );
         });
-        with(Lang::En, || assert_eq!(heading("check", &t, run, "S12-R5", None), "Scheduled task \"check\" Dec 5 09:00 JST (run ID S12-R5)"));
+        with(Lang::En, || {
+            assert_eq!(
+                shown(heading("check", "Look at the issues", &t, run, "S12-R5", None)),
+                "⏰ check\nScheduled task, the Dec 5 09:00 JST run\n> Look at the issues\n[Scheduled task · run ID S12-R5]"
+            )
+        });
     }
 
     #[test]
@@ -1852,11 +2015,9 @@ mod tests {
         let run = 1_796_461_200_000u64;
         let t = london();
         with(Lang::Ja, || {
-            assert_eq!(heading("x", &t, run, "S12-R5", None), "定期タスク「x」 12月5日 09:00 ロンドン時間(18:00 JST)(実行 ID S12-R5)");
-            assert_eq!(result_heading("x", &t, run, "S12-R5", None), "定期タスク「x」の結果(12月5日 09:00 ロンドン時間(18:00 JST)・実行 ID S12-R5)");
-            assert_eq!(
-                heading("x", &t, run, "S12-R5", Some(run + 72 * 60_000)),
-                "定期タスク「x」 12月5日 09:00 ロンドン時間(18:00 JST)(実行 ID S12-R5)(10:12 ロンドン時間・19:12 JST に遅れて動きました)"
+            assert!(heading("x", "", &t, run, "S12-R5", None).text().contains("12月5日 09:00 ロンドン時間(18:00 JST) の回です"));
+            assert!(
+                heading("x", "", &t, run, "S12-R5", Some(run + 72 * 60_000)).text().contains("(10:12 ロンドン時間・19:12 JST に遅れて動きました)")
             );
         });
     }
@@ -1871,7 +2032,7 @@ mod tests {
             assert_eq!(reason("failed", "authentication_failed", "pve"), "Claude のサインインが切れています");
             assert_eq!(reason("failed", "server_error", "pve"), "Claude がエラーで止まりました");
             assert_eq!(unregistered("pve"), "マシン pve が agentgw に登録されていません");
-            assert_eq!(thread_gone("L"), "結果を出すスレッド L が消えていました");
+            assert_eq!(thread_gone("L"), "結果を出す <L|スレッド> が消えていました");
         });
     }
 
