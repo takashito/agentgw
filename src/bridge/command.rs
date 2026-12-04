@@ -90,12 +90,12 @@ impl<'a> Message<'a> {
     }
 
     /// The body with our mention removed and variation selectors / ZWJ removed (invisible; Slack's `text`
-    /// attaches them to emoji). Case and whitespace are kept.
+    /// attaches them to emoji). Case and whitespace are kept. A body that starts with a code mark
+    /// (`` `schedules` ``, `` `model opus` ``, a ``` block) is read without its backticks: people copy a
+    /// command shown to them as code, marks and all.
     fn cleaned(&self) -> String {
-        self.without_mention()
-            .chars()
-            .filter(|c| !matches!(c, '\u{FE0F}' | '\u{200D}'))
-            .collect()
+        let s: String = self.without_mention().chars().filter(|c| !matches!(c, '\u{FE0F}' | '\u{200D}')).collect();
+        if s.trim_start().starts_with('`') { s.replace('`', " ") } else { s }
     }
 
     /// The message normalized for comparison: [`Self::cleaned`] + trim + lowercase.
@@ -1120,6 +1120,21 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_copied_as_code_is_still_a_command() {
+        let agent = crate::agent::fake::FakeAgent::default();
+        let parse = |t: &str| Cmd::parse(&Message::new(t, Some("UBOT")), &agent);
+        assert_eq!(parse("`schedules`"), Some(Cmd::Schedules));
+        assert_eq!(parse("<@UBOT> `schedules`"), Some(Cmd::Schedules));
+        assert_eq!(parse("`schedules followup`"), Some(Cmd::SchedulesOf("followup".into())));
+        assert_eq!(parse("`schedules` followup"), Some(Cmd::SchedulesOf("followup".into())));
+        assert_eq!(parse("```\nstatus\n```"), Some(Cmd::Status));
+        assert_eq!(parse("`effort` `high`"), Some(Cmd::Effort(Some("high".into()))));
+        assert_eq!(parse("`stop`"), Some(Cmd::Stop));
+        // Code further in is a sentence, as before
+        assert_eq!(parse("look at `status` please"), None);
+    }
 
     /// Threshold crossing, and choosing when to lift the gate.
     #[test]
