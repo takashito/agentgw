@@ -113,6 +113,12 @@ const TRUST_PROMPTS: Prompts = &[(&[""], &["yes, i trust this folder"])];
 /// tools off" and Esc means the same, so it is answered with Esc.
 const BROWSER_TOOLS_PROMPTS: Prompts = &[(&[""], &["claude in chrome extension detected"])];
 
+/// The first-run screens, shown when `~/.claude.json` says onboarding is not done (it is set back by
+/// signing out). Captured on 2.1.336 on 2026-12-04: the text style (` To change this later, run /theme`,
+/// with the default selected) and then ` Security notes:` (`Press Enter to continue`). Enter goes on
+/// from both, keeping the default.
+const ONBOARDING_PROMPTS: Prompts = &[(&[""], &["to change this later, run /theme", "security notes:"])];
+
 /// Screens that can appear in a freshly started window. **Until someone answers, claude reads
 /// not a single character of the prompt.**
 ///
@@ -131,6 +137,8 @@ pub enum SpawnScreen {
     UsageLimited,
     /// "Use my browser?" for the Chrome extension. Esc keeps browser tools off
     BrowserTools,
+    /// Claude Code's first-run screens (text style, security notes). Enter keeps the default
+    Onboarding,
     None_,
 }
 
@@ -171,12 +179,25 @@ impl<'a> Pane<'a> {
         if shows_prompt(self.0, BROWSER_TOOLS_PROMPTS) {
             return SpawnScreen::BrowserTools;
         }
+        if shows_prompt(self.0, ONBOARDING_PROMPTS) {
+            return SpawnScreen::Onboarding;
+        }
         // Plain substring match here only. There is no real capture of this screen, and anchoring
         // on a guessed decoration would hurt more by **missing the real one**
         if self.0.to_ascii_lowercase().contains("local development") {
             return SpawnScreen::Confirm;
         }
         SpawnScreen::None_
+    }
+
+    /// Which first-run screen this is, for the startup watcher to press Enter once on each:
+    /// `"text style"` or `"security notes"`.
+    pub fn onboarding_step(&self) -> &'static str {
+        if self.0.to_ascii_lowercase().contains("run /theme") {
+            "text style"
+        } else {
+            "security notes"
+        }
     }
 
     /// On the workspace-trust dialog: is the selected answer (the `❯` row) Yes? `None` if no
@@ -1761,6 +1782,26 @@ Select login method:\n \u{276f} 1. Claude account with subscription \u{b7} Pro, 
             Pane::new("● I read about the Claude in Chrome extension detected message.").spawn_screen(),
             SpawnScreen::None_
         );
+    }
+
+    /// Captured with a throwaway `CLAUDE_CONFIG_DIR` whose `hasCompletedOnboarding` was `false`
+    /// (Claude Code 2.1.336, 2026-12-04).
+    pub const THEME_PANE: &str = " Let's get started.\n\n Choose the text style that looks best with your terminal\n \
+                              To change this later, run /theme\n\n     Auto (match terminal)\n \u{276f} \u{2714} Dark mode\n     \
+                              Light mode\n     Dark mode (colorblind-friendly)\n";
+    pub const SECURITY_NOTES_PANE: &str = " Security notes:\n 1. Claude can make mistakes.\n    You're responsible for \
+                                       Claude's actions and should always\n\n Press Enter to continue\n";
+
+    #[test]
+    fn spawn_screen_reads_the_first_run_screens() {
+        assert_eq!(Pane::new(THEME_PANE).spawn_screen(), SpawnScreen::Onboarding);
+        assert_eq!(Pane::new(SECURITY_NOTES_PANE).spawn_screen(), SpawnScreen::Onboarding);
+        // A reply that mentions them in passing is not the screen
+        assert_eq!(
+            Pane::new("\u{25cf} To change this later, run /theme — or set it in settings.").spawn_screen(),
+            SpawnScreen::None_
+        );
+        assert_eq!(Pane::new("\u{25cf} The security notes: read them first.").spawn_screen(), SpawnScreen::None_);
     }
 
     #[test]
