@@ -311,8 +311,8 @@ pub fn skipped_line(name: &str, t: &Timing, due: u64, run_id: &str) -> Notice {
 pub fn limit_line(name: &str, t: &Timing, due: u64, run_id: &str, machine: &str, max: usize) -> Notice {
     let run = t.run_label(due);
     let why = crate::t!(
-        "the machine {machine} was already running as many scheduled tasks as it may ({max}) until the next run",
-        "マシン {machine} で同時に動かせる定期タスクの数({max}つ)が、次の回の時刻まで埋まっていました"
+        "the machine {machine} was running its limit of {max} scheduled tasks",
+        "マシン {machine} で動いている定期タスクが上限の{max}つに達していました"
     );
     trouble("⏭️", name, crate::t!(": skipped the {run} run", "の {run} の回を見送りました"), vec![text(why)], t, due, run_id)
 }
@@ -1750,8 +1750,8 @@ impl Fleet {
         let same_thread = |ch: &str, ts: &str| matches!(&t.place, Place::Thread { channel, thread_ts } if channel == ch && thread_ts == ts);
         let posts: Vec<Seg> = match (t.mode, &t.post_to, &t.place) {
             (Mode::None, ..) => vec![text(crate::t!(
-                "not posted to Slack (the result is kept; ask Claude to see it)",
-                "Slack には出さない(結果は記録に残り、Claude に聞けば見られる)"
+                "not posted to Slack",
+                "Slack には出さない"
             ))],
             (Mode::Result, Some(PostTo { channel: ch, thread_ts: Some(ts) }), _) | (Mode::Result, None, Place::Thread { channel: ch, thread_ts: ts }) => {
                 if same_thread(ch, ts) {
@@ -1771,17 +1771,17 @@ impl Fleet {
             }
             (Mode::Result, None, Place::Machine { .. }) => vec![text(crate::t!("{}, in the Owner's DM", "Owner への DM に{}", one()))],
             (Mode::Thread, _, Place::Thread { .. }) => {
-                vec![text(crate::t!("works on in the same thread, where the work shows", "同じスレッドで続けて作業する(作業の様子も見える)"))]
+                vec![text(crate::t!("works on in the same thread", "同じスレッドで続けて作業する"))]
             }
             (Mode::Thread, Some(PostTo { channel: ch, .. }), _) | (Mode::Thread, None, Place::Channel { channel: ch }) => {
                 let mut v = vec![text(crate::t!("a new thread each run, in ", "毎回 "))];
                 v.extend(place_of(ch));
-                v.push(text(crate::t!(", where the work shows", "に新しいスレッドを立てて作業する(作業の様子も見える)")));
+                v.push(text(crate::t!("", "に新しいスレッドを立てて作業する")));
                 v
             }
             (Mode::Thread, None, Place::Machine { .. }) => vec![text(crate::t!(
-                "a new thread each run, in the Owner's DM, where the work shows",
-                "毎回 Owner への DM に新しいスレッドを立てて作業する(作業の様子も見える)"
+                "a new thread each run, in the Owner's DM",
+                "毎回 Owner への DM に新しいスレッドを立てて作業する"
             ))],
         };
 
@@ -1993,7 +1993,7 @@ mod tests {
             );
             assert_eq!(
                 shown(limit_line("x", &t, run, "S12-R5", "nucbox", 3)),
-                "⏭️ xの 12月5日 09:00 JST の回を見送りました\n理由: マシン nucbox で同時に動かせる定期タスクの数(3つ)が、次の回の時刻まで埋まっていました\n次の回: 1月1日 00:00 JST\n[定期タスク・実行 ID S12-R5]"
+                "⏭️ xの 12月5日 09:00 JST の回を見送りました\n理由: マシン nucbox で動いている定期タスクが上限の3つに達していました\n次の回: 1月1日 00:00 JST\n[定期タスク・実行 ID S12-R5]"
             );
         });
         with(Lang::En, || {

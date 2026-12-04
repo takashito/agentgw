@@ -15565,7 +15565,7 @@ mod ask_tests {
         r.fleet.schedule_round(now + 120_000).await;
         let said = calls(&r.api);
         assert!(
-            said.iter().any(|c| c.contains("bの 12月5日") && c.contains("の回を見送りました") && c.contains("定期タスクの数(1つ)") && c.contains("実行 ID S2-R1")),
+            said.iter().any(|c| c.contains("bの 12月5日") && c.contains("の回を見送りました") && c.contains("上限の1つに達していました") && c.contains("実行 ID S2-R1")),
             "{said:?}"
         );
     }
