@@ -18,14 +18,16 @@ debug = 0
 # much in this repo, where parallel workers compete for target/
 [profile.release]
 strip = true
-# **Only this crate is built at 1.** Measured on 2026-09-22 (Mac target, dependencies cached, our
-# crate rebuilt alone): 182s at 3, 116s at 1, 67s at 0. Level 1 takes ~36% off every deploy build
-# and leaves the binary the same size; 0 is faster still but grows it from 13MB to 19MB.
+# **Only this crate is built at 0.** What stays at 3 is everything that does the work worth
+# optimizing: TLS, the JSON parser, the async runtime, the HTTP stack. What drops to 0 is this
+# crate, whose per-message work is building strings and reading a terminal screen, between network
+# waits that dwarf it.
 #
-# What stays at 3 is everything that does the work worth optimizing: TLS, the JSON parser, the
-# async runtime, the HTTP stack. What drops to 1 is this crate, whose per-message work is building
-# strings and reading a terminal screen, between network waits that dwarf it.
-opt-level = 1
+# Level 0 is chosen for the memory one compile of this crate needs, because several builds share
+# one build machine. Measured there (2026-12-05, Linux target, our crate rebuilt alone): level 1
+# peaked at 2.3GB, level 0 at 1.4GB, and built in a fraction of the time. The binary grows (it was
+# 13MB → 19MB on the Mac target in September), which matters little for a program copied once.
+opt-level = 0
 
 # **Dependencies stay at 3, which also keeps their cache.** Their artifacts are fingerprinted with
 # the profile, so letting the knob above reach them would rebuild ~150 crates on every change of it
