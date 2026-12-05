@@ -13,5 +13,10 @@
 #
 # **The triples are hard-coded.** This repo assumes shipping from one Mac; to add a target,
 # add it here (each one adds about 80 seconds).
+#
+# `cargo dist-linux` builds the Linux target only: a quarter of the memory and time of `cargo dist`.
+# Use it to try a change; build everything with `cargo dist` only for the build you deploy.
+# scripts/preflight.sh refuses to ship while any target's binary is from another commit.
 [alias]
+dist-linux = "zigbuild --release --target x86_64-unknown-linux-musl"
 dist = "zigbuild --release --target aarch64-apple-darwin --target x86_64-unknown-linux-musl --target aarch64-pc-windows-gnullvm --target x86_64-pc-windows-gnullvm"

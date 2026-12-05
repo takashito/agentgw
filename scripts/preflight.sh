@@ -53,7 +53,17 @@ for a in "${artifacts[@]}"; do
     fi
   fi
 done
-[ -n "$native" ] || say "· none of the artifacts runs here; their commit is not checked"
+# The ones that don't run here (other OSes) carry the commit as text: after `cargo dist-linux`
+# they are left over from an older `cargo dist`, and `update local` would ship them
+for a in "${artifacts[@]}"; do
+  [ "$a" = "$native" ] && continue
+  if grep -qaF "+$head" "$a"; then
+    say "✓ $a has $head"
+  else
+    say "✗ $a is not from $head (left from an older build?) — run cargo dist again"; fail=1
+  fi
+done
+[ -n "$native" ] || say "· none of the artifacts runs here"
 if ! git diff --quiet HEAD; then say "· the work tree has uncommitted changes (the build is .dirty)"; fi
 
 # 2. main is in HEAD
