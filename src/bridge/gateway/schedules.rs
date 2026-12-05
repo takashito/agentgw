@@ -51,7 +51,7 @@ const RESULT_MAX: usize = 20_000;
 const KEEP_DAYS: u64 = 90;
 /// How many runs `schedule_runs` lists for a task.
 const RUNS_SHOWN: usize = 20;
-/// The per-machine cap: `3`, or `3,3dwin=1,nucbox=5`.
+/// The per-machine cap: `3`, or `3,alpha=1,beta=5`.
 pub const MAX_KEY: &str = "AGENTGW_SCHEDULE_MAX";
 const DEFAULT_MAX: usize = 3;
 
@@ -386,7 +386,7 @@ fn instruction(prompt: &str, mode: Mode) -> String {
     format!("{prompt}\n\n({how})")
 }
 
-/// The cap for `machine` from the setting: `3`, or `3,3dwin=1`.
+/// The cap for `machine` from the setting: `3`, or `3,alpha=1`.
 fn max_for(setting: Option<&str>, machine: &str) -> usize {
     let mut all = DEFAULT_MAX;
     let mut mine = None;
