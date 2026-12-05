@@ -21,15 +21,16 @@ agentgw connects one Slack bot to Claude Code on every machine you own. Post in 
 
 ## Why agentgw?
 
-It drives the **official Claude Code CLI** on your own machines. Compared with Claude Code's own Remote Control:
+It drives the **official Claude Code CLI** on your own machines. Compared with Claude Code's Remote Control and with Claude Tag (Claude in Slack):
 
-| | Remote Control | agentgw |
-|---|:---:|:---:|
-| 🚀 Start a session on any machine, with nothing left running per project | — | ✅ |
-| ↩️ Reply to an old thread to resume that session, days later | — | ✅ |
-| 🔎 Every session on every machine in one place, searchable with Slack search | — | ✅ |
-| 💬 Stop with 🛑, edit a message to revise it, delete it to take it back | — | ✅ |
-| ⚡ An agent waiting ahead of time (`warm`), idle ones put away on their own | — | ✅ |
+| | Remote Control | Claude Tag | agentgw |
+|---|:---:|:---:|:---:|
+| 🖥️ Runs on your own machines, with your local files, tools and MCP servers | ✅ | — | ✅ |
+| 💬 Work in Slack threads: reply to steer, stop mid-turn | — | ✅ | ✅ |
+| ✏️ Edit a Slack message to redo the request with the new text | — | — | ✅ |
+| 🚀 One background service per machine serves every project folder | Only the folder it starts in | — | ✅ |
+| ↩️ Reply to an old thread days later, even after a restart, to resume it | Up to ~4 h after the server stops | ✅ | ✅ |
+| 👤 Works on Pro and Max plans | ✅ | — | ✅ |
 
 ## Features
 
