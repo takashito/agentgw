@@ -14682,6 +14682,10 @@ mod ask_tests {
         let m = next_delivery(&got).await.expect("two minutes since the copy changed");
         assert_eq!((m.channel.as_str(), m.thread_ts.as_str()), ("C1", "1.1"));
         assert!(m.text.contains("time for the list") && m.text.contains("1 ask(s)"), "{}", m.text);
+        // Nothing changed: point at the last list instead of posting it again; changed: the whole list
+        assert!(m.text.contains("do not post the list again") && m.text.contains("never a shorter repeat"), "{}", m.text);
+        assert!(m.text.contains("owner_todo: true"), "{}", m.text);
+        assert!(!m.text.contains("do not stop at one line"), "{}", m.text);
         r.fleet.nudge_round(now + 3 * 60_000).await;
         assert!(next_delivery(&got).await.is_none(), "not again within the time");
         // Working without posting is not progress: mid-turn, or a turn that just ended, it is told all the same

@@ -38,7 +38,7 @@ pub trait ToolExecutor: Send + Sync + 'static {
 }
 
 /// `reply`'s `owner_todo`.
-pub const OWNER_TODO_DESCRIPTION: &str = "Set true only when this post asks the Owner to do something themselves (an operation, a setting, pasting something in). The post itself then goes into the Owner's Slack To-do list, and is checked off when the Owner writes in this thread after it, or the thread ends. Not for an approval or a decision alone; needs_human does not do this. Works only in the channels where Owner To-dos are on; elsewhere it does nothing.";
+pub const OWNER_TODO_DESCRIPTION: &str = "Set true when this post asks the Owner to do something themselves (an operation, a setting, pasting something in), or to answer a question or make a choice. The post itself then goes into the Owner's Slack To-do list, and is checked off when the Owner writes in this thread after it, or the thread ends. needs_human alone does not put it there: when the Owner must answer or act, pass both. Not for Claude Code's own permission checks (the ones with buttons). Works only in the channels where Owner To-dos are on; elsewhere it does nothing.";
 
 /// The MCP endpoint: tool definitions, and writing the config file handed to agents.
 pub struct Mcp;
@@ -842,7 +842,10 @@ mod tests {
     fn reply_takes_owner_todo() {
         let reply = Mcp::tool_definitions().into_iter().find(|t| t["name"] == "reply").unwrap();
         let d = reply["inputSchema"]["properties"]["owner_todo"]["description"].as_str().unwrap();
-        assert!(d.contains("needs_human does not do this"), "{d}");
+        assert!(d.contains("needs_human alone does not put it there"), "{d}");
+        // Questions the Owner answers go in too; Claude Code's own permission checks do not
+        assert!(d.contains("answer a question") && d.contains("permission checks"), "{d}");
+        assert!(!d.contains("Not for an approval or a decision"), "{d}");
         let edit = Mcp::tool_definitions().into_iter().find(|t| t["name"] == "edit_message").unwrap();
         assert!(edit["inputSchema"]["properties"]["owner_todo"].is_null());
     }

@@ -238,12 +238,20 @@ impl Fleet {
             let for_agent = format!(
                 "agentgw: it is time for the list. The Owner is following this thread (last post {} minutes ago), \
                  {open} ask(s) you made are open, and the last progress the Owner saw here (your post, or the progress copy \
-                 of an ask) was {quiet}. Post the list now — what is \
-                 running, done, stopped, and waiting for an answer — reading each open ask with thread_activity. \
-                 Even when nothing changed or nothing is running, do not stop at one line: also write what is \
-                 still left in this thread — what remains to be done, who it is waiting on and for what, and whether \
-                 the thread can be closed once that is done. This comes after {m} minutes without progress shown here \
-                 while the Owner is following and asks are open.",
+                 of an ask) was {quiet}. Read each open ask with thread_activity, then compare with the last list \
+                 you posted in this thread: the four groups (running, done, stopped, waiting for an answer) and \
+                 what is still left in this thread.\n\
+                 - If none of them changed, do not post the list again. Write one or two lines instead: that nothing \
+                 changed since the list at <its time in JST> (with a link to that post), and who it is waiting on \
+                 and for what. If that list did not say what is still left in this thread, post the list with it.\n\
+                 - If anything changed, post the whole list, as detailed as the last one — never a shorter repeat.\n\
+                 Every list says what is still left in this thread: what remains to be done, who it is waiting on \
+                 and for what, and whether the thread can be closed once that is done.\n\
+                 If you are waiting for the Owner to answer or to do something, and that request is not on the \
+                 Owner's To-do (it was never posted with owner_todo, or the Owner wrote here since and it is still \
+                 not done), pass owner_todo: true on this post and put the request at its start.\n\
+                 This comes after {m} minutes without progress shown here while the Owner is following and asks \
+                 are open.",
                 now.saturating_sub(owner_ms) / 60_000
             );
             rlog("info", &format!("nudge: telling {ch}:{th} it is time for the list"));
