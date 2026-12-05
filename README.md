@@ -299,13 +299,13 @@ The Claude in one channel can ask the Claude in another for work. The whole exch
 
 ```mermaid
 sequenceDiagram
-    participant L as 💬 lead
-    participant R as 💬 repo
+    participant L as 🤖 Claude in channel A
+    participant R as 🤖 Claude in channel B
     L->>R: ask_channel "fix the login bug"
-    Note over R: 🤖 starts at once
-    R-->>L: reply (kind: progress)
-    R-->>L: reply (kind: done)
-    L->>R: end_ask ✅ — stops the agent and closes its own requests
+    Note over R: starts at once
+    R-->>L: progress so far
+    R-->>L: the result
+    L->>R: end_ask ✅ — stops its work and the requests it made
 ```
 
 | Tool | What it does |

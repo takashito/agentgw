@@ -16,7 +16,7 @@
 agentgw は、1つの Slack ボットと、手持ちの各マシンの Claude Code をつなぎます。チャンネルに投稿すると、**そのチャンネルを担当するマシン**のプロジェクトのフォルダで Claude Code のエージェントが起動し、スレッドで返信します。
 
 <p align="center">
-  <img src="assets/thread.svg" width="780" alt="Slack のスレッド: agentgw に不安定なテストの修正を依頼すると、Claude Code が実行したツールが進捗として表示され、Allow / Deny ボタン付きの許可確認を経て、エージェントが修正内容を返信する。">
+  <img src="assets/thread.ja.svg" width="780" alt="Slack のスレッド: agentgw に不安定なテストの修正を依頼すると、Claude Code が実行したツールが進捗として表示され、Allow / Deny ボタン付きの許可確認を経て、エージェントが修正内容を返信する。">
 </p>
 
 ## なぜ agentgw なのか
@@ -299,13 +299,13 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 ```mermaid
 sequenceDiagram
-    participant L as 💬 lead
-    participant R as 💬 repo
+    participant L as 🤖 チャンネル A の Claude
+    participant R as 🤖 チャンネル B の Claude
     L->>R: ask_channel「ログインの不具合を直して」
-    Note over R: 🤖 すぐに作業を始める
-    R-->>L: reply(kind: progress)
-    R-->>L: reply(kind: done)
-    L->>R: end_ask ✅ — エージェントを止め、その先の依頼も閉じる
+    Note over R: すぐに作業を始める
+    R-->>L: 途中経過
+    R-->>L: 結果
+    L->>R: end_ask ✅ — 作業を止め、その先の依頼も閉じる
 ```
 
 | ツール | 内容 |
