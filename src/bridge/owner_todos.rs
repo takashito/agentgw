@@ -260,12 +260,18 @@ impl OwnerTodos {
                 ctx.info("bridge", &format!("owner_todo added for {}", item.ts));
                 if let Ok(mut b) = self.book.lock() {
                     if !b.open.contains(&item) {
-                        b.open.push(item);
+                        b.open.push(item.clone());
                     }
                     self.save(&b);
                 }
+                // One To-do per thread: the post carries every open request, so the older ones are done
+                self.complete_where(|i| {
+                    i.channel == item.channel && i.thread_ts == item.thread_ts && ts_before(&i.ts, &item.ts)
+                })
+                .await;
                 Ok(())
             }
+            // Keep the older ones, so the thread is not left with none
             Err(e) => Err(self.failed(&item.channel, &ctx, "add", e).await),
         }
     }
@@ -520,6 +526,46 @@ mod tests {
         assert!(t.open_items().is_empty());
         let calls: Vec<Call> = web.calls.lock().unwrap().iter().map(|(c, _)| *c).collect();
         assert_eq!(calls, [Call::Add, Call::Complete]);
+    }
+
+    #[tokio::test]
+    async fn a_new_one_in_the_same_thread_completes_the_older_ones() {
+        let (t, web, _chat, _tmp) = setup();
+        t.add(item("1.0", "2.0"), 0).await.unwrap();
+        t.add(item("9.0", "2.5"), 0).await.unwrap();
+        t.add(item("1.0", "3.0"), 0).await.unwrap();
+        // The other thread keeps its own
+        assert_eq!(t.open_items(), vec![item("9.0", "2.5"), item("1.0", "3.0")]);
+        let calls = web.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            [
+                (Call::Add, Some(item("1.0", "2.0"))),
+                (Call::Add, Some(item("9.0", "2.5"))),
+                (Call::Add, Some(item("1.0", "3.0"))),
+                (Call::Complete, Some(item("1.0", "2.0"))),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_older_one_stays_when_the_new_one_is_not_added() {
+        let (t, web, _chat, _tmp) = setup();
+        t.add(item("1.0", "2.0"), 0).await.unwrap();
+        *web.answer.lock().unwrap() = Some(WebError::Failed("ratelimited".into()));
+        assert!(t.add(item("1.0", "3.0"), 0).await.is_err());
+        assert_eq!(t.open_items(), vec![item("1.0", "2.0")]);
+        let calls: Vec<Call> = web.calls.lock().unwrap().iter().map(|(c, _)| *c).collect();
+        assert_eq!(calls, [Call::Add, Call::Add]);
+    }
+
+    #[tokio::test]
+    async fn only_what_it_added_is_completed() {
+        // A To-do in the thread that agentgw did not add (the Owner's own) is not in the record: not touched
+        let (t, web, _chat, _tmp) = setup();
+        t.add(item("1.0", "3.0"), 0).await.unwrap();
+        let calls = web.calls.lock().unwrap().clone();
+        assert_eq!(calls, [(Call::Add, Some(item("1.0", "3.0")))]);
     }
 
     #[tokio::test]
