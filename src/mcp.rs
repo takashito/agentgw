@@ -38,7 +38,7 @@ pub trait ToolExecutor: Send + Sync + 'static {
 }
 
 /// `reply`'s `owner_todo`.
-pub const OWNER_TODO_DESCRIPTION: &str = "Set true when this post asks the Owner to do something themselves (an operation, a setting, pasting something in), or to answer a question or make a choice. The post itself then goes into the Owner's Slack To-do list, and is checked off when the Owner writes in this thread after it, or the thread ends. needs_human alone does not put it there: when the Owner must answer or act, pass both. Not for Claude Code's own permission checks (the ones with buttons). Works only in the channels where Owner To-dos are on; elsewhere it does nothing.";
+pub const OWNER_TODO_DESCRIPTION: &str = "Set true when this post asks the Owner to do something themselves (an operation, a setting, pasting something in), or to answer a question or make a choice. The post itself then goes into the Owner's Slack To-do list, and is checked off when the Owner writes in this thread after it, or the thread ends. A thread keeps only one To-do: when this post goes in, the earlier To-dos agentgw added in this thread are checked off. So start this post with every request to the Owner in this thread that is still open, not only the new one. needs_human alone does not put it there: when the Owner must answer or act, pass both. Not for Claude Code's own permission checks (the ones with buttons). Works only in the channels where Owner To-dos are on; elsewhere it does nothing.";
 
 /// The MCP endpoint: tool definitions, and writing the config file handed to agents.
 pub struct Mcp;
