@@ -8,6 +8,28 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+## [0.81.0] - 2026-12-05
+
+### Added
+- Scheduled tasks: Claude can register an instruction to run at set times ("every day at 09:00", "every Monday", "every 30 minutes", or once at a given time), in any time zone (Japan time when none is given). Each task runs in a new thread, carries on in an existing thread, posts only its result, or stays out of Slack altogether. Claude adds, changes, pauses, removes and lists tasks with new tools and can read back what recent runs did; people can list them with the `schedules` command. A run for a machine that is offline waits until the task's next run; if the machine is still offline then, the run is skipped and this is said. Runs that would start more than `AGENTGW_SCHEDULE_MAX` agents at once on one machine (3 by default) wait for a free slot.
+- `AGENTGW_OWNER_TODOS` (in the gateway's `.env`, a list of channel IDs; off by default): in those channels, a post in which Claude asks the Owner (the Slack user agentgw works for) to do or decide something is added to the Owner's Slack To-do list. It is checked off when the Owner writes in that thread afterwards or the thread ends, and a thread keeps only its newest one. This uses the Owner's own Slack sign-in in a browser, not the bot token; if that sign-in expires, the channel is told once.
+- A request for a machine that is offline is now kept and handed over when the machine is back, instead of being refused. It is kept for up to 24 hours (`AGENTGW_HOLD_HOURS` in the gateway's `.env`), also across restarts, and the Claude that made it is told when it is handed over or given up.
+- A machine that was offline during an update is brought up to the gateway's build when it connects again. A machine never moves to an older version, and a new build that fails to start three times in a row is replaced by the previous one.
+- The warning before a usage limit now covers the weekly limits as well as the session limit.
+
+### Changed
+- When a machine goes offline in the middle of a request, the Claude that made the request is told, and told again when the machine is back, instead of a notice being posted in the thread. A thread a person started still gets a short notice, which now says the machine went offline.
+- When a machine went to sleep in the middle of a reply, its Claude is asked to carry on once the machine is back.
+- The reminder to post where the work stands now asks for the work that is left even when nothing changed since the last list.
+- When the Claude doing a request is stopped by a permission prompt for a command agentgw cannot read through, or by a confirmation on its screen that agentgw does not know, the question now goes to the Claude that made the request. The Owner's permission notice says what the command is for and what runs if allowed, in the thread's language.
+
+### Fixed
+- After signing in to Claude Code again, new agents no longer stop at Claude Code's first-run screens.
+- When a person's post could not be read (Slack sent it with a part agentgw did not understand), agentgw now reads it again in another way, and if it still cannot, tells the thread instead of skipping the post silently.
+- A command copied into Slack as code (inside backticks) is now understood as the command.
+- A machine that went to sleep is now seen as offline about a minute after it stopped answering, instead of about 15 minutes.
+- A short run of letters and digits (an ID, a version) no longer makes a thread count as written in English.
+
 ## [0.80.0] - 2026-12-03
 
 ### Added

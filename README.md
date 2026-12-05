@@ -325,6 +325,7 @@ Mention the bot followed by the command (the bot is named `agentgw` unless the S
 | `machines` | The gateway and every machine: how each one links, the address it links from, and the version it runs |
 | `rename-machine <old> <new>` | Give a machine a new name: its channels and threads follow it. The machine has to be connected |
 | `update [version]` | Install the latest release on the gateway, then on each machine in turn (`agentgw update` from the gateway's terminal does the same). To try a build without releasing it, run `agentgw update local` in the repository folder after `cargo dist`, on the gateway or any machine |
+| `schedules [label]` | List the [scheduled tasks](#scheduled-tasks), or only those with that label |
 | `pwd` | Show where this thread works |
 | `cd <path>` · `cd <machine>[:<path>]` | Move **this thread** to that folder, or to that machine — conversation and all. If the folder doesn't exist, buttons offer to create it |
 | `route <path>` · `route <machine>[:<path>]` | Set **this channel's** folder and machine, which decides where the threads it starts next begin. If the folder doesn't exist, buttons offer to create it, and a Yes also moves the session running in this thread |
@@ -420,6 +421,47 @@ agentgw notify --from <channel ID>:<thread ts> --text "Sign-in received"
 `--from` is the thread the program works for (an asked thread). The gateway follows the asks up from it to the thread a person started and posts the line there, prefixed with the channel it came from. The threads in between get nothing. A thread nobody asked gets the line itself. Anything that looks like a secret is masked, and the same line to the same thread within 10 minutes is posted once. On success it prints a link to the post and exits 0; otherwise it prints why and exits non-zero. A caller that already has JSON can pass it on standard input instead: `agentgw notify --json` reads `{"channel": "C…", "thread_ts": "…", "text": "…"}` and ignores other fields. It gives up after 7 seconds. Run it on the gateway: only the gateway keeps the chains of asks. The same request can be sent as `POST http://127.0.0.1:<link port>/notify` with the header `x-api-token: <AGENTGW_LINK_TOKEN>` and the body `{"from_channel": "C…", "from_thread": "…", "text": "…"}`.
 
 This is off by default. Set `AGENTGW_DIRECT_NOTIFY` in the gateway's `.env`: `off` (refused), `observe` (nothing is posted; the answer and the log say where it would go) or `on`. It is read for each call, so no restart is needed.
+
+## Scheduled tasks
+
+A scheduled task is an instruction that agentgw gives to a Claude at set times: a morning summary, a weekly check, a reminder at a given hour. Ask the Claude in any thread to set one up, in plain words ("every weekday at 9:00, summarize yesterday's issues in this channel"); it registers the task with the `schedule_add` tool. The gateway keeps the tasks and starts each run, so they run on any machine. A run for a machine that is offline waits until the task's next run (at most the hold time, 24 hours by default): if the machine connects by then, the run goes ahead; if not, it is skipped and agentgw says the machine stayed offline.
+
+**When it runs.** A task runs at given times (each once), at repeating times, or both:
+
+- every day at a time, on chosen weekdays, or on chosen days of the month;
+- every so many minutes (at least one), optionally only between two times of day;
+- with exceptions: weekdays, dates, spans of the day (a lunch break), or single times to skip.
+
+Times are wall-clock times in the task's time zone (an IANA name such as `Europe/London`; Japan time when none is given), so "09:00 in London" stays at 09:00 through daylight saving changes. Runs missed while agentgw was stopped run once together when it starts again, or are skipped, as the task says.
+
+**Where it runs.** A task runs in a channel (on that channel's machine and folder), on a named machine and folder, or in an existing thread, where it carries on that thread's conversation.
+
+**How a run shows.** Each task has a mode:
+
+| Mode | What appears in Slack |
+|---|---|
+| `thread` (default) | A new thread with the work, as if a person had asked. In an existing thread, the run is queued behind the thread's current work. |
+| `result` | One post with the result. The Claude works out of sight and writes its result in a single reply. |
+| `none` | Nothing. The result is kept for `schedule_runs`. |
+
+Posts can go to another channel or thread than the one the task runs in. A run that fails is always reported, in its thread or in the notice channel.
+
+**Managing tasks.** Each task has an ID (`S12`) and a short name; each run has an ID too (`S12-R5`), shown in its posts. The Claude manages tasks with these tools:
+
+| Tool | What it does |
+|---|---|
+| `schedule_add` | Register a task. A Claude names it when the person gave no name |
+| `schedule_list` | List the tasks: times, mode, on or off, next run, and how the latest run went |
+| `schedule_runs` | How a task's latest 20 runs went, or one run in full: times, machine, session, result, links, and optionally an excerpt of its conversation |
+| `schedule_enable` | Turn a task off or on. Runs that came due while it was off do not run |
+| `schedule_update` | Rename a task or change its labels (up to two words used to group tasks in the list) |
+| `schedule_remove` | Remove a task |
+
+To change a task's instruction, times, place or mode, remove it and add it again. In Slack, the `schedules` command lists the tasks, and `schedules <label>` only those with that label.
+
+**Limits.** On each machine, at most three runs that start a Claude go at once. A run over the limit waits for a free slot until the task's next run, and is skipped if none frees up. Set `AGENTGW_SCHEDULE_MAX` in the gateway's `.env` to change it, for every machine (`5`) or per machine (`3,mymachine=1`).
+
+The gateway keeps the tasks in `~/.local/state/agentgw/schedules.json` and a record of every run, kept 90 days, in `schedule-runs.jsonl` next to it.
 
 ## CLI
 
@@ -518,6 +560,7 @@ Every GitHub release carries its notes from [CHANGELOG.md](CHANGELOG.md), and `s
 3. Write one `- ` line per change a user can notice, in plain English, from the user's point of view: what they can now do, or what no longer goes wrong. Keep it short. Do not include issue or ticket numbers, internal jargon, internal function, tool or file names, machine names, or people's names — the notes are public. Internal refactoring and test-only changes are left out.
 4. Work from `git log v<previous>..HEAD` — the commit subjects and bodies are the source.
 5. Run `./scripts/release.sh --check` to see the notes as they will be published. Then `cargo dist`, `git push`, `./scripts/release.sh`.
+6. After the release, delete the branches already merged into `main`, both locally and on GitHub: `git branch --merged main` and `git branch -r --merged origin/main` list them. A branch with a worktree that is still in use, or with changes not yet committed, stays until that work is done.
 
 `scripts/release.sh` also stops when the release would take back a commit that is already on `main` or in the build running now (`agentgw --build`) — for example a fix deployed from another branch and not merged yet. Merge that commit and build again. When dropping it is intended, pass `--force`; the commits being dropped are still listed. `scripts/deploy.sh` runs the same checks (`scripts/preflight.sh`).
 
