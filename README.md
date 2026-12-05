@@ -424,44 +424,40 @@ This is off by default. Set `AGENTGW_DIRECT_NOTIFY` in the gateway's `.env`: `of
 
 ## Scheduled tasks
 
-A scheduled task is an instruction that agentgw gives to a Claude at set times: a morning summary, a weekly check, a reminder at a given hour. Ask the Claude in any thread to set one up, in plain words ("every weekday at 9:00, summarize yesterday's issues in this channel"); it registers the task with the `schedule_add` tool. The gateway keeps the tasks and starts each run, so they run on any machine. A run for a machine that is offline waits until the task's next run (at most the hold time, 24 hours by default): if the machine connects by then, the run goes ahead; if not, it is skipped and agentgw says the machine stayed offline.
+Ask Claude in any thread to do something at set times — *"every weekday at 9:00, summarize yesterday's issues here"* — and it becomes a scheduled task.
 
-**When it runs.** A task runs at given times (each once), at repeating times, or both:
+```mermaid
+flowchart LR
+    A["🙋 You ask<br/>in a thread"] --> B["🤖 Claude<br/>registers the task"]
+    B --> C["⏰ The time<br/>comes"]
+    C --> D["🖥️ The gateway starts<br/>Claude on the machine"]
+    D --> E["💬 Slack<br/>(3 ways, below)"]
+```
 
-- every day at a time, on chosen weekdays, or on chosen days of the month;
-- every so many minutes (at least one), optionally only between two times of day;
-- with exceptions: weekdays, dates, spans of the day (a lunch break), or single times to skip.
+<p align="center">
+  <img src="assets/schedule-modes.svg" width="860" alt="Three ways a run shows in Slack: a new thread, one result post, or nothing posted.">
+</p>
 
-Times are wall-clock times in the task's time zone (an IANA name such as `Europe/London`; Japan time when none is given), so "09:00 in London" stays at 09:00 through daylight saving changes. Runs missed while agentgw was stopped run once together when it starts again, or are skipped, as the task says.
+**When it runs** — examples:
 
-**Where it runs.** A task runs in a channel (on that channel's machine and folder), on a named machine and folder, or in an existing thread, where it carries on that thread's conversation.
+- 📅 Every day — "every day at 09:00"
+- 🗓️ Some days — "Mondays and Fridays at 18:00", "on the 1st and 15th at 12:00"
+- 🔁 Every few minutes — "every 30 minutes, 09:00–18:00"
+- 🚫 Skip — "not on weekends", "not 12:00–13:00", "not on Dec 31"
+- 📌 Once — "Dec 24 at 18:00"
 
-**How a run shows.** Each task has a mode:
+Times are in Japan time unless you name a time zone ("in London"). The `schedules` command lists the tasks in Slack.
 
-| Mode | What appears in Slack |
-|---|---|
-| `thread` (default) | A new thread with the work, as if a person had asked. In an existing thread, the run is queued behind the thread's current work. |
-| `result` | One post with the result. The Claude works out of sight and writes its result in a single reply. |
-| `none` | Nothing. The result is kept for `schedule_runs`. |
+<details>
+<summary>Details: tools, limits, offline machines, files</summary>
 
-Posts can go to another channel or thread than the one the task runs in. A run that fails is always reported, in its thread or in the notice channel.
+- **Tools:** `schedule_add`, `schedule_list`, `schedule_runs` (how runs went), `schedule_enable` (pause / resume), `schedule_update` (rename, labels), `schedule_remove`. To change the times or the instruction, remove and add again.
+- **Where:** a channel, a named machine and folder, or an existing thread (the run continues its conversation).
+- **Offline machine:** the run waits until the next run (at most 24 hours by default); if the machine is still offline, it is skipped and agentgw says so.
+- **Limit:** 3 runs that start Claude at once per machine. `AGENTGW_SCHEDULE_MAX` in the gateway's `.env` changes it (`5`, or `3,mymachine=1`).
+- **Files:** `schedules.json` and `schedule-runs.jsonl` (90 days) in the gateway's `~/.local/state/agentgw/`.
 
-**Managing tasks.** Each task has an ID (`S12`) and a short name; each run has an ID too (`S12-R5`), shown in its posts. The Claude manages tasks with these tools:
-
-| Tool | What it does |
-|---|---|
-| `schedule_add` | Register a task. A Claude names it when the person gave no name |
-| `schedule_list` | List the tasks: times, mode, on or off, next run, and how the latest run went |
-| `schedule_runs` | How a task's latest 20 runs went, or one run in full: times, machine, session, result, links, and optionally an excerpt of its conversation |
-| `schedule_enable` | Turn a task off or on. Runs that came due while it was off do not run |
-| `schedule_update` | Rename a task or change its labels (up to two words used to group tasks in the list) |
-| `schedule_remove` | Remove a task |
-
-To change a task's instruction, times, place or mode, remove it and add it again. In Slack, the `schedules` command lists the tasks, and `schedules <label>` only those with that label.
-
-**Limits.** On each machine, at most three runs that start a Claude go at once. A run over the limit waits for a free slot until the task's next run, and is skipped if none frees up. Set `AGENTGW_SCHEDULE_MAX` in the gateway's `.env` to change it, for every machine (`5`) or per machine (`3,mymachine=1`).
-
-The gateway keeps the tasks in `~/.local/state/agentgw/schedules.json` and a record of every run, kept 90 days, in `schedule-runs.jsonl` next to it.
+</details>
 
 ## CLI
 
