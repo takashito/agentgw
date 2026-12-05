@@ -3383,6 +3383,9 @@ impl Bridge {
             self.on_end_session(d).await;
             return;
         }
+        // Where the post really went, before the thread is filled in from the session: a reply with
+        // no thread_ts starts a thread of its own
+        let (posted_channel, posted_thread) = (d.channel_id.clone(), d.thread_ts.clone());
         // reply / no_reply / edit may not carry thread_ts — look the root back up from the session
         let root = d.thread_ts.clone().or_else(|| {
             self.threads
@@ -3463,7 +3466,10 @@ impl Bridge {
         if d.kind == "reply"
             && let Some(b) = d.body.as_ref().filter(|b| b.owner_todo && !b.ts.is_empty())
         {
-            self.owner_todo_add(&d.channel_id, &root, &b.ts, &ctx);
+            // The thread the post is in, which the Owner writes in to check it off: not the session's
+            let channel = if posted_channel.is_empty() { &d.channel_id } else { &posted_channel };
+            let thread = posted_thread.as_deref().unwrap_or(&b.ts);
+            self.owner_todo_add(channel, thread, &b.ts, &ctx);
         }
         let before = self.ledger.pending(&key).len();
         if d.message_ids.is_empty() {

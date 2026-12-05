@@ -7355,6 +7355,28 @@ mod tests {
         assert!(b.owner_todos.as_ref().unwrap().open_items().is_empty());
     }
 
+    /// A post that starts a new thread (no thread_ts) is recorded under that thread — its own ts —
+    /// not under the session's thread: the Owner writing there checks it off, writing in the session's
+    /// thread does not.
+    #[tokio::test]
+    async fn an_owner_todo_that_starts_a_thread_is_recorded_under_that_thread() {
+        use crate::bridge::owner_todos::{Call, Item};
+        let (d, _slack, agent, _clock) = flow_deps("owner-todo-new-thread");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let web = with_owner_todos(&mut b);
+        let sid = running_thread(&mut b, &agent).await;
+        let mut top = reply_dispo(&sid, "1782000000.000500", false, true);
+        top.thread_ts = None;
+        b.on_disposition(top).await;
+        settle().await;
+        let item = Item { channel: "C1".into(), thread_ts: "1782000000.000500".into(), ts: "1782000000.000500".into() };
+        assert_eq!(b.owner_todos.as_ref().unwrap().open_items(), vec![item]);
+        // The Owner writing in the session's thread does not check it off
+        b.on_inbound(&in_thread("1782000000.000700", "done that")).await;
+        settle().await;
+        assert_eq!(todo_calls(&web), vec![(Call::Add, "1782000000.000500".to_string())]);
+    }
+
     /// A thread that ends completes what is still open there.
     #[tokio::test]
     async fn owner_todos_are_completed_when_the_thread_ends() {
