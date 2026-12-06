@@ -2,7 +2,7 @@
 
 Usage: topic-probe.py <channel> info | set <topic> | all | delete <ts> | post <file> [thread_ts]
        | wait <text> [seconds]   (until the topic contains the text)
-       | backup | report   (the channel argument is ignored: any value)
+       | backup | report | save <file>   (the channel argument is ignored: any value)
 `set` also deletes the "set the channel topic" notice it causes. Prints no secrets."""
 import json, sys, time, urllib.parse, urllib.request, pathlib
 
@@ -82,9 +82,10 @@ elif mode == "backup":
     book = json.loads((env.parent / "channel-topics.json").read_text()).get("channels", {})
     for k, v in book.items():
         print(k, "before" if "before_topic" in v else "-", "written" if v.get("written") else "")
-elif mode == "report":
+elif mode in ("report", "save"):
     # Every channel: topic, purpose, and the "set the channel topic/description" notices among the
-    # last 10 messages. The channel argument is not used
+    # last 10 messages. The channel argument is not used. `save <file>` writes it to the file
+    # instead (a copy to put back from)
     cur, out = None, []
     while True:
         p = {"types": "public_channel,private_channel", "limit": 200, "exclude_archived": "true"}
@@ -98,7 +99,12 @@ elif mode == "report":
                         "purpose": i.get("purpose", {}).get("value"), "notices": notices})
         cur = r.get("response_metadata", {}).get("next_cursor")
         if not cur: break
-    print(json.dumps(sorted(out, key=lambda c: c["name"] or ""), ensure_ascii=False, indent=1))
+    text = json.dumps(sorted(out, key=lambda c: c["name"] or ""), ensure_ascii=False, indent=1)
+    if mode == "save":
+        pathlib.Path(sys.argv[3]).write_text(text + "\n")
+        print("saved", len(out), "channels to", sys.argv[3], time.strftime("%H:%M:%S"))
+    else:
+        print(text)
 elif mode == "delete":
     d = call("chat.delete", channel=CH, ts=sys.argv[3])
     print("delete", sys.argv[3], d.get("ok"), d.get("error"))

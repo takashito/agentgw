@@ -69,8 +69,8 @@ impl Fleet {
             return;
         }
         // Only a repo channel's work reports its steps: a lead's own list does not go over it
-        // The tags may sit in the purpose (Slack's description) as well as the topic: agentgw now
-        // writes the topic itself, so they move to the purpose
+        // The tags may sit in the purpose (Slack's description) as well as the topic: they sat in
+        // the purpose for a while, and move back in front of the topic's line
         let tags = self.api.channel_info(channel).await.map(|(_, t, p)| format!("{t} {p}")).unwrap_or_default();
         if !is_repo(&tags) {
             rlog("info", &format!("plan: a step in {channel}:{thread}, which is not a role=repo channel; not told"));

@@ -14315,29 +14315,44 @@ mod ask_tests {
         assert_eq!(got["channels"]["C2"]["from"], "C1", "{got}");
     }
 
-    /// The gateway writes a channel's line into its topic once it settles, moving the old topic to the
-    /// purpose first and deleting Slack's "set the channel topic" lines; only the channels switched on.
+    /// The gateway writes a channel's line into its topic once it settles, after the text already in
+    /// front (a person's, or the description and tags moved from the purpose, which is then
+    /// emptied), and deletes Slack's "set the channel topic" lines; only the channels switched on.
     #[tokio::test]
     async fn the_gateway_writes_each_channels_line_into_its_topic() {
-        let r = rig("topics", FakeChat::in_channels(&[("C1", "app"), ("C2", "other")]));
+        let r = rig("topics", FakeChat::in_channels(&[("C1", "app"), ("C2", "other"), ("C3", "service")]));
         r.api.set_info.lock().unwrap().insert("C1".into(), (Some("role=repo team=ops The app".into()), Some(String::new())));
+        r.api.set_info.lock().unwrap().insert("C3".into(), (Some(String::new()), Some("role=repo team=ops The service.".into())));
         let mut book = topics::Book::default();
         let t0 = now_ms();
         r.fleet.topic_round(&mut book, t0).await;
         assert!(book.channels.is_empty(), "off by default");
-        stall_env(&r, "AGENTGW_CHANNEL_TOPICS=C1\n");
+        stall_env(&r, "AGENTGW_CHANNEL_TOPICS=C1,C3\n");
         r.fleet.topic_round(&mut book, t0).await;
         r.fleet.topic_round(&mut book, t0 + 60_000).await;
         assert!(!calls(&r.api).iter().any(|c| c.starts_with("set_topic")), "not settled yet");
         r.fleet.topic_round(&mut book, t0 + 120_000).await;
         let said = calls(&r.api);
         let at = |prefix: &str| said.iter().position(|c| c.starts_with(prefix)).unwrap_or_else(|| panic!("{prefix}: {said:?}"));
-        assert!(said[at("set_purpose C1")].ends_with("role=repo team=ops The app"), "{said:?}");
-        assert!(at("set_purpose C1") < at("set_topic C1") && at("set_topic C1") < at("delete_change_notices C1"), "{said:?}");
+        // C1: the topic's own text stays in front, as it is; its purpose is not touched
+        assert!(said[at("set_topic C1")].starts_with("set_topic C1 role=repo team=ops The app | machine: "), "{said:?}");
         assert!(said[at("set_topic C1")].contains("/ Account: `default` / Active Session: "), "{said:?}");
+        assert!(at("set_topic C1") < at("delete_change_notices C1"), "{said:?}");
+        assert!(!said.iter().any(|c| c.starts_with("set_purpose C1")), "{said:?}");
+        // C3: the purpose's text, then its tags, in front of the line; then the purpose emptied
+        assert!(said[at("set_topic C3")].starts_with("set_topic C3 The service. role=repo team=ops | machine: "), "{said:?}");
+        assert_eq!(said[at("set_purpose C3")].trim_end(), "set_purpose C3", "{said:?}");
+        assert!(at("set_topic C3") < at("set_purpose C3"), "{said:?}");
         assert!(!said.iter().any(|c| c.contains(" C2")), "C2 is not switched on: {said:?}");
         let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(r.fleet.dir.path().join("channel-topics.json")).unwrap()).unwrap();
         assert_eq!(kept["channels"]["C1"]["before_topic"], "role=repo team=ops The app");
+        assert_eq!(kept["channels"]["C3"]["emptied_purpose"], "role=repo team=ops The service.");
+        // The tags are still read, from the topic now
+        *r.fleet.channel_rows.lock().await = (0, Vec::new());
+        r.fleet.topic_round(&mut book, t0 + 180_000).await;
+        let rows = r.fleet.channel_rows.lock().await.1.clone();
+        let c3 = rows.iter().find(|row| row.id == "C3").expect("C3 listed");
+        assert_eq!((c3.purpose.as_str(), c3.tag("role").as_deref(), c3.tag("team").as_deref()), ("", Some("repo"), Some("ops")));
         // Nothing changed: nothing written again
         let n = calls(&r.api).len();
         r.fleet.topic_round(&mut book, t0 + 900_000).await;
