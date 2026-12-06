@@ -669,22 +669,26 @@ impl Fleet {
                     "{asker}{sp}の Claude に知らせを届けられなかったので、Owner に回しました。"
                 ),
             };
+            // **Two questions, two lines**: why it is the Owner's, and how it got here. One line
+            // holding both read as a run-on (UI review, 2026-12-06)
             let because = match p.class {
-                Class::Owner => crate::t!("{why}. {came}", "{why}。{came}"),
+                Class::Owner => crate::t!("{why}.", "{why}。"),
                 Class::Lead => crate::t!(
-                    "the Claude in {asker} may decide it ({why}). {came} The first answer counts.",
-                    "{asker}{sp}の Claude が決めてよい確認です({why})。{came}先に答えた方で決まります。"
+                    "the Claude in {asker} may decide it ({why}). The first answer counts.",
+                    "{asker}{sp}の Claude が決めてよい確認です({why})。先に答えた方で決まります。"
                 ),
             };
             let text = crate::t!(
                 "{mention}:raising_hand: **The Claude in {name} is waiting for your permission**\n\
                  {purpose}{doing}\n\
                  \u{2022} Why you are asked: {because}\n\
+                 \u{2022} How it reached you: {came}\n\
                  \u{2022} What to do: press Allow or Deny below. Allow runs it this once; Deny stops it. Until you press, this Claude waits (after 30 minutes it gives up on this work).\n\
                  [Open this Claude's thread]({link})",
                 "{mention}:raising_hand: **{name} の Claude が、Owner の許可を待っています**\n\
                  {purpose}{doing}\n\
                  \u{2022} Owner に聞く理由: {because}\n\
+                 \u{2022} ここに届いた経緯: {came}\n\
                  \u{2022} お願い: 下の「許可」か「拒否」を押してください。許可すると、この1回だけ実行されます。拒否すると、実行されません。押すまで、この Claude は待っています(30分たつと、この作業を止めます)。\n\
                  [この Claude のスレッドを開く]({link})"
             );
