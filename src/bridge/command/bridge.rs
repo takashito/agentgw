@@ -888,7 +888,7 @@ impl StatusReport {
             if let Some(c) = m.claude {
                 let other = m.used.saturating_sub(c).saturating_sub(m.kernel.unwrap_or(0));
                 parts.push(format!("Claude {}", gb(c)));
-                parts.push(crate::t!("other {}", "Claude 以外 {}", gb(other)));
+                parts.push(crate::t!("everything else {}", "Claude 以外 {}", gb(other)));
             }
             if let Some(k) = m.kernel {
                 parts.push(crate::t!("kernel {}", "カーネル {}", gb(k)));
@@ -1231,10 +1231,10 @@ mod tests {
         assert!(out.starts_with("*マシン*: `hub` `0.1.0-rs`(ゲートウェイ)　`██████████░░░░░░░░░░░░░░` 41% 使用\n　メモリ 24.0 GB のうち: Claude 5.3 GB · Claude 以外 4.2 GB · カーネル 0.3 GB\n*つながっているマシン*"), "{out}");
         let _en = crate::i18n::pin(crate::i18n::Lang::En);
         let out = r.render();
-        assert!(out.starts_with("*machine id*: `hub` `0.1.0-rs` (gateway)  `██████████░░░░░░░░░░░░░░` 41% used\n\u{3000}Memory, 24.0 GB in all: Claude 5.3 GB · other 4.2 GB · kernel 0.3 GB\n"), "{out}");
+        assert!(out.starts_with("*machine id*: `hub` `0.1.0-rs` (gateway)  `██████████░░░░░░░░░░░░░░` 41% used\n\u{3000}Memory, 24.0 GB in all: Claude 5.3 GB · everything else 4.2 GB · kernel 0.3 GB\n"), "{out}");
         // Inside a container the kernel is not known
         let r = StatusReport { memory: Some(MemUse { kernel: None, ..r.memory.clone().unwrap() }), ..sample_report() };
-        assert!(r.render().contains("Memory, 24.0 GB in all: Claude 5.3 GB · other 4.5 GB\n"), "{}", r.render());
+        assert!(r.render().contains("Memory, 24.0 GB in all: Claude 5.3 GB · everything else 4.5 GB\n"), "{}", r.render());
         // Without Claude's share, only the bar
         let r = StatusReport { memory: Some(MemUse { total: gib(24.0), used: gib(12.0), claude: None, kernel: None }), ..sample_report() };
         let out = r.render();
