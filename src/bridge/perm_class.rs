@@ -636,7 +636,20 @@ fn bash_part(words: &[&str], place: &Place) -> Verdict {
     let cmd = words[0];
     let args = &words[1..];
     if cmd.contains('=') {
-        return Verdict::owner(crate::t!("sets environment variables for the command", "コマンドに環境変数を渡しています"));
+        // `SDKROOT=… cargo dist-linux`, `RUST_LOG=debug cargo test`: judged by the command, unless a
+        // variable changes what runs or how (2026-12-06: a build with SDKROOT reached the Owner)
+        let n = words.iter().take_while(|w| env_assignment(w).is_some()).count();
+        if let Some(w) = words[..n].iter().find(|w| env_assignment(w).is_some_and(|(k, v)| env_changes_what_runs(k) || (path_like(v) && is_secret(v)))) {
+            let k = env_assignment(w).map(|(k, _)| k).unwrap_or_default();
+            return Verdict::owner(crate::t!("sets {k}, which changes what the command runs", "動く物を変える環境変数 {k} を渡しています"));
+        }
+        if n == 0 {
+            return Verdict::owner(crate::t!("sets environment variables for the command", "コマンドに環境変数を渡しています"));
+        }
+        if n == words.len() {
+            return Verdict::lead(crate::t!("sets a shell variable", "シェルの変数を設定するだけです"));
+        }
+        return bash_part(&words[n..], place);
     }
     if let Some(w) = words.iter().find(|w| has_unknown_var(w)) {
         return Verdict::owner(crate::t!("uses a variable whose value is not known: {w}", "中身の分からない変数を使っています: {w}"));
@@ -658,7 +671,7 @@ fn bash_part(words: &[&str], place: &Place) -> Verdict {
         }
         "git" => git(args),
         "cargo" => match args.first().copied() {
-            Some("build" | "check" | "test" | "clippy" | "doc" | "tree" | "metadata" | "fmt" | "nextest" | "bench") => {
+            Some("build" | "check" | "test" | "clippy" | "doc" | "tree" | "metadata" | "fmt" | "nextest" | "bench" | "zigbuild" | "dist" | "dist-linux" | "--version" | "-V") => {
                 Verdict::lead(crate::t!("builds or tests in the work folder", "作業フォルダでのビルドかテストです"))
             }
             _ => Verdict::owner(crate::t!("a cargo command that installs or publishes", "インストールや公開をする cargo のコマンドです")),
@@ -715,6 +728,39 @@ fn bash_part(words: &[&str], place: &Place) -> Verdict {
             "agentgw の知らないコマンド {name} ですが、消す・一時フォルダの外に書く・外へ送る・秘密に触れる、のどれも見当たりません"
         )),
     }
+}
+
+/// `NAME=value` in front of a command: the name and the value.
+fn env_assignment(w: &str) -> Option<(&str, &str)> {
+    let (k, v) = w.split_once('=')?;
+    (!k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !k.starts_with(|c: char| c.is_ascii_digit()))
+        .then_some((k, v))
+}
+
+/// A variable that changes which program runs, what it loads, or where it reads its config —
+/// unlike `SDKROOT`, `RUST_LOG` or `TZ`.
+fn env_changes_what_runs(k: &str) -> bool {
+    let k = k.to_ascii_uppercase();
+    matches!(
+        k.as_str(),
+        "PATH" | "HOME" | "SHELL" | "ENV" | "BASH_ENV" | "IFS" | "PROMPT_COMMAND" | "EDITOR" | "VISUAL" | "PAGER" | "CC"
+            | "CXX" | "LD" | "RUSTC" | "PERL5LIB" | "PERL5OPT" | "RUBYLIB" | "RUBYOPT" | "LESSOPEN" | "LESSCLOSE"
+            | "GIT_SSH" | "GIT_DIR" | "GIT_WORK_TREE" | "XDG_CONFIG_HOME" | "CLAUDE_CONFIG_DIR"
+    ) || k.starts_with("LD_")
+        || k.starts_with("DYLD_")
+        || k.starts_with("AGENTGW_")
+        || k.starts_with("SSH_")
+        || k.starts_with("GIT_CONFIG")
+        || k.ends_with("PATH")
+        || k.ends_with("_OPTIONS")
+        || k.ends_with("OPTS")
+        || k.ends_with("_WRAPPER")
+        || k.ends_with("_COMMAND")
+        || k.ends_with("_PAGER")
+        || k.ends_with("_EDITOR")
+        || k.ends_with("_PRELOAD")
+        || k.ends_with("_LINKER")
+        || k.ends_with("_RUNNER")
 }
 
 /// Commands that run anything, change the system, or send data out: the Owner's whatever follows.
@@ -1293,6 +1339,10 @@ mod tests {
             "rm -rf ~/.local/state/3dm-ms365/*",
             "rm -rf $HOME/.local/state/3dm-ms365/run1",
             "echo hi > /tmp/claude-1000/wk195/out.txt",
+            // 2026-12-06 16:42 JST: a variable that only says where the SDK is
+            "SDKROOT=/opt/MacOSX11.3.sdk cargo dist-linux",
+            "RUST_LOG=debug TZ=Asia/Tokyo cargo test",
+            "FOO=1 cargo test",
         ] {
             assert_eq!(bash_class(cmd), Class::Lead, "{cmd}");
         }
@@ -1320,7 +1370,11 @@ mod tests {
             "sudo ls",
             "bash -c 'rm -rf /'",
             "eval ls",
-            "FOO=1 cargo test",
+            "PATH=/tmp/x:/usr/bin cargo test",
+            "LD_PRELOAD=/tmp/x.so ls",
+            "RUSTC_WRAPPER=/tmp/x cargo build",
+            "FOO=1 rm -rf ~/dev/x",
+            "TOKEN_FILE=~/.ssh/id_rsa ls",
             "rm -rf $DIR/x",
             "echo hi > ~/notes.txt",
             "find . -delete",
