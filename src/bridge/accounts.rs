@@ -480,13 +480,11 @@ impl Bridge {
             .filter(|e| !e.is_empty())
             .map(|e| format!(" ({e})"))
             .unwrap_or_default();
-        let at = format!("{} {}", crate::clock::WallClock::here(now).format("%H:%M"), crate::clock::zone_abbrev_at(now));
         let top = crate::t!("👉 *This channel uses {mine}*{mine_email}{from}", "👉 *このチャンネルは {mine} を使っています*{mine_email}{from}");
-        let mut blocks = vec![
-            serde_json::json!({"type": "section", "text": {"type": "mrkdwn", "text": top}}),
-            serde_json::json!({"type": "context", "elements": [{"type": "mrkdwn", "text": crate::t!("Accounts on {machine}, as of {at}", "{machine} のアカウント・{at} 時点")}]}),
-        ];
-        let mut text = vec![top.replace('*', ""), crate::t!("Accounts on {machine}, as of {at}", "{machine} のアカウント・{at} 時点")];
+        // No "accounts on <machine>, as of <time>" line under it: the Owner had it taken out (2026-12-07)
+        // **Plain text, not one section block per account**: the blocks were folded behind "Show
+        // more" in the Owner's Slack (2026-12-07, 17 lines), while a 29-line plain post was not
+        let mut text = vec![top];
         // Email → the first account signed in with it: a later one says it is the same
         let mut seen: Vec<(String, String)> = Vec::new();
         // One block per account (the gap between blocks keeps them apart, like `usg`): a heading,
@@ -511,14 +509,13 @@ impl Bridge {
                     .collect()
             };
             let body = account_block_text(name, holds, a.as_ref(), signed_in, usage.as_deref(), &mut seen, &users);
-            text.push(body.replace('*', "").replace('`', "").replace('\u{2003}', " ").replace('\u{3000}', " ").replace('\u{2002}', ""));
-            blocks.push(serde_json::json!({"type": "section", "text": {"type": "mrkdwn", "text": body}}));
+            text.push(body);
         }
-        let fallback = text.join("\n");
+        let answer = text.join("\n");
         let api = self.deps.slack.clone();
         let (ch, root) = (channel.to_string(), root_ts.to_string());
         crate::i18n::spawn(async move {
-            if let Err(e) = api.post_blocks(&ch, &fallback, serde_json::Value::Array(blocks), Some(&root)).await {
+            if let Err(e) = api.post_message_no_unfurl(&ch, &answer, Some(&root)).await {
                 LogCtx { session_id: None, thread_key: Some(key) }.error("bridge", &format!("could not post the account list to {ch}: {e}"));
             }
         });

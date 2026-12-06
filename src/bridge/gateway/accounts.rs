@@ -120,17 +120,16 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>) -> 
         }
     }
     machines.sort_by_key(|m| (*m != self_id, m.to_string()));
-    let n = uses.len();
-    let mut out = vec![crate::t!(
-        "*Channels* — {n}　No account shown means default",
-        "*チャンネル* — {n}　アカウントを書いていない物は default"
-    )];
+    // No heading line ("Channels — 21 …"): the Owner had it taken out (2026-12-07)
+    let mut out: Vec<String> = Vec::new();
     for machine in machines {
         let mut here: Vec<&ChannelUse> = uses.iter().filter(|u| u.machine == machine).collect();
         here.sort_by_key(|u| if u.name.is_empty() { u.channel.clone() } else { u.name.clone() });
         let count = here.len();
         let online = here.iter().all(|u| u.online);
-        out.push(String::new());
+        if !out.is_empty() {
+            out.push(String::new());
+        }
         out.push(if online {
             format!("*{machine}*　{count}")
         } else {
@@ -165,6 +164,10 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>) -> 
             }
             out.push(line);
         }
+    }
+    if out.is_empty() {
+        // Slack refuses an empty post
+        return crate::t!("No channels yet.", "チャンネルはまだありません。");
     }
     out.join("\n")
 }
@@ -534,9 +537,7 @@ mod tests {
         let ja = crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock", Some("/home/alice")));
         assert_eq!(
             ja,
-            "*チャンネル* — 6　アカウントを書いていない物は default\n\
-             \n\
-             *dock*　4\n\
+            "*dock*　4\n\
              • <#C5>　`~/agentgw`    account: *personal* / *2* sessions\n\
              • <#C4>　`~/app`\n\
              • <#C6>　`~/lead`    account: *personal*\n\
@@ -550,13 +551,11 @@ mod tests {
         );
         // The Owner's own line (23:53 JST), character for character
         assert!(ja.contains("• <#C5>　`~/agentgw`    account: *personal* / *2* sessions\n"), "{ja}");
-        // An English thread: only the two lines with Japanese words change
+        // An English thread: only the offline mark changes
         let en = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&uses, "dock", Some("/home/alice")));
-        assert_eq!(
-            en.replacen("*Channels* — 6　No account shown means default", "*チャンネル* — 6　アカウントを書いていない物は default", 1)
-                .replacen(":red_circle: offline", ":red_circle: オフライン", 1),
-            ja
-        );
+        assert_eq!(en.replacen(":red_circle: offline", ":red_circle: オフライン", 1), ja);
+        // No heading line above the first machine (the Owner, 2026-12-07)
+        assert!(ja.starts_with("*dock*　4\n"), "{ja}");
     }
 
     /// Only the gateway's own home is written as `~`; any other folder stays as it is.

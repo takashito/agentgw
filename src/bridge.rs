@@ -9022,14 +9022,17 @@ mod tests {
         let m = channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> account");
         crate::bridge::thread_lang::scoped_inbound(&m, b.on_inbound(&m)).await;
         settle().await;
-        let post = slack.calls().into_iter().find(|c| c.contains("のアカウント")).unwrap_or_else(|| panic!("{:?}", slack.calls()));
-        let blocks: serde_json::Value = serde_json::from_str(&post[post.rfind(" [{").unwrap() + 1..]).unwrap();
-        let texts: Vec<String> = blocks.as_array().unwrap().iter().map(|b| b["text"]["text"].as_str().or(b["elements"][0]["text"].as_str()).unwrap().to_string()).collect();
-        assert_eq!(texts[0], "👉 *このチャンネルは default を使っています*");
-        assert!(texts[1].starts_with("test-machine のアカウント・"), "{texts:?}");
-        assert_eq!(texts[2], "*default* サインイン: まだです");
-        // One block per account: a heading and one indented line per limit, the bars lined up
-        assert_eq!(texts[3], "*acc-eu*\n\u{2003}`5時間 ███░░░░░░░░░░░░░░░░░░░░░` 14% 使用\n\u{2003}`1週間 ████░░░░░░░░░░░░░░░░░░░░` 15% 使用");
+        let post = slack.calls().into_iter().find(|c| c.contains("このチャンネルは")).unwrap_or_else(|| panic!("{:?}", slack.calls()));
+        // One plain post (blocks were folded behind "Show more"), with no "accounts on <machine>,
+        // as of <time>" line (the Owner, 2026-12-07): per account a heading and one indented line
+        // per limit, the bars lined up
+        assert_eq!(
+            post,
+            "post C1 1782000001.000100 👉 *このチャンネルは default を使っています*\n\
+             *default* サインイン: まだです\n\
+             *acc-eu*\n\u{2003}`5時間 ███░░░░░░░░░░░░░░░░░░░░░` 14% 使用\n\u{2003}`1週間 ████░░░░░░░░░░░░░░░░░░░░` 15% 使用"
+        );
+        assert!(!post.contains("時点"), "{post}");
         assert!(!post.contains("login") && !post.contains("なし"), "{post}");
         assert!(!marks_touch_japanese(&post), "{post}");
         assert!(!post.contains("切り替えるには"), "{post}");
