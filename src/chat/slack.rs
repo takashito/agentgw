@@ -1035,11 +1035,45 @@ fn str_of<'a>(m: &'a serde_json::Value, key: &str) -> Option<&'a str> {
 }
 
 /// One message of a page, read field by field — the blocks are never looked at.
+/// What a post shows, as text. **A post made of blocks is read from its blocks**: its `text` is
+/// only the notification's line ("許可の確認: Bash"), so a reader saw nothing of what a permission
+/// prompt asked until it was answered (2026-12-06). Markdown blocks give their text, and the
+/// buttons their labels in brackets.
+fn shown_text(m: &serde_json::Value) -> String {
+    let plain = str_of(m, "text").unwrap_or_default().to_string();
+    let Some(blocks) = m.get("blocks").and_then(|b| b.as_array()) else { return plain };
+    let mut parts: Vec<String> = Vec::new();
+    for b in blocks {
+        match b.get("type").and_then(|t| t.as_str()) {
+            Some("markdown") => {
+                if let Some(t) = str_of(b, "text") {
+                    parts.push(t.to_string());
+                }
+            }
+            Some("actions") => {
+                let labels: Vec<String> = b
+                    .get("elements")
+                    .and_then(|e| e.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.pointer("/text/text").and_then(|t| t.as_str()))
+                    .map(|t| format!("[{t}]"))
+                    .collect();
+                if !labels.is_empty() {
+                    parts.push(labels.join(" "));
+                }
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() { plain } else { parts.join("\n") }
+}
+
 fn fetched_msg(m: &serde_json::Value) -> FetchedMsg {
     FetchedMsg {
         ts: str_of(m, "ts").unwrap_or_default().to_string(),
         user: str_of(m, "user").unwrap_or("bot").to_string(),
-        text: str_of(m, "text").unwrap_or_default().to_string(),
+        text: shown_text(m),
         thread_ts: str_of(m, "thread_ts").map(str::to_string),
     }
 }
@@ -2808,6 +2842,28 @@ impl SlackId {
 #[cfg(test)]
 mod tests {
     use super::NameCache;
+
+    /// A post of blocks reads as what it shows, buttons included, not as its notification line.
+    #[test]
+    fn a_post_of_blocks_is_read_from_its_blocks() {
+        let m = serde_json::json!({
+            "ts": "1.2", "text": "許可の確認: Bash",
+            "blocks": [
+                {"type": "markdown", "text": ":lock: **許可の確認** — `Bash`\n• 実行するコマンド:\n```ls```"},
+                {"type": "actions", "elements": [
+                    {"type": "button", "text": {"type": "plain_text", "text": "今回だけ許可"}},
+                    {"type": "button", "text": {"type": "plain_text", "text": "拒否"}}
+                ]}
+            ]
+        });
+        assert_eq!(
+            super::fetched_msg(&m).text,
+            ":lock: **許可の確認** — `Bash`\n• 実行するコマンド:\n```ls```\n[今回だけ許可] [拒否]"
+        );
+        // A person's post (rich text blocks) keeps its text
+        let p = serde_json::json!({"ts": "1.3", "text": "hello", "blocks": [{"type": "rich_text", "elements": []}]});
+        assert_eq!(super::fetched_msg(&p).text, "hello");
+    }
 
     /// A permission prompt says what the call acts on and what for, in the thread's language
     /// (it used to be the raw input as JSON, in English).
