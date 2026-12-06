@@ -176,6 +176,9 @@ impl Chat for Quiet {
     async fn set_channel_purpose(&self, channel: &str, purpose: &str) -> Result<(), String> {
         self.inner.set_channel_purpose(channel, purpose).await
     }
+    async fn delete_change_notices(&self, channel: &str) -> Result<usize, String> {
+        self.inner.delete_change_notices(channel).await
+    }
     async fn create_channel(&self, name: &str) -> Result<String, String> {
         self.inner.create_channel(name).await
     }

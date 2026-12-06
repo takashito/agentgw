@@ -1,0 +1,340 @@
+//! Each channel's topic says where its work runs, which account it uses and how many conversations
+//! run in it, as one line:
+//! ``machine: 🟢 `build-box` / path: `/srv/app` / Account: `default` / Active Session: 2``.
+//!
+//! **The gateway writes it**, since only it knows every channel's machine and account; the counts
+//! come from each machine (`accounts::Fleet::read_channel_uses`). A line is written only once it has
+//! stayed the same for [`SETTLE_MS`], and a change of the count alone waits [`COUNT_GAP_MS`] after
+//! the channel's last write, so a busy channel does not rewrite its topic every minute. Slack posts
+//! "set the channel topic" for every change; the bot deletes that line right away.
+//!
+//! **What the topic held before moves to the purpose** (Slack's "description"), once, before the
+//! first write: the channel tags (`role=repo team=ops`) are read from either place. When the two
+//! together are longer than Slack allows, the purpose keeps its own text with the tags in front, and
+//! the topic's text is dropped. What both held is kept in `channel-topics.json`.
+//!
+//! Switched by `AGENTGW_CHANNEL_TOPICS` in the gateway's `.env`: unset or `off` (the default), `all`,
+//! or channel ids separated by commas.
+
+use super::accounts::ChannelUse;
+use super::{Fleet, now_ms, rlog};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+const KEY: [&str; 1] = ["AGENTGW_CHANNEL_TOPICS"];
+const FILE: &str = "channel-topics.json";
+/// How often the lines are worked out.
+const ROUND: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a new line has to stay the same before it is written.
+pub const SETTLE_MS: u64 = 2 * 60_000;
+/// How long after a channel's last write a change of the count alone waits.
+pub const COUNT_GAP_MS: u64 = 10 * 60_000;
+/// Slack's limit on a purpose, in characters.
+const PURPOSE_MAX: usize = 250;
+/// How every line agentgw writes starts — how a topic is known to be ours.
+const MARK: &str = "machine: ";
+
+/// Which channels get the line.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Which {
+    Off,
+    All,
+    Only(Vec<String>),
+}
+
+impl Which {
+    pub fn of(v: Option<&str>) -> Self {
+        match v.map(str::trim).unwrap_or("") {
+            "" | "off" | "0" | "false" => Which::Off,
+            "all" | "on" => Which::All,
+            ids => Which::Only(ids.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()),
+        }
+    }
+
+    pub fn wants(&self, channel: &str) -> bool {
+        match self {
+            Which::Off => false,
+            Which::All => true,
+            Which::Only(ids) => ids.iter().any(|i| i == channel),
+        }
+    }
+}
+
+/// The line for one channel. The dots are written as Slack stores them (`:red_circle:`), so the
+/// topic read back is the same text.
+pub fn line(u: &ChannelUse) -> String {
+    let dot = if u.online { ":large_green_circle:" } else { ":red_circle:" };
+    let path = u.folder.as_deref().filter(|p| !p.is_empty()).unwrap_or("?");
+    let active = u.active.map(|n| n.to_string()).unwrap_or_else(|| "?".to_string());
+    format!("{MARK}{dot} `{}` / path: `{path}` / Account: `{}` / Active Session: {active}", u.machine, u.account)
+}
+
+/// The line without its count: two lines equal here differ in the count alone.
+fn without_count(line: &str) -> &str {
+    line.rsplit_once(" / Active Session:").map(|(head, _)| head).unwrap_or(line)
+}
+
+/// Whether a topic is a line agentgw wrote.
+pub fn is_ours(topic: &str) -> bool {
+    topic.trim_start().starts_with(MARK)
+}
+
+/// A channel tag: `key=value`, the key a plain word.
+fn is_tag(word: &str) -> bool {
+    word.split_once('=')
+        .is_some_and(|(k, v)| !k.is_empty() && !v.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// The purpose a channel's old topic moves into, `None` when there is nothing to move (an empty
+/// topic, or one that is already our line). The topic goes after the purpose's own text; when both
+/// do not fit, the purpose keeps its own text with the topic's tags in front of it.
+pub fn moved_purpose(topic: &str, purpose: &str) -> Option<String> {
+    let (topic, purpose) = (topic.trim(), purpose.trim());
+    if topic.is_empty() || is_ours(topic) {
+        return None;
+    }
+    let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
+        (true, _) => b.to_string(),
+        (_, true) => a.to_string(),
+        _ => format!("{a} {b}"),
+    };
+    let full = join(purpose, topic);
+    if full.chars().count() <= PURPOSE_MAX {
+        return Some(full);
+    }
+    let tags: Vec<&str> = topic
+        .split_whitespace()
+        .filter(|w| is_tag(w) && !purpose.split_whitespace().any(|p| p == *w))
+        .collect();
+    let short = join(&tags.join(" "), purpose);
+    if short.chars().count() <= PURPOSE_MAX {
+        return Some(short);
+    }
+    // Still too long: Slack would refuse it whole, so the end of the text goes
+    Some(format!("{}…", short.chars().take(PURPOSE_MAX - 1).collect::<String>()))
+}
+
+/// What the gateway knows of one channel's topic.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Entry {
+    /// The line it holds now (written by us, or found there). Empty = not looked at yet.
+    #[serde(default)]
+    pub written: String,
+    /// When it was written. 0 = found there, not written by this gateway.
+    #[serde(default)]
+    pub written_ms: u64,
+    /// The topic and purpose before agentgw wrote any, as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_purpose: Option<String>,
+    /// When the old topic was moved to the purpose (or found to need no move). 0 = not yet.
+    #[serde(default)]
+    pub moved_ms: u64,
+    /// A new line waiting to settle, and since when. Memory only.
+    #[serde(skip)]
+    pub pending: Option<(String, u64)>,
+}
+
+impl Entry {
+    /// Whether `line` is to be written now. Keeps track of how long it has been the same.
+    pub fn due(&mut self, line: &str, now: u64) -> bool {
+        if self.written == line {
+            self.pending = None;
+            return false;
+        }
+        let since = match &self.pending {
+            Some((waiting, since)) if waiting == line => *since,
+            _ => {
+                self.pending = Some((line.to_string(), now));
+                return false;
+            }
+        };
+        if now.saturating_sub(since) < SETTLE_MS {
+            return false;
+        }
+        let count_only = without_count(&self.written) == without_count(line);
+        !(count_only && now.saturating_sub(self.written_ms) < COUNT_GAP_MS)
+    }
+}
+
+/// Every channel's [`Entry`], kept in `channel-topics.json`.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Book {
+    #[serde(default)]
+    pub channels: BTreeMap<String, Entry>,
+}
+
+impl Fleet {
+    fn load_topics(&self) -> Book {
+        serde_json::from_value(self.dir.read_json_or(FILE, serde_json::json!({}))).unwrap_or_default()
+    }
+
+    fn save_topics(&self, book: &Book) {
+        let value = serde_json::to_value(book).unwrap_or_default();
+        if let Err(e) = self.dir.write_json_atomic(FILE, &value) {
+            rlog("error", &format!("topics: could not write {FILE}: {e}"));
+        }
+    }
+
+    pub(crate) async fn drive_topics(self: Arc<Self>) {
+        let mut book = self.load_topics();
+        let mut tick = tokio::time::interval(ROUND);
+        loop {
+            tick.tick().await;
+            self.topic_round(&mut book, now_ms()).await;
+        }
+    }
+
+    /// One round: work out each wanted channel's line, and write those that are due.
+    pub(crate) async fn topic_round(self: &Arc<Self>, book: &mut Book, now: u64) {
+        let which = Which::of(self.setting(&KEY).as_deref());
+        if which == Which::Off {
+            return;
+        }
+        let mut changed = false;
+        for u in self.read_channel_uses().await.iter().filter(|u| which.wants(&u.channel)) {
+            let line = line(u);
+            let channel = u.channel.as_str();
+            let e = book.channels.entry(channel.to_string()).or_default();
+            // First sight: what is there now. Our own line from before a restart counts as written
+            if e.written.is_empty() && e.before_topic.is_none() && e.moved_ms == 0 {
+                let Ok((_, topic, purpose)) = self.api.channel_info(channel).await else {
+                    rlog("info", &format!("topics: could not read {channel}'s topic"));
+                    continue;
+                };
+                if is_ours(&topic) {
+                    e.written = topic;
+                    e.moved_ms = now;
+                } else {
+                    e.before_topic = Some(topic);
+                    e.before_purpose = Some(purpose);
+                }
+                changed = true;
+            }
+            if !e.due(&line, now) {
+                continue;
+            }
+            if e.moved_ms == 0 {
+                let (topic, purpose) = (e.before_topic.clone().unwrap_or_default(), e.before_purpose.clone().unwrap_or_default());
+                if let Some(to) = moved_purpose(&topic, &purpose).filter(|to| to != purpose.trim()) {
+                    if let Err(err) = self.api.set_channel_purpose(channel, &to).await {
+                        rlog("error", &format!("topics: could not move {channel}'s topic to its purpose: {err}"));
+                        continue;
+                    }
+                    rlog("info", &format!("topics: moved {channel}'s topic to its purpose"));
+                }
+                e.moved_ms = now;
+                changed = true;
+            }
+            if let Err(err) = self.api.set_channel_topic(channel, &line).await {
+                rlog("error", &format!("topics: could not write {channel}'s topic: {err}"));
+                continue;
+            }
+            if let Err(err) = self.api.delete_change_notices(channel).await {
+                rlog("info", &format!("topics: could not delete the change notice in {channel}: {err}"));
+            }
+            rlog("info", &format!("topics: {channel} → {line}"));
+            e.written = line;
+            e.written_ms = now;
+            e.pending = None;
+            changed = true;
+        }
+        if changed {
+            self.save_topics(book);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn use_of(online: bool, active: Option<u64>) -> ChannelUse {
+        ChannelUse {
+            channel: "C1".into(),
+            machine: "build-box".into(),
+            online,
+            folder: Some("/srv/app".into()),
+            account: "work".into(),
+            account_from: None,
+            active,
+            running_on: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_line_follows_the_owners_example() {
+        assert_eq!(
+            line(&use_of(true, Some(5))),
+            "machine: :large_green_circle: `build-box` / path: `/srv/app` / Account: `work` / Active Session: 5"
+        );
+        let away = ChannelUse { folder: None, ..use_of(false, None) };
+        assert_eq!(line(&away), "machine: :red_circle: `build-box` / path: `?` / Account: `work` / Active Session: ?");
+        assert!(is_ours(&line(&away)));
+        assert!(!is_ours("role=repo team=ops"));
+    }
+
+    #[test]
+    fn switched_by_the_setting() {
+        assert_eq!(Which::of(None), Which::Off);
+        assert_eq!(Which::of(Some("off")), Which::Off);
+        assert!(Which::of(Some("all")).wants("C9"));
+        let only = Which::of(Some("C1, C2"));
+        assert!(only.wants("C2") && !only.wants("C3"));
+    }
+
+    /// A line is written once it stayed the same for two minutes; a change of the count alone waits
+    /// ten minutes after the last write, a change of anything else does not.
+    #[test]
+    fn a_line_is_written_once_it_settles() {
+        let mut e = Entry::default();
+        let a = line(&use_of(true, Some(1)));
+        assert!(!e.due(&a, 0), "first seen");
+        assert!(!e.due(&a, 60_000), "one minute");
+        assert!(e.due(&a, 120_000), "settled");
+        e.written = a.clone();
+        e.written_ms = 120_000;
+        assert!(!e.due(&a, 180_000), "the same line is not written again");
+        // The count alone: settles, then waits for ten minutes after the last write
+        let b = line(&use_of(true, Some(2)));
+        assert!(!e.due(&b, 180_000));
+        assert!(!e.due(&b, 300_000), "settled, but only {} min after the write", (300_000 - 120_000) / 60_000);
+        assert!(e.due(&b, 720_000), "ten minutes after the write");
+        // A count that goes back before it settles is never written
+        let mut f = Entry { written: a.clone(), written_ms: 0, ..Default::default() };
+        assert!(!f.due(&b, 1_000_000));
+        assert!(!f.due(&a, 1_060_000));
+        assert!(f.pending.is_none());
+        // Anything else: as soon as it settles
+        let c = line(&use_of(false, None));
+        let mut g = Entry { written: a, written_ms: 1_000_000, ..Default::default() };
+        assert!(!g.due(&c, 1_000_000));
+        assert!(g.due(&c, 1_120_000));
+    }
+
+    #[test]
+    fn the_old_topic_moves_after_the_purpose() {
+        assert_eq!(moved_purpose("role=repo team=home", "").as_deref(), Some("role=repo team=home"));
+        assert_eq!(moved_purpose("role=repo team=pc nucbox", "the nucbox channel").as_deref(), Some("the nucbox channel role=repo team=pc nucbox"));
+        assert_eq!(moved_purpose("", "kept"), None);
+        assert_eq!(moved_purpose("machine: :red_circle: `x` / path: `?`", "kept"), None);
+    }
+
+    /// Both together longer than Slack's 250 characters: the purpose's own text with the topic's
+    /// tags in front; the topic's text goes (a copy is kept).
+    #[test]
+    fn a_topic_that_does_not_fit_keeps_only_its_tags() {
+        let topic = format!("role=repo team=work {}", "あ".repeat(100));
+        let purpose = "い".repeat(160);
+        let got = moved_purpose(&topic, &purpose).unwrap();
+        assert_eq!(got, format!("role=repo team=work {purpose}"));
+        // A purpose already holding a tag does not get it twice
+        let got = moved_purpose(&topic, &format!("{purpose} team=work")).unwrap();
+        assert_eq!(got, format!("role=repo {purpose} team=work"));
+        // Even that too long: cut to the limit
+        let got = moved_purpose(&topic, &"う".repeat(249)).unwrap();
+        assert_eq!(got.chars().count(), 250);
+        assert!(got.starts_with("role=repo team=work う") && got.ends_with('…'));
+    }
+}

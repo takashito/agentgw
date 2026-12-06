@@ -70,17 +70,6 @@ impl Bridge {
         // "where an agent without a route starts", a different thing, so don't mix them here
         let home = crate::state_dir::home_env().unwrap_or_default();
         // `self` cannot be carried into a 'static spawn — build the whole picture here and move it in.
-        // Count only **usable** pool entries (starting ones "don't exist yet"; given-up slots are already gone)
-        let waiting: Vec<(String, u64)> = self
-            .workers
-            .pool_entries()
-            .into_iter()
-            .filter(|(_, _, ready)| *ready)
-            .map(|(cwd, sid, _)| {
-                let idle = self.deps.agent.last_activity_ms(None, &sid).unwrap_or(0);
-                (cwd, idle)
-            })
-            .collect();
         // Every channel handed to this machine, plus any that has something running (DMs have no route)
         let mut ids: Vec<String> = self
             .access
@@ -112,7 +101,6 @@ impl Bridge {
                         .get(&channel_id)
                         .and_then(|r| r.warm)
                         .unwrap_or(false),
-                    warm: vec![], // filled in once every channel is known (see `seat_waiting`)
                     threads: mine,
                     folder,
                     name: None,
@@ -194,7 +182,6 @@ impl Bridge {
                                 folder: agent_home.clone(),
                                 warm_on: false,
                                 threads: vec![],
-                                warm: vec![],
                                 notices: false,
                             });
                         }
@@ -205,7 +192,6 @@ impl Bridge {
             for c in &mut channels {
                 c.notices = home_channel.as_deref() == Some(c.channel_id.as_str());
             }
-            seat_waiting(&mut channels, &waiting);
             let mut names: HashMap<String, Option<String>> = HashMap::new();
             for c in &mut channels {
                 for t in &mut c.threads {
@@ -772,22 +758,6 @@ pub struct StatusReport {
     pub channels: Vec<StatusChannel>,
 }
 
-/// Put each waiting agent under **one** channel. They are per folder, not per channel, so listing one
-/// under every channel in its folder showed the same agent several times (three `~` channels made one
-/// home agent look like three). It goes under a channel that asked for it (`warm on`), else the first in
-/// the list; an agent no listed channel works in is left out.
-fn seat_waiting(channels: &mut [StatusChannel], waiting: &[(String, u64)]) {
-    for (cwd, idle) in waiting {
-        let pick = channels
-            .iter()
-            .position(|c| c.folder == *cwd && c.warm_on)
-            .or_else(|| channels.iter().position(|c| c.folder == *cwd));
-        if let Some(i) = pick {
-            channels[i].warm.push(*idle);
-        }
-    }
-}
-
 /// One channel this machine handles.
 pub struct StatusChannel {
     pub channel_id: String,
@@ -799,8 +769,6 @@ pub struct StatusChannel {
     pub warm_on: bool,
     /// Only threads whose agents are **actually running**.
     pub threads: Vec<StatusThread>,
-    /// One per agent waiting in this channel's folder: when it last did anything (0 = unknown).
-    pub warm: Vec<u64>,
     /// Whether notices (online, offline, errors) go here.
     pub notices: bool,
 }
@@ -901,15 +869,25 @@ impl StatusReport {
         // so the heading looks glued to the body. A line with one full-width space survives as a tall line
         lines.push("　".to_string());
 
+        // **Only channels with a conversation running.** A channel with none said "no active threads"
+        // on a line of its own, and those lines outnumbered the rest (Owner, 2026-12-06: leave out what
+        // has no running session). An agent only waiting for work is not a conversation, so a channel
+        // with nothing else is left out too. Where each channel works is `route`'s answer
+        let active: Vec<&StatusChannel> = r.channels.iter().filter(|c| !c.threads.is_empty()).collect();
         if r.channels.is_empty() {
             lines.push(crate::t!(
                 "*My channels* — none yet",
                 "*このマシンのチャンネル* — まだありません"
             ));
+        } else if active.is_empty() {
+            lines.push(crate::t!(
+                "*My channels* — nothing running",
+                "*このマシンのチャンネル* — 動いている会話はありません"
+            ));
         } else {
             lines.push(crate::t!("*My channels*", "*このマシンのチャンネル*"));
         }
-        for (i, c) in r.channels.iter().enumerate() {
+        for (i, c) in active.into_iter().enumerate() {
             // Blank lines only **between** channels; right after the heading it looks detached
             if i > 0 {
                 lines.push(String::new());
@@ -941,20 +919,10 @@ impl StatusReport {
                 .iter()
                 .map(|t| (t.last_activity_ms, t.line(r.now_ms)))
                 .collect();
-            rows.extend(c.warm.iter().map(|idle| {
-                let label = crate::t!("waiting", "待機中");
-                let line = match StatusThread::idle_label(r.now_ms, *idle) {
-                    None => format!("　{label}"),
-                    Some(ago) => format!("`{ago}`　{label}"),
-                };
-                (*idle, line)
-            }));
-            if rows.is_empty() {
-                lines.push(crate::t!("　no active threads", "　動いているスレッドなし"));
-                continue;
-            }
+            // **Agents waiting for work are not listed** (Owner, 2026-12-06: only running sessions) —
+            // one is not anybody's conversation, and a channel's waiting agent showed under it for days
             rows.sort_by_key(|(idle, _)| *idle); // Longest idle first
-            // **Indented under their channel**, like "no active threads" above — they belong to the line
+            // **Indented under their channel** — they belong to the line
             // before them, and read as a list of their own without it. Slack keeps leading whitespace on
             // every line but a message's first
             lines.extend(rows.into_iter().map(|(_, line)| format!("　{line}")));
@@ -1170,40 +1138,6 @@ fn cd_refused(path: &str) -> String {
 mod tests {
     use super::*;
 
-    /// One home agent under three `~` channels showed up three times in `status`. Each agent is listed
-    /// once, under the channel that asked for it when one did.
-    #[test]
-    fn status_lists_each_waiting_agent_once() {
-        let ch = |id: &str, folder: &str, warm_on: bool| StatusChannel {
-            channel_id: id.into(),
-            name: None,
-            folder: folder.into(),
-            warm_on,
-            threads: vec![],
-            warm: vec![],
-            notices: false,
-        };
-        let mut channels = vec![
-            ch("C1", "/home", false),
-            ch("C2", "/home", true),
-            ch("C3", "/home", false),
-            ch("C4", "/repo", false),
-            ch("C5", "/repo", false),
-        ];
-        let waiting = vec![
-            ("/home".to_string(), 5),
-            ("/repo".to_string(), 7),
-            ("/nowhere".to_string(), 9),
-        ];
-        seat_waiting(&mut channels, &waiting);
-        let seats: Vec<(&str, Vec<u64>)> =
-            channels.iter().map(|c| (c.channel_id.as_str(), c.warm.clone())).collect();
-        assert_eq!(
-            seats,
-            vec![("C1", vec![]), ("C2", vec![5]), ("C3", vec![]), ("C4", vec![7]), ("C5", vec![])]
-        );
-    }
-
     #[test]
     fn idle_and_paths() {
         let _en = crate::i18n::pin(crate::i18n::Lang::En);
@@ -1247,8 +1181,8 @@ mod tests {
         }
     }
 
-    /// Every channel this machine handles, each with its folder and what is running in it: threads and
-    /// agents waiting. A channel with nothing running still shows — "where can I work" is the question.
+    /// The channels with something running, each with its folder and what runs in it: threads and
+    /// agents waiting. A channel with nothing running is left out (Owner, 2026-12-06).
     #[test]
     fn status_lists_each_channel_with_its_threads() {
         let r = StatusReport {
@@ -1265,7 +1199,6 @@ mod tests {
                         Some("<@UBOT> READMEを要約して"),
                         Some("https://s/p1"),
                     )],
-                    warm: vec![700_000],
                     notices: false,
                 },
                 StatusChannel {
@@ -1274,7 +1207,6 @@ mod tests {
                     folder: "/Users/t/dev/agentgw".into(),
                     warm_on: false,
                     threads: vec![],
-                    warm: vec![],
                     notices: true,
                 },
             ],
@@ -1284,16 +1216,36 @@ mod tests {
         assert!(out.contains("*My channels*\n"), "{out}");
         // Folder next to the channel, warm flag only where it is on
         assert!(out.contains("<#C1|general> · `~/dev/x` (warm on)\n"), "{out}");
-        // The notice channel says so
-        assert!(out.contains("<#C2|agentgw> · `~/dev/agentgw` (notices)\n"), "{out}");
-        // Longest idle first: the waiting agent (5m) above the thread (1m), both indented under
-        // their channel like "no active threads" is
-        assert!(
-            out.contains("　`5m ago`　waiting\n　`1m ago`　<https://s/p1|READMEを要約して>"),
-            "{out}"
-        );
+        // A channel with nothing running is not listed at all
+        assert!(!out.contains("C2"), "{out}");
+        // The thread indented under its channel; the agent waiting in the same channel is not listed
+        assert!(out.contains("(warm on)\n　`1m ago`　<https://s/p1|READMEを要約して>"), "{out}");
+        assert!(!out.contains("waiting"), "{out}");
         assert!(!out.contains("UBOT"), "{out}");
-        assert!(out.contains("\n　no active threads"), "{out}");
+        assert!(!out.contains("no active threads"), "{out}");
+    }
+
+    /// Channels exist but none has a conversation running — an agent only waiting for work is not
+    /// one: the heading says so instead of an empty list.
+    #[test]
+    fn status_says_nothing_runs_when_every_channel_is_idle() {
+        let _en = crate::i18n::pin(crate::i18n::Lang::En);
+        let r = StatusReport {
+            channels: vec![StatusChannel {
+                channel_id: "C9".into(),
+                name: Some("#quiet".into()),
+                folder: "/Users/t".into(),
+                warm_on: true,
+                threads: vec![],
+                notices: true,
+            }],
+            ..sample_report()
+        };
+        let out = r.render();
+        assert!(out.ends_with("*My channels* — nothing running"), "{out}");
+        assert!(!out.contains("C9") && !out.contains("waiting"), "{out}");
+        let _ja = crate::i18n::pin(crate::i18n::Lang::Ja);
+        assert!(r.render().ends_with("*このマシンのチャンネル* — 動いている会話はありません"));
     }
 
     /// A DM has no channel name of its own and no route; it still shows what is running.
@@ -1306,7 +1258,6 @@ mod tests {
                 folder: "/Users/t".into(),
                 warm_on: false,
                 threads: vec![thread("D1", "2.0", 0, None, None)],
-                warm: vec![],
                 notices: false,
             }],
             ..sample_report()

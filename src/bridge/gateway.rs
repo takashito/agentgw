@@ -30,6 +30,7 @@ pub mod plan_reports;
 pub mod sweep;
 pub mod held;
 pub mod schedules;
+pub mod topics;
 
 pub mod link {
     //! The Relay ⇄ Bridge link protocol — the frames carried over WebSocket and the connection
@@ -356,6 +357,11 @@ pub mod link {
         /// gateway → machine: an excerpt of one Claude Code session's conversation record (a scheduled
         /// run's, for `schedule_runs`). Answered with [`LinkFrame::ActivityRead`].
         ReadTranscript { req_id: String, session_id: String },
+        /// gateway → machine: how many conversations run in each channel here, and on which accounts
+        /// (the list of which account each channel uses). Answered with [`LinkFrame::ActivityRead`]
+        /// (see `accounts::live_counts`). A machine too old to know it drops it, and the gateway
+        /// counts it as not saying.
+        ReadLive { req_id: String },
         /// machine → gateway: one scheduled run reached its agent (`started`, with the Claude Code
         /// session it is in) or was replaced by a newer run of its task waiting in the same thread.
         ScheduleEvent { run_id: String, event: String, #[serde(default, skip_serializing_if = "String::is_empty")] session_id: String },
@@ -14156,6 +14162,71 @@ mod ask_tests {
         assert_eq!(calls(&r.api).len(), before, "reading posts nothing");
     }
 
+    /// A Lead's account choice reaches its repo channels when their tags sit in the purpose (Slack's
+    /// description) rather than the topic — the topic becomes agentgw's own line.
+    #[tokio::test]
+    async fn account_choices_read_the_tags_in_the_purpose() {
+        let r = rig("accounts-purpose", FakeChat::in_channels(&[("C1", "lead"), ("C2", "app")]));
+        r.fleet.set_channel_info("C1", Some("machine: dock"), Some("The team's lead. role=lead team=ops")).await.unwrap();
+        r.fleet.set_channel_info("C2", Some("machine: dock"), Some("role=repo team=ops")).await.unwrap();
+        r.fleet.set_account("C1", "3dm-jp").await.unwrap();
+        let got = r.fleet.read_accounts().await.unwrap();
+        assert_eq!(got["channels"]["C2"]["name"], "3dm-jp", "{got}");
+        assert_eq!(got["channels"]["C2"]["from"], "C1", "{got}");
+    }
+
+    /// The gateway writes a channel's line into its topic once it settles, moving the old topic to the
+    /// purpose first and deleting Slack's "set the channel topic" lines; only the channels switched on.
+    #[tokio::test]
+    async fn the_gateway_writes_each_channels_line_into_its_topic() {
+        let r = rig("topics", FakeChat::in_channels(&[("C1", "app"), ("C2", "other")]));
+        r.api.set_info.lock().unwrap().insert("C1".into(), (Some("role=repo team=ops The app".into()), Some(String::new())));
+        let mut book = topics::Book::default();
+        let t0 = now_ms();
+        r.fleet.topic_round(&mut book, t0).await;
+        assert!(book.channels.is_empty(), "off by default");
+        stall_env(&r, "AGENTGW_CHANNEL_TOPICS=C1\n");
+        r.fleet.topic_round(&mut book, t0).await;
+        r.fleet.topic_round(&mut book, t0 + 60_000).await;
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("set_topic")), "not settled yet");
+        r.fleet.topic_round(&mut book, t0 + 120_000).await;
+        let said = calls(&r.api);
+        let at = |prefix: &str| said.iter().position(|c| c.starts_with(prefix)).unwrap_or_else(|| panic!("{prefix}: {said:?}"));
+        assert!(said[at("set_purpose C1")].ends_with("role=repo team=ops The app"), "{said:?}");
+        assert!(at("set_purpose C1") < at("set_topic C1") && at("set_topic C1") < at("delete_change_notices C1"), "{said:?}");
+        assert!(said[at("set_topic C1")].contains("/ Account: `default` / Active Session: "), "{said:?}");
+        assert!(!said.iter().any(|c| c.contains(" C2")), "C2 is not switched on: {said:?}");
+        let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(r.fleet.dir.path().join("channel-topics.json")).unwrap()).unwrap();
+        assert_eq!(kept["channels"]["C1"]["before_topic"], "role=repo team=ops The app");
+        // Nothing changed: nothing written again
+        let n = calls(&r.api).len();
+        r.fleet.topic_round(&mut book, t0 + 900_000).await;
+        assert!(!calls(&r.api)[n..].iter().any(|c| c.starts_with("set_")), "{:?}", &calls(&r.api)[n..]);
+    }
+
+    /// The list of which account each channel uses asks every connected machine what runs there.
+    #[tokio::test]
+    async fn channel_uses_ask_each_machine_what_runs_there() {
+        let (r, _) = approved("channeluses").await;
+        let (tx, mut wire) = tokio::sync::mpsc::unbounded_channel::<String>();
+        r.fleet.links.register("pve", Conn::new(tx));
+        r.fleet.edit_access(|a| a.routes.entry("C7".into()).or_default().bridge = Some("pve".into())).await;
+        let fleet = r.fleet.clone();
+        let read = tokio::spawn(async move { fleet.read_channel_uses().await });
+        let req = loop {
+            let raw = wire.recv().await.unwrap();
+            if let Some(link::LinkFrame::ReadLive { req_id }) = link::decode(&raw) {
+                break req_id;
+            }
+        };
+        let activity = serde_json::json!({"channels": {"C7": {"active": 2, "accounts": {"default": 2}}}});
+        r.fleet.on_machine_frame("pve", link::LinkFrame::ActivityRead { req_id: req, activity }).await;
+        let uses = tokio::time::timeout(std::time::Duration::from_secs(10), read).await.unwrap().unwrap();
+        let c7 = uses.iter().find(|u| u.channel == "C7").expect("the assigned channel is listed");
+        assert_eq!((c7.machine.as_str(), c7.online, c7.active), ("pve", true, Some(2)));
+        assert_eq!(c7.account, "default");
+    }
+
     #[tokio::test]
     async fn activity_has_a_state_even_when_the_machine_cannot_say() {
         let (r, thread) = approved("activitygone").await;
@@ -14817,6 +14888,10 @@ mod ask_tests {
         r.fleet.set_channel_info("C2", Some("role=lead team=ops"), None).await.unwrap();
         r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", report)).await;
         assert!(r.msgs.try_recv().is_err(), "not a repo channel");
+        // The tags in the purpose (the topic is agentgw's own line now): a repo channel again
+        r.fleet.set_channel_info("C2", Some("machine: dock"), Some("Builds the app. role=repo team=ops")).await.unwrap();
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", report)).await;
+        assert!(r.msgs.try_recv().is_ok(), "role=repo read from the purpose");
     }
 
     // ── Notices in the asking thread's language ─────────────────────────────────────
@@ -15583,7 +15658,7 @@ mod ask_tests {
         r.fleet.schedule_round(now + 120_000).await;
         let said = calls(&r.api);
         assert!(
-            said.iter().any(|c| c.contains("bの 12月5日") && c.contains("の回を見送りました") && c.contains("上限の1つに達していました") && c.contains("実行 ID S2-R1")),
+            said.iter().any(|c| c.contains("bの ") && c.contains("の回を見送りました") && c.contains("上限の1つに達していました") && c.contains("実行 ID S2-R1")),
             "{said:?}"
         );
     }

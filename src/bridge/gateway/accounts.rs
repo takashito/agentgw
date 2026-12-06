@@ -21,12 +21,15 @@ pub struct ChannelRow {
     pub id: String,
     pub name: String,
     pub topic: String,
+    /// Slack's "description". The tags may sit here as well as in the topic: agentgw writes the
+    /// topic itself (`topics`), and they move here.
+    pub purpose: String,
 }
 
 impl ChannelRow {
     /// The value of tag `key=` in the topic (`role=lead team=ops` → `team` → `ops`), lowercased.
     pub fn tag(&self, key: &str) -> Option<String> {
-        self.topic.split_whitespace().find_map(|w| {
+        self.topic.split_whitespace().chain(self.purpose.split_whitespace()).find_map(|w| {
             let (k, v) = w.split_once('=')?;
             (k.eq_ignore_ascii_case(key) && !v.is_empty()).then(|| v.to_ascii_lowercase())
         })
@@ -72,6 +75,111 @@ pub fn effective(
     out
 }
 
+// ── Which account each channel uses, and how many conversations run in it ─────────────────────
+
+/// One channel in the list of which account each channel uses (`route`'s answer, or the
+/// channel's topic — how it is shown is decided elsewhere).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelUse {
+    pub channel: String,
+    /// The machine its work runs on (the gateway when none is assigned).
+    pub machine: String,
+    pub online: bool,
+    /// Its folder on that machine: its own, else the machine's home. `None` = not known yet.
+    pub folder: Option<String>,
+    /// The account its new conversations use (`default` when none was chosen).
+    pub account: String,
+    /// The Lead channel's name when the account came from it.
+    pub account_from: Option<String>,
+    /// Conversations running in it now. `None` = its machine did not say (offline, too old to
+    /// know the question, or no answer in time) — not the same as none running.
+    pub active: Option<u64>,
+    /// The accounts those conversations are on, with how many on each. Differs from `account`
+    /// only for a conversation the switch has not restarted yet.
+    pub running_on: BTreeMap<String, u64>,
+}
+
+/// A machine's answer to [`link::LinkFrame::ReadLive`]: for each channel with a conversation
+/// running, how many and on which accounts — `{"channels": {<id>: {"active": n, "accounts": {<name>: n}}}}`.
+/// `alive(session_id)` says whether that conversation's process is running (the real thing, not the record).
+pub fn live_counts(threads: &crate::bridge::state::Threads, alive: &dyn Fn(&str) -> bool) -> serde_json::Value {
+    let mut out: BTreeMap<String, (u64, BTreeMap<String, u64>)> = BTreeMap::new();
+    for e in threads.entries.values() {
+        let (Some(channel), Some(sid)) = (e.channel_id.as_deref(), e.agent_id.as_deref()) else { continue };
+        if !alive(sid) {
+            continue;
+        }
+        let account = e.account.clone().unwrap_or_else(|| crate::accounts::DEFAULT.to_string());
+        let row = out.entry(channel.to_string()).or_default();
+        row.0 += 1;
+        *row.1.entry(account).or_default() += 1;
+    }
+    let channels: serde_json::Map<String, serde_json::Value> = out
+        .into_iter()
+        .map(|(ch, (n, accounts))| (ch, serde_json::json!({"active": n, "accounts": accounts})))
+        .collect();
+    serde_json::json!({"channels": channels})
+}
+
+/// Every channel the gateway knows (assigned, or the bot is in it), in id order, with its machine,
+/// folder, account and running conversations. A pure function: `live` is each machine's
+/// [`live_counts`] answer, and a machine missing from it did not answer.
+pub fn channel_uses(
+    access: &crate::bridge::state::Access,
+    connected: &[String],
+    self_id: &str,
+    homes: &std::collections::HashMap<String, String>,
+    in_slack: &[String],
+    effective: &serde_json::Map<String, serde_json::Value>,
+    live: &std::collections::HashMap<String, serde_json::Value>,
+) -> Vec<ChannelUse> {
+    let mut ids: Vec<&str> = access.routes.keys().map(String::as_str).collect();
+    for ch in in_slack {
+        if !ids.contains(&ch.as_str()) {
+            ids.push(ch);
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids.into_iter()
+        .map(|ch| {
+            let route = access.routes.get(ch);
+            let machine = route.and_then(|r| r.bridge.clone()).unwrap_or_else(|| self_id.to_string());
+            let folder = route
+                .and_then(|r| r.repo_path.clone())
+                .filter(|p| !p.is_empty())
+                .or_else(|| homes.get(&machine).cloned());
+            let chosen = effective.get(ch);
+            let account = chosen
+                .and_then(|v| v["name"].as_str())
+                .unwrap_or(crate::accounts::DEFAULT)
+                .to_string();
+            let account_from = chosen
+                .and_then(|v| v["from_name"].as_str())
+                .filter(|n| !n.is_empty())
+                .map(str::to_string);
+            // A machine that answered and has nothing running here: 0, not unknown
+            let said = live.get(&machine);
+            let here = said.map(|v| &v["channels"][ch]);
+            let active = said.map(|_| here.and_then(|v| v["active"].as_u64()).unwrap_or(0));
+            let running_on = here
+                .and_then(|v| v["accounts"].as_object())
+                .map(|m| m.iter().filter_map(|(k, n)| Some((k.clone(), n.as_u64()?))).collect())
+                .unwrap_or_default();
+            ChannelUse {
+                channel: ch.to_string(),
+                online: super::is_here(&machine, self_id, connected),
+                machine,
+                folder,
+                account,
+                account_from,
+                active,
+                running_on,
+            }
+        })
+        .collect()
+}
+
 impl Fleet {
     fn chosen_accounts(&self) -> BTreeMap<String, String> {
         let v = self.dir.read_json_or(FILE, serde_json::json!({}));
@@ -100,14 +208,17 @@ impl Fleet {
             let (api, id) = (self.api.clone(), id.clone());
             reading.spawn(async move { (i, api.channel_info(&id).await.ok()) });
         }
-        let mut topics: Vec<Option<String>> = vec![None; channels.len()];
+        let mut infos: Vec<Option<(String, String)>> = vec![None; channels.len()];
         while let Some(Ok((i, info))) = reading.join_next().await {
-            topics[i] = info.map(|(_, topic, _)| topic);
+            infos[i] = info.map(|(_, topic, purpose)| (topic, purpose));
         }
         let rows: Vec<ChannelRow> = channels
             .into_iter()
-            .zip(topics)
-            .map(|((id, name), topic)| ChannelRow { id, name, topic: topic.unwrap_or_default() })
+            .zip(infos)
+            .map(|((id, name), info)| {
+                let (topic, purpose) = info.unwrap_or_default();
+                ChannelRow { id, name, topic, purpose }
+            })
             .collect();
         *self.channel_rows.lock().await = (now, rows.clone());
         rows
@@ -123,6 +234,42 @@ impl Fleet {
         let rows = self.channel_rows(false).await;
         let machine_of = self.machine_of_channel();
         Ok(serde_json::json!({"channels": effective(&rows, &self.chosen_accounts(), &machine_of)}))
+    }
+
+    /// [`channel_uses`] with what only the gateway can gather: the channels and their accounts,
+    /// and each online machine's running conversations, asked of all of them at once (a machine
+    /// that does not answer within 5 seconds counts as not saying).
+    pub(crate) async fn read_channel_uses(self: &std::sync::Arc<Self>) -> Vec<ChannelUse> {
+        let rows = self.channel_rows(false).await;
+        let in_slack: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let effective = {
+            let machine_of = self.machine_of_channel();
+            effective(&rows, &self.chosen_accounts(), &machine_of)
+        };
+        let access = self.access();
+        let connected = self.links.connected();
+        let mut machines: Vec<String> = connected.clone();
+        machines.push(self.self_id.clone());
+        machines.sort();
+        machines.dedup();
+        let mut asking = tokio::task::JoinSet::new();
+        for m in machines {
+            let fleet = self.clone();
+            asking.spawn(async move {
+                let got = fleet.read_on(&m, |req_id| link::LinkFrame::ReadLive { req_id }).await;
+                (m, got)
+            });
+        }
+        let mut live = std::collections::HashMap::new();
+        while let Some(Ok((m, got))) = asking.join_next().await {
+            match got {
+                Some(v) if v["channels"].is_object() => {
+                    live.insert(m, v);
+                }
+                _ => rlog("info", &format!("accounts: {m} did not say which conversations run")),
+            }
+        }
+        channel_uses(&access, &connected, &self.self_id, &self.homes().await, &in_slack, &effective, &live)
     }
 
     /// `account <name>` in `channel`: remember it. Answers with what the machine needs to say what
@@ -167,7 +314,7 @@ mod tests {
     use super::*;
 
     fn row(id: &str, topic: &str) -> ChannelRow {
-        ChannelRow { id: id.into(), name: format!("n{id}"), topic: topic.into() }
+        ChannelRow { id: id.into(), name: format!("n{id}"), topic: topic.into(), purpose: String::new() }
     }
 
     #[test]
@@ -195,11 +342,76 @@ mod tests {
         assert_eq!(m["X"]["name"], "eu");
     }
 
+    fn entry(channel: &str, sid: &str, account: Option<&str>) -> crate::bridge::state::ThreadEntry {
+        crate::bridge::state::ThreadEntry {
+            channel_id: Some(channel.into()),
+            agent_id: Some(sid.into()),
+            account: account.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    /// Only conversations whose process runs are counted, per channel and per account; a thread
+    /// with no agent recorded is not one.
+    #[test]
+    fn live_counts_count_running_conversations_per_channel_and_account() {
+        let mut t = crate::bridge::state::Threads::default();
+        t.entries.insert("1.0".into(), entry("C1", "s1", None));
+        t.entries.insert("2.0".into(), entry("C1", "s2", Some("3dm-jp")));
+        t.entries.insert("3.0".into(), entry("C1", "s3", None));
+        t.entries.insert("4.0".into(), entry("C2", "dead", None));
+        t.entries.insert("5.0".into(), crate::bridge::state::ThreadEntry { channel_id: Some("C3".into()), ..Default::default() });
+        let v = live_counts(&t, &|sid| sid != "dead");
+        assert_eq!(
+            v,
+            serde_json::json!({"channels": {"C1": {"active": 3, "accounts": {"default": 2, "3dm-jp": 1}}}})
+        );
+    }
+
+    /// Each channel gets its machine, folder (its own, else the machine's home), account (chosen,
+    /// inherited from its Lead, or default) and running conversations — 0 when its machine answered
+    /// with nothing there, unknown when the machine did not answer.
+    #[test]
+    fn channel_uses_put_account_and_running_conversations_on_each_channel() {
+        let mut access = crate::bridge::state::Access::default();
+        for (ch, machine, path) in [("C1", "dock", Some("/srv/a")), ("C2", "pve", None), ("C3", "win", Some("C:\\x"))] {
+            let r = access.routes.entry(ch.to_string()).or_default();
+            r.bridge = Some(machine.to_string());
+            r.repo_path = path.map(str::to_string);
+        }
+        let homes: std::collections::HashMap<String, String> =
+            [("pve".to_string(), "/root".to_string()), ("dock".to_string(), "/home/t".to_string())].into();
+        let mut effective = serde_json::Map::new();
+        effective.insert("C1".into(), serde_json::json!({"name": "3dm-jp", "from_name": ""}));
+        effective.insert("C2".into(), serde_json::json!({"name": "3dm-eu", "from_name": "cos-hq"}));
+        let live: std::collections::HashMap<String, serde_json::Value> = [
+            ("dock".to_string(), serde_json::json!({"channels": {"C1": {"active": 2, "accounts": {"3dm-jp": 1, "default": 1}}}})),
+            ("pve".to_string(), serde_json::json!({"channels": {}})),
+        ]
+        .into();
+        let uses = channel_uses(&access, &["pve".into()], "dock", &homes, &["C1".into(), "C4".into()], &effective, &live);
+        let ids: Vec<&str> = uses.iter().map(|u| u.channel.as_str()).collect();
+        assert_eq!(ids, ["C1", "C2", "C3", "C4"]);
+        let c1 = &uses[0];
+        assert_eq!((c1.machine.as_str(), c1.online, c1.folder.as_deref()), ("dock", true, Some("/srv/a")));
+        assert_eq!((c1.account.as_str(), c1.account_from.as_deref(), c1.active), ("3dm-jp", None, Some(2)));
+        assert_eq!(c1.running_on, [("3dm-jp".to_string(), 1), ("default".to_string(), 1)].into());
+        let c2 = &uses[1];
+        assert_eq!((c2.folder.as_deref(), c2.account.as_str(), c2.account_from.as_deref()), (Some("/root"), "3dm-eu", Some("cos-hq")));
+        assert_eq!(c2.active, Some(0), "pve answered: nothing runs there");
+        let c3 = &uses[2];
+        assert_eq!((c3.online, c3.account.as_str(), c3.active), (false, "default", None), "win is offline: not known");
+        let c4 = &uses[3];
+        assert_eq!((c4.machine.as_str(), c4.folder.as_deref(), c4.active), ("dock", Some("/home/t"), Some(0)), "unassigned = the gateway");
+    }
+
     #[test]
     fn tags_are_read_case_blind() {
         let r = row("A", "ROLE=Lead Team=Ops");
         assert_eq!(r.tag("role").as_deref(), Some("lead"));
         assert_eq!(r.tag("team").as_deref(), Some("ops"));
         assert_eq!(r.tag("linear"), None);
+        let moved = ChannelRow { purpose: "The team's lead. role=lead team=ops".into(), ..row("B", "machine: dock") };
+        assert_eq!(moved.tag("role").as_deref(), Some("lead"), "read from the purpose too");
     }
 }

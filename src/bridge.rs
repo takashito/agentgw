@@ -1466,6 +1466,7 @@ impl Bridge {
             tokio::spawn(fleet.clone().drive_sweep());
             tokio::spawn(fleet.clone().drive_schedules());
             tokio::spawn(fleet.clone().drive_boards());
+            tokio::spawn(fleet.clone().drive_topics());
             // Stops owed to the gateway's own threads from before a restart (a machine's go out when
             // it reports in)
             tokio::spawn({
@@ -2404,6 +2405,16 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
                 Ok(v) => v,
                 Err(e) => serde_json::json!({"error": e}),
             };
+            let _ = up.send(crate::bridge::gateway::link::LinkFrame::ActivityRead { req_id, activity });
+        }
+        // The list of which account each channel uses: the gateway asks what runs here
+        machine::FromRelay::ReadLive { req_id } => {
+            let threads = bridge::Threads::load(dir);
+            let alive = |sid: &str| match &agent {
+                Some(agent) => agent.pid_of(None, &crate::agent::SessionId::from(sid.to_string()).window_name()).is_some(),
+                None => false,
+            };
+            let activity = crate::bridge::gateway::accounts::live_counts(&threads, &alive);
             let _ = up.send(crate::bridge::gateway::link::LinkFrame::ActivityRead { req_id, activity });
         }
         // `thread_activity`: the gateway asks what one of this machine's threads is doing
@@ -7845,8 +7856,9 @@ mod tests {
         );
     }
 
-    /// The gateway handles every channel nobody was assigned, so its status lists the channels the bot
-    /// is in — until someone types in one, there is nothing else to learn it from.
+    /// The gateway handles every channel nobody was assigned, so its status looks at the channels the
+    /// bot is in — but lists only those with something running (Owner, 2026-12-06), so with nothing
+    /// running anywhere it says so in the heading.
     #[tokio::test]
     async fn the_gateway_lists_the_channels_the_bot_is_in() {
         let (d, slack, _agent, _clock) = flow_deps("status-bot-channels");
@@ -7861,8 +7873,8 @@ mod tests {
         b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> status")).await;
         settle().await;
         let out = slack.calls().join("\n");
-        assert!(out.contains("<#C_LAN"), "a channel nobody was assigned is the gateway's: {out}");
-        assert!(out.contains("(notices)"), "the notice channel says so: {out}");
+        assert!(out.contains("*My channels* — nothing running"), "{out}");
+        assert!(!out.contains("<#C_LAN"), "an idle channel is left out: {out}");
         assert!(!out.contains("C_THEIRS"), "a channel handed to another machine is not ours: {out}");
     }
 

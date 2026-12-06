@@ -1329,6 +1329,18 @@ impl crate::chat::Chat for Api {
         let req = SlackApiConversationsSetPurposeRequest::new(channel.into(), purpose.to_string());
         self.client.open_session(&self.token).conversations_set_purpose(&req).await.map(|_| ()).map_err(|e| e.to_string())
     }
+    async fn delete_change_notices(&self, channel: &str) -> Result<usize, String> {
+        let page = self.get_json("conversations.history", &[("channel", channel), ("limit", "5")]).await?;
+        let mut gone = 0;
+        // A person's change is theirs to keep: Slack refuses the bot's delete of it, which is fine
+        for m in messages_of(&page).filter(|m| matches!(str_of(m, "subtype"), Some("channel_topic" | "channel_purpose"))) {
+            let Some(ts) = str_of(m, "ts") else { continue };
+            if Api::delete_message(self, channel, ts).await.is_ok() {
+                gone += 1;
+            }
+        }
+        Ok(gone)
+    }
     async fn create_channel(&self, name: &str) -> Result<String, String> {
         let req = SlackApiConversationsCreateRequest::new(name.to_string()).with_is_private(false);
         let res = self.client.open_session(&self.token).conversations_create(&req).await.map_err(|e| e.to_string())?;
