@@ -5013,7 +5013,8 @@ mod tests {
         assert!(
             slack
                 .calls()
-                .contains(&format!("update C1 {prompt_ts} ✅ `Bash` — allowed by <@U_OWNER>")),
+                // The command stays under the answer, so the thread can tell what was allowed
+                .contains(&format!("update_md C1 {prompt_ts} ✅ `Bash` — allowed by <@U_OWNER>\n• Runs:\n```cargo test```")),
             "{:?}",
             slack.calls()
         );
