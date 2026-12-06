@@ -241,7 +241,8 @@ impl Api {
         } else {
             crate::t!("Allow in this channel", "このチャンネルで許可")
         };
-        let allow_label = crate::t!("Allow", "許可");
+        // "Once" against the two that remember: a bare "Allow" did not say how far it reached
+        let allow_label = crate::t!("Allow once", "今回だけ許可");
         let thread_label = crate::t!("Allow in this thread", "このスレッドで許可");
         let deny_label = crate::t!("Deny", "拒否");
         let fallback = crate::t!("Permission requested: {tool_name}", "許可の確認: {tool_name}");
