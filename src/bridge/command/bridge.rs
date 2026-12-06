@@ -112,15 +112,8 @@ impl Bridge {
                 }
             })
             .collect();
-        // The gateway handles every channel nobody was assigned, so it asks Slack which ones the bot is in
-        let gateway_fills_in = self.machines_now.is_some();
-        let assigned_elsewhere: Vec<String> = self
-            .access
-            .routes
-            .iter()
-            .filter(|(_, r)| r.bridge.as_deref().is_some_and(|b| b != self.machine_name))
-            .map(|(ch, _)| ch.clone())
-            .collect();
+        // The gateway no longer asks Slack for every channel the bot is in: only channels with a
+        // session running are shown, and each of those is already here through its thread
         let home_channel = self.access.home_channel.clone();
         // Busy channels first, then by id — the same shape every time it is asked
         channels.sort_by(|a, b| {
@@ -170,35 +163,13 @@ impl Bridge {
                 session_id: None,
                 thread_key: Some(key.clone()),
             };
-            // Resolve each channel name only once (one conversation can have many threads)
-            if gateway_fills_in {
-                match slack.bot_channels().await {
-                    Ok(in_slack) => {
-                        for (id, name) in in_slack {
-                            if assigned_elsewhere.contains(&id)
-                                || channels.iter().any(|c| c.channel_id == id)
-                            {
-                                continue;
-                            }
-                            channels.push(StatusChannel {
-                                channel_id: id,
-                                name: (!name.is_empty()).then(|| format!("#{name}")),
-                                folder: agent_home.clone(),
-                                warm_on: false,
-                                threads: vec![],
-                                notices: false,
-                            });
-                        }
-                    }
-                    Err(e) => ctx.error("bridge", &format!("status: could not list the bot's channels: {e}")),
-                }
-            }
             for c in &mut channels {
                 c.notices = home_channel.as_deref() == Some(c.channel_id.as_str());
             }
             // **All the lookups go out at once**, with the memory read beside them. One after another
             // they were a round trip each (about 30 on the gateway: 3.9 s); together they take about
-            // the longest one. A channel the bot list already named is not asked again
+            // the longest one. Only what is shown is looked up — a channel with no session running is
+            // left out of the answer — and a link or name already known is not asked again
             let links = futures_util::future::join_all(channels.iter().flat_map(|c| c.threads.iter()).map(|t| {
                 let (slack, ctx) = (&slack, &ctx);
                 async move {
@@ -207,8 +178,8 @@ impl Bridge {
                     }).ok()
                 }
             }));
-            let mut unnamed: Vec<String> = channels.iter().filter(|c| c.name.is_none()).map(|c| c.channel_id.clone()).collect();
-            unnamed.dedup();
+            let unnamed: Vec<String> =
+                channels.iter().filter(|c| !c.threads.is_empty()).map(|c| c.channel_id.clone()).collect();
             let names = futures_util::future::join_all(unnamed.iter().map(|id| {
                 let slack = &slack;
                 async move { (id.clone(), slack.channel_display_name(id).await) }
