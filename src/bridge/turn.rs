@@ -4473,16 +4473,17 @@ pub async fn execute_ask_tool(
         let Some(conf_id) = opt("confirmation_id") else {
             return Err("confirmation_id is required".into());
         };
-        let allow = match opt("decision").as_deref() {
-            Some("allow") => true,
-            Some("deny") => false,
-            _ => return Err("decision must be allow or deny".into()),
+        let (allow, escalate) = match opt("decision").as_deref() {
+            Some("allow") => (true, false),
+            Some("deny") => (false, false),
+            Some("escalate") => (false, true),
+            _ => return Err("decision must be allow, deny or escalate".into()),
         };
         let Some(reason) = opt("reason") else {
             return Err("reason is required: it is kept in the record".into());
         };
         let out = ask
-            .ask(|req_id| LinkFrame::AnswerPermission { req_id, from_channel, from_thread, conf_id, allow, reason })
+            .ask(|req_id| LinkFrame::AnswerPermission { req_id, from_channel, from_thread, conf_id, allow, escalate, reason })
             .await?;
         return Ok(out.to_string());
     }
