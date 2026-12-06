@@ -14749,7 +14749,9 @@ mod ask_tests {
             let mut s = perm_ask(&thread, "p2", first, Class::Owner);
             if let link::LinkFrame::PermAsk { tool, input, .. } = &mut s {
                 *tool = String::new();
-                *input = serde_json::json!({"screen": ["Bash command", "Check the LSB name", "g=/etc/lsb-release; head -1 $g"]});
+                // As the real screen of 2026-12-06 18:59 JST showed it: heading, purpose, command
+                let purpose = if lang == crate::i18n::Lang::Ja { "agentgw が起動時に渡す設定の作り方を読む" } else { "Read how agentgw builds the settings it passes at start" };
+                *input = serde_json::json!({"screen": ["Bash command", purpose, "sed -n 1640,1675p /mnt/dev/agentgw/src/bridge.rs"]});
             }
             r.fleet.on_machine_frame("parent", s).await;
             r.fleet.answer_permission("parent", "C1", ts, "p2", false, true, "a screen confirmation").await.unwrap();
@@ -14766,14 +14768,24 @@ mod ask_tests {
                 crate::i18n::Lang::Ja => {
                     assert!(read.contains("許可すると読むファイル: `/mnt/dev/3dm-ms365/out/before.png`"), "{read}");
                     assert!(read.contains("何のための作業か: Compare the before and after screenshots"), "{read}");
-                    assert!(screen.contains("しようとしていること(Claude Code の画面のまま):"), "{screen}");
-                    assert!(screen.contains("`g=/etc/lsb-release; head -1 $g`"), "{screen}");
+                    for part in ["何のための作業か: agentgw が起動時に渡す設定の作り方を読む",
+                                 "流すコマンド: `sed -n 1640,1675p /mnt/dev/agentgw/src/bridge.rs` ",
+                                 "許可すると: このコマンドを1回だけ流し、作業フォルダの外にある `/mnt/dev/agentgw/src/bridge.rs` を読みます"] {
+                        assert!(screen.contains(part), "missing {part}: {screen}");
+                    }
                 }
                 _ => {
                     assert!(read.contains("If you allow, it reads the file: `/mnt/dev/3dm-ms365/out/before.png`"), "{read}");
-                    assert!(screen.contains("What it wants to do (as Claude Code's screen shows it):"), "{screen}");
-                    assert!(screen.contains("`g=/etc/lsb-release; head -1 $g`"), "{screen}");
+                    for part in ["What it is for: Read how agentgw builds the settings it passes at start",
+                                 "The command it runs: `sed -n 1640,1675p /mnt/dev/agentgw/src/bridge.rs` ",
+                                 "If you allow: it runs this command once, and reads `/mnt/dev/agentgw/src/bridge.rs` outside its work folder"] {
+                        assert!(screen.contains(part), "missing {part}: {screen}");
+                    }
                 }
+            }
+            // The screen's own English is not shown: its heading, the setting's name, the kind line
+            for word in ["Bash command", "Reads outside", "permissions.", "画面のまま"] {
+                assert!(!screen.contains(word), "{word}: {screen}");
             }
         }
     }
