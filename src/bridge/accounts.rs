@@ -561,7 +561,7 @@ fn one_account_text(machine: &str) -> String {
 
 /// One account in `account`'s list, as one block's text:
 /// `*default* tito@…` and under it one indented line per limit,
-/// `*5時間*  <bar> 13% 使用 - 12/06 16:30 JST にリセット (このペースだと … ごろに上限に達します)`.
+/// `` `5時間        <bar>` 13% 使用 - 12/06 16:30 JST にリセット (このペースだと … ごろに上限に達します)``.
 /// `seen` holds the emails of the accounts above it: a later account on the same Claude account is
 /// its heading only, saying its usage is that one's. A `default` never signed in, a signed-out account and one whose sign-in could not be read
 /// are a single line.
@@ -619,9 +619,13 @@ pub(crate) fn account_block_text(
     match limits {
         None => lines.push(format!("\u{2003}{}", crate::t!("usage couldn't be read", "利用量を読み取れませんでした"))),
         Some(limits) => {
-            let widest = limits.iter().map(|l| label_width(&l.label)).fold(0.0, f64::max);
+            // The name inside the bar's code span: there every Latin letter and space is one
+            // fixed width, and the names differ only in Latin letters (`5時間` / `1週間(Fable)`), so
+            // padding to the same number of letters lines the bars up whatever a Japanese letter's width
+            let widest = limits.iter().map(|l| l.label.chars().count()).max().unwrap_or(0);
             for l in &limits {
-                let mut line = format!("\u{2003}*{}*{} `{}` {}", l.label, pad_to(widest - label_width(&l.label)), l.bar, l.used_line(true));
+                let pad = " ".repeat(widest - l.label.chars().count() + 1);
+                let mut line = format!("\u{2003}`{}{pad}{}` {}", l.label, l.bar, l.used_line(true));
                 if let Some(when) = &l.hit {
                     line.push_str(&crate::t!(" (expected to reach limit at {when})", " (このペースだと {when} ごろに上限に達します)"));
                 }
@@ -630,19 +634,6 @@ pub(crate) fn account_block_text(
         }
     }
     lines.join("\n")
-}
-
-/// About how wide a limit's name is in Slack's text font, in em: a Japanese letter is one, a
-/// Latin letter, digit or bracket about half.
-fn label_width(label: &str) -> f64 {
-    label.chars().map(|c| if c.is_ascii() { 0.55 } else { 1.0 }).sum()
-}
-
-/// Space of about `em` wide, so the bars after names of different widths line up: ideographic
-/// spaces (one em) and en spaces (half), at least one en space.
-fn pad_to(em: f64) -> String {
-    let halves = ((em * 2.0).round() as usize).max(0) + 1;
-    "\u{3000}".repeat(halves / 2) + &"\u{2002}".repeat(halves % 2)
 }
 
 /// Short names of `/usage`'s rows: `5-hour` / `weekly` / `weekly (Fable)`.

@@ -8604,11 +8604,46 @@ mod tests {
         assert!(texts[1].starts_with("test-machine のアカウント・"), "{texts:?}");
         assert_eq!(texts[2], "*default* サインイン: まだです");
         // One block per account: a heading and one indented line per limit, the bars lined up
-        assert_eq!(texts[3], "*3dm-eu*\n\u{2003}*5時間*\u{2002} `███░░░░░░░░░░░░░░░░░░░░░` 14% 使用\n\u{2003}*1週間*\u{2002} `████░░░░░░░░░░░░░░░░░░░░` 15% 使用");
+        assert_eq!(texts[3], "*3dm-eu*\n\u{2003}`5時間 ███░░░░░░░░░░░░░░░░░░░░░` 14% 使用\n\u{2003}`1週間 ████░░░░░░░░░░░░░░░░░░░░` 15% 使用");
         assert!(!post.contains("login") && !post.contains("なし"), "{post}");
         assert!(!marks_touch_japanese(&post), "{post}");
         assert!(!post.contains("切り替えるには"), "{post}");
         assert!(!post.contains("used by") && !post.contains("Asia/Tokyo"), "{post}");
+    }
+
+    /// **The bars of one account line up** (seen 2026-12-06: the `1週間(Fable)` bar started left of
+    /// the others). Each limit's name is inside the bar's code span, where Latin letters and spaces
+    /// are one fixed width: the part before the bar has as many Japanese letters at the same places
+    /// and the same number of other characters on every line, so the bars start in one column
+    /// whatever width a Japanese letter has.
+    #[test]
+    fn the_bars_of_an_account_line_up() {
+        crate::clock::set_owner_zone("Asia/Tokyo");
+        let auth = crate::agent::AuthStatus { logged_in: true, email: "a@example.com".into(), ..Default::default() };
+        let row = |l: &str, p: &str| crate::agent::UsageRow { label: l.into(), pct: p.into(), reset: "Dec 12, 12pm (Asia/Tokyo)".into() };
+        let rows = vec![row("Current session", "17"), row("Current week (all models)", "19"), row("Current week (Fable)", "0")];
+        for lang in [crate::i18n::Lang::Ja, crate::i18n::Lang::En] {
+            let text = crate::i18n::with(lang, || crate::bridge::accounts::account_block_text("default", true, Some(&auth), true, Some(&rows), &mut Vec::new(), &[]));
+            let fronts: Vec<&str> = text
+                .lines()
+                .skip(1)
+                .map(|l| {
+                    let span = l.split('`').nth(1).unwrap_or_else(|| panic!("a code span: {l}"));
+                    &span[..span.find(['█', '░']).unwrap()]
+                })
+                .collect();
+            assert_eq!(fronts.len(), 3, "{text}");
+            // Japanese letters at the same places (`5時間` / `1週間`: a digit, then two kanji, which
+            // share one width in a font), and the same number of Latin letters and spaces
+            let japanese = |f: &str| f.chars().map(|c| !c.is_ascii()).collect::<Vec<bool>>()[..f.chars().take_while(|c| !c.is_ascii() || c.is_ascii_digit()).count()].to_vec();
+            let others = |f: &str| f.chars().filter(char::is_ascii).count();
+            for f in &fronts {
+                assert_eq!(others(f), others(fronts[0]), "{lang:?}: {fronts:?}");
+                assert_eq!(japanese(f), japanese(fronts[0]), "{lang:?}: {fronts:?}");
+                assert_eq!(f.chars().filter(|c| !c.is_ascii()).count(), fronts[0].chars().filter(|c| !c.is_ascii()).count(), "{lang:?}: {fronts:?}");
+                assert!(!f.contains(['\u{3000}', '\u{2002}', '\u{2003}']), "only plain spaces: {fronts:?}");
+            }
+        }
     }
 
     /// The restart notice is in the language of the thread it goes to (seen 2026-12-06: English in a
