@@ -1439,7 +1439,7 @@ impl Bridge {
                 dir: dir.clone(),
                 cooldown: Default::default(),
                 homes: Default::default(),
-                presence: Default::default(),
+                presence: tokio::sync::Mutex::new(crate::bridge::gateway::Presence::starting_at(crate::clock::now_ms())),
                 owner_sent: Default::default(),
                 bot_user_id: Default::default(),
                 msg_tx: msg_tx.clone(),

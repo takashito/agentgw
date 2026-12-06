@@ -2008,11 +2008,17 @@ pub fn connection_string_in_dm(text: &str) -> Option<String> {
 
 // ── Section 6: presence (post machines joining and leaving the fleet to home) ──────────────────────
 
-/// How long a disconnect is held. A machine whose Wi-Fi blinked comes back in 1–2 seconds, so if it
-/// returns within this window nothing is said — from the Owner's view, the machine never left.
-/// A restart takes longer (about 9 seconds measured), which is why a machine an `update` restarts
-/// is not held at all but left out (`Presence::on_disconnect`'s `expected`).
-pub const PRESENCE_GRACE_MS: u64 = 5_000;
+/// How long a disconnect is held. A machine that comes back within this window is not told about
+/// at all — from the Owner's view, the machine never left. A Wi-Fi blink is back in 1–2 seconds, but
+/// a machine whose pings went unanswered (a gateway busy starting up) drops after 30 seconds and
+/// dials again, and a gateway that reads a backlog of such sockets sees each of them register and
+/// drop at once: a minute covers those. A machine an `update` restarts is not held at all but left
+/// out (`Presence::on_disconnect`'s `expected`).
+pub const PRESENCE_GRACE_MS: u64 = 60_000;
+
+/// A gateway that has just started holds every disconnect until this long after it started: the
+/// machines were dialing a gateway that was not there yet, and it is the one that was away.
+pub const PRESENCE_STARTUP_MS: u64 = away::STARTUP_GRACE_MS;
 
 /// A machine whose process is younger than this posts its own online notice.
 const JUST_STARTED_SECS: u64 = 120;
@@ -2128,24 +2134,40 @@ struct Seen {
 }
 
 /// Turns joins / drops into one line in home. The clock is passed in by the caller (no timers here).
-#[derive(Default)]
+///
+/// **No derived `Default`**: it gave a grace of 0, and the gateway was built with it, so every drop
+/// was told within a second and every gateway restart filled home with 🔴 and 🟢 lines (2026-12-07).
 pub struct Presence {
     seen: HashMap<String, Seen>,
     grace_ms: u64,
+    /// No disconnect is told before this (the gateway's start plus [`PRESENCE_STARTUP_MS`]).
+    quiet_until_ms: u64,
+}
+
+impl Default for Presence {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Presence {
     pub fn new() -> Self {
-        Self {
-            seen: HashMap::new(),
-            grace_ms: PRESENCE_GRACE_MS,
-        }
+        Self::with_grace(PRESENCE_GRACE_MS)
     }
 
     pub fn with_grace(grace_ms: u64) -> Self {
         Self {
             seen: HashMap::new(),
             grace_ms,
+            quiet_until_ms: 0,
+        }
+    }
+
+    /// The one the gateway keeps: it started at `now_ms`, so drops wait out its start-up too.
+    pub fn starting_at(now_ms: u64) -> Self {
+        Self {
+            quiet_until_ms: now_ms + PRESENCE_STARTUP_MS,
+            ..Self::new()
         }
     }
 
@@ -2183,7 +2205,7 @@ impl Presence {
         }
         if let Some(e) = self.seen.get_mut(bridge_id) {
             if e.up && e.down_due_ms.is_none() {
-                e.down_due_ms = Some(now_ms + self.grace_ms);
+                e.down_due_ms = Some((now_ms + self.grace_ms).max(self.quiet_until_ms));
             }
         }
     }
@@ -11752,9 +11774,63 @@ mod tests {
         p.on_connect("desktop");
         p.on_disconnect("desktop", 1_000, false);
         assert!(p.due(1_000).is_empty());
-        assert!(p.due(5_999).is_empty());
-        assert_eq!(p.due(6_000), ["🔴 Lost the connection to *desktop*"]);
-        assert!(p.due(9_999).is_empty()); // not said twice
+        assert!(p.due(PRESENCE_GRACE_MS).is_empty());
+        assert_eq!(p.due(1_000 + PRESENCE_GRACE_MS), ["🔴 Lost the connection to *desktop*"]);
+        assert!(p.due(9_999_999).is_empty()); // not said twice
+    }
+
+    /// The gateway was built with the derived `Default`, whose grace was 0: every drop was told at
+    /// once (2026-12-07 03:10 JST, 7 lost lines and 4 back lines after one gateway restart).
+    #[test]
+    fn the_default_one_holds_drops_too() {
+        let mut p = Presence::default();
+        p.on_connect("desktop");
+        p.on_disconnect("desktop", 1_000, false);
+        assert!(p.due(2_000).is_empty(), "held, not told on the next tick");
+        assert!(p.due(1_000 + PRESENCE_GRACE_MS - 1).is_empty());
+        assert_eq!(p.due(1_000 + PRESENCE_GRACE_MS).len(), 1);
+    }
+
+    /// What a gateway restart looked like: it took minutes to start answering, the machines dropped
+    /// unanswered sockets and dialed again, and the gateway then read the backlog — each machine
+    /// registered and dropped once or twice, and was linked for good within seconds. Nothing is told.
+    #[test]
+    fn a_gateway_restart_backlog_says_nothing() {
+        let start = 1_000_000;
+        let mut p = Presence::starting_at(start);
+        let t = start + 145_000; // the gateway starts answering
+        for (i, id) in ["nucbox", "pve", "laptop", "nucbox", "desktop", "pve"].iter().enumerate() {
+            p.on_connect(id);
+            p.on_disconnect(id, t + i as u64 * 1_000, false);
+        }
+        for id in ["nucbox", "desktop", "pve", "laptop"] {
+            p.on_connect(id);
+        }
+        for now in (t..t + 600_000).step_by(1_000) {
+            assert!(p.due(now).is_empty(), "nothing told at {now}");
+        }
+        for id in ["nucbox", "desktop", "pve", "laptop"] {
+            assert_eq!(p.take_back(id, false), None, "no 'connected again' either");
+        }
+    }
+
+    /// Just after the gateway started, a machine that dropped and stayed away is still told — once
+    /// the start-up time is over, not before.
+    #[test]
+    fn a_real_drop_during_start_up_is_told_after_it() {
+        let start = 1_000_000;
+        let mut p = Presence::starting_at(start);
+        p.on_connect("desktop");
+        p.on_disconnect("desktop", start + 10_000, false);
+        assert!(p.due(start + 10_000 + PRESENCE_GRACE_MS).is_empty(), "still starting up");
+        assert!(p.due(start + PRESENCE_STARTUP_MS - 1).is_empty());
+        assert_eq!(p.due(start + PRESENCE_STARTUP_MS), ["🔴 Lost the connection to *desktop*"]);
+        p.on_connect("desktop");
+        assert_eq!(p.take_back("desktop", false).as_deref(), Some("🟢 *desktop* is connected again"));
+        // Later on, the ordinary grace applies
+        let later = start + 3_600_000;
+        p.on_disconnect("desktop", later, false);
+        assert_eq!(p.due(later + PRESENCE_GRACE_MS).len(), 1);
     }
 
     /// **A blink**: back within the grace period says nothing — from the Owner's view it never left.
@@ -11775,7 +11851,7 @@ mod tests {
         p.on_connect("desktop");
         assert_eq!(p.take_back("desktop", false), None, "a first connection says nothing");
         p.on_disconnect("desktop", 1_000, false);
-        assert_eq!(p.due(6_000), ["🔴 Lost the connection to *desktop*"]);
+        assert_eq!(p.due(1_000 + PRESENCE_GRACE_MS), ["🔴 Lost the connection to *desktop*"]);
         p.on_connect("desktop");
         assert_eq!(p.take_back("desktop", false).as_deref(), Some("🟢 *desktop* is connected again"));
         assert_eq!(p.take_back("desktop", false), None, "said once");
@@ -11790,7 +11866,7 @@ mod tests {
         let mut p = Presence::new();
         p.on_connect("desktop");
         p.on_disconnect("desktop", 1_000, false);
-        assert_eq!(p.due(6_000).len(), 1);
+        assert_eq!(p.due(1_000 + PRESENCE_GRACE_MS).len(), 1);
         p.on_connect("desktop");
         assert_eq!(p.take_back("desktop", true), None);
     }
