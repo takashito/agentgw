@@ -99,6 +99,8 @@ pub struct ChannelUse {
     pub running_on: BTreeMap<String, u64>,
     /// Its purpose (Slack's "description") as Slack has it now. Empty when not read.
     pub purpose: String,
+    /// Its topic as last read from Slack (up to 10 minutes old). Empty when not read.
+    pub topic: String,
 }
 
 /// A machine's answer to [`link::LinkFrame::ReadLive`]: for each channel with a conversation
@@ -178,6 +180,7 @@ pub fn channel_uses(
                 active,
                 running_on,
                 purpose: String::new(),
+                topic: String::new(),
             }
         })
         .collect()
@@ -284,6 +287,7 @@ impl Fleet {
         for u in &mut uses {
             if let Some(r) = rows.iter().find(|r| r.id == u.channel) {
                 u.purpose = r.purpose.clone();
+                u.topic = r.topic.clone();
             }
         }
         uses

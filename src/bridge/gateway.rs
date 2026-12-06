@@ -14334,6 +14334,47 @@ mod ask_tests {
         assert!(!calls(&r.api)[n..].iter().any(|c| c.starts_with("set_")), "{:?}", &calls(&r.api)[n..]);
     }
 
+    /// A topic a person wrote stays word for word, with the line after it; when they rewrite it
+    /// later, their new text stays and the line is put back after it.
+    #[tokio::test]
+    async fn a_persons_topic_stays_in_front_of_the_line() {
+        let r = rig("topics-kept", FakeChat::in_channels(&[("C1", "lead"), ("C2", "app")]));
+        let owners = "The team's lead. role=lead team=ops";
+        r.api.set_info.lock().unwrap().insert("C1".into(), (Some(owners.into()), Some(String::new())));
+        stall_env(&r, "AGENTGW_CHANNEL_TOPICS=C1\n");
+        let mut book = topics::Book::default();
+        // Seen before: the gateway once wrote the line alone, and has moved nothing
+        book.channels.insert("C1".into(), topics::Entry { written: "machine: old".into(), moved_ms: 1, ..Default::default() });
+        let topic = || r.api.set_info.lock().unwrap().get("C1").and_then(|i| i.0.clone()).unwrap_or_default();
+        let t0 = now_ms();
+        r.fleet.topic_round(&mut book, t0).await;
+        r.fleet.topic_round(&mut book, t0 + 120_000).await;
+        let first = topic();
+        assert!(first.starts_with(&format!("{owners} | machine: ")), "{first}");
+        assert!(topics::is_ours(&first));
+        // They rewrite it, dropping the line
+        let rewritten = "The ops lead, new words. role=lead team=ops";
+        r.api.set_info.lock().unwrap().get_mut("C1").unwrap().0 = Some(rewritten.into());
+        *r.fleet.channel_rows.lock().await = (0, Vec::new());
+        let t1 = t0 + 900_000;
+        r.fleet.topic_round(&mut book, t1).await;
+        r.fleet.topic_round(&mut book, t1 + 120_000).await;
+        let second = topic();
+        assert!(second.starts_with(&format!("{rewritten} | machine: ")), "{second}");
+        assert_eq!(second.replace(rewritten, owners), first, "only their text changed");
+        // Nothing changed since: nothing written again, and their text is not touched
+        let n = calls(&r.api).len();
+        *r.fleet.channel_rows.lock().await = (0, Vec::new());
+        r.fleet.topic_round(&mut book, t1 + 900_000).await;
+        assert!(!calls(&r.api)[n..].iter().any(|c| c.starts_with("set_")), "{:?}", &calls(&r.api)[n..]);
+        // The tags in front of the line are still read: the lead's choice reaches its team's repo
+        r.api.set_info.lock().unwrap().insert("C2".into(), (Some(String::new()), Some("An app. role=repo team=ops".into())));
+        *r.fleet.channel_rows.lock().await = (0, Vec::new());
+        r.fleet.set_account("C1", "3dm-jp").await.unwrap();
+        let got = r.fleet.read_accounts().await.unwrap();
+        assert_eq!((got["channels"]["C2"]["name"].as_str(), got["channels"]["C2"]["from"].as_str()), (Some("3dm-jp"), Some("C1")), "{got}");
+    }
+
     /// The list of which account each channel uses asks every connected machine what runs there.
     #[tokio::test]
     async fn channel_uses_ask_each_machine_what_runs_there() {
