@@ -14654,6 +14654,57 @@ mod ask_tests {
         assert!(!rewritten.contains("。。"), "one full stop: {rewritten}");
     }
 
+    /// The Owner's notice names the place and the purpose, for a tool's prompt (Read of a file
+    /// outside the work folder) and for a confirmation found on the screen, in Japanese and in
+    /// English. Printed whole (`--nocapture`) as the copy of what the Owner would read (OPS-147).
+    #[tokio::test]
+    async fn the_owners_notice_names_the_place_for_a_read_and_a_screen() {
+        use crate::bridge::perm_class::Class;
+        for (lang, ts) in [(crate::i18n::Lang::Ja, "8.21"), (crate::i18n::Lang::En, "8.22")] {
+            let (r, thread, _) = perm_rig_from(&format!("place-{ts}"), "on", Ok("x".into()), ts).await;
+            crate::bridge::thread_lang::set("C1", ts, lang);
+            // A tool's prompt: Read of a file outside the work folder
+            let mut f = perm_ask(&thread, "p1", "/mnt/dev/3dm-ms365/out/before.png", Class::Owner);
+            if let link::LinkFrame::PermAsk { tool, input, .. } = &mut f {
+                *tool = "Read".into();
+                *input = serde_json::json!({"file_path": "/mnt/dev/3dm-ms365/out/before.png", "description": "Compare the before and after screenshots"});
+            }
+            r.fleet.on_machine_frame("parent", f).await;
+            r.fleet.answer_permission("parent", "C1", ts, "p1", false, true, "outside my work folder").await.unwrap();
+            // A confirmation found on the screen, with the lines its modal shows
+            let first = "Reads outside the working directories are blocked (permissions.blockReadsOutsideWorkingDirectories). Add the directory with /add-dir, or remove that setting.";
+            let mut s = perm_ask(&thread, "p2", first, Class::Owner);
+            if let link::LinkFrame::PermAsk { tool, input, .. } = &mut s {
+                *tool = String::new();
+                *input = serde_json::json!({"screen": ["Bash command", "Check the LSB name", "g=/etc/lsb-release; head -1 $g"]});
+            }
+            r.fleet.on_machine_frame("parent", s).await;
+            r.fleet.answer_permission("parent", "C1", ts, "p2", false, true, "a screen confirmation").await.unwrap();
+            let notices: Vec<String> = calls(&r.api).into_iter().filter(|c| c.starts_with(&format!("post_blocks C1 {ts} "))).collect();
+            assert_eq!(notices.len(), 2, "{:?}", calls(&r.api));
+            let book = r.fleet.perms.lock().unwrap();
+            for conf in ["p1", "p2"] {
+                let text = &book[conf].owner_notice.as_ref().expect("the Owner was asked").2;
+                eprintln!("===== OWNER NOTICE {lang:?} {conf} =====\n{text}\n===== END =====");
+            }
+            let read = &book["p1"].owner_notice.as_ref().unwrap().2;
+            let screen = &book["p2"].owner_notice.as_ref().unwrap().2;
+            match lang {
+                crate::i18n::Lang::Ja => {
+                    assert!(read.contains("許可すると読むファイル: `/mnt/dev/3dm-ms365/out/before.png`"), "{read}");
+                    assert!(read.contains("何のための作業か: Compare the before and after screenshots"), "{read}");
+                    assert!(screen.contains("しようとしていること(Claude Code の画面のまま):"), "{screen}");
+                    assert!(screen.contains("`g=/etc/lsb-release; head -1 $g`"), "{screen}");
+                }
+                _ => {
+                    assert!(read.contains("If you allow, it reads the file: `/mnt/dev/3dm-ms365/out/before.png`"), "{read}");
+                    assert!(screen.contains("What it wants to do (as Claude Code's screen shows it):"), "{screen}");
+                    assert!(screen.contains("`g=/etc/lsb-release; head -1 $g`"), "{screen}");
+                }
+            }
+        }
+    }
+
     /// The stop of 2026-12-04 22:34 JST: scratch work with a here-document. It goes to the asking
     /// agent, with what it is for and the whole command; the Owner hears nothing unless it waits 3 minutes.
     #[tokio::test]
@@ -14817,6 +14868,37 @@ mod ask_tests {
         assert!(r.fleet.perms.lock().unwrap()["l1"].settled.is_some(), "settled by the late word");
         let events: Vec<String> = records(&r).iter().filter(|v| v["confirmation_id"] == "l1").map(|v| v["event"].as_str().unwrap().to_string()).collect();
         assert_eq!(events, ["opened", "late", "answered"]);
+    }
+
+    /// 2026-12-06 18:30 JST: nobody answered the Owner's prompt; the hook's wait ran out at 2 minutes
+    /// and Claude Code's screen asked about the same call. That one started again from the bottom,
+    /// so it reached the next thread after 5 minutes, and the asking agent heard "closed" and then
+    /// "waiting" about one stop. Now the screen's takes over where the hook's was.
+    #[tokio::test]
+    async fn a_replaced_prompt_hands_over_its_place_and_its_clock() {
+        let (mut r, thread, _) = perm_rig("handover", "on", Ok("x".into())).await;
+        r.fleet.on_machine_frame("parent", perm_ask(&thread, "h1", "sed -i s/a/a/ /tmp/x", crate::bridge::perm_class::Class::Owner)).await;
+        let told = r.msgs.try_recv().expect("the asker is told").text;
+        assert!(told.contains("confirmation_id: h1"), "{told}");
+        let opened = r.fleet.perms.lock().unwrap()["h1"].opened_ms;
+        r.fleet
+            .on_machine_frame("parent", link::LinkFrame::PermClosed { conf_id: "h1".into(), channel: "C2".into(), thread_ts: thread.clone(), by: String::new(), outcome: "superseded".into() })
+            .await;
+        let mut screen = perm_ask(&thread, "s1", "Reads outside the working directories are blocked", crate::bridge::perm_class::Class::Lead);
+        if let link::LinkFrame::PermAsk { tool, input, closed_too, .. } = &mut screen {
+            *tool = String::new();
+            *input = serde_json::Value::Null;
+            *closed_too = true;
+        }
+        r.fleet.on_machine_frame("parent", screen).await;
+        let heard: Vec<String> = std::iter::from_fn(|| r.msgs.try_recv().ok()).map(|m| m.text).collect();
+        assert_eq!(heard.len(), 1, "one notice, about the new one: {heard:?}");
+        assert!(heard[0].contains("confirmation_id: s1") && heard[0].contains("Only the Owner can allow it"), "not held, and still the Owner's: {}", heard[0]);
+        let s1 = r.fleet.perms.lock().unwrap()["s1"].clone();
+        assert_eq!((s1.opened_ms, s1.class, s1.hold_until_ms), (opened, crate::bridge::perm_class::Class::Owner, 0));
+        // Its three minutes are the hook's: up at 3 minutes from the first
+        r.fleet.escalate_lead_perms(opened + perms::LEAD_WAIT_MS).await;
+        assert!(r.fleet.perms.lock().unwrap()["s1"].owner_asked, "passed up at 3 minutes from the first prompt");
     }
 
     #[tokio::test]
