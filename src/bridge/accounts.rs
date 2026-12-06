@@ -793,36 +793,40 @@ pub(crate) fn account_block_text(
             let now = crate::clock::now_ms();
             for l in &limits {
                 let pad = " ".repeat(widest - l.label.chars().count() + 1);
-                lines.push(format!("\u{2003}`{}{pad}{}` {}", l.label, account_bar(&l.pct), limit_tail(l, now)));
+                // The percentage inside the fixed-width span, right-aligned to 4 (`  9%` / `100%`),
+                // so the 🔄 after the span starts in one column (the Owner, 2026-12-07)
+                let pct = format!("{}%", l.pct);
+                let line = format!("\u{2003}`{}{pad}{} {pct:>4}`", l.label, account_bar(&l.pct));
+                let tail = limit_tail(l, now);
+                lines.push(if tail.is_empty() { line } else { format!("{line} {tail}") });
             }
         }
     }
     lines.join("\n")
 }
 
-/// The bar of a limit in `account`'s list: 21 wide, as in the Owner's sample (2026-12-07).
+/// The bar of a limit in `account`'s list: 19 wide, as in the Owner's sample (2026-12-07).
 fn account_bar(pct: &str) -> String {
-    crate::bridge::command::agent::UsageReport::bar(pct.parse().unwrap_or(0.0), 21)
+    crate::bridge::command::agent::UsageReport::bar(pct.parse().unwrap_or(0.0), 19)
 }
 
-/// What follows a limit's bar in `account`'s list, in the form the Owner wrote (2026-12-07):
-/// `9%  🔄 12/07 02:30 JST ( あと 1時間55分 )`, and with an expected hit
-/// `41%  🔄 12/12 12:00 JST ( あと 4日11時間 ⚠️ 12/09 05:09 JST ごろに上限に達します)`.
-/// A limit with no reset time is its percentage alone.
+/// What follows a limit's percentage in `account`'s list, in the form the Owner wrote (2026-12-07):
+/// `🔄 12/07 02:30 JST ( あと 1時間55分 )`, and with an expected hit
+/// `🔄 12/12 12:00 JST ( あと 4日11時間 ⚠️ 12/09 05:09 JST に上限に達します)`.
+/// Empty for a limit with no reset time.
 pub(crate) fn limit_tail(l: &crate::bridge::command::agent::Limit, now_ms: u64) -> String {
-    let mut out = format!("{}%", l.pct);
-    let Some(when) = &l.reset else { return out };
-    out.push_str(&format!("  :arrows_counterclockwise: {when} "));
+    let Some(when) = &l.reset else { return String::new() };
+    let mut out = format!(":arrows_counterclockwise: {when} ");
     let left = l.reset_ms.filter(|ms| *ms > now_ms).map(|ms| time_left(ms - now_ms));
     match (left, &l.hit) {
         (Some(left), Some(hit)) => out.push_str(&crate::t!(
             "( {left} left :warning: expected to reach limit at {hit})",
-            "( あと {left} :warning: {hit} ごろに上限に達します)"
+            "( あと {left} :warning: {hit} に上限に達します)"
         )),
         (Some(left), None) => out.push_str(&crate::t!("( {left} left )", "( あと {left} )")),
         (None, Some(hit)) => out.push_str(&crate::t!(
             "( :warning: expected to reach limit at {hit})",
-            "( :warning: {hit} ごろに上限に達します)"
+            "( :warning: {hit} に上限に達します)"
         )),
         (None, None) => {
             out.pop();
