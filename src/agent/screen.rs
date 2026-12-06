@@ -1900,6 +1900,36 @@ Enter to select \u{b7} \u{2191}/\u{2193} to navigate \u{b7} ctrl+g to edit in VS
         assert_eq!(d.context, ["Bash command", "g=/etc/lsb-release; head -1 $g", "Check the LSB name"]);
     }
 
+    /// The same, on the screen as it was captured (boxed lines, the question under the warning).
+    #[test]
+    fn a_question_mark_above_the_modal_is_not_its_title_on_the_captured_screen() {
+        let pane = concat!(
+            "  <https://example.slack.com/archives/C1/p1?thread_ts=1.2&cid=C1> about the buttons\n",
+            "  One more time, please: run this one line.\n",
+            "\n",
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n",
+            " Bash command\n",
+            " \u{2502} OPS-147 test: read the first 3 lines of the README via a path in a variable\n",
+            "\n",
+            "\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\n",
+            " d=/mnt/dev/agentgw; head -3 $d/README.md\n",
+            "\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\n",
+            "\n",
+            " \u{2502} Reads outside the working directories are blocked (permissions.blockReadsOutsideWorkingDirectories). Add the directory with /add-dir, or remove\n",
+            " \u{2502} that setting.\n",
+            "\n",
+            " Do you want to proceed?\n",
+            " \u{276f} 1. Yes\n",
+            "   2. No\n",
+            "\n",
+            " Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+x r to report unwanted prompt\n",
+        );
+        let d = Pane::new(pane).dialog().expect("a modal is up");
+        assert!(d.title.starts_with("Reads outside the working directories"), "{}", d.title);
+        assert!(!d.title.contains("thread_ts"), "{}", d.title);
+        assert!(d.context.iter().any(|l| l == "d=/mnt/dev/agentgw; head -3 $d/README.md"), "{:?}", d.context);
+    }
+
     /// Why the reading refuses an empty row: under a modal the input box keeps its own
     /// `\u{276f}`, and taking that for a choice would send Enter into the box.
     #[test]

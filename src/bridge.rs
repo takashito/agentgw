@@ -1435,6 +1435,7 @@ impl Bridge {
                 renaming: Default::default(),
                 asks: tokio::sync::Mutex::new(crate::bridge::state::Threads::load(&dir).asked()),
                 reads: Default::default(),
+                late_perm_answers: Default::default(),
                 channel_rows: Default::default(),
                 closed_with: Default::default(),
                 departed: Default::default(),
