@@ -4364,7 +4364,10 @@ impl Fleet {
             link::LinkFrame::ChannelList { channel, thread_ts } => {
                 let uses = self.read_channel_uses().await;
                 let text = accounts::channels_list(&uses, &self.self_id);
-                self.post(&channel, Some(&thread_ts), &text).await;
+                // A table: only Slack's `markdown` block draws one
+                if let Err(e) = self.api.post_markdown(&channel, &text, Some(&thread_ts)).await {
+                    rlog("error", &format!("could not post the channel list to {channel}: {e}"));
+                }
             }
             link::LinkFrame::Schedules { channel, thread_ts, label } => {
                 let posts = crate::bridge::thread_lang::scoped(&channel, &thread_ts, self.schedules_posts(Some(label.as_str()).filter(|l| !l.is_empty()))).await;

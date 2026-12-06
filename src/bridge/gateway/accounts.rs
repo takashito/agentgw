@@ -116,28 +116,49 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str) -> String {
     }
     machines.sort_by_key(|(m, _)| (*m != self_id, m.to_string()));
     let n = uses.len();
-    let mut out = vec![crate::t!("*Channels* — {n}", "*チャンネル* — {n}")];
+    // Standard Markdown (posted as Slack's `markdown` block): a table, one row per channel
+    let mut out = vec![
+        crate::t!("**Channels** — {n}", "**チャンネル** — {n}"),
+        String::new(),
+        "| Channel | Machine | Path | Account | Active Session |".to_string(),
+        "|---|---|---|---|---|".to_string(),
+    ];
     for (machine, online) in machines {
         let dot = if online { ":large_green_circle:" } else { ":red_circle:" };
-        let gw = if machine == self_id { crate::t!(" (gateway)", "(ゲートウェイ)") } else { String::new() };
-        out.push(String::new());
-        out.push(format!("*machine*: {dot} `{machine}`{gw}"));
         let mut here: Vec<&ChannelUse> = uses.iter().filter(|u| u.machine == machine).collect();
         here.sort_by_key(|u| if u.name.is_empty() { u.channel.clone() } else { u.name.clone() });
         for u in here {
-            let path = u.folder.as_deref().filter(|p| !p.is_empty()).unwrap_or("unknown");
+            let path = u.folder.as_deref().filter(|p| !p.is_empty()).map(short_path).unwrap_or_else(|| "unknown".to_string());
             let active = u.active.map(|n| n.to_string()).unwrap_or_else(|| "unknown".to_string());
             let from = match &u.account_from {
                 Some(f) => crate::t!(" (from #{f})", "(#{f} から)"),
                 None => String::new(),
             };
-            out.push(format!(
-                "• <#{}>  path: `{path}` / Account: `{}`{from} / Active Session: {active}",
-                u.channel, u.account
-            ));
+            out.push(format!("| <#{}> | {dot} `{machine}` | `{path}` | `{}`{from} | {active} |", u.channel, u.account));
         }
     }
     out.join("\n")
+}
+
+/// A folder with its owner's home shortened to `~` (`/home/<user>`, `/Users/<user>`, `/root`,
+/// `C:\Users\<user>`), so the table stays narrow.
+pub fn short_path(p: &str) -> String {
+    let after_user = |start: usize, sep: char| start + p[start..].find(sep).unwrap_or(p.len() - start);
+    let home = if p.starts_with("/home/") {
+        Some(after_user(6, '/'))
+    } else if p.starts_with("/Users/") {
+        Some(after_user(7, '/'))
+    } else if p == "/root" || p.starts_with("/root/") {
+        Some(5)
+    } else if p.get(..9).is_some_and(|s| s.eq_ignore_ascii_case("C:\\Users\\")) {
+        Some(after_user(9, '\\'))
+    } else {
+        None
+    };
+    match home {
+        Some(n) => format!("~{}", &p[n..]),
+        None => p.to_string(),
+    }
 }
 
 /// A machine's answer to [`link::LinkFrame::ReadLive`]: for each channel with a conversation
@@ -485,17 +506,29 @@ mod tests {
         let out = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&uses, "dock"));
         assert_eq!(
             out,
-            "*Channels* — 4\n\n\
-             *machine*: :large_green_circle: `dock` (gateway)\n\
-             • <#C4>  path: `/w/app` / Account: `default` / Active Session: 0\n\
-             • <#C3>  path: `/w/zeta` / Account: `default` / Active Session: 2\n\n\
-             *machine*: :large_green_circle: `pve`\n\
-             • <#C1>  path: `/w/alpha` / Account: `3dm-jp` (from #home-lab) / Active Session: 0\n\n\
-             *machine*: :red_circle: `win`\n\
-             • <#C2>  path: `/w/beta` / Account: `default` / Active Session: unknown"
+            "**Channels** — 4\n\n\
+             | Channel | Machine | Path | Account | Active Session |\n\
+             |---|---|---|---|---|\n\
+             | <#C4> | :large_green_circle: `dock` | `/w/app` | `default` | 0 |\n\
+             | <#C3> | :large_green_circle: `dock` | `/w/zeta` | `default` | 2 |\n\
+             | <#C1> | :large_green_circle: `pve` | `/w/alpha` | `3dm-jp` (from #home-lab) | 0 |\n\
+             | <#C2> | :red_circle: `win` | `/w/beta` | `default` | unknown |"
         );
         let ja = crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock"));
-        assert!(ja.starts_with("*チャンネル* — 4") && ja.contains("`dock`(ゲートウェイ)") && ja.contains("`3dm-jp`(#home-lab から)"), "{ja}");
+        assert!(ja.starts_with("**チャンネル** — 4\n\n| Channel | Machine |") && ja.contains("`3dm-jp`(#home-lab から)"), "{ja}");
+    }
+
+    /// The owner's home is shortened to `~` on every kind of machine; other folders stay.
+    #[test]
+    fn a_home_folder_is_shortened() {
+        assert_eq!(short_path("/home/takashi/dev/app"), "~/dev/app");
+        assert_eq!(short_path("/home/takashi"), "~");
+        assert_eq!(short_path("/Users/alice/dev"), "~/dev");
+        assert_eq!(short_path("/root/pve-lan"), "~/pve-lan");
+        assert_eq!(short_path("C:\\Users\\alice\\dev\\x"), "~\\dev\\x");
+        assert_eq!(short_path("c:\\users\\alice"), "~");
+        assert_eq!(short_path("/mnt/dev/agentgw"), "/mnt/dev/agentgw");
+        assert_eq!(short_path("/rootless"), "/rootless");
     }
 
     /// Only conversations whose process runs are counted, per channel and per account; a thread
