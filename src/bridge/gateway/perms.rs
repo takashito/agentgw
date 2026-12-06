@@ -31,7 +31,17 @@ pub const LEAD_WAIT_MS: u64 = 3 * 60 * 1000;
 /// their own within seconds (2026-12-04: one closed itself after 10s, after reaching the Owner).
 pub const SCREEN_HOLD_MS: u64 = 30 * 1000;
 /// How long the machine has to say how an answer went.
-const APPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// An answer sent to a machine that had not said in time whether it took it.
+#[derive(Debug, Clone)]
+pub(crate) struct LateAnswer {
+    pub conf_id: String,
+    pub decision: String,
+    pub by: String,
+    pub who: String,
+    pub reason: String,
+}
+
+const APPLY_WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
 /// The setting's name, then the name it had before (still read, so an existing `.env` keeps working).
 /// The new name wins when both are there.
 const MODE_KEY: [&str; 2] = ["AGENTGW_ASKER_PERMISSIONS", "AGENTGW_LEAD_PERMISSIONS"];
@@ -93,6 +103,10 @@ pub struct GwPerm {
     pub opened_ms: u64,
     /// The Owner was asked (at once, or after the Lead's wait).
     pub owner_asked: bool,
+    /// When an answer was sent to the machine and it has not said yet whether it took it: the
+    /// prompt is not passed up meanwhile (0 = none). Memory only.
+    #[serde(skip)]
+    pub answer_sent_ms: u64,
     /// The notice with the Owner's buttons: (channel, ts, its text).
     pub owner_notice: Option<(String, String, String)>,
     /// The thread the Owner's notice is in, for its language when it is rewritten.
@@ -302,6 +316,7 @@ impl Fleet {
             todo: todo.clone(),
             opened_ms: now_ms(),
             owner_asked: false,
+            answer_sent_ms: 0,
             owner_notice: None,
             notice_thread: String::new(),
             hold_until_ms: if held { now_ms() + SCREEN_HOLD_MS } else { 0 },
@@ -654,6 +669,8 @@ impl Fleet {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|(_, p)| p.settled.is_none() && p.hold_until_ms == 0 && !p.owner_asked && now.saturating_sub(p.opened_ms) >= LEAD_WAIT_MS)
+            // An answer on its way is not passed up while the machine may still take it
+            .filter(|(_, p)| p.answer_sent_ms == 0 || now.saturating_sub(p.answer_sent_ms) >= LEAD_WAIT_MS)
             .map(|(id, _)| id.clone())
             .collect();
         // Nobody answered in time: one step up (each step starts its own three minutes)
@@ -807,6 +824,7 @@ impl Fleet {
         let req_id = format!("perm-{}-{}", now_ms(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.reads.lock().unwrap_or_else(|e| e.into_inner()).insert(req_id.clone(), tx);
+        self.mark_answer_sent(conf_id, now_ms());
         let frame = link::LinkFrame::PermDecision {
             req_id: req_id.clone(),
             conf_id: conf_id.to_string(),
@@ -817,17 +835,33 @@ impl Fleet {
             by: by.to_string(),
             reason: reason.to_string(),
         };
-        let got = if self.send_frame(&p.machine, &frame).await {
-            tokio::time::timeout(APPLY_WAIT, rx).await.ok().and_then(Result::ok)
-        } else {
-            None
-        };
+        let sent = self.send_frame(&p.machine, &frame).await;
+        let got = if sent { tokio::time::timeout(APPLY_WAIT, rx).await.ok().and_then(Result::ok) } else { None };
         self.reads.lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id);
+        let decision = if allow { "allow" } else { "deny" };
         let result: Result<String, String> = match got {
             Some(s) => serde_json::from_str(&s).unwrap_or_else(|_| Err("the machine's answer could not be read".into())),
-            None => Err(format!("{} did not say within {}s whether it took the answer", p.machine, APPLY_WAIT.as_secs())),
+            // **Late is not lost.** The machine can take the answer after this wait (20s on a
+            // busy one): left open, the prompt went up to the next thread three minutes later,
+            // already answered. Its word still settles it when it comes, and until then the
+            // prompt is not passed up.
+            None if sent => {
+                let late = LateAnswer {
+                    conf_id: conf_id.to_string(),
+                    decision: decision.to_string(),
+                    by: by.to_string(),
+                    who: who.to_string(),
+                    reason: reason.to_string(),
+                };
+                self.late_perm_answers.lock().unwrap_or_else(|e| e.into_inner()).insert(req_id.clone(), late);
+                self.perm_log("late", conf_id, &p, serde_json::json!({"by": who, "decision": decision, "reason": reason}));
+                return Ok(format!(
+                    "sent to {}, which has not said yet whether it took it; the prompt is not passed up meanwhile",
+                    p.machine
+                ));
+            }
+            None => Err(format!("{} could not be reached to give it the answer", p.machine)),
         };
-        let decision = if allow { "allow" } else { "deny" };
         match &result {
             Ok(note) => {
                 self.settle_perm(conf_id, by, who, decision, reason, Some(note)).await;
@@ -836,6 +870,8 @@ impl Fleet {
                 self.perm_log("failed", conf_id, &p, serde_json::json!({"by": who, "decision": decision, "reason": reason, "error": e}));
                 if e.contains("no longer open") || e.contains("moved on") {
                     self.settle_perm(conf_id, "", "", "moved_on", "", None).await;
+                } else {
+                    self.mark_answer_sent(conf_id, 0);
                 }
             }
         }
@@ -912,9 +948,31 @@ impl Fleet {
     }
 
     /// The answer a machine sent back for a [`link::LinkFrame::PermDecision`].
-    pub(super) fn on_perm_applied(&self, req_id: &str, result: Result<String, String>) {
+    pub(super) async fn on_perm_applied(&self, req_id: &str, result: Result<String, String>) {
         if let Some(tx) = self.reads.lock().unwrap_or_else(|e| e.into_inner()).remove(req_id) {
             let _ = tx.send(serde_json::to_string(&result).unwrap_or_default());
+            return;
+        }
+        // The word on an answer that was waited for in vain
+        let Some(late) = self.late_perm_answers.lock().unwrap_or_else(|e| e.into_inner()).remove(req_id) else { return };
+        match result {
+            Ok(note) => self.settle_perm(&late.conf_id, &late.by, &late.who, &late.decision, &late.reason, Some(&note)).await,
+            Err(e) if e.contains("no longer open") || e.contains("moved on") => {
+                self.settle_perm(&late.conf_id, "", "", "moved_on", "", None).await
+            }
+            Err(e) => {
+                if let Some(p) = self.perms.lock().unwrap_or_else(|e| e.into_inner()).get(&late.conf_id).cloned() {
+                    self.perm_log("failed", &late.conf_id, &p, serde_json::json!({"by": late.who, "decision": late.decision, "reason": late.reason, "error": e}));
+                }
+                self.mark_answer_sent(&late.conf_id, 0);
+            }
+        }
+    }
+
+    /// Note that an answer to `conf_id` is on its way to the machine (`at` = 0: no longer).
+    fn mark_answer_sent(&self, conf_id: &str, at: u64) {
+        if let Some(p) = self.perms.lock().unwrap_or_else(|e| e.into_inner()).get_mut(conf_id) {
+            p.answer_sent_ms = at;
         }
     }
 }
@@ -957,7 +1015,7 @@ mod tests {
             machine: "dock".into(), channel: "C2".into(), thread_ts: "2.1".into(), ts: "2.2".into(),
             asker: Some(("C1".into(), "1.1".into())), class: Class::Lead, why: "w".into(), tool: "Bash".into(),
             input: serde_json::Value::Null, place: Place::default(),
-            shown: "ls".into(), what: String::new(), todo: String::new(), opened_ms: 1, owner_asked: false,
+            shown: "ls".into(), what: String::new(), todo: String::new(), opened_ms: 1, owner_asked: false, answer_sent_ms: 0,
             owner_notice: None, notice_thread: String::new(), hold_until_ms: 0, settled: None,
             passed_from: Vec::new(), up_how: String::new(), up_reason: String::new(),
         };
