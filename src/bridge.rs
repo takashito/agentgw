@@ -1730,6 +1730,7 @@ impl Bridge {
         // Conversations still running on another folder than their account's now (a switch or a
         // first sign-in the previous process didn't finish) start again there once quiet
         b.queue_moved_conversations(None, None);
+        b.retire_moved_pools().await;
         let mut signals = Signals::new()?;
         let mut flush = tokio::time::interval(FLUSH_INTERVAL);
         /// One step of the flush tick, timed. Over [`SLOW_STEP_MS`] it adds its name to `$slow`.
@@ -8601,6 +8602,40 @@ mod tests {
         b.stop_switched().await;
         settle().await;
         assert!(!b.conversation_alive(&sid), "stopped once quiet");
+    }
+
+    /// A pool agent on another folder than `default`'s is never claimed, so it is closed and the
+    /// refill starts one on the right folder. One already on it stays.
+    #[tokio::test]
+    async fn pool_agents_off_defaults_folder_are_closed() {
+        let (d, _slack, agent, _clock) = flow_deps("account-pool-moved");
+        let (mut b, _fx) = Bridge::for_test(d.clone());
+        let mut put = |b: &mut Bridge, sid: &str, cwd: &str| {
+            let req = crate::agent::SpawnReq {
+                session_id: crate::agent::SessionId::from(sid.to_string()),
+                cwd: cwd.into(),
+                prompt: None,
+                resume_from: None,
+                fork: false,
+                window: crate::agent::SessionId::from(sid.to_string()).window_name(),
+                state: crate::agent::WorkerState::Absent,
+                hooks_file: String::new(),
+                mcp_config: String::new(),
+                moved_from: None,
+                config_dir: None,
+            };
+            crate::agent::Agent::spawn(agent.as_ref(), &req).unwrap();
+            b.workers.insert_pool(bridge::PoolKey::of_cwd(cwd), worker::PoolWorker { session_id: sid.into(), spawned_at_ms: 0, cwd: cwd.into(), resumed: false });
+        };
+        put(&mut b, "pool-a", "/a");
+        b.retire_moved_pools().await;
+        assert!(b.conversation_alive("pool-a"), "on ~/.claude, as default is: kept");
+        let own = crate::accounts::folder(d.dir.path(), "U_OWNER", crate::accounts::DEFAULT);
+        std::fs::create_dir_all(&own).unwrap();
+        crate::accounts::mark_signed_in(&own);
+        b.retire_moved_pools().await;
+        assert!(!b.conversation_alive("pool-a"), "default moved to its own folder: closed");
+        assert!(!b.workers.has_pool(&bridge::PoolKey::of_cwd("/a")), "dropped, so the refill starts one");
     }
 
     /// `account <name>` restarts the channel's running conversations on the new account: each is

@@ -240,7 +240,43 @@ impl Bridge {
 
     /// Whether warm pool agent `sid` runs on `dir`.
     pub(super) fn pool_runs_on(&self, sid: &str, dir: &Option<String>) -> bool {
-        self.accounts.pool_dirs.get(sid).unwrap_or(&None) == dir
+        &self.pool_dir(sid) == dir
+    }
+
+    /// The folder pool agent `sid` runs with: read from its process where possible (one that
+    /// outlived a restart has no other record), else the one it was started with.
+    fn pool_dir(&self, sid: &str) -> Option<String> {
+        let name = SessionId::from(sid.to_string()).window_name();
+        self.deps
+            .agent
+            .pid_of(self.workers.window_of(sid).as_deref(), &name)
+            .and_then(|pid| self.deps.agent.config_dir_of(pid))
+            .unwrap_or_else(|| self.accounts.pool_dirs.get(sid).cloned().flatten())
+    }
+
+    /// Closes the pool agents not on `default`'s folder (it moved with a first sign-in, or they
+    /// outlived a restart from before): never claimed, they would only sit there. They hold no
+    /// conversation; the next refill starts them again on the right folder.
+    pub(super) async fn retire_moved_pools(&mut self) {
+        let Ok(wants) = self.pool_config_dir() else { return };
+        let moved: Vec<(String, String)> = self
+            .workers
+            .pool_rows()
+            .into_iter()
+            .map(|(_, sid, _, _)| sid)
+            .filter(|sid| self.pool_dir(sid) != wants)
+            .map(|sid| (SessionId::from(sid.clone()).window_name(), sid))
+            .collect();
+        for (name, sid) in moved {
+            let ctx = LogCtx { session_id: Some(sid.clone()), thread_key: None };
+            let window_id = self.workers.window_of(&sid);
+            if let Some(pid) = self.deps.agent.pid_of(window_id.as_deref(), &name) {
+                pid.kill_graceful(crate::agent::KILL_GRACE_MS).await;
+            }
+            let _ = self.deps.agent.terminate(&crate::agent::Window::of(window_id.as_deref().unwrap_or(&name)));
+            self.drop_pool_worker(&sid, &format!("is not on default's folder ({})", wants.as_deref().unwrap_or("~/.claude")), &ctx);
+            self.workers.forget(&sid);
+        }
     }
 }
 
