@@ -17,9 +17,15 @@ impl Bridge {
     /// Slack lookups (permalink / channel name) happen outside the select loop.
     pub(super) fn user_status(&self, msg: &InboundMsg, key: &ThreadKey, root_ts: &str, ctx: &LogCtx) {
         let mut threads: Vec<StatusThread> = Vec::new();
-        // ponytail: one tmux list-windows per thread (claude_pid_of calls it each time).
-        // Fine at dev thread counts — if it grows to hundreds, enumerate the windows
-        // once and filter first against the set of live window names
+        // The windows are listed **once**. Asking tmux per record cost one process each: with 1,293
+        // records holding a session that was 3.6 s, during which this loop held up every other event
+        let rows = self.deps.agent.windows();
+        let pid_of = |id: Option<&str>, name: &str| {
+            rows.iter()
+                .find(|r| id.is_some_and(|id| id == r.id))
+                .or_else(|| rows.iter().find(|r| r.name == name))
+                .map(|r| r.pid)
+        };
         for (tts, e) in &self.threads.entries {
             let (Some(channel_id), Some(sid)) = (e.channel_id.clone(), e.agent_id.as_deref())
             else {
@@ -27,9 +33,7 @@ impl Bridge {
             };
             let h = self.workers.warm(sid);
             let window = SessionId::from(sid.to_string()).window_name();
-            let alive = self
-                .deps.agent
-                .pid_of(h.and_then(|h| h.window_id.as_deref()), &window);
+            let alive = pid_of(h.and_then(|h| h.window_id.as_deref()), &window);
             if alive.is_none() {
                 continue;
             }
@@ -192,36 +196,43 @@ impl Bridge {
             for c in &mut channels {
                 c.notices = home_channel.as_deref() == Some(c.channel_id.as_str());
             }
-            let mut names: HashMap<String, Option<String>> = HashMap::new();
-            for c in &mut channels {
-                for t in &mut c.threads {
-                t.permalink = match slack.get_permalink(&t.channel_id, &t.link_ts).await {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        ctx.debug(
-                            "bridge",
-                            &format!(
-                                "status: getPermalink failed for {}/{}: {e}",
-                                t.channel_id, t.thread_ts
-                            ),
-                        );
-                        None
-                    }
-                };
+            // **All the lookups go out at once**, with the memory read beside them. One after another
+            // they were a round trip each (about 30 on the gateway: 3.9 s); together they take about
+            // the longest one. A channel the bot list already named is not asked again
+            let links = futures_util::future::join_all(channels.iter().flat_map(|c| c.threads.iter()).map(|t| {
+                let (slack, ctx) = (&slack, &ctx);
+                async move {
+                    slack.get_permalink(&t.channel_id, &t.link_ts).await.map_err(|e| {
+                        ctx.debug("bridge", &format!("status: getPermalink failed for {}/{}: {e}", t.channel_id, t.thread_ts))
+                    }).ok()
                 }
-                if !names.contains_key(&c.channel_id) {
-                    let n = slack.channel_display_name(&c.channel_id).await;
-                    names.insert(c.channel_id.clone(), n);
-                }
-                c.name = names[&c.channel_id].clone();
-            }
+            }));
+            let mut unnamed: Vec<String> = channels.iter().filter(|c| c.name.is_none()).map(|c| c.channel_id.clone()).collect();
+            unnamed.dedup();
+            let names = futures_util::future::join_all(unnamed.iter().map(|id| {
+                let slack = &slack;
+                async move { (id.clone(), slack.channel_display_name(id).await) }
+            }));
             // Reading every process takes a moment and blocks, so it runs off the event loop. Tests
             // do not read the real machine (it is slow, and its numbers are not theirs to check)
-            let memory = if cfg!(test) {
-                None
-            } else {
-                tokio::task::spawn_blocking(crate::memory::read).await.ok().flatten()
+            let memory = async {
+                if cfg!(test) {
+                    None
+                } else {
+                    tokio::task::spawn_blocking(crate::memory::read).await.ok().flatten()
+                }
             };
+            let (links, names, memory) = tokio::join!(links, names, memory);
+            let names: HashMap<String, Option<String>> = names.into_iter().collect();
+            let mut links = links.into_iter();
+            for c in &mut channels {
+                for t in &mut c.threads {
+                    t.permalink = links.next().flatten();
+                }
+                if let Some(n) = names.get(&c.channel_id) {
+                    c.name = n.clone();
+                }
+            }
             let report = StatusReport {
                 bridge_version: crate::build_label::LABEL.to_string(),
                 machine,
@@ -881,8 +892,15 @@ impl StatusReport {
             let pct = m.used as f64 / m.total as f64 * 100.0;
             let bar = super::agent::UsageReport::bar(pct, 24);
             let pct = pct.round() as u64;
-            lines[0].push_str(&crate::t!("  `{bar}` {pct}% used", "　`{bar}` {pct}% 使用"));
             let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
+            // **The total, what is used now in GB, and the share** on one line (Owner, 21:39): the
+            // breakdown below adds up to the used figure, so nobody has to sum it
+            let (total, used) = (gb(m.total), gb(m.used));
+            let used = used.trim_end_matches(" GB");
+            lines[0].push_str(&crate::t!(
+                "  `{bar}` memory {used} of {total} ({pct}%) used",
+                "　`{bar}` メモリ {total} 中 {used} GB({pct}%)使用"
+            ));
             let mut parts = Vec::new();
             // Without Claude's share, "other" would be everything: leave both out
             if let Some(c) = m.claude {
@@ -901,9 +919,8 @@ impl StatusReport {
                 None => {}
             }
             if !parts.is_empty() {
-                let total = gb(m.total);
                 let parts = parts.join(" · ");
-                lines.insert(1, crate::t!("\u{3000}Memory, {total} in all: {parts}", "\u{3000}メモリ {total} のうち: {parts}"));
+                lines.insert(1, crate::t!("\u{3000}Breakdown: {parts}", "\u{3000}内訳: {parts}"));
             }
         }
         // A bare blank line only gives a paragraph gap in Slack, which loses to the bullet spacing below,
@@ -1236,14 +1253,14 @@ mod tests {
         };
         let _ja = crate::i18n::pin(crate::i18n::Lang::Ja);
         let out = r.render();
-        assert!(out.starts_with("*マシン*: `hub` `0.1.0-rs`(ゲートウェイ)　`██████████░░░░░░░░░░░░░░` 41% 使用\n　メモリ 24.0 GB のうち: Claude 5.3 GB · Claude 以外 4.2 GB · カーネル 0.3 GB\n*つながっているマシン*"), "{out}");
+        assert!(out.starts_with("*マシン*: `hub` `0.1.0-rs`(ゲートウェイ)　`██████████░░░░░░░░░░░░░░` メモリ 24.0 GB 中 9.8 GB(41%)使用\n　内訳: Claude 5.3 GB · Claude 以外 4.2 GB · カーネル 0.3 GB\n*つながっているマシン*"), "{out}");
         let _en = crate::i18n::pin(crate::i18n::Lang::En);
         let out = r.render();
-        assert!(out.starts_with("*Machine*: `hub` `0.1.0-rs` (gateway)  `██████████░░░░░░░░░░░░░░` 41% used\n\u{3000}Memory, 24.0 GB in all: Claude 5.3 GB · everything else 4.2 GB · kernel 0.3 GB\n"), "{out}");
+        assert!(out.starts_with("*Machine*: `hub` `0.1.0-rs` (gateway)  `██████████░░░░░░░░░░░░░░` memory 9.8 of 24.0 GB (41%) used\n\u{3000}Breakdown: Claude 5.3 GB · everything else 4.2 GB · kernel 0.3 GB\n"), "{out}");
         // Inside a container the kernel is not known: the line says so instead of dropping it
         let r = StatusReport { memory: Some(MemUse { kernel: None, ..r.memory.clone().unwrap() }), ..sample_report() };
         assert!(
-            r.render().contains("Memory, 24.0 GB in all: Claude 5.3 GB · everything else 4.5 GB · kernel not visible (in a container)\n"),
+            r.render().contains("Breakdown: Claude 5.3 GB · everything else 4.5 GB · kernel not visible (in a container)\n"),
             "{}",
             r.render()
         );
@@ -1253,8 +1270,8 @@ mod tests {
         // Without Claude's share, only the bar
         let r = StatusReport { memory: Some(MemUse { total: gib(24.0), used: gib(12.0), claude: None, kernel: None }), ..sample_report() };
         let out = r.render();
-        assert!(out.contains("50% used\n*Connected machines*"), "{out}");
-        assert!(!out.contains("Memory"), "{out}");
+        assert!(out.contains("memory 12.0 of 24.0 GB (50%) used\n*Connected machines*"), "{out}");
+        assert!(!out.contains("Breakdown"), "{out}");
     }
 
     /// Writes the head of `status` with this machine's real memory and name, in both languages, to
