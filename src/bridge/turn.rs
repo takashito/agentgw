@@ -153,7 +153,6 @@ pub(crate) struct LeadConf {
     /// The id the gateway knows it by.
     pub id: String,
     pub channel: String,
-    pub class: crate::bridge::perm_class::Class,
     /// The tool the prompt asks about; empty for a confirmation found on the screen.
     #[serde(default)]
     pub tool: String,
@@ -185,7 +184,7 @@ impl LeadConf {
     /// A screen whose first line is `title` asks about this prompt's call.
     fn on_screen(&self, title: &str) -> bool {
         (!self.shown.is_empty() && notice_snippet(title).contains(&self.shown))
-            || (!self.full.is_empty() && crate::bridge::perm_class::screen_shows_command(title, &self.full))
+            || (!self.full.is_empty() && crate::bridge::perm_screen::screen_shows_command(title, &self.full))
     }
 
     pub(crate) fn load(dir: &crate::state_dir::StateDir) -> HashMap<String, LeadConf> {
@@ -2341,9 +2340,7 @@ impl Bridge {
         // **One prompt, one question.** Claude Code shows its modal while this hook waits, so a
         // delivery refused by it a moment earlier posted the screen's rows as a second question for
         // the same call, and the asking thread was told twice (2026-12-06). This prompt is the one
-        // to answer: the screen's goes, here and at the gateway. **Never weaker than it**: the
-        // screen may have been Claude Code's own safety check, which is the Owner's
-        let screen_floor = self.lead_confs.get(&thread_ts).filter(|c| c.tool.is_empty()).map(|c| c.class);
+        // to answer: the screen's goes, here and at the gateway
         let screen_ones: Vec<String> = self
             .dialog_pending
             .iter()
@@ -2354,8 +2351,7 @@ impl Bridge {
             self.retire_dialog_prompt(&id, &ctx).await;
         }
         let tool_use_id = ev.payload["tool_use_id"].as_str().unwrap_or_default().to_string();
-        let cwd = ev.payload["cwd"].as_str().unwrap_or_default().to_string();
-        self.perm_to_gateway(&req_id, &channel, &thread_ts, &prompt_ts, &tool, &input, &tool_use_id, &cwd, screen_floor);
+        self.perm_to_gateway(&req_id, &channel, &thread_ts, &prompt_ts, &tool, &input, &tool_use_id);
         // From here the agent is silent waiting for a person. Stop the watch
         self.suspend_stall_for_perm(&ThreadKey::new(&channel, &thread_ts));
         self.remember_perm_prompt(&thread_ts, &prompt_ts);
@@ -2769,24 +2765,12 @@ impl Bridge {
 
     // ── Permission prompts in asked threads: the gateway's side of them ─────────────────────
 
-    /// Where the agent of this thread works, to place the paths a tool call names.
-    fn perm_place(&self, channel: &str, thread_ts: &str, cwd: &str) -> crate::bridge::perm_class::Place {
-        let home = Host::home();
-        let work = self
-            .threads
-            .get(thread_ts)
-            .and_then(|e| e.repo_path.clone())
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| self.access.repo_path(channel, &home).0);
-        crate::bridge::perm_class::Place { home, work, cwd: cwd.to_string() }
-    }
-
     fn is_asked(&self, thread_ts: &str) -> bool {
         self.ask_gateway.is_some() && self.threads.get(thread_ts).is_some_and(|e| e.asked_from.is_some())
     }
 
-    /// A permission prompt went up in this thread. In an asked thread the gateway hears of it, and
-    /// decides whether the Lead or the Owner is told; elsewhere nobody else is involved.
+    /// A permission prompt went up in this thread. In an asked thread the gateway hears of it and
+    /// tells the thread that asked for the work; elsewhere nobody else is involved.
     #[allow(clippy::too_many_arguments)]
     fn perm_to_gateway(
         &mut self,
@@ -2797,20 +2781,9 @@ impl Bridge {
         tool: &str,
         input: &serde_json::Value,
         tool_use_id: &str,
-        cwd: &str,
-        floor: Option<crate::bridge::perm_class::Class>,
     ) {
-        use crate::bridge::perm_class::{Class, Verdict};
         if !self.is_asked(thread_ts) {
             return;
-        }
-        let place = self.perm_place(channel, thread_ts, cwd);
-        let mut v = crate::bridge::perm_class::classify(tool, input, &place);
-        if floor == Some(Class::Owner) && v.class == Class::Lead {
-            v = crate::i18n::with(crate::i18n::Lang::En, || Verdict {
-                class: Class::Owner,
-                why: "Claude Code's own check of this call was on the screen".into(),
-            });
         }
         // Marked told, so the same stop seen again on the screen is not news
         let key = ThreadKey::new(channel, thread_ts);
@@ -2818,45 +2791,26 @@ impl Bridge {
             b.tell_person_once(&key);
         }
         let n = HumanNotice::permission(tool, input);
-        self.send_perm_ask(conf_id, channel, thread_ts, prompt_ts, tool, input, &place, v, n, false, tool_use_id, perm_shown(input));
+        self.send_perm_ask(conf_id, channel, thread_ts, prompt_ts, tool, input, n, false, tool_use_id, perm_shown(input));
     }
 
     /// A confirmation was found on the agent's screen. One that only restates the rule a prompt
-    /// already asked about is answered with that prompt; any other (Claude Code's own safety
-    /// checks among them) is the Owner's, and replaces the prompt the gateway held.
+    /// already asked about is answered with that prompt; any other replaces the prompt the gateway
+    /// held, and goes to the thread that asked like any prompt.
     fn dialog_to_gateway(&mut self, req_id: &str, channel: &str, thread_ts: &str, prompt_ts: &str, d: &Dialog) {
-        use crate::bridge::perm_class::{Class, Verdict};
         if !self.is_asked(thread_ts) {
             self.needs_human(channel, thread_ts, prompt_ts, true, HumanNotice::screen(d));
             return;
         }
         let same_command = self.lead_confs.get(thread_ts).is_some_and(|c| c.on_screen(&d.title));
-        let restates = crate::bridge::perm_class::dialog_defers_to_tool(&d.title) || same_command;
+        let restates = crate::bridge::perm_screen::dialog_defers_to_tool(&d.title) || same_command;
         if restates && self.lead_confs.get(thread_ts).is_some_and(|c| !c.tool.is_empty()) {
             return; // the prompt the gateway already holds answers this screen too
-        }
-        // Said in English: it goes over the link and into the logs; the gateway words its own notices
-        let mut v = crate::i18n::with(crate::i18n::Lang::En, || {
-            if restates {
-                // The asking agent first, as every prompt (perm_class::classify)
-                Verdict { class: Class::Lead, why: "a rule's confirmation on the screen, with no command to judge it by".into() }
-            } else {
-                crate::bridge::perm_class::screen_verdict(&d.title)
-            }
-        });
-        // **Never weaker than the prompt it replaces.** While a prompt waits, the agent runs nothing
-        // else: a screen that comes up as its hook's wait runs out is Claude Code's own check of the
-        // same call, worded its own way (2026-12-04: "Compound command contains cd with write
-        // operation…" replaced the Owner's prompt for a command copying a sign-in file, and the
-        // asking agent allowed it)
-        if v.class == Class::Lead && self.lead_confs.get(thread_ts).is_some_and(|c| c.class == Class::Owner) {
-            v = Verdict { class: Class::Owner, why: "Claude Code's own safety check".into() };
         }
         if let Some(old) = self.lead_confs.remove(thread_ts) {
             self.send_perm_closed(&old, thread_ts, "", "superseded");
             LeadConf::save(&self.deps.dir, &self.lead_confs);
         }
-        let place = self.perm_place(channel, thread_ts, "");
         // What the screen shows besides its first line (what the call is for, the command or the
         // path), for the notices: the first line alone may not say which folder it reads
         let input = if d.context.is_empty() {
@@ -2864,7 +2818,7 @@ impl Bridge {
         } else {
             serde_json::json!({ "screen": d.context.iter().map(|c| notice_snippet(c)).collect::<Vec<_>>() })
         };
-        self.send_perm_ask(req_id, channel, thread_ts, prompt_ts, "", &input, &place, v, HumanNotice::screen(d), true, "", notice_snippet(&d.title));
+        self.send_perm_ask(req_id, channel, thread_ts, prompt_ts, "", &input, HumanNotice::screen(d), true, "", notice_snippet(&d.title));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2876,19 +2830,15 @@ impl Bridge {
         prompt_ts: &str,
         tool: &str,
         input: &serde_json::Value,
-        place: &crate::bridge::perm_class::Place,
-        v: crate::bridge::perm_class::Verdict,
         n: HumanNotice,
         closed_too: bool,
         tool_use_id: &str,
         shown: String,
     ) {
         let Some(up) = &self.ask_gateway else { return };
-        let (n_what_for_activity, v_why_for_activity) = (shown.clone(), v.why.clone());
-        LogCtx { session_id: None, thread_key: Some(ThreadKey::new(channel, thread_ts)) }.info(
-            "bridge",
-            &format!("perm conf={conf_id} tool={tool} -> gateway (class {:?}: {})", v.class, v.why),
-        );
+        let n_what_for_activity = shown.clone();
+        LogCtx { session_id: None, thread_key: Some(ThreadKey::new(channel, thread_ts)) }
+            .info("bridge", &format!("perm conf={conf_id} tool={tool} -> gateway"));
         let frame = crate::bridge::gateway::link::LinkFrame::PermAsk {
             conf_id: conf_id.to_string(),
             channel: channel.to_string(),
@@ -2896,11 +2846,6 @@ impl Bridge {
             ts: prompt_ts.to_string(),
             tool: tool.to_string(),
             input: input.clone(),
-            home: place.home.clone(),
-            work: place.work.clone(),
-            cwd: place.cwd.clone(),
-            class: v.class,
-            why: v.why,
             shown,
             what: n.what,
             todo: n.todo,
@@ -2911,7 +2856,7 @@ impl Bridge {
         }
         let key = ThreadKey::new(channel, thread_ts);
         let shown_now = if tool.is_empty() { n_what_for_activity.clone() } else { perm_shown(input) };
-        let record = serde_json::json!({"confirmation_id": conf_id, "command": shown_now, "class": v.class, "why": v_why_for_activity});
+        let record = serde_json::json!({"confirmation_id": conf_id, "command": shown_now});
         self.note_activity(|b, now| b.permission(&key, Some(record), now));
         // One prompt per thread at the gateway too: one it held for this thread is over (left
         // open, it was passed up later and answered in vain)
@@ -2923,7 +2868,6 @@ impl Bridge {
             LeadConf {
                 id: conf_id.to_string(),
                 channel: channel.to_string(),
-                class: v.class,
                 tool: tool.to_string(),
                 tool_use_id: tool_use_id.to_string(),
                 shown: if tool.is_empty() { String::new() } else { perm_shown(input) },
@@ -2980,10 +2924,9 @@ impl Bridge {
         let st = &click.state;
         let text = |k: &str| st[k].as_str().unwrap_or_default().to_string();
         let (req_id, channel, thread_ts, reason) = (text("req_id"), text("channel"), text("thread_ts"), text("reason"));
-        let lead = st["lead"].as_bool().unwrap_or(true);
         let allow = click.action == slack::GW_ALLOW;
         let result = self
-            .apply_gateway_decision(&click.req_id, &channel, &thread_ts, allow, lead, &click.by, &reason)
+            .apply_gateway_decision(&click.req_id, &channel, &thread_ts, allow, &click.by, &reason)
             .await;
         LogCtx { session_id: None, thread_key: Some(ThreadKey::new(&channel, &thread_ts)) }.info(
             "bridge",
@@ -3006,17 +2949,13 @@ impl Bridge {
         channel: &str,
         thread_ts: &str,
         allow: bool,
-        lead: bool,
         by: &str,
         reason: &str,
     ) -> Result<String, String> {
-        use crate::bridge::perm_class::{Class, dialog_defers_to_tool, dialog_row};
+        use crate::bridge::perm_screen::{dialog_defers_to_tool, dialog_row};
         let Some(conf) = self.lead_confs.get(thread_ts).filter(|c| c.id == conf_id) else {
             return Err("that confirmation is no longer open on its machine".into());
         };
-        if allow && lead && conf.class != Class::Lead {
-            return Err("only the Owner can allow this confirmation".into());
-        }
         let from_tool = !conf.tool.is_empty();
         let conf_c = conf.clone();
         let label = if reason.is_empty() { by.to_string() } else { format!("{by} — {reason}") };

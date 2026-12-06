@@ -466,9 +466,9 @@ pub mod link {
             #[serde(default, skip_serializing_if = "String::is_empty")]
             todo: String,
         },
-        /// machine → gateway: a permission prompt in an asked thread. The gateway decides who hears
-        /// about it — the agent that asked for the work (the Lead), or the Owner — and keeps the
-        /// record of who answered (`bridge::perm_class`).
+        /// machine → gateway: a permission prompt in an asked thread. The gateway tells the agent that
+        /// asked for the work, passes it up the chain of asks when that agent does, and keeps the
+        /// record of who answered.
         ///
         /// `what` / `todo` are the plain "a person is needed" notice, sent as before while the
         /// Lead's answers are switched off.
@@ -478,23 +478,13 @@ pub mod link {
             thread_ts: String,
             /// The prompt's post in the asked thread, to link to.
             ts: String,
-            /// The tool and its input, raw, so the gateway judges the call itself. Empty for a
-            /// screen confirmation, which is always the Owner's unless it restates a known rule.
+            /// The tool and its input, raw, for the notices. Empty for a screen confirmation. An older
+            /// machine also sends where the agent works and its own verdict (`home`, `work`, `cwd`,
+            /// `class`, `why`): not read — agentgw no longer decides who answers.
             #[serde(default, skip_serializing_if = "String::is_empty")]
             tool: String,
             #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
             input: serde_json::Value,
-            /// Where the agent works, to place the paths in the call.
-            #[serde(default)]
-            home: String,
-            #[serde(default)]
-            work: String,
-            /// Where the agent's shell is (the hook's `cwd`).
-            #[serde(default, skip_serializing_if = "String::is_empty")]
-            cwd: String,
-            /// The machine's own verdict. The gateway takes the stricter of its own and this one.
-            class: crate::bridge::perm_class::Class,
-            why: String,
             /// The command (or file, or screen line) in one line, secrets masked.
             shown: String,
             what: String,
@@ -4485,10 +4475,8 @@ impl Fleet {
             link::LinkFrame::NeedsHuman { channel, thread_ts, ts, closed_too, what, todo } => {
                 self.on_needs_human(&channel, &thread_ts, &ts, closed_too, &what, &todo).await
             }
-            link::LinkFrame::PermAsk { conf_id, channel, thread_ts, ts, tool, input, home, work, cwd, class, why, shown, what, todo, closed_too } => {
-                let place = crate::bridge::perm_class::Place { home, work, cwd };
-                self.on_perm_ask(bridge_id, conf_id, channel, thread_ts, ts, tool, input, place, class, why, shown, what, todo, closed_too)
-                    .await
+            link::LinkFrame::PermAsk { conf_id, channel, thread_ts, ts, tool, input, shown, what, todo, closed_too } => {
+                self.on_perm_ask(bridge_id, conf_id, channel, thread_ts, ts, tool, input, shown, what, todo, closed_too).await
             }
             link::LinkFrame::PermClosed { conf_id, by, outcome, .. } => self.on_perm_closed(&conf_id, &by, &outcome).await,
             link::LinkFrame::PermApplied { req_id, result } => self.on_perm_applied(&req_id, result).await,
@@ -14518,7 +14506,7 @@ mod ask_tests {
         (r, thread, seen)
     }
 
-    fn perm_ask(thread: &str, conf: &str, command: &str, class: crate::bridge::perm_class::Class) -> link::LinkFrame {
+    fn perm_ask(thread: &str, conf: &str, command: &str) -> link::LinkFrame {
         link::LinkFrame::PermAsk {
             conf_id: conf.into(),
             channel: "C2".into(),
@@ -14526,11 +14514,6 @@ mod ask_tests {
             ts: "9.9".into(),
             tool: "Bash".into(),
             input: serde_json::json!({"command": command}),
-            home: "/home/u".into(),
-            work: "/home/u/dev/repo".into(),
-            cwd: String::new(),
-            class,
-            why: "machine's reason".into(),
             shown: command.into(),
             what: format!("its agent is waiting for permission to use Bash: `{command}`"),
             todo: "To let it go on, open it and press Allow or Deny.".into(),
@@ -14550,7 +14533,7 @@ mod ask_tests {
     async fn switched_off_a_permission_prompt_is_the_plain_notice() {
         let (r, thread, _) = perm_rig("off", "off", Ok("x".into())).await;
         let before = calls(&r.api).len();
-        r.fleet.on_machine_frame("parent", perm_ask(&thread, "c1", "touch /tmp/claude-1000/wk/ok", crate::bridge::perm_class::Class::Lead)).await;
+        r.fleet.on_machine_frame("parent", perm_ask(&thread, "c1", "touch /tmp/claude-1000/wk/ok")).await;
         let said = calls(&r.api)[before..].to_vec();
         assert!(said.iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains("A person is needed")), "{said:?}");
         assert!(records(&r).is_empty(), "nothing is recorded while it is off");
@@ -14562,7 +14545,7 @@ mod ask_tests {
     async fn observing_adds_the_verdict_to_the_plain_notice_and_records_it() {
         let (r, thread, seen) = perm_rig("observe", "observe", Ok("x".into())).await;
         let before = calls(&r.api).len();
-        r.fleet.on_machine_frame("parent", perm_ask(&thread, "c1", "touch /tmp/claude-1000/wk/ok", crate::bridge::perm_class::Class::Lead)).await;
+        r.fleet.on_machine_frame("parent", perm_ask(&thread, "c1", "touch /tmp/claude-1000/wk/ok")).await;
         let said = calls(&r.api)[before..].to_vec();
         let notice = said.iter().find(|c| c.starts_with("post_md C1 1.1 ")).expect("the plain notice");
         assert!(notice.contains("A person is needed") && notice.contains("<#C1> could decide this"), "{notice}");
@@ -14576,7 +14559,7 @@ mod ask_tests {
     async fn the_lead_is_told_and_its_allow_goes_to_the_machine_and_the_record() {
         let (mut r, thread, seen) = perm_rig("lead", "on", Ok("allowed Bash through its permission prompt".into())).await;
         let before = calls(&r.api).len();
-        r.fleet.on_machine_frame("parent", perm_ask(&thread, "c1", "touch /tmp/claude-1000/wk/ok", crate::bridge::perm_class::Class::Lead)).await;
+        r.fleet.on_machine_frame("parent", perm_ask(&thread, "c1", "touch /tmp/claude-1000/wk/ok")).await;
         let said = calls(&r.api)[before..].to_vec();
         assert!(!said.iter().any(|c| c.starts_with("post_md C1 1.1 ")), "for the asking agent only: {said:?}");
         assert!(!said.iter().any(|c| c.starts_with("post_blocks")), "the Owner is not asked yet: {said:?}");
@@ -14601,9 +14584,9 @@ mod ask_tests {
     }
 
     #[tokio::test]
-    async fn only_the_asking_thread_answers_and_never_allows_the_owners() {
+    async fn only_the_asking_thread_answers_and_it_may_allow_any_prompt() {
         let (r, thread, seen) = perm_rig("refuse", "on", Ok("denied".into())).await;
-        r.fleet.on_machine_frame("parent", perm_ask(&thread, "lead1", "ls", crate::bridge::perm_class::Class::Lead)).await;
+        r.fleet.on_machine_frame("parent", perm_ask(&thread, "lead1", "ls")).await;
         // The asked thread's own agent, approving itself
         let own = r.fleet.answer_permission("parent", "C2", &thread, "lead1", true, false, "fine").await;
         assert!(own.unwrap_err().contains("only the thread this prompt is waiting on"));
@@ -14615,30 +14598,24 @@ mod ask_tests {
         assert!(elsewhere.unwrap_err().contains("not run by the machine"));
 
         let before = calls(&r.api).len();
-        r.fleet.on_machine_frame("parent", perm_ask(&thread, "own1", "git push origin main", crate::bridge::perm_class::Class::Owner)).await;
-        let allow = r.fleet.answer_permission("parent", "C1", "1.1", "own1", true, false, "looks fine").await;
-        let why = allow.unwrap_err();
-        assert!(why.contains("only the Owner can allow") && why.contains("escalate") && why.contains("deny"), "says what it may choose: {why}");
-        assert!(seen.lock().unwrap().is_empty(), "nothing reached the machine");
-        // …but the asker may deny it, and the Owner never hears of it
+        // **agentgw does not read the command to decide who answers** (the Owner, 2026-12-06 22:23
+        // JST): the asker may deny a push, or allow it, and the Owner never hears of it
+        r.fleet.on_machine_frame("parent", perm_ask(&thread, "own1", "git push origin main")).await;
         r.fleet.answer_permission("parent", "C1", "1.1", "own1", false, false, "not now").await.unwrap();
         assert_eq!(seen.lock().unwrap().len(), 1);
+        r.fleet.on_machine_frame("parent", perm_ask(&thread, "own2", "git push origin main")).await;
+        r.fleet.answer_permission("parent", "C1", "1.1", "own2", true, false, "the work is to push this").await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
         let said = calls(&r.api)[before..].to_vec();
         assert!(!said.iter().any(|c| c.starts_with("post_blocks") || c.starts_with("post_md C1 1.1 ")), "nothing in the Owner's thread: {said:?}");
-        // **agentgw no longer calls a prompt the Owner's on its own** (the Owner, 2026-12-06 21:31 JST):
-        // a push the machine sends as the asker's, the asker may allow. (One a machine on an older
-        // build still sends as the Owner's, above, keeps that.)
-        r.fleet.on_machine_frame("parent", perm_ask(&thread, "own2", "git push origin main", crate::bridge::perm_class::Class::Lead)).await;
-        assert_eq!(r.fleet.perms.lock().unwrap()["own2"].class, crate::bridge::perm_class::Class::Lead);
-        r.fleet.answer_permission("parent", "C1", "1.1", "own2", true, false, "the work is to push this").await.unwrap();
         let refused = records(&r).iter().filter(|v| v["event"] == "refused").count();
-        assert_eq!(refused, 4, "{:?}", records(&r));
+        assert_eq!(refused, 3, "{:?}", records(&r));
     }
 
     #[tokio::test]
     async fn a_lead_who_does_not_answer_brings_the_owner_in_and_can_still_answer() {
         let (r, thread, seen) = perm_rig("late", "on", Ok("pressed \u{201c}Yes\u{201d} on the agent's screen".into())).await;
-        r.fleet.on_machine_frame("parent", perm_ask(&thread, "c9", "rm -rf /tmp/claude-1000/wk/x", crate::bridge::perm_class::Class::Lead)).await;
+        r.fleet.on_machine_frame("parent", perm_ask(&thread, "c9", "rm -rf /tmp/claude-1000/wk/x")).await;
         let opened = r.fleet.perms.lock().unwrap()["c9"].opened_ms;
         r.fleet.escalate_lead_perms(opened + perms::LEAD_WAIT_MS - 1).await;
         assert!(!calls(&r.api).iter().any(|c| c.starts_with("post_blocks")), "not yet");
@@ -14659,7 +14636,7 @@ mod ask_tests {
     #[tokio::test]
     async fn the_owners_buttons_count_only_for_the_owner() {
         let (mut r, thread, seen) = perm_rig("owner", "on", Ok("allowed".into())).await;
-        r.fleet.on_machine_frame("parent", perm_ask(&thread, "o1", "git push", crate::bridge::perm_class::Class::Owner)).await;
+        r.fleet.on_machine_frame("parent", perm_ask(&thread, "o1", "git push")).await;
         let up = r.fleet.answer_permission("parent", "C1", "1.1", "o1", false, true, "it must run as it is").await.unwrap();
         assert_eq!(up["status"], "passed_up");
         let press = |by: &str| PermClick {
@@ -14691,25 +14668,33 @@ mod ask_tests {
     }
 
     #[tokio::test]
-    async fn powershell_prompts_are_the_askers_whether_or_not_switched_on() {
-        let (r, thread, _) = perm_rig("pwsh", "on", Ok("x".into())).await;
-        let mut f = perm_ask(&thread, "w1", "Get-ChildItem C:\\work", crate::bridge::perm_class::Class::Lead);
+    async fn powershell_prompts_go_to_the_asker_like_any_other() {
+        let (mut r, thread, _) = perm_rig("pwsh", "on", Ok("x".into())).await;
+        let mut f = perm_ask(&thread, "w1", "Get-ChildItem C:\\work");
         if let link::LinkFrame::PermAsk { tool, input, .. } = &mut f {
             *tool = "PowerShell".into();
             *input = serde_json::json!({"command": "Get-ChildItem C:\\work"});
         }
-        r.fleet.on_machine_frame("parent", f.clone()).await;
-        // The asking agent first, as every prompt; the reason says to look closely
-        let w1 = r.fleet.perms.lock().unwrap()["w1"].clone();
-        assert_eq!(w1.class, crate::bridge::perm_class::Class::Lead);
-        assert!(w1.why.contains("PowerShell"), "{}", w1.why);
-        // Written with the settings' former names: an existing `.env` keeps working end to end
-        std::fs::write(r.fleet.dir.path().join(".env"), "AGENTGW_LEAD_PERMISSIONS=on\nAGENTGW_LEAD_PERMISSIONS_POWERSHELL=on\n").unwrap();
-        if let link::LinkFrame::PermAsk { conf_id, .. } = &mut f {
-            *conf_id = "w2".into();
-        }
         r.fleet.on_machine_frame("parent", f).await;
-        assert_eq!(r.fleet.perms.lock().unwrap()["w2"].class, crate::bridge::perm_class::Class::Lead);
+        let told = r.msgs.try_recv().expect("the asker is told").text;
+        assert!(told.contains("it is yours to decide") && told.contains("Get-ChildItem C:\\work"), "{told}");
+        r.fleet.answer_permission("parent", "C1", "1.1", "w1", true, false, "it only lists").await.unwrap();
+    }
+
+    /// A machine on an older build still sends where the agent works and its own verdict: the frame
+    /// still reads, and the verdict counts for nothing (an Owner one is still the asker's to allow).
+    #[tokio::test]
+    async fn an_older_machines_verdict_is_not_read() {
+        let (r, thread, seen) = perm_rig("old-verdict", "on", Ok("x".into())).await;
+        let mut v = serde_json::to_value(perm_ask(&thread, "v1", "git push origin main")).unwrap();
+        for (k, val) in [("home", "/home/u"), ("work", "/home/u/dev/repo"), ("cwd", ""), ("class", "owner"), ("why", "sends data out")] {
+            v[k] = serde_json::json!(val);
+        }
+        let f: link::LinkFrame = serde_json::from_value(v).expect("an older machine's frame still reads");
+        r.fleet.on_machine_frame("parent", f).await;
+        r.fleet.answer_permission("parent", "C1", "1.1", "v1", true, false, "the work is to push this").await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("post_blocks")), "the Owner is not asked");
     }
 
     /// The Owner reads the notice in the language of the thread it goes to — here Japanese, though
@@ -14719,7 +14704,7 @@ mod ask_tests {
     async fn the_owners_notice_reads_plainly_in_the_threads_japanese() {
         let (r, thread, _) = perm_rig_from("ja", "on", Ok("denied".into()), "8.1").await;
         crate::bridge::thread_lang::set("C1", "8.1", crate::i18n::Lang::Ja);
-        let mut f = perm_ask(&thread, "j1", "curl -X POST http://127.0.0.1:9/", crate::bridge::perm_class::Class::Lead);
+        let mut f = perm_ask(&thread, "j1", "curl -X POST http://127.0.0.1:9/");
         if let link::LinkFrame::PermAsk { input, .. } = &mut f {
             *input = serde_json::json!({"command": "curl -X POST http://127.0.0.1:9/", "description": "試験用のサーバーに送る"});
         }
@@ -14729,13 +14714,13 @@ mod ask_tests {
         let notice = calls(&r.api).into_iter().find(|c| c.starts_with("post_blocks C1 8.1 ")).expect("the Owner is asked");
         for part in ["の Claude が、Owner の許可を待っています", "何のための作業か: 試験用のサーバーに送る",
                      "許可すると実行されるもの: `curl -X POST http://127.0.0.1:9/` (Bash)",
-                     "中身: curl は何でも実行する・システムを変える・外へ送る、のどれかができるコマンドです。\\n",
                      "ここに届いた経緯: <#C1> の Claude が見て、Owner に回しました(理由: 送り先は Owner のサーバーで、ほかに方法が無い)。",
                      "「許可」か「拒否」を押してください", "30分たつと",
                      "この Claude のスレッドを開く", "\"許可\"", "\"拒否\""] {
             assert!(notice.contains(part), "missing {part}: {notice}");
         }
-        for word in ["あなた", "エージェント", "agent"] {
+        // agentgw's own reading of the command is not shown (the Owner, 2026-12-06 22:23 JST)
+        for word in ["あなた", "エージェント", "agent", "中身:", "Owner に聞く理由"] {
             assert!(!notice.contains(word), "{word}: {notice}");
         }
         assert!(!notice.contains("j1") || notice.contains("perm:owner-allow:j1"), "the id only in the button: {notice}");
@@ -14750,12 +14735,11 @@ mod ask_tests {
     /// English. Printed whole (`--nocapture`) as the copy of what the Owner would read (OPS-147).
     #[tokio::test]
     async fn the_owners_notice_names_the_place_for_a_read_and_a_screen() {
-        use crate::bridge::perm_class::Class;
         for (lang, ts) in [(crate::i18n::Lang::Ja, "8.21"), (crate::i18n::Lang::En, "8.22")] {
             let (mut r, thread, _) = perm_rig_from(&format!("place-{ts}"), "on", Ok("x".into()), ts).await;
             crate::bridge::thread_lang::set("C1", ts, lang);
             // A tool's prompt: Read of a file outside the work folder
-            let mut f = perm_ask(&thread, "p1", "/mnt/dev/3dm-ms365/out/before.png", Class::Owner);
+            let mut f = perm_ask(&thread, "p1", "/mnt/dev/3dm-ms365/out/before.png");
             if let link::LinkFrame::PermAsk { tool, input, .. } = &mut f {
                 *tool = "Read".into();
                 *input = serde_json::json!({"file_path": "/mnt/dev/3dm-ms365/out/before.png", "description": "Compare the before and after screenshots"});
@@ -14769,7 +14753,7 @@ mod ask_tests {
             r.fleet.answer_permission("parent", "C1", ts, "p1", false, true, "outside my work folder").await.unwrap();
             // A confirmation found on the screen, with the lines its modal shows
             let first = "Reads outside the working directories are blocked (permissions.blockReadsOutsideWorkingDirectories). Add the directory with /add-dir, or remove that setting.";
-            let mut s = perm_ask(&thread, "p2", first, Class::Owner);
+            let mut s = perm_ask(&thread, "p2", first);
             if let link::LinkFrame::PermAsk { tool, input, .. } = &mut s {
                 *tool = String::new();
                 // As the real screen of 2026-12-06 18:59 JST showed it: heading, purpose, command
@@ -14813,14 +14797,12 @@ mod ask_tests {
         }
     }
 
-    /// OPS-146, the Owner's decision of 2026-12-06 21:31 JST: a read-only `python3`, `sed` and a
-    /// command with a variable, outside the work folder, as a new machine sends them (its own
-    /// verdict, which is the asker's now), go to the asking agent, who may allow them; nothing is
-    /// posted in the Owner's thread. Printed whole (`--nocapture`) as the copy of what the asker reads.
+    /// OPS-146: a read-only `python3`, `sed` and a command with a variable, outside the work folder,
+    /// go to the asking agent, who may allow them; nothing is posted in the Owner's thread. Printed
+    /// whole (`--nocapture`) as the copy of what the asker reads.
     #[tokio::test]
     async fn read_only_python_sed_and_variables_go_to_the_asker_not_the_owner() {
         let (mut r, thread, seen) = perm_rig("readonly", "on", Ok("allowed".into())).await;
-        let place = crate::bridge::perm_class::Place { home: "/home/u".into(), work: "/home/u/dev/repo".into(), cwd: String::new() };
         let commands = [
             ("r1", "python3 -c \"print(open('/mnt/dev/agentgw/README.md').readline())\""),
             ("r2", "sed -n 1,3p /mnt/dev/agentgw/README.md"),
@@ -14828,13 +14810,7 @@ mod ask_tests {
         ];
         let before = calls(&r.api).len();
         for (conf, command) in commands {
-            let v = crate::bridge::perm_class::classify("Bash", &serde_json::json!({"command": command}), &place);
-            let mut f = perm_ask(&thread, conf, command, v.class);
-            if let link::LinkFrame::PermAsk { why, .. } = &mut f {
-                *why = v.why.clone();
-            }
-            r.fleet.on_machine_frame("parent", f).await;
-            assert_eq!(r.fleet.perms.lock().unwrap()[conf].class, crate::bridge::perm_class::Class::Lead, "{command}");
+            r.fleet.on_machine_frame("parent", perm_ask(&thread, conf, command)).await;
             let told = r.msgs.try_recv().expect("the asker is told").text;
             eprintln!("===== TO THE ASKING AGENT {conf} =====\n{told}\n===== END =====");
             assert!(told.contains("it is yours to decide") && told.contains(&format!("confirmation_id: {conf}")), "{told}");
@@ -14851,20 +14827,19 @@ mod ask_tests {
     async fn an_unreadable_command_goes_to_the_asker_with_the_whole_of_it() {
         let (mut r, thread, _) = perm_rig("heredoc", "on", Ok("x".into())).await;
         let command = "mkdir -p /tmp/claude-1000/s/1/scratchpad/pv && cd /tmp/claude-1000/s/1/scratchpad/pv && cat > pv.js <<'E'\nconst kids = [];\nE\nnode pv.js";
-        let mut f = perm_ask(&thread, "h1", "mkdir -p /tmp/claude-1000/s/1/scratchpad/pv && cd …", crate::bridge::perm_class::Class::Lead);
+        let mut f = perm_ask(&thread, "h1", "mkdir -p /tmp/claude-1000/s/1/scratchpad/pv && cd …");
         if let link::LinkFrame::PermAsk { input, .. } = &mut f {
             *input = serde_json::json!({"command": command, "description": "Render template slides and check layout"});
         }
         let before = calls(&r.api).len();
         r.fleet.on_machine_frame("parent", f).await;
-        assert_eq!(r.fleet.perms.lock().unwrap()["h1"].class, crate::bridge::perm_class::Class::Lead, "the gateway agrees with the machine: the asker's");
         let said = calls(&r.api)[before..].to_vec();
         assert!(!said.iter().any(|c| c.starts_with("post_blocks")), "the Owner is not asked: {said:?}");
         let told = r.msgs.try_recv().expect("the asker is told").text;
-        for part in ["it is yours to decide", "What it is for (the agent's own words): Render template slides and check layout", "a here-document", "const kids = [];", "confirmation_id: h1"] {
+        for part in ["it is yours to decide", "What it is for (the agent's own words): Render template slides and check layout", "The whole command", "const kids = [];", "confirmation_id: h1"] {
             assert!(told.contains(part), "missing {part}: {told}");
         }
-        assert_eq!(records(&r)[0]["unreadable"], "a here-document or process substitution");
+        assert!(!told.contains("could not read"), "agentgw does not read it for the agent: {told}");
     }
 
     /// The stop of 2026-12-04 22:36 JST: a confirmation found on the screen that agentgw does not
@@ -14874,7 +14849,7 @@ mod ask_tests {
     async fn a_screen_confirmation_is_held_and_one_that_goes_by_is_told_to_nobody() {
         let (mut r, thread, _) = perm_rig("screen", "on", Ok("x".into())).await;
         let screen = |conf: &str| {
-            let mut f = perm_ask(&thread, conf, "'+kids[j].className); } const flow=kids.filter(e=>e)", crate::bridge::perm_class::Class::Lead);
+            let mut f = perm_ask(&thread, conf, "'+kids[j].className); } const flow=kids.filter(e=>e)");
             if let link::LinkFrame::PermAsk { tool, input, closed_too, .. } = &mut f {
                 *tool = String::new();
                 *input = serde_json::Value::Null;
@@ -14918,7 +14893,6 @@ mod ask_tests {
         r.fleet.on_machine_frame("parent", f).await;
         assert_eq!(calls(&r.api).iter().filter(|c| c.starts_with("post_blocks")).count(), before, "not the Owner");
         let s3 = r.fleet.perms.lock().unwrap()["s3"].clone();
-        assert_eq!(s3.class, crate::bridge::perm_class::Class::Lead);
         r.fleet.escalate_lead_perms(s3.hold_until_ms).await;
         let told = r.msgs.try_recv().expect("the asker is told after the hold").text;
         assert!(told.contains("it is yours to decide") && told.contains("confirmation_id: s3"), "{told}");
@@ -14935,7 +14909,7 @@ mod ask_tests {
         let low = out["thread_ts"].as_str().unwrap().to_string();
         while r.msgs.try_recv().is_ok() {}
         let ask = |conf: &str| {
-            let mut f = perm_ask(&low, conf, "git push origin main", crate::bridge::perm_class::Class::Owner);
+            let mut f = perm_ask(&low, conf, "git push origin main");
             if let link::LinkFrame::PermAsk { channel, .. } = &mut f {
                 *channel = "C1".into();
             }
@@ -14995,7 +14969,7 @@ mod ask_tests {
     #[tokio::test]
     async fn an_answer_the_machine_takes_late_still_settles_the_prompt() {
         let (r, thread, seen) = perm_rig("late", "on", Err("SILENT".into())).await;
-        r.fleet.on_machine_frame("parent", perm_ask(&thread, "l1", "ls", crate::bridge::perm_class::Class::Lead)).await;
+        r.fleet.on_machine_frame("parent", perm_ask(&thread, "l1", "ls")).await;
         let out = r.fleet.answer_permission("parent", "C1", "1.1", "l1", true, false, "reads only").await.unwrap();
         assert!(out["result"].as_str().unwrap().contains("has not said yet"), "{out}");
         let opened = r.fleet.perms.lock().unwrap()["l1"].opened_ms;
@@ -15020,14 +14994,14 @@ mod ask_tests {
     #[tokio::test]
     async fn a_replaced_prompt_hands_over_its_place_and_its_clock() {
         let (mut r, thread, _) = perm_rig("handover", "on", Ok("x".into())).await;
-        r.fleet.on_machine_frame("parent", perm_ask(&thread, "h1", "sed -i s/a/a/ /tmp/x", crate::bridge::perm_class::Class::Owner)).await;
+        r.fleet.on_machine_frame("parent", perm_ask(&thread, "h1", "sed -i s/a/a/ /tmp/x")).await;
         let told = r.msgs.try_recv().expect("the asker is told").text;
         assert!(told.contains("confirmation_id: h1"), "{told}");
         let opened = r.fleet.perms.lock().unwrap()["h1"].opened_ms;
         r.fleet
             .on_machine_frame("parent", link::LinkFrame::PermClosed { conf_id: "h1".into(), channel: "C2".into(), thread_ts: thread.clone(), by: String::new(), outcome: "superseded".into() })
             .await;
-        let mut screen = perm_ask(&thread, "s1", "Reads outside the working directories are blocked", crate::bridge::perm_class::Class::Lead);
+        let mut screen = perm_ask(&thread, "s1", "Reads outside the working directories are blocked");
         if let link::LinkFrame::PermAsk { tool, input, closed_too, .. } = &mut screen {
             *tool = String::new();
             *input = serde_json::Value::Null;
@@ -15037,9 +15011,9 @@ mod ask_tests {
         let heard: Vec<String> = std::iter::from_fn(|| r.msgs.try_recv().ok()).map(|m| m.text).collect();
         assert_eq!(heard.len(), 1, "one notice, about the new one: {heard:?}");
         assert!(heard[0].contains("within 3 minutes"), "the time it has left (all of it, here): {}", heard[0]);
-        assert!(heard[0].contains("confirmation_id: s1") && heard[0].contains("Only the Owner can allow it"), "not held, and still the Owner's: {}", heard[0]);
+        assert!(heard[0].contains("confirmation_id: s1"), "not held: {}", heard[0]);
         let s1 = r.fleet.perms.lock().unwrap()["s1"].clone();
-        assert_eq!((s1.opened_ms, s1.class, s1.hold_until_ms), (opened, crate::bridge::perm_class::Class::Owner, 0));
+        assert_eq!((s1.opened_ms, s1.hold_until_ms), (opened, 0));
         // Its three minutes are the hook's: up at 3 minutes from the first
         r.fleet.escalate_lead_perms(opened + perms::LEAD_WAIT_MS).await;
         assert!(r.fleet.perms.lock().unwrap()["s1"].owner_asked, "passed up at 3 minutes from the first prompt");
@@ -15048,7 +15022,7 @@ mod ask_tests {
     #[tokio::test]
     async fn a_prompt_settled_on_its_machine_closes_here() {
         let (r, thread, _) = perm_rig("closed", "on", Ok("x".into())).await;
-        r.fleet.on_machine_frame("parent", perm_ask(&thread, "c5", "ls", crate::bridge::perm_class::Class::Lead)).await;
+        r.fleet.on_machine_frame("parent", perm_ask(&thread, "c5", "ls")).await;
         r.fleet
             .on_machine_frame("parent", link::LinkFrame::PermClosed { conf_id: "c5".into(), channel: "C2".into(), thread_ts: thread.clone(), by: String::new(), outcome: "moved_on".into() })
             .await;
@@ -15417,13 +15391,12 @@ mod ask_tests {
 
     #[tokio::test]
     async fn permission_notices_are_in_the_asking_threads_language() {
-        use crate::bridge::perm_class::Class;
         for lang in [Lang::Ja, Lang::En] {
             let (r, thread, _) = perm_rig(&format!("perm-lang-{lang:?}"), "on", Ok("x".into())).await;
             crate::bridge::thread_lang::set("C1", "1.1", lang);
             let from = calls(&r.api).len();
-            r.fleet.on_machine_frame("parent", perm_ask(&thread, "c1", "ls", Class::Lead)).await;
-            r.fleet.on_machine_frame("parent", perm_ask(&thread, "c2", "rm -rf build", Class::Owner)).await;
+            r.fleet.on_machine_frame("parent", perm_ask(&thread, "c1", "ls")).await;
+            r.fleet.on_machine_frame("parent", perm_ask(&thread, "c2", "rm -rf build")).await;
             // For the asking agent only: it answers (the Owner gets a notice of its own)
             assert!(posts_in_asker(&r, from).is_empty(), "{lang:?}: {:?}", posts_in_asker(&r, from));
         }

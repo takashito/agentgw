@@ -19,7 +19,7 @@ pub mod asks;
 pub mod activity;
 pub mod mirror;
 pub mod plan;
-pub mod perm_class;
+pub mod perm_screen;
 pub mod thread_lang;
 pub mod owner_todos;
 pub mod accounts;
@@ -1661,7 +1661,7 @@ impl Bridge {
         // logs, Claude's memory — so it is one of the agent's working directories. Reading there
         // opened Claude Code's "read outside the working directories" confirmation (2026-12-06, a
         // screenshot). The sign-in files in it still ask, and the hook gives those to the Owner.
-        hooks_settings["permissions"] = crate::bridge::perm_class::state_dir_permissions(dir.path());
+        hooks_settings["permissions"] = crate::bridge::perm_screen::state_dir_permissions(dir.path());
         let mut b = Bridge::new(
             Deps {
                 slack: api.clone(),
@@ -4532,12 +4532,12 @@ mod tests {
         (ev, rx)
     }
 
-    /// The frames sent up so far: (conf id, class) of each PermAsk, and everything else as text.
-    fn perm_frames(up: &mut mpsc::UnboundedReceiver<crate::bridge::gateway::link::LinkFrame>) -> (Vec<(String, crate::bridge::perm_class::Class, bool)>, Vec<String>) {
+    /// The frames sent up so far: (conf id, closed_too) of each PermAsk, and everything else as text.
+    fn perm_frames(up: &mut mpsc::UnboundedReceiver<crate::bridge::gateway::link::LinkFrame>) -> (Vec<(String, bool)>, Vec<String>) {
         let (mut asks, mut rest) = (Vec::new(), Vec::new());
         while let Ok(f) = up.try_recv() {
             match f {
-                crate::bridge::gateway::link::LinkFrame::PermAsk { conf_id, class, closed_too, .. } => asks.push((conf_id, class, closed_too)),
+                crate::bridge::gateway::link::LinkFrame::PermAsk { conf_id, closed_too, .. } => asks.push((conf_id, closed_too)),
                 other => rest.push(format!("{other:?}")),
             }
         }
@@ -4562,7 +4562,6 @@ mod tests {
         b.on_hook(ev).await;
         let (asks, _) = perm_frames(&mut up);
         assert_eq!(asks.len(), 1, "{asks:?}");
-        assert_eq!(asks[0].1, crate::bridge::perm_class::Class::Lead);
         b.on_perm_click(gateway_says(&asks[0].0, true, true)).await;
         assert!(rx.await.unwrap().to_string().contains("\"allow\""));
         let (_, rest) = perm_frames(&mut up);
@@ -4578,7 +4577,6 @@ mod tests {
         let (ev, rx) = perm_with(&sid, "rm -r build");
         b.on_hook(ev).await;
         let (asks, _) = perm_frames(&mut up);
-        assert_eq!(asks[0].1, crate::bridge::perm_class::Class::Lead);
         b.on_perm_click(gateway_says(&asks[0].0, true, true)).await;
         assert!(rx.await.unwrap().to_string().contains("\"allow\""));
     }
@@ -4651,8 +4649,8 @@ mod tests {
         let (asks, rest) = perm_frames(&mut up);
         assert!(rest.iter().any(|f| f.contains("PermClosed") && f.contains(&first[0].0) && f.contains("superseded")), "{rest:?}");
         assert_eq!(asks.len(), 1, "{asks:?}");
-        // The asking agent's too since 2026-12-06 21:31 JST: its allow answers the screen
-        assert_eq!((asks[0].1, asks[0].2), (crate::bridge::perm_class::Class::Lead, true));
+        // The asking agent's like any prompt: its allow answers the screen
+        assert!(asks[0].1, "a screen's notice reaches a closed ask too");
         b.on_perm_click(gateway_says(&asks[0].0, true, true)).await;
         assert!(!agent.answered.lock().unwrap().is_empty(), "the screen is answered");
     }
@@ -4699,16 +4697,16 @@ mod tests {
         *agent.dialog.lock().unwrap() = Some(screen("Dangerous rm operation on working directory or its ancestor: /x"));
         assert!(b.offer_dialog(&window, "C_ADMIN", ROOT, &LogCtx::default()).await);
         let (safety, _) = perm_frames(&mut up);
-        assert_eq!(safety[0].1, crate::bridge::perm_class::Class::Lead);
+        assert_eq!(safety.len(), 1, "{safety:?}");
         let (ev, _rx3) = perm_with(&sid, "ls /tmp/claude-1000/wk195");
         b.on_hook(ev).await;
         let (asks, _) = perm_frames(&mut up);
-        assert_eq!(asks[0].1, crate::bridge::perm_class::Class::Lead);
+        assert_eq!(asks.len(), 1, "the hook's prompt takes the safety check's place: {asks:?}");
     }
 
     /// 2026-12-04 23:50 JST: the Owner's prompt for a command copying a sign-in file ran out, and
     /// Claude Code asked about the same call in its own words ("Compound command contains cd with
-    /// write operation…"). The screen stays the Owner's: the asking agent cannot allow it.
+    /// write operation…"). The screen goes to the asking agent like any prompt.
     #[tokio::test]
     async fn a_screen_replacing_a_prompt_is_the_askers_too() {
         let (d, _slack, agent, _clock) = flow_deps("lead-owner-screen");
@@ -4722,7 +4720,7 @@ mod tests {
         let (ev, _rx) = perm_with(&sid, "P=/tmp/claude-1000/x; mkdir -p $P/cfg && cd $P\ncp ~/.claude/.credentials.json cfg/.credentials.json\npython3 - <<'EOF'\nprint(1)\nEOF");
         b.on_hook(ev).await;
         let (first, _) = perm_frames(&mut up);
-        assert_eq!(first[0].1, crate::bridge::perm_class::Class::Lead, "{first:?}");
+        assert_eq!(first.len(), 1, "{first:?}");
         *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
             title: "Compound command contains cd with write operation - manual approval required to prevent path resolution bypass".into(),
             footer: "Esc to cancel".into(),
@@ -4737,7 +4735,6 @@ mod tests {
         let (asks, _) = perm_frames(&mut up);
         assert_eq!(asks.len(), 1, "{asks:?}");
         // The asking agent decides it since 2026-12-06 21:31 JST (it may still pass it up)
-        assert_eq!(asks[0].1, crate::bridge::perm_class::Class::Lead);
         b.on_perm_click(gateway_says(&asks[0].0, true, true)).await;
         assert!(!agent.answered.lock().unwrap().is_empty(), "the asker's allow answers the screen");
     }
@@ -4760,7 +4757,7 @@ mod tests {
         let (ev, _rx) = perm_with(&sid, command);
         b.on_hook(ev).await;
         let (first, _) = perm_frames(&mut up);
-        assert_eq!(first[0].1, crate::bridge::perm_class::Class::Lead, "{first:?}");
+        assert_eq!(first.len(), 1, "{first:?}");
         *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
             title: "if (a.width) probs.push('overlap: '+kids[i].className+' / '+kids[j].className); }".into(),
             footer: "Esc to cancel".into(),
