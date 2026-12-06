@@ -6201,6 +6201,23 @@ mod tests {
         assert_eq!(e.last_ts.as_deref(), Some("1782000000.000200"));
         assert_eq!(e.last_text.as_deref(), Some("and then this"));
         assert!(e.topic.is_some(), "the opening line stays as the topic");
+
+        // A notice the gateway hands the agent without posting it rides on a made-up ts that Slack has
+        // no link for (three such links failed in `status`, 2026-12-06): it is not remembered
+        let mut notice = in_thread("1782000000.000300", "The machine pve has been offline for 2 minutes");
+        notice.from_agent = Some(crate::chat::AgentOrigin {
+            channel: Some("C_ASKED".into()),
+            thread_ts: Some("1782000000.000001".into()),
+            kind: crate::chat::DeliveryKind::Notice,
+            needs_human: false,
+            quotes: Default::default(),
+            auto_title: None,
+            scheduled: None,
+        });
+        b.on_inbound(&notice).await;
+        settle_deliveries(&mut b, &mut deliv).await;
+        let e = b.threads.get(ROOT).expect("thread on the books");
+        assert_eq!(e.last_ts.as_deref(), Some("1782000000.000200"), "the person's message stays the one to link to");
     }
 
     /// **A record is kept for `--resume`, so it is dropped when there is nothing left to resume.**
@@ -7986,6 +8003,24 @@ mod tests {
                 created: false,
             })
         );
+    }
+
+    /// When Slack has no link for the newest message a thread remembers (an older record may hold a
+    /// notice's made-up ts: three rows of the Owner's `status` lost their links, 2026-12-06), the row
+    /// links the thread's first message instead, which opens the same thread.
+    #[tokio::test]
+    async fn status_links_the_thread_when_its_newest_message_has_no_link() {
+        let (d, slack, agent, _clock) = flow_deps("status-no-link");
+        let (mut b, _fx) = Bridge::for_test(d);
+        running_thread(&mut b, &agent).await;
+        let made_up = "1782000000.000900";
+        slack.no_link.lock().unwrap().push(made_up.to_string());
+        b.threads.entries.get_mut(ROOT).unwrap().last_ts = Some(made_up.to_string());
+        b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> status")).await;
+        settle().await;
+        let out = slack.calls().join("\n");
+        assert!(out.contains(&format!("permalink C1 {made_up}")), "the newest message is tried first: {out}");
+        assert!(out.contains(&format!("<https://slack/C1/{ROOT}|")), "the row links the thread's first message: {out}");
     }
 
     /// Status lists only channels with something running (Owner, 2026-12-06), so the gateway no longer

@@ -650,6 +650,8 @@ pub mod fake {
         pub fail: bool,
         /// Only `replies` fails.
         pub replies_fail: bool,
+        /// Message ts Slack has no link for (`get_permalink` answers `message_not_found`).
+        pub no_link: Mutex<Vec<String>>,
         /// The size `file_info` reports.
         pub file_size: u64,
         /// What `bot_channels` answers: (id, name).
@@ -841,6 +843,9 @@ pub mod fake {
         }
         async fn get_permalink(&self, c: &str, ts: &str) -> Result<String, String> {
             self.record(format!("permalink {c} {ts}"))?;
+            if self.no_link.lock().unwrap().iter().any(|t| t == ts) {
+                return Err("Slack API error: message_not_found".into());
+            }
             Ok(format!("https://slack/{c}/{ts}"))
         }
         async fn is_member(&self, c: &str) -> Result<bool, String> {

@@ -173,9 +173,20 @@ impl Bridge {
             let links = futures_util::future::join_all(channels.iter().flat_map(|c| c.threads.iter()).map(|t| {
                 let (slack, ctx) = (&slack, &ctx);
                 async move {
-                    slack.get_permalink(&t.channel_id, &t.link_ts).await.map_err(|e| {
-                        ctx.debug("bridge", &format!("status: getPermalink failed for {}/{}: {e}", t.channel_id, t.thread_ts))
-                    }).ok()
+                    match slack.get_permalink(&t.channel_id, &t.link_ts).await {
+                        Ok(p) => Some(p),
+                        // The newest message has no link (an older record may hold a notice's made-up
+                        // ts): the thread's first message still opens the same thread
+                        Err(e) => {
+                            ctx.debug("bridge", &format!("status: getPermalink failed for {}/{}: {e}", t.channel_id, t.link_ts));
+                            if t.link_ts == t.thread_ts {
+                                return None;
+                            }
+                            slack.get_permalink(&t.channel_id, &t.thread_ts).await.map_err(|e| {
+                                ctx.debug("bridge", &format!("status: getPermalink failed for {}/{}: {e}", t.channel_id, t.thread_ts))
+                            }).ok()
+                        }
+                    }
                 }
             }));
             let unnamed: Vec<String> =
