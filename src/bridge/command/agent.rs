@@ -32,6 +32,23 @@ const CODE_POLL_MAX: u32 = 90;
 
 /// The sign-in screen's last lines for the failure reply, with the pasted code (and its `#state`)
 /// masked: the code is single-use, but it has no business sitting in a channel.
+/// A named account signed in (T2). For `default` there is nothing more to do, so the second
+/// sentence is left out.
+pub(in crate::bridge) fn signed_in_text(machine: &str, name: &str, email: &str) -> String {
+    let who = if email.is_empty() { "?" } else { email };
+    if name == crate::accounts::DEFAULT {
+        crate::t!(
+            "Signed in to the account `{name}` on {machine} as {who}.",
+            "{machine} のアカウント `{name}` に {who} でサインインしました。"
+        )
+    } else {
+        crate::t!(
+            "Signed in to the account `{name}` on {machine} as {who}. To use it in a channel, send `account {name}` there.",
+            "{machine} のアカウント `{name}` に {who} でサインインしました。チャンネルで使うには、そのチャンネルで `account {name}` と送ってください。"
+        )
+    }
+}
+
 fn login_screen_report(screen: &str, code: &str) -> String {
     let mut text = screen.to_string();
     for secret in [code, code.split('#').next().unwrap_or("")] {
@@ -933,7 +950,7 @@ impl Bridge {
         match crate::owner_code::check(&body.normalized(), &code) {
             crate::owner_code::Check::Match => {
                 ctx.info("bridge", &format!("owner: setup code accepted from {sender} ({venue} {ch}) — starting the sign-in"));
-                self.start_login(ch, sender.to_string(), reply_ts);
+                self.start_login(ch, sender.to_string(), reply_ts, None);
             }
             crate::owner_code::Check::Wrong => {
                 ctx.info("bridge", &format!("owner: wrong setup code from {sender} ({venue} {ch})"));
@@ -953,7 +970,10 @@ impl Bridge {
 
     /// Start a sign-in. Runs `claude auth login` in a dedicated tmux session,
     /// scoops up the auth URL it prints and returns it. From here on it waits for the code.
-    pub(super) fn start_login(&mut self, channel: String, user: String, reply_ts: String) {
+    ///
+    /// `account` names the account (its folder is made first); `None` signs in the config folder
+    /// agentgw itself runs with — the very first sign-in, before there is an Owner.
+    pub(in crate::bridge) fn start_login(&mut self, channel: String, user: String, reply_ts: String, account: Option<String>) {
         let key = ThreadKey::new(&channel, &reply_ts);
         let ctx = LogCtx::default();
         // SECURITY: sign-in uses **one shared** tmux session for everyone.
@@ -988,6 +1008,22 @@ impl Bridge {
         // recreate the session and steal the first one's pane. LoginFinished frees the seat on success or failure.
         // Cost: a message arriving in this channel before the URL shows up is treated as the code and gets a failure reply
         // (the Owner can just send `login` again)
+        // The account's folder, made (and linked to the shared parts) before the sign-in writes to it
+        let folder = match &account {
+            None => None,
+            Some(name) => match crate::accounts::prepare(self.deps.dir.path(), &self.access.owner, name, &crate::accounts::inherited()) {
+                Ok(dir) => Some((name.clone(), dir.to_string_lossy().into_owned())),
+                Err(e) => {
+                    ctx.error("bridge", &format!("login: could not make the folder of account {name}: {e}"));
+                    self.post(&channel, &reply_ts, crate::t!(
+                        "Couldn't make the folder for `{name}`: {e}",
+                        "`{name}` の置き場所を作れませんでした: {e}"
+                    ), &key);
+                    return;
+                }
+            },
+        };
+        self.sign_in.account = folder.clone();
         self.sign_in.pending.insert(channel.clone(), user.clone());
         let (api, cmd_tx, home) = (self.deps.slack.clone(), self.cmd_tx.clone(), Host::home());
         // Sign-in takes tens of seconds (show the URL, then wait for the code) — keep the shimmer up the whole time
@@ -997,7 +1033,7 @@ impl Bridge {
         tokio::spawn(async move {
             let _thinking = thinking; // Drop = clear, whichever path exits
             let ctx = LogCtx::default();
-            let started = agent.login_begin(&home);
+            let started = agent.login_begin_as(&home, folder.as_ref().map(|(_, d)| d.as_str()));
             let mut url = None;
             if let Err(e) = &started {
                 ctx.error(
@@ -1043,11 +1079,17 @@ impl Bridge {
                 api.post_now(&channel, &reply_ts, text, &key).await;
                 return;
             };
-            api.post_now(&channel, &reply_ts, crate::t!(
+            let text = match &folder {
+                Some((name, _)) => crate::t!(
+                    "🔐 Signing in to the account `{name}` on {machine}. Open this link in your browser and sign in to Claude, then paste the code it shows as your *next message* in this thread:\n{url}",
+                    "🔐 {machine} のアカウント `{name}` にサインインします。このリンクをブラウザで開いて Claude にサインインし、表示されたコードを、このスレッドの *次のメッセージ* として貼ってください:\n{url}"
+                ),
+                None => crate::t!(
                     "🔐 Open this link in your browser and sign in to Claude, then paste the code it shows as your *next message* in this thread:\n{url}",
                     "🔐 このリンクをブラウザで開いて Claude にサインインし、表示されたコードを、このスレッドの *次のメッセージ* として貼ってください:\n{url}"
-                ), &key)
-            .await;
+                ),
+            };
+            api.post_now(&channel, &reply_ts, text, &key).await;
             ctx.info(
                 "bridge",
                 &format!(
@@ -1071,6 +1113,8 @@ impl Bridge {
         let (api, cmd_tx) = (self.deps.slack.clone(), self.cmd_tx.clone());
         // If an Owner already exists, this is re-signing-in Claude Code on this machine. The Owner doesn't change
         let had_owner = !self.access.owner.is_empty();
+        let account = self.sign_in.account.clone();
+        let machine = self.machine_name.clone();
         // The second half of sign-in (checking the pasted code, up to CODE_POLL_MAX seconds) is also waiting —
         // login_start's guard dropped once the URL was shown, so set it again here
         let thinking = self.presence_hold(&ThreadKey::new(&channel, &reply_ts), Reason::Command("code"));
@@ -1107,7 +1151,20 @@ impl Bridge {
                 }
             }
             // Cleaning up the session, removing the pending entry and writing the Owner are main's job
-            let (text, bound) = if outcome == "success" {
+            // Signed in to a named account: mark its folder and say as whom
+            let mut signed_in_as = None;
+            if outcome == "success"
+                && let Some((name, dir)) = &account
+            {
+                crate::accounts::mark_signed_in(std::path::Path::new(dir));
+                let email = agent.auth_status(Some(dir.clone())).await.map(|a| a.email).unwrap_or_default();
+                ctx.info("bridge", &format!("login: account {name} signed in ({dir})"));
+                let _ = cmd_tx.send(CmdFx::AccountSignedIn { name: name.clone(), signed_in: true, email: email.clone() }).await;
+                signed_in_as = Some((name.clone(), email));
+            }
+            let (text, bound) = if let Some((name, email)) = signed_in_as {
+                (signed_in_text(&machine, &name, &email), Some(user))
+            } else if outcome == "success" {
                 (
                     if had_owner {
                         crate::t!("Signed in ✅", "サインインしました ✅")
@@ -1184,12 +1241,20 @@ impl Bridge {
             root_ts.to_string(),
         );
         let agent = self.deps.agent.clone();
+        // Once `login` signed the Owner's `default` folder in, that is the one bare `logout` signs out
+        let folder = self.logout_folder();
+        if folder.is_some() {
+            self.on_account_signed_in(crate::accounts::DEFAULT, false, String::new());
+        }
         tokio::spawn(async move {
             let _thinking = thinking; // Drop = clear
             let ctx = LogCtx::default();
             ctx.info("bridge", "logout: signing out (claude auth logout)");
-            let ok = match agent.logout().await {
+            let ok = match agent.logout_as(folder.clone()).await {
                 Ok(()) => {
+                    if let Some(dir) = &folder {
+                        crate::accounts::unmark_signed_in(std::path::Path::new(dir));
+                    }
                     ctx.info("bridge", "logout: claude auth logout OK");
                     true
                 }
@@ -1282,9 +1347,11 @@ impl Bridge {
         let ctx = LogCtx::default();
         match fx {
             CmdFx::ThreadTitled { root_ts, title } => self.remember_thread_title(&root_ts, &title, &ctx),
+            CmdFx::AccountSignedIn { name, signed_in, email } => self.on_account_signed_in(&name, signed_in, email),
             CmdFx::LoginFinished { channel, bound } => {
                 self.deps.agent.login_kill();
                 self.sign_in.pending.remove(&channel);
+                self.sign_in.account = None;
                 let Some(user) = bound else { return };
                 // Only the gateway decides the Owner (the setup code got this far); a machine takes the
                 // gateway's and never binds whoever signed it in
@@ -1768,8 +1835,10 @@ pub(super) fn help_sections(agent: &dyn Agent) -> Vec<(String, Vec<(String, Stri
         (
             crate::t!("Account", "アカウント"),
             vec![
-                ("login".to_string(), crate::t!("sign Claude Code in to your account (in a DM)", "Claude Code を自分のアカウントでサインインする(DM で)")),
-                ("logout".to_string(), crate::t!("sign out and stop every agent", "サインアウトして、すべてのエージェントを止める")),
+                ("login [name]".to_string(), crate::t!("sign Claude Code in to an account (`default` if no name); a new name adds an account", "Claude Code をアカウントにサインインする(名前が無ければ `default`)。新しい名前ならアカウントを足す")),
+                ("logout [name]".to_string(), crate::t!("sign out and stop the conversations running on that account", "サインアウトして、そのアカウントで動いている会話を止める")),
+                ("account".to_string(), crate::t!("list the accounts: email, sign-in, channels, usage", "アカウントの一覧(メール・サインイン・使うチャンネル・使用量)")),
+                ("account <name>".to_string(), crate::t!("new conversations in this channel use that account", "このチャンネルの新しい会話を、そのアカウントで動かす")),
                 ("usage / usg".to_string(), crate::t!("show your Claude subscription usage", "Claude のサブスクリプションの使用状況")),
             ],
         ),

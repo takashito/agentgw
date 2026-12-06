@@ -154,6 +154,13 @@ impl<'a> Message<'a> {
 /// The 16 commands the Bridge answers by itself.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Cmd {
+    /// `login <name>`: sign in (making it first) the account `name` on this machine.
+    LoginAs(String),
+    /// `logout <name>`: sign that account out and stop the conversations running on it.
+    LogoutAs(String),
+    /// `account` (list this machine's accounts) / `account <name>` (this channel's new
+    /// conversations use it).
+    Account(Option<String>),
     Stop,
     Exit,
     /// `done`: ends the agent like `exit` and marks the thread finished (✅ on its first post).
@@ -295,6 +302,21 @@ impl Cmd {
         {
             return Some(Cmd::SchedulesOf(label.clone()));
         }
+        // `login <name>` / `logout <name>`: one word after the verb (a sentence is not a command)
+        for (verb, make) in [("login", Cmd::LoginAs as fn(String) -> Cmd), ("logout", Cmd::LogoutAs)] {
+            if let Some(args) = msg.verb_args(verb)
+                && let [name] = args.as_slice()
+            {
+                return Some(make(name.clone()));
+            }
+        }
+        if let Some(args) = msg.verb_args("account").or_else(|| msg.verb_args("accounts")) {
+            match args.as_slice() {
+                [] => return Some(Cmd::Account(None)),
+                [name] => return Some(Cmd::Account(Some(name.clone()))),
+                _ => {}
+            }
+        }
         Self::owner(msg).map(Cmd::Owner)
     }
 
@@ -312,7 +334,9 @@ impl Cmd {
             Cmd::Compact => "compact",
             Cmd::Restart => "restart",
             Cmd::Login => "login",
-            Cmd::Logout => "logout",
+            Cmd::Logout | Cmd::LogoutAs(_) => "logout",
+            Cmd::LoginAs(_) => "login",
+            Cmd::Account(_) => "account",
             Cmd::Model(_) => "model",
             Cmd::Effort(_) => "effort",
             Cmd::Mode(_) => "mode",
@@ -598,6 +622,9 @@ pub(super) struct SignIn {
     /// (`None` = not known yet. Notify once, at the moment it is found expired)
     checked_at_ms: u64,
     last_known: Option<bool>,
+    /// The account the sign-in in progress is for: (name, its folder). `None` = the config folder
+    /// agentgw itself runs with (the very first sign-in, before there is an Owner to name folders by).
+    pub(in crate::bridge) account: Option<(String, String)>,
 }
 
 impl SignIn {
@@ -622,6 +649,8 @@ pub(super) enum CmdFx {
         channel: String,
         bound: Option<String>,
     },
+    /// An account's sign-in or sign-out finished: what the sign-in watch knows changes with it.
+    AccountSignedIn { name: String, signed_in: bool, email: String },
     LogoutFinished {
         ok: bool,
         channel: String,
@@ -648,7 +677,7 @@ impl CmdFx {
         match self {
             CmdFx::LogoutFinished { channel, thread_ts, .. } => Some(ThreadKey::new(channel, thread_ts)),
             CmdFx::SpawnScreen { key, .. } => key.clone(),
-            CmdFx::LoginFinished { .. } | CmdFx::ThreadTitled { .. } => None,
+            CmdFx::LoginFinished { .. } | CmdFx::ThreadTitled { .. } | CmdFx::AccountSignedIn { .. } => None,
         }
     }
 }
@@ -841,6 +870,11 @@ impl Bridge {
             // sign-in can expire separately (2026-09-18: one machine had expired and there was no way to restore it from Slack).
             // So ask for the actual state, and if expired start signing in here (on this machine).
             // If already signed in, stop — falling through to the agent makes it ask back "log in to what?"
+            // With separate sign-ins, bare `login` is `login default`: the Owner's own folder
+            Cmd::Login if crate::accounts::separate_sign_ins() => {
+                ctx.info("bridge", &format!("slack-events: login (default) command msg={} channel={} dm={dm}", msg.ts, msg.channel));
+                self.account_login(&msg.channel, sender, root_ts, crate::accounts::DEFAULT).await;
+            }
             Cmd::Login => {
                 let signed_in = self.deps.agent.signed_in().await;
                 if signed_in == Some(true) {
@@ -875,7 +909,25 @@ impl Bridge {
                             msg.channel
                         ),
                     );
-                    self.start_login(msg.channel.clone(), sender.to_string(), root_ts.to_string());
+                    self.start_login(msg.channel.clone(), sender.to_string(), root_ts.to_string(), None);
+                }
+            }
+            Cmd::LoginAs(name) => {
+                ctx.info("bridge", &format!("slack-events: login {name} command msg={} channel={} dm={dm}", msg.ts, msg.channel));
+                self.account_login(&msg.channel, sender, root_ts, &name).await;
+            }
+            Cmd::LogoutAs(name) => {
+                ctx.info("bridge", &format!("slack-events: logout {name} command msg={} channel={} dm={dm}", msg.ts, msg.channel));
+                self.account_logout(&msg.channel, root_ts, &name).await;
+            }
+            Cmd::Account(name) => {
+                ctx.info(
+                    "bridge",
+                    &format!("slack-events: account {} command msg={} channel={} dm={dm}", name.as_deref().unwrap_or("(list)"), msg.ts, msg.channel),
+                );
+                match name {
+                    None => self.account_list(&msg.channel, root_ts).await,
+                    Some(n) => self.account_set(&msg.channel, root_ts, &n).await,
                 }
             }
             Cmd::Logout => {
@@ -1120,6 +1172,21 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_commands_take_one_name() {
+        let agent = crate::agent::fake::FakeAgent::default();
+        let parse = |t: &str| Cmd::parse(&Message::new(t, Some("UBOT")), &agent);
+        assert_eq!(parse("login"), Some(Cmd::Login));
+        assert_eq!(parse("login 3dm-eu"), Some(Cmd::LoginAs("3dm-eu".into())));
+        assert_eq!(parse("<@UBOT> logout eu"), Some(Cmd::LogoutAs("eu".into())));
+        assert_eq!(parse("logout"), Some(Cmd::Logout));
+        assert_eq!(parse("account"), Some(Cmd::Account(None)));
+        assert_eq!(parse("accounts"), Some(Cmd::Account(None)));
+        assert_eq!(parse("account 3dm-jp"), Some(Cmd::Account(Some("3dm-jp".into()))));
+        assert_eq!(parse("account for the new project please"), None, "a sentence is not a command");
+        assert_eq!(parse("login to the dashboard"), None);
+    }
 
     #[test]
     fn a_command_copied_as_code_is_still_a_command() {

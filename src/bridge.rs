@@ -8271,10 +8271,15 @@ mod tests {
     #[tokio::test]
     async fn login_on_a_signed_in_machine_says_so() {
         let (d, slack, _agent, _clock) = flow_deps("login-signed-in");
+        // Bare `login` is `login default` where sign-ins are kept apart: its folder is the one asked
+        let default = crate::accounts::folder(d.dir.path(), "U_OWNER", crate::accounts::DEFAULT);
+        std::fs::create_dir_all(&default).unwrap();
+        crate::accounts::mark_signed_in(&default);
         let (mut b, _fx) = Bridge::for_test(d);
         b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> login")).await;
         settle().await;
-        assert!(slack.calls().iter().any(|c| c.contains("Already signed in")), "{:?}", slack.calls());
+        let said = if crate::accounts::separate_sign_ins() { "is already signed in" } else { "Already signed in" };
+        assert!(slack.calls().iter().any(|c| c.contains(said)), "{:?}", slack.calls());
     }
 
     /// `logout` signs this machine's Claude Code out; the Owner stays, so later messages and `login`
@@ -8288,6 +8293,26 @@ mod tests {
         settle().await;
         assert_eq!(b.access.owner, "U_OWNER");
         assert!(slack.calls().iter().any(|c| c.contains("Signed out of Claude Code on *test-machine*")), "{:?}", slack.calls());
+    }
+
+    /// `logout <name>` signs out that account's folder and stops only its conversations.
+    #[tokio::test]
+    async fn logout_of_one_account_stops_only_its_conversations() {
+        let (d, slack, agent, _clock) = flow_deps("logout-one-account");
+        let dir = crate::accounts::folder(d.dir.path(), "U_OWNER", "eu");
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::accounts::mark_signed_in(&dir);
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> logout eu")).await;
+        settle().await;
+        assert!(!crate::accounts::holds_sign_in(&dir), "the folder no longer counts as signed in");
+        assert!(b.accounts.signed_out.contains("eu"), "{:?}", b.accounts.signed_out);
+        assert!(slack.calls().iter().any(|c| c.contains("`eu`")), "{:?}", slack.calls());
+        let _ = agent;
+        // An account that was never made is said so, and nothing is signed out
+        b.on_inbound(&channel_msg("1782000002.000100", "U_OWNER", "<@U_BOT> logout nope")).await;
+        settle().await;
+        assert!(slack.calls().iter().any(|c| c.contains("`nope`")), "{:?}", slack.calls());
     }
 
     #[tokio::test]

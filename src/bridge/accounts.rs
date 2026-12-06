@@ -35,6 +35,10 @@ pub struct AccountState {
     /// The config folder each warm pool agent was started with. A pool agent is only handed to a
     /// conversation that would run on the same one.
     pub pool_dirs: HashMap<String, Option<String>>,
+    /// Each account's email as `claude auth status` last said it.
+    pub emails: HashMap<String, String>,
+    /// Each account's usage as last measured: (the rows in words, when).
+    pub usage: HashMap<String, (String, u64)>,
 }
 
 impl Bridge {
@@ -169,5 +173,296 @@ pub fn missing_notice(name: &str, machine: &str) -> String {
     crate::t!(
         "This channel is set to `{name}`, but {machine} has no such account, so this conversation uses `default`. Send `login {name}` here to add it.",
         "このチャンネルは `{name}` を使う設定ですが、{machine} にそのアカウントが無いので、この会話は `default` で動かします。ここで `login {name}` と送ると足せます。"
+    )
+}
+
+// ── the commands: `login <name>`, `logout <name>`, `account`, `account <name>` ──
+
+impl Bridge {
+    /// What the sign-in watch or a sign-in / sign-out found about account `name`.
+    pub(super) fn on_account_signed_in(&mut self, name: &str, signed_in: bool, email: String) {
+        if signed_in {
+            self.accounts.signed_out.remove(name);
+        } else {
+            self.accounts.signed_out.insert(name.to_string());
+        }
+        if !email.is_empty() {
+            self.accounts.emails.insert(name.to_string(), email);
+        }
+    }
+
+    /// `login <name>` (and the bare `login` once there is an Owner, which is `login default`).
+    pub(super) async fn account_login(&mut self, channel: &str, user: &str, root_ts: &str, name: &str) {
+        let key = ThreadKey::new(channel, root_ts);
+        if !accounts::valid_name(name) {
+            self.post(channel, root_ts, bad_name_text(), &key);
+            return;
+        }
+        let machine = self.machine_name.clone();
+        if name != accounts::DEFAULT && !accounts::separate_sign_ins() {
+            self.post(channel, root_ts, one_account_text(&machine), &key);
+            return;
+        }
+        let dir = accounts::folder(self.deps.dir.path(), &self.access.owner, name);
+        if accounts::holds_sign_in(&dir)
+            && let Some(a) = self.deps.agent.auth_status(Some(dir.to_string_lossy().into_owned())).await
+            && a.logged_in
+        {
+            self.on_account_signed_in(name, true, a.email.clone());
+            LogCtx::default().info("bridge", &format!("login: account {name} is already signed in"));
+            self.post(channel, root_ts, already_signed_in_text(&machine, name, &a.email), &key);
+            return;
+        }
+        self.start_login(channel.to_string(), user.to_string(), root_ts.to_string(), Some(name.to_string()));
+    }
+
+    /// The folder bare `logout` signs out: `default`'s once `login` signed it in, else agentgw's own.
+    pub(super) fn logout_folder(&self) -> Option<String> {
+        let dir = accounts::folder(self.deps.dir.path(), &self.access.owner, accounts::DEFAULT);
+        (!self.access.owner.is_empty() && accounts::holds_sign_in(&dir)).then(|| dir.to_string_lossy().into_owned())
+    }
+
+    /// `logout <name>`: signs that account out and stops the conversations running on it. The
+    /// others keep running.
+    pub(super) async fn account_logout(&mut self, channel: &str, root_ts: &str, name: &str) {
+        let key = ThreadKey::new(channel, root_ts);
+        let machine = self.machine_name.clone();
+        if !accounts::valid_name(name) {
+            self.post(channel, root_ts, bad_name_text(), &key);
+            return;
+        }
+        let dir = accounts::folder(self.deps.dir.path(), &self.access.owner, name);
+        if !dir.is_dir() {
+            self.post(channel, root_ts, no_such_account_text(&machine, name), &key);
+            return;
+        }
+        let ctx = LogCtx::default();
+        let _thinking = self.presence_hold(&key, crate::bridge::turn::Reason::Command("logout"));
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.deps.agent.logout_as(Some(dir.to_string_lossy().into_owned())),
+        )
+        .await;
+        match out {
+            Ok(Ok(())) => ctx.info("bridge", &format!("logout: account {name} signed out")),
+            Ok(Err(e)) => ctx.error("bridge", &format!("logout: account {name}: {e:?}")),
+            Err(_) => ctx.error("bridge", &format!("logout: account {name}: claude auth logout did not return in 30s")),
+        }
+        accounts::unmark_signed_in(&dir);
+        self.on_account_signed_in(name, false, String::new());
+        // Its conversations stop; their records stay, so `login` and a new message carry on
+        let running: Vec<(ThreadKey, String)> = self
+            .threads
+            .entries
+            .iter()
+            .filter(|(_, e)| e.account.as_deref().unwrap_or(accounts::DEFAULT) == name)
+            .filter_map(|(ts, e)| {
+                let sid = e.agent_id.clone()?;
+                self.workers.window_of(&sid)?;
+                Some((ThreadKey::new(e.channel_id.as_deref()?, ts), sid))
+            })
+            .collect();
+        for (k, sid) in &running {
+            ctx.info("bridge", &format!("logout: stopping {k} (account {name})"));
+            self.terminate(k, Some(sid), None).await;
+        }
+        self.post(channel, root_ts, signed_out_text(&machine, name), &key);
+    }
+
+    /// `account`: this machine's accounts (T5).
+    pub(super) async fn account_list(&mut self, channel: &str, root_ts: &str) {
+        let key = ThreadKey::new(channel, root_ts);
+        let _thinking = self.presence_hold(&key, crate::bridge::turn::Reason::Command("account"));
+        let (state, owner) = (self.deps.dir.path().to_path_buf(), self.access.owner.clone());
+        let mut names = accounts::names(&state, &owner);
+        if !names.iter().any(|n| n == accounts::DEFAULT) {
+            names.insert(0, accounts::DEFAULT.to_string());
+        }
+        // `claude auth status` for each, all at once
+        let mut asking = tokio::task::JoinSet::new();
+        for (i, name) in names.iter().enumerate() {
+            let dir = accounts::folder(&state, &owner, name);
+            let folder = accounts::holds_sign_in(&dir).then(|| dir.to_string_lossy().into_owned());
+            let made = dir.is_dir();
+            let agent = self.deps.agent.clone();
+            asking.spawn(async move { (i, made, folder.is_some(), agent.auth_status(folder).await) });
+        }
+        let mut status = vec![(false, false, None); names.len()];
+        while let Some(Ok((i, made, holds, a))) = asking.join_next().await {
+            status[i] = (made, holds, a);
+        }
+        let machine = self.machine_name.clone();
+        let mut lines = vec![crate::t!("*Accounts on {machine}*", "*{machine} のアカウント*")];
+        for (name, (_, holds, a)) in names.iter().zip(&status) {
+            if let Some(a) = a
+                && !a.email.is_empty()
+                && *holds
+            {
+                self.accounts.emails.insert(name.clone(), a.email.clone());
+            }
+            let email = a.as_ref().map(|a| a.email.clone()).filter(|e| !e.is_empty()).unwrap_or_else(|| "?".into());
+            if name == accounts::DEFAULT && !holds {
+                lines.push(crate::t!(
+                    "• `default` — not signed in yet. Conversations use the current sign-in ({email}) until you send `login`.",
+                    "• `default` — まだサインインしていません。`login` と送るまでは、今のサインイン({email})で動きます"
+                ));
+                continue;
+            }
+            let state = match a {
+                Some(a) if a.logged_in && !self.accounts.signed_out.contains(name) => crate::t!("signed in", "サインイン済み"),
+                Some(_) => crate::t!("signed out", "サインインしていません"),
+                None => crate::t!("unknown", "確かめられません"),
+            };
+            let users: Vec<String> = self
+                .accounts
+                .map
+                .iter()
+                .filter(|(_, v)| v["name"].as_str() == Some(name.as_str()) && v["machine"].as_str() == Some(machine.as_str()))
+                .map(|(_, v)| format!("#{}", v["channel_name"].as_str().unwrap_or("?")))
+                .collect();
+            let channels = if users.is_empty() { crate::t!("none", "なし") } else { users.join(crate::t!(", ", "・").as_str()) };
+            let usage = self.usage_summary(name);
+            lines.push(crate::t!(
+                "• `{name}` — {email} · {state} · used by: {channels} · {usage}",
+                "• `{name}` — {email}・{state}・使っているチャンネル: {channels}・{usage}"
+            ));
+        }
+        let mine = self.channel_account(channel);
+        let mut last = crate::t!("This channel uses `{mine}`.", "このチャンネルは `{mine}` を使っています。");
+        if let Some(lead) = self.channel_account_from(channel) {
+            last = format!("{last}{}", crate::t!(" (set in #{lead})", "(#{lead} で決めた物)"));
+        }
+        lines.push(last);
+        self.post(channel, root_ts, lines.join("\n"), &key);
+    }
+
+    /// `account <name>`: this channel's new conversations use `name` (T6).
+    pub(super) async fn account_set(&mut self, channel: &str, root_ts: &str, name: &str) {
+        let key = ThreadKey::new(channel, root_ts);
+        let machine = self.machine_name.clone();
+        if !accounts::valid_name(name) {
+            self.post(channel, root_ts, bad_name_text(), &key);
+            return;
+        }
+        match self.account_choice(name) {
+            Choice::Missing => {
+                self.post(channel, root_ts, no_such_account_text(&machine, name), &key);
+                return;
+            }
+            Choice::SignedOut => {
+                self.post(channel, root_ts, not_signed_in_text(&machine, name), &key);
+                return;
+            }
+            Choice::Folder(_) | Choice::Inherited => {}
+        }
+        let _thinking = self.presence_hold(&key, crate::bridge::turn::Reason::Command("account"));
+        let email = match self.account_dir(name) {
+            Ok(dir) => self.deps.agent.auth_status(dir).await.map(|a| a.email).unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        let answer = match self.accounts.ask.clone() {
+            Some(ask) => {
+                let (channel, name) = (channel.to_string(), name.to_string());
+                ask.ask(|req_id| crate::bridge::gateway::link::LinkFrame::SetAccount { req_id, channel, name }).await
+            }
+            // A Bridge on its own: no team to pass the choice on to, so it is kept here
+            None => self.set_account_alone(channel, name),
+        };
+        let answer = match answer {
+            Ok(a) => a,
+            Err(e) => {
+                LogCtx::default().error("bridge", &format!("account: could not record {name} for {channel}: {e}"));
+                self.post(channel, root_ts, crate::t!(
+                    "Couldn't change this channel's account: {e}",
+                    "このチャンネルのアカウントを変えられませんでした: {e}"
+                ), &key);
+                return;
+            }
+        };
+        LogCtx::default().info("bridge", &format!("account: {channel} now uses {name}"));
+        let who = if email.is_empty() { "?".to_string() } else { email };
+        let mut text = crate::t!(
+            "New conversations in this channel will use `{name}` ({who}). Conversations already running stay as they are.",
+            "このチャンネルの新しい会話は、`{name}`({who})で動かします。今動いている会話は、そのままです。"
+        );
+        if answer["role"].as_str() == Some("lead")
+            && let Some(team) = answer["team"].as_str().filter(|t| !t.is_empty())
+        {
+            text = format!("{text}\n{}", crate::t!(
+                "Repo channels of the team `{team}` follow this too, unless they chose their own.",
+                "Team `{team}` の Repo のチャンネルも、自分で別のアカウントを選んでいなければ、これに従います。"
+            ));
+        }
+        self.post(channel, root_ts, text, &key);
+        self.accounts_read_now();
+    }
+
+    /// `account <name>` on a Bridge with no gateway: the choice is kept in this state directory.
+    fn set_account_alone(&mut self, channel: &str, name: &str) -> Result<serde_json::Value, String> {
+        const FILE: &str = "channel-accounts.json";
+        let mut v = self.deps.dir.read_json_or(FILE, serde_json::json!({"channels": {}}));
+        v["channels"][channel] = name.into();
+        self.deps.dir.write_json_atomic(FILE, &v).map_err(|e| e.to_string())?;
+        if name == accounts::DEFAULT {
+            self.accounts.map.remove(channel);
+        } else {
+            self.accounts.map.insert(channel.to_string(), serde_json::json!({"name": name, "from": "", "from_name": "", "channel_name": channel, "machine": self.machine_name}));
+        }
+        Ok(serde_json::json!({}))
+    }
+
+    /// The account's usage as last measured, for `account` (`5-hour limit 42%, …`).
+    fn usage_summary(&self, name: &str) -> String {
+        match self.accounts.usage.get(name) {
+            Some((rows, at)) => {
+                let w = crate::clock::WallClock::here(*at).format("%H:%M");
+                let (zone, abbr) = (crate::clock::zone_label(), crate::clock::zone_abbrev_at(*at));
+                crate::t!("{rows} (as of {w} {zone})", "{rows}({w} {abbr} 時点)")
+            }
+            None => crate::t!("usage not measured yet", "利用量はまだ測っていません"),
+        }
+    }
+}
+
+fn bad_name_text() -> String {
+    crate::t!(
+        "Account names use lowercase letters, digits and `-` (up to 32 characters), like `3dm-jp`.",
+        "アカウントの名前に使えるのは、英小文字・数字・`-`(32文字まで)です。例: `3dm-jp`"
+    )
+}
+
+fn already_signed_in_text(machine: &str, name: &str, email: &str) -> String {
+    let who = if email.is_empty() { "?" } else { email };
+    crate::t!(
+        "`{name}` on {machine} is already signed in as {who}. To sign in with another Claude account, send `logout {name}`, then `login {name}`.",
+        "{machine} の `{name}` は、既に {who} でサインインしています。別の Claude のアカウントでサインインし直すには、`logout {name}` のあとに `login {name}` を送ってください。"
+    )
+}
+
+fn no_such_account_text(machine: &str, name: &str) -> String {
+    crate::t!(
+        "There is no account `{name}` on {machine}. Send `login {name}` to add it.",
+        "{machine} に `{name}` というアカウントはありません。`login {name}` と送ると足せます。"
+    )
+}
+
+fn not_signed_in_text(machine: &str, name: &str) -> String {
+    crate::t!(
+        "`{name}` on {machine} is not signed in. Send `login {name}` first.",
+        "{machine} の `{name}` はサインインしていません。先に `login {name}` と送ってください。"
+    )
+}
+
+fn signed_out_text(machine: &str, name: &str) -> String {
+    crate::t!(
+        "Signed `{name}` out on {machine} and stopped the conversations running on it. Requests in channels set to it won't run until you send `login {name}`.",
+        "{machine} の `{name}` をサインアウトしました。このアカウントで動いていた会話を止めました。このアカウントを選んでいるチャンネルの依頼は、`login {name}` でサインインし直すまで動きません。"
+    )
+}
+
+fn one_account_text(machine: &str) -> String {
+    crate::t!(
+        "{machine} can hold only one account (macOS keeps the sign-in in the Keychain). Only `default` works here.",
+        "{machine} では、アカウントを1つしか持てません(macOS はサインインをキーチェーンに置くため)。ここで使えるのは `default` だけです。"
     )
 }

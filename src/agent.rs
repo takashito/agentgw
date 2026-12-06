@@ -673,6 +673,7 @@ pub enum CompactOutcome {
 ///
 /// "Ran but didn't answer" and "couldn't start at all" get different wording for the Owner;
 /// only the former may suggest a retry.
+#[derive(Debug)]
 pub enum ProbeErr {
     /// Non-zero exit / 60-second timeout
     Failed(String),
