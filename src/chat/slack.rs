@@ -2478,8 +2478,8 @@ fn dialog_body(d: &crate::agent::Dialog, open: bool) -> String {
         // A question spends no line on an invitation -- the marker rides on the title below
         (true, true) => String::new(),
         (true, false) => crate::t!(
-            ":keyboard: A dialog is holding the agent \u{2014} answer it here and the queued messages go through.",
-            ":keyboard: エージェントが画面の確認待ちで止まっています。ここで答えると、溜まっているメッセージがそのまま渡ります。"
+            ":keyboard: A confirmation on the screen is holding Claude \u{2014} answer it here and the queued messages go through.",
+            ":keyboard: Claude が画面の確認待ちで止まっています。ここで答えると、溜まっているメッセージがそのまま渡ります。"
         ),
     };
     let mut body = String::new();

@@ -66,8 +66,8 @@ impl HumanNotice {
         let shown = perm_shown(input);
         Self {
             what: crate::t!(
-                "its agent is waiting for permission to use {tool}: `{shown}`",
-                "エージェントが {tool} の許可を待っています: `{shown}`"
+                "its Claude is waiting for permission to use {tool}: `{shown}`",
+                "Claude が {tool} の許可を待っています: `{shown}`"
             ),
             todo: crate::t!(
                 "To let it go on, open it and press Allow or Deny.",
@@ -86,13 +86,13 @@ impl HumanNotice {
         let shows = d.context.iter().map(|c| format!("`{}` ", notice_snippet(c))).collect::<Vec<_>>().join("/ ");
         let what = if shows.is_empty() {
             crate::t!(
-                "its agent is stopped at a confirmation on its screen: `{title}`",
-                "エージェントが画面の確認で止まっています: `{title}`"
+                "its Claude is stopped at a confirmation on its screen: `{title}`",
+                "Claude が画面の確認で止まっています: `{title}`"
             )
         } else {
             crate::t!(
-                "its agent is stopped at a confirmation on its screen: `{title}` \u{2014} what it wants to do: {shows}",
-                "エージェントが画面の確認で止まっています: `{title}` \u{2014} しようとしていること: {shows}"
+                "its Claude is stopped at a confirmation on its screen: `{title}` \u{2014} what it wants to do: {shows}",
+                "Claude が画面の確認で止まっています: `{title}` \u{2014} しようとしていること: {shows}"
             )
         };
         Self {
@@ -109,7 +109,7 @@ impl HumanNotice {
     pub fn question(title: &str) -> Self {
         let title = notice_snippet(title);
         Self {
-            what: crate::t!("its agent asked a question: {title}", "エージェントが質問しています: {title}"),
+            what: crate::t!("its Claude asked a question: {title}", "Claude が質問しています: {title}"),
             todo: crate::t!(
                 "To let it go on, open it and answer the form.",
                 "進めるには、開いて、フォームに答えてください。"

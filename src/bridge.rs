@@ -2417,6 +2417,10 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
                 agent.as_ref().map(|a| a.windows().into_iter().map(|w| w.name).collect()).unwrap_or_default();
             let alive = |sid: &str| names.contains(&crate::agent::SessionId::from(sid.to_string()).window_name());
             let activity = crate::bridge::gateway::accounts::live_counts(&threads, &alive);
+            LogCtx::default().info(
+                "bridge",
+                &format!("live: {} windows, {} channels with a conversation running", names.len(), activity["channels"].as_object().map_or(0, |m| m.len())),
+            );
             let _ = up.send(crate::bridge::gateway::link::LinkFrame::ActivityRead { req_id, activity });
         }
         // `thread_activity`: the gateway asks what one of this machine's threads is doing

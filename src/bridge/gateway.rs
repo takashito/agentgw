@@ -6547,6 +6547,7 @@ impl Fleet {
         let got = if self.send_frame(machine, &frame).await {
             tokio::time::timeout(ACTIVITY_WAIT, rx).await.ok().and_then(Result::ok)
         } else {
+            rlog("info", &format!("read: could not send {req_id} to {machine}"));
             None
         };
         self.reads.lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id);
