@@ -5651,7 +5651,10 @@ impl Fleet {
             } else {
                 match self.api.replies(&link.channel, &link.thread_ts, 200).await {
                     Ok(thread) => pick_owner_post(&thread, &link, &owner),
-                    Err(_) => Err("Slack did not return it"),
+                    Err(e) => {
+                        rlog("info", &format!("ask: reading {}:{} for an Owner post failed: {e}", link.channel, link.thread_ts));
+                        Err("Slack did not return it")
+                    }
                 }
             };
             if let Some(kind) = kind {
