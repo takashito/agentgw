@@ -127,7 +127,7 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>) -> 
             .into_iter()
             .map(|u| {
                 let channel = if u.name.is_empty() { u.channel.clone() } else { format!("#{}", u.name) };
-                let machine = if u.online { machine.to_string() } else { format!("{machine} (offline)") };
+                let machine = machine.to_string();
                 let path = match u.folder.as_deref().filter(|p| !p.is_empty()) {
                     Some(p) if u.machine == self_id => home_as_tilde(p, home),
                     Some(p) => p.to_string(),
@@ -137,37 +137,30 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>) -> 
                     Some(f) => format!("{} (from #{f})", u.account),
                     None => u.account.clone(),
                 };
-                let active = u.active.map(|n| n.to_string()).unwrap_or_else(|| "unknown".to_string());
+                // An offline machine can't count its conversations: say it is offline instead
+                let active = match u.active {
+                    _ if !u.online => "offline".to_string(),
+                    Some(n) => n.to_string(),
+                    None => "unknown".to_string(),
+                };
                 ([channel, machine, account, active], path)
             })
             .collect();
         groups.push(group);
     }
-    // **Narrow enough for the thread pane**: the folders, the widest column, go under the table,
-    // one line a channel, in the same order
+    // **The folder, the widest column, goes last**: when a narrow thread pane wraps a line, only
+    // the folder wraps and the four columns on its left stay aligned. One line a channel, no
+    // blank lines: the Machine column shows where a machine's channels start
+    let rows: Vec<&([String; 4], String)> = groups.iter().flatten().collect();
     let header = ["Channel", "Machine", "Account", "Active Session"].map(String::from);
-    let widths: Vec<usize> = (0..4)
-        .map(|i| groups.iter().flatten().map(|(r, _)| shown_width(&r[i])).chain([shown_width(&header[i])]).max().unwrap_or(0))
-        .collect();
-    let line = |cells: &[String]| {
+    let widths: Vec<usize> =
+        (0..4).map(|i| rows.iter().map(|(r, _)| shown_width(&r[i])).chain([shown_width(&header[i])]).max().unwrap_or(0)).collect();
+    let line = |cells: &[String], path: &str| {
         let padded: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| format!("{c}{}", " ".repeat(w - shown_width(c)))).collect();
-        padded.join("  ").trim_end().to_string()
+        format!("{}  {path}", padded.join("  ")).trim_end().to_string()
     };
-    let mut lines = vec![line(&header)];
-    for (i, group) in groups.iter().enumerate() {
-        if i > 0 {
-            lines.push(String::new());
-        }
-        lines.extend(group.iter().map(|(r, _)| line(r)));
-    }
-    lines.push(String::new());
-    lines.push(format!("{}{}  Path", header[0], " ".repeat(widths[0] - shown_width(&header[0]))));
-    for (i, group) in groups.iter().enumerate() {
-        if i > 0 {
-            lines.push(String::new());
-        }
-        lines.extend(group.iter().map(|(r, path)| format!("{}{}  {path}", r[0], " ".repeat(widths[0] - shown_width(&r[0])))));
-    }
+    let mut lines = vec![line(&header, "Path")];
+    lines.extend(rows.iter().map(|(r, path)| line(r, path)));
     let n = uses.len();
     let head = crate::t!("**Channels** — {n}", "**チャンネル** — {n}");
     format!("{head}\n```\n{}\n```", lines.join("\n"))
@@ -543,21 +536,11 @@ mod tests {
             out,
             "**Channels** — 4\n\
              ```\n\
-             Channel  Machine        Account                  Active Session\n\
-             #app     dock           default                  0\n\
-             #zeta    dock           default                  2\n\
-             \n\
-             #alpha   pve            3dm-jp (from #home-lab)  0\n\
-             \n\
-             #beta    win (offline)  default                  unknown\n\
-             \n\
-             Channel  Path\n\
-             #app     ~/app\n\
-             #zeta    ~/zeta\n\
-             \n\
-             #alpha   /w/alpha\n\
-             \n\
-             #beta    /w/beta\n\
+             Channel  Machine  Account                  Active Session  Path\n\
+             #app     dock     default                  0               ~/app\n\
+             #zeta    dock     default                  2               ~/zeta\n\
+             #alpha   pve      3dm-jp (from #home-lab)  0               /w/alpha\n\
+             #beta    win      default                  offline         /w/beta\n\
              ```"
         );
         // The same table in a Japanese thread: only the line above it changes
