@@ -8587,11 +8587,42 @@ mod tests {
         crate::bridge::thread_lang::scoped_inbound(&m, b.on_inbound(&m)).await;
         settle().await;
         let post = slack.calls().into_iter().find(|c| c.contains("のアカウント")).unwrap_or_else(|| panic!("{:?}", slack.calls()));
-        assert!(post.contains(" 👉 *このチャンネルは default を使っています*\n\n⚪ *default* — サインイン: まだです\n✅ 🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜ *3dm-eu* — 5時間 14% ・ 1週間 15%\n\ntest-machine のアカウント・"), "{post}");
+        let blocks: serde_json::Value = serde_json::from_str(&post[post.rfind(" [{").unwrap() + 1..]).unwrap();
+        let texts: Vec<String> = blocks.as_array().unwrap().iter().map(|b| b["text"]["text"].as_str().or(b["elements"][0]["text"].as_str()).unwrap().to_string()).collect();
+        assert_eq!(texts[0], "👉 *このチャンネルは default を使っています*");
+        assert!(texts[1].starts_with("test-machine のアカウント・"), "{texts:?}");
+        assert_eq!(texts[2], "*default* サインイン: まだです");
+        // One block per account: a heading and one indented line per limit, the bars lined up
+        assert_eq!(texts[3], "*3dm-eu*\n\u{2003}*5時間*\u{2002} `███░░░░░░░░░░░░░░░░░░░░░` 14% 使用\n\u{2003}*1週間*\u{2002} `████░░░░░░░░░░░░░░░░░░░░` 15% 使用");
         assert!(!post.contains("login") && !post.contains("なし"), "{post}");
         assert!(!marks_touch_japanese(&post), "{post}");
         assert!(!post.contains("切り替えるには"), "{post}");
         assert!(!post.contains("used by") && !post.contains("Asia/Tokyo"), "{post}");
+    }
+
+    /// The account list's other headings: the same Claude account as one above, a used-up limit
+    /// (⛔, and when it comes back), and a signed-out account on one line.
+    #[test]
+    fn account_headings_say_same_used_up_and_signed_out() {
+        crate::clock::set_owner_zone("Asia/Tokyo");
+        let auth = |e: &str| crate::agent::AuthStatus { logged_in: true, email: e.into(), ..Default::default() };
+        let rows = |p: &str| vec![crate::agent::UsageRow { label: "Current week (all models)".into(), pct: p.into(), reset: "Dec 8, 2:59pm (Asia/Tokyo)".into() }];
+        crate::i18n::with(crate::i18n::Lang::Ja, || {
+            let mut seen = Vec::new();
+            let a = crate::bridge::accounts::account_block_text("default", true, Some(&auth("a@example.com")), true, Some(&rows("18")), &mut seen, &[]);
+            assert!(a.starts_with("*default* a@example.com\n"), "{a}");
+            let b = crate::bridge::accounts::account_block_text("work", true, Some(&auth("a@example.com")), true, Some(&rows("18")), &mut seen, &["<#C1>".into()]);
+            assert!(b.starts_with("*work* a@example.com(default と同じ) ・ 使用中: <#C1>\n"), "{b}");
+            let full = crate::bridge::accounts::account_block_text("jp", true, Some(&auth("b@example.com")), true, Some(&rows("100")), &mut seen, &[]);
+            assert!(full.starts_with("⛔ *jp* b@example.com\n"), "{full}");
+            // 2:59pm is shown as the next 5 minutes, and a used-up limit says when it comes back
+            assert!(full.ends_with(" 100% 使用 - 12/08 15:00 JST に戻る"), "{full}");
+            let out = crate::bridge::accounts::account_block_text("jp", true, Some(&auth("b@example.com")), false, None, &mut seen, &[]);
+            assert_eq!(out, "❌ *jp* b@example.com - サインインが切れています。 `login jp` と送ってください");
+            for t in [&a, &b, &full, &out] {
+                assert!(!marks_touch_japanese(t), "{t}");
+            }
+        });
     }
 
     /// Not a check: prints what the account commands post, built by the real code with **this
@@ -8638,6 +8669,11 @@ mod tests {
             for c in slack.calls() {
                 if let Some(text) = c.strip_prefix(&format!("post {ch} {root} ")) {
                     println!("---- {lang:?}\n{text}\n");
+                }
+                if let Some(rest) = c.strip_prefix(&format!("post_blocks {ch} {root} "))
+                    && let Some(i) = rest.rfind(" [{")
+                {
+                    println!("BLOCKS {lang:?} {}", serde_json::json!({"text": &rest[..i], "blocks": serde_json::from_str::<serde_json::Value>(&rest[i + 1..]).unwrap()}));
                 }
             }
         }

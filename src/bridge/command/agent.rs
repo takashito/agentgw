@@ -1783,6 +1783,35 @@ impl CompactProgress {
 ///
 /// If `projection` is set, a burn-rate projection line is added
 /// (placed right after `Resets …`).
+/// One limit of `/usage`, ready to show ([`UsageReport::limits`]).
+pub struct Limit {
+    pub label: String,
+    pub bar: String,
+    pub pct: String,
+    pub full: bool,
+    /// When it resets, `12/06 16:30 JST`.
+    pub reset: Option<String>,
+    /// When it is expected to be used up at this pace, `12/11 04:50 JST`.
+    pub hit: Option<String>,
+}
+
+impl Limit {
+    /// `13% used - Resets 12/06 16:30 JST`. A used-up limit in the account list says when it comes
+    /// back instead (`back_at`): `100% 使用 - 12/08 15:00 JST に戻る`.
+    pub fn used_line(&self, back_at: bool) -> String {
+        let n = &self.pct;
+        let mut line = crate::t!("{n}% used", "{n}% 使用");
+        if let Some(when) = &self.reset {
+            line.push_str(&if back_at && self.full {
+                crate::t!(" - back at {when}", " - {when} に戻る")
+            } else {
+                crate::t!(" - Resets {when}", " - {when} にリセット")
+            });
+        }
+        line
+    }
+}
+
 pub struct UsageReport<'a> {
     pub rows: &'a [UsageRow],
     /// `(now, window_minutes)` — the window used for the "Current session" row (normally 300).
@@ -1803,9 +1832,6 @@ impl UsageReport<'_> {
     /// `<bar> 10% used - Resets 12/06 16:30 JST`, with the expected hit below when at risk.
     /// Returns (notification text with the same contents, blocks). `account` is named in the title.
     pub fn blocks(&self, account: Option<&str>) -> (String, serde_json::Value) {
-        let now_ms = crate::clock::now_ms();
-        // `12/06 16:30 JST`: the form the Owner wrote for this answer (24-hour, the zone's short name)
-        let at = |clock: &WallClock, ms: u64| format!("{} {}", clock.format("%m/%d %H:%M"), crate::clock::zone_abbrev_at(ms));
         let head = crate::t!("Claude Code usage", "Claude Code の利用量");
         let title = match account {
             Some(a) => format!("📊 *{head}* ・ `{a}`"),
@@ -1816,35 +1842,11 @@ impl UsageReport<'_> {
             None => head.clone(),
         }];
         let mut blocks = vec![serde_json::json!({"type": "section", "text": {"type": "mrkdwn", "text": title}})];
-        for r in self.rows {
-            let pct = r.pct.parse().unwrap_or(0.0);
-            let label = match crate::i18n::lang() {
-                crate::i18n::Lang::Ja => crate::bridge::accounts::short_limit(&r.label),
-                crate::i18n::Lang::En => r.label.clone(),
-            };
-            let n = &r.pct;
-            let mut line = crate::t!("{n}% used", "{n}% 使用");
-            if !r.reset.is_empty() {
-                // Up to the next 5 minutes, like every reset shown (`11:59` → `12:00`)
-                let when = match WallClock::parse_reset_epoch(&r.reset, now_ms).map(crate::bridge::limits::round_up) {
-                    Some(ms) => at(&WallClock::here(ms), ms),
-                    None => crate::clock::reset_text_here(&r.reset),
-                };
-                line.push_str(&crate::t!(" - Resets {when}", " - {when} にリセット"));
-            }
-            let hit = self.projection.and_then(|(now, w)| {
-                UsageRow::window_minutes(&r.label, w)
-                    .zip(WallClock::parse_reset_here(&r.reset, &now))
-                    .map(|(window, reset)| UsageProjection::of(pct, &reset, &now, window))
-                    .filter(|p| p.enough_data && p.at_risk)
-                    .and_then(|p| p.projected_hit)
-            });
-            let hit = hit.map(|h| {
-                let when = at(&h, now_ms);
-                crate::t!("- Expected to reach limit at : {when}", "- このペースだと {when} ごろに上限に達します")
-            });
-            let mut body = format!("*{label}*\n`{}` {line}", Self::bar(pct, 24));
-            text.push(format!("{label} {line}"));
+        for l in self.limits() {
+            let line = l.used_line(false);
+            let hit = l.hit.as_ref().map(|when| crate::t!("- Expected to reach limit at : {when}", "- このペースだと {when} ごろに上限に達します"));
+            let mut body = format!("*{}*\n`{}` {line}", l.label, l.bar);
+            text.push(format!("{} {line}", l.label));
             if let Some(h) = hit {
                 body.push_str(&format!("\n{h}"));
                 text.push(h.trim_start_matches("- ").to_string());
@@ -1852,6 +1854,41 @@ impl UsageReport<'_> {
             blocks.push(serde_json::json!({"type": "section", "text": {"type": "mrkdwn", "text": body}}));
         }
         (text.join(crate::t!(". ", "。").as_str()), serde_json::Value::Array(blocks))
+    }
+
+    /// Each limit as it is shown: name in the thread's language, a 24-wide bar, and the reset and
+    /// expected hit as `12/06 16:30 JST` (the reset up to the next 5 minutes, `11:59` → `12:00`).
+    pub fn limits(&self) -> Vec<Limit> {
+        let now_ms = crate::clock::now_ms();
+        // `12/06 16:30 JST`: the form the Owner wrote for these answers (24-hour, the zone's short name)
+        let at = |clock: &WallClock, ms: u64| format!("{} {}", clock.format("%m/%d %H:%M"), crate::clock::zone_abbrev_at(ms));
+        self.rows
+            .iter()
+            .map(|r| {
+                let pct: f64 = r.pct.parse().unwrap_or(0.0);
+                let label = match crate::i18n::lang() {
+                    crate::i18n::Lang::Ja => crate::bridge::accounts::short_limit(&r.label),
+                    crate::i18n::Lang::En => r.label.clone(),
+                };
+                let reset = (!r.reset.is_empty()).then(|| match WallClock::parse_reset_epoch(&r.reset, now_ms).map(crate::bridge::limits::round_up) {
+                    Some(ms) => at(&WallClock::here(ms), ms),
+                    None => crate::clock::reset_text_here(&r.reset),
+                });
+                // A used-up limit has nothing left to be used up
+                let hit = (pct < 100.0)
+                    .then_some(self.projection)
+                    .flatten()
+                    .and_then(|(now, w)| {
+                        UsageRow::window_minutes(&r.label, w)
+                            .zip(WallClock::parse_reset_here(&r.reset, &now))
+                            .map(|(window, reset)| UsageProjection::of(pct, &reset, &now, window))
+                            .filter(|p| p.enough_data && p.at_risk)
+                            .and_then(|p| p.projected_hit)
+                    })
+                    .map(|h| at(&h, now_ms));
+                Limit { label, bar: Self::bar(pct, 24), pct: r.pct.clone(), full: pct >= 100.0, reset, hit }
+            })
+            .collect()
     }
 
     /// A 0–100 percentage as a fixed-width unicode bar (a copy of the /usage TUI screen).

@@ -337,11 +337,16 @@ impl Bridge {
             .map(|e| format!(" ({e})"))
             .unwrap_or_default();
         let at = format!("{} {}", crate::clock::WallClock::here(now).format("%H:%M"), crate::clock::zone_abbrev_at(now));
-        let mut lines = vec![
-            crate::t!("👉 *This channel uses {mine}*{mine_email}{from}", "👉 *このチャンネルは {mine} を使っています*{mine_email}{from}"),
-            String::new(),
+        let top = crate::t!("👉 *This channel uses {mine}*{mine_email}{from}", "👉 *このチャンネルは {mine} を使っています*{mine_email}{from}");
+        let mut blocks = vec![
+            serde_json::json!({"type": "section", "text": {"type": "mrkdwn", "text": top}}),
+            serde_json::json!({"type": "context", "elements": [{"type": "mrkdwn", "text": crate::t!("Accounts on {machine}, as of {at}", "{machine} のアカウント・{at} 時点")}]}),
         ];
-        // One line per account: its state, email, usage and one bar for the fullest limit
+        let mut text = vec![top.replace('*', ""), crate::t!("Accounts on {machine}, as of {at}", "{machine} のアカウント・{at} 時点")];
+        // Email → the first account signed in with it: a later one says it is the same
+        let mut seen: Vec<(String, String)> = Vec::new();
+        // One block per account (the gap between blocks keeps them apart, like `usg`): a heading,
+        // then one line per limit in the same form as `usg` (Owner's sample, 2026-12-06)
         for (name, (holds, a, usage)) in names.iter().zip(found) {
             let email = a.as_ref().map(|a| a.email.clone()).unwrap_or_default();
             if !email.is_empty() && holds {
@@ -351,51 +356,28 @@ impl Bridge {
                 self.accounts.usage.insert(name.clone(), (usage_line(rows, now), now));
             }
             let signed_in = a.as_ref().is_some_and(|a| a.logged_in) && !self.accounts.signed_out.contains(name);
-            let summary = usage.as_deref().map(|rows| usage_summary(rows, now));
-            let at_limit = summary.as_ref().is_some_and(|(_, _, full)| *full);
-            let icon = match (&a, signed_in) {
-                (None, _) => "❔",
-                (Some(_), false) => "❌",
-                _ if at_limit => "⛔",
-                _ => "✅",
-            };
-            // `default` before the Owner ever signed it in: just that, nothing more (Owner, 2026-12-06)
-            if name == accounts::DEFAULT && !holds {
-                lines.push(crate::t!("⚪ *default* — sign-in: not yet", "⚪ *default* — サインイン: まだです"));
-                continue;
-            }
-            // The bar right after the icon, so the bars of every account line up
-            let bar = summary.as_ref().filter(|_| signed_in).map(|(_, b, _)| format!("{b} ")).unwrap_or_default();
-            let mut line = if email.is_empty() { format!("{icon} {bar}*{name}*") } else { format!("{icon} {bar}*{name}* {email}") };
-            match &a {
-                None => line.push_str(&crate::t!(" — sign-in couldn't be checked", " — サインインを確かめられませんでした")),
-                Some(_) if !signed_in => {
-                    let cmd = if name == accounts::DEFAULT { "login".to_string() } else { format!("login {name}") };
-                    line.push_str(&crate::t!(" — signed out. Send `{cmd}` to sign in", " — サインインが切れています。 `{cmd}` と送ってください"));
-                }
-                Some(_) => match &summary {
-                    Some((text, _, _)) => line.push_str(&format!(" — {text}")),
-                    None => line.push_str(&crate::t!(" — usage couldn't be read", " — 利用量を読み取れませんでした")),
-                },
-            }
-            if name != accounts::DEFAULT {
-                let users: Vec<String> = self
-                    .accounts
+            let users: Vec<String> = if name == accounts::DEFAULT {
+                Vec::new()
+            } else {
+                self.accounts
                     .map
                     .iter()
                     .filter(|(_, v)| v["name"].as_str() == Some(name.as_str()) && v["machine"].as_str() == Some(machine.as_str()))
                     .map(|(c, _)| format!("<#{c}>"))
-                    .collect();
-                if !users.is_empty() {
-                    let channels = users.join(" ");
-                    line.push_str(&crate::t!(" · used by {channels}", " ・ 使用中: {channels}"));
-                }
-            }
-            lines.push(line);
+                    .collect()
+            };
+            let body = account_block_text(name, holds, a.as_ref(), signed_in, usage.as_deref(), &mut seen, &users);
+            text.push(body.replace('*', "").replace('`', "").replace('\u{2003}', " ").replace('\u{3000}', " ").replace('\u{2002}', ""));
+            blocks.push(serde_json::json!({"type": "section", "text": {"type": "mrkdwn", "text": body}}));
         }
-        lines.push(String::new());
-        lines.push(crate::t!("Accounts on {machine}, as of {at}", "{machine} のアカウント・{at} 時点"));
-        self.post(channel, root_ts, lines.join("\n"), &key);
+        let fallback = text.join("\n");
+        let api = self.deps.slack.clone();
+        let (ch, root) = (channel.to_string(), root_ts.to_string());
+        crate::i18n::spawn(async move {
+            if let Err(e) = api.post_blocks(&ch, &fallback, serde_json::Value::Array(blocks), Some(&root)).await {
+                LogCtx { session_id: None, thread_key: Some(key) }.error("bridge", &format!("could not post the account list to {ch}: {e}"));
+            }
+        });
     }
 
     /// `account <name>`: this channel's new conversations use `name` (T6).
@@ -577,6 +559,81 @@ fn one_account_text(machine: &str) -> String {
     )
 }
 
+/// One account in `account`'s list, as one block's text:
+/// `*default* tito@…` and under it one indented line per limit,
+/// `*5時間*  <bar> 13% 使用 - 12/06 16:30 JST にリセット (このペースだと … ごろに上限に達します)`.
+/// `seen` holds the emails of the accounts above it, so a later account on the same Claude account
+/// says so. A `default` never signed in, a signed-out account and one whose sign-in could not be read
+/// are a single line.
+pub(crate) fn account_block_text(
+    name: &str,
+    holds: bool,
+    auth: Option<&crate::agent::AuthStatus>,
+    signed_in: bool,
+    usage: Option<&[crate::agent::UsageRow]>,
+    seen: &mut Vec<(String, String)>,
+    users: &[String],
+) -> String {
+    // `default` before the Owner ever signed it in: just that (Owner, 2026-12-06)
+    if name == accounts::DEFAULT && !holds {
+        return crate::t!("*default* sign-in: not yet", "*default* サインイン: まだです");
+    }
+    let email = auth.map(|a| a.email.clone()).unwrap_or_default();
+    let Some(_) = auth else {
+        return crate::t!("❔ *{name}* - sign-in couldn't be checked", "❔ *{name}* - サインインを確かめられませんでした");
+    };
+    if !signed_in {
+        let cmd = if name == accounts::DEFAULT { "login".to_string() } else { format!("login {name}") };
+        let who = if email.is_empty() { format!("*{name}*") } else { format!("*{name}* {email}") };
+        return crate::t!("❌ {who} - signed out. Send `{cmd}` to sign in", "❌ {who} - サインインが切れています。 `{cmd}` と送ってください");
+    }
+    let limits = usage.map(|rows| {
+        crate::bridge::command::agent::UsageReport { rows, projection: Some((crate::clock::WallClock::now_here(), 300)) }.limits()
+    });
+    let full = limits.as_ref().is_some_and(|l| l.iter().any(|l| l.full));
+    let mut head = if full { format!("⛔ *{name}*") } else { format!("*{name}*") };
+    if !email.is_empty() {
+        head.push(' ');
+        head.push_str(&email);
+        match seen.iter().find(|(e, _)| *e == email) {
+            Some((_, first)) => head.push_str(&crate::t!(" (same as {first})", "({first} と同じ)")),
+            None => seen.push((email.clone(), name.to_string())),
+        }
+    }
+    if !users.is_empty() {
+        let channels = users.join(" ");
+        head.push_str(&crate::t!(" · used by {channels}", " ・ 使用中: {channels}"));
+    }
+    let mut lines = vec![head];
+    match limits {
+        None => lines.push(format!("\u{2003}{}", crate::t!("usage couldn't be read", "利用量を読み取れませんでした"))),
+        Some(limits) => {
+            let widest = limits.iter().map(|l| label_width(&l.label)).fold(0.0, f64::max);
+            for l in &limits {
+                let mut line = format!("\u{2003}*{}*{} `{}` {}", l.label, pad_to(widest - label_width(&l.label)), l.bar, l.used_line(true));
+                if let Some(when) = &l.hit {
+                    line.push_str(&crate::t!(" (at this pace, used up around {when})", " (このペースだと {when} ごろに上限に達します)"));
+                }
+                lines.push(line);
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// About how wide a limit's name is in Slack's text font, in em: a Japanese letter is one, a
+/// Latin letter, digit or bracket about half.
+fn label_width(label: &str) -> f64 {
+    label.chars().map(|c| if c.is_ascii() { 0.55 } else { 1.0 }).sum()
+}
+
+/// Space of about `em` wide, so the bars after names of different widths line up: ideographic
+/// spaces (one em) and en spaces (half), at least one en space.
+fn pad_to(em: f64) -> String {
+    let halves = ((em * 2.0).round() as usize).max(0) + 1;
+    "\u{3000}".repeat(halves / 2) + &"\u{2002}".repeat(halves % 2)
+}
+
 /// Short names of `/usage`'s rows: `5-hour` / `weekly` / `weekly (Fable)`.
 pub(crate) fn short_limit(label: &str) -> String {
     let l = label.to_ascii_lowercase();
@@ -628,52 +685,6 @@ pub(super) fn usage_line(rows: &[crate::agent::UsageRow], now: u64) -> String {
     let at = format!("{} {}", crate::clock::WallClock::here(now).format("%H:%M"), crate::clock::zone_abbrev_at(now));
     let parts = parts.join(crate::t!(", ", "・").as_str());
     crate::t!("{parts} (as of {at})", "{parts}({at} 時点)")
-}
-
-/// One account's usage on one line: the 5-hour and weekly limits (others only when used), or only
-/// the used-up ones with when they come back; and one bar of squares for the fullest limit.
-/// Returns (text, bar, whether a limit is used up).
-pub(super) fn usage_summary(rows: &[crate::agent::UsageRow], now: u64) -> (String, String, bool) {
-    let rows: Vec<(&crate::agent::UsageRow, f64)> = rows
-        .iter()
-        .filter(|r| crate::agent::UsageRow::window_minutes(&r.label, 300).is_some())
-        .map(|r| (r, r.pct.parse::<f64>().unwrap_or(0.0)))
-        .collect();
-    let full: Vec<&(&crate::agent::UsageRow, f64)> = rows.iter().filter(|(_, p)| *p >= 100.0).collect();
-    let text = if full.is_empty() {
-        let main = |l: &str| {
-            let l = l.to_ascii_lowercase();
-            l.contains("current session") || (l.contains("current week") && (!l.contains('(') || l.contains("all models")))
-        };
-        rows.iter()
-            .filter(|(r, p)| main(&r.label) || *p > 0.0)
-            .map(|(r, _)| format!("{} {}%", short_limit(&r.label), r.pct))
-            .collect::<Vec<_>>()
-            .join(crate::t!(", ", " ・ ").as_str())
-    } else {
-        full.iter()
-            .map(|(r, _)| {
-                let limit = short_limit(&r.label);
-                match crate::clock::WallClock::parse_reset_epoch(&r.reset, now) {
-                    Some(ms) => {
-                        let when = crate::bridge::limits::when(ms);
-                        crate::t!("{limit} used up (back at {when})", "{limit} 上限 ({when} に戻る)")
-                    }
-                    None => crate::t!("{limit} used up", "{limit} 上限"),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(crate::t!(", ", " ・ ").as_str())
-    };
-    let top = rows.iter().map(|(_, p)| *p).fold(0.0_f64, f64::max).clamp(0.0, 100.0);
-    let filled = (top / 10.0).round() as usize;
-    let square = match top {
-        p if p >= 100.0 => "🟥",
-        p if p >= 80.0 => "🟧",
-        p if p >= 50.0 => "🟨",
-        _ => "🟩",
-    };
-    (text, square.repeat(filled) + &"⬜".repeat(10 - filled), !full.is_empty())
 }
 
 /// The answer to `account <name>`: `running` = how many conversations of the channel restart on it.
