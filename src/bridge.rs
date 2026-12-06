@@ -1176,10 +1176,10 @@ impl Bridge {
     /// SIGTERM/SIGINT=graceful shutdown / SIGUSR1=maintenance restart / SIGHUP=reload.
     pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let dir = crate::state_dir::StateDir::resolve();
-        // Windows: a supervisor from before `alive.json` cannot see a stuck `serve`. Replace it
-        // before anything starts (see `replace_old_supervisor`) — not a failed start
-        if crate::service::windows::replace_old_supervisor(&dir) {
-            std::process::exit(0);
+        // Windows: a supervisor from an older build cannot see a stuck `serve`. Run the new
+        // supervisor's loop here in its place, before anything starts (see `under_old_supervisor`)
+        if crate::service::windows::under_old_supervisor(&dir) {
+            std::process::exit(crate::service::windows::supervise_in_place(&dir));
         }
         // **First**: a new build that keeps failing to start goes back to the old one (see
         // `setup::update::TRIAL_FILE`). Counted before anything else can fail

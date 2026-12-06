@@ -105,6 +105,42 @@ pub fn backoff(quick_exits_in_a_row: u32) -> std::time::Duration {
 /// file aside and puts the new one at that path, so the next `serve` is the new build while this
 /// small loop goes on running from the old file.
 pub fn supervise(dir: &StateDir) -> i32 {
+    // A stop asked for while nothing was supervising is stale: drop it, or this would quit at once
+    clear(dir, Request::StopSupervising);
+    supervise_loop(dir, false)
+}
+
+/// Set, with [`SUPERVISOR_GENERATION`], by a supervisor that watches `alive.json` for the `serve`
+/// it starts. A `serve` started without it is under an older supervisor (see [`under_old_supervisor`]).
+const SUPERVISOR_ENV: &str = "AGENTGW_SUPERVISOR";
+/// Raise it when the supervisor learns something an older one must not be left without.
+const SUPERVISOR_GENERATION: &str = "2";
+
+/// Whether this `serve` was started by a supervisor from an older build.
+///
+/// **A supervisor never replaces itself** — it goes on running the build it started as, for weeks,
+/// while `update` changes the `serve` it starts (one machine's was three weeks old). So a `serve`
+/// under an older one does not serve: it runs the new supervisor's loop in its place
+/// ([`supervise_in_place`]), and the old supervisor goes on waiting on a process that does not hang.
+/// No process leaves the task's own tree, so Task Scheduler sees nothing change.
+pub fn under_old_supervisor(dir: &StateDir) -> bool {
+    if !cfg!(windows) || std::env::var(SUPERVISOR_ENV).as_deref() == Ok(SUPERVISOR_GENERATION) {
+        return false;
+    }
+    // Under a supervisor at all: it wrote this process's pid down when it started it
+    let named: Option<u32> = std::fs::read_to_string(pid_file(dir)).ok().and_then(|s| s.trim().parse().ok());
+    named == Some(std::process::id())
+}
+
+/// The supervisor's loop, run by a `serve` that an older supervisor started (see
+/// [`under_old_supervisor`]). It steps down when a newer build is put in place, so that the old
+/// supervisor starts that one, which takes its place the same way.
+pub fn supervise_in_place(dir: &StateDir) -> i32 {
+    crate::log::LogCtx::default().info("bridge", "started by a supervisor from an older build — supervising in its place");
+    supervise_loop(dir, true)
+}
+
+fn supervise_loop(dir: &StateDir, in_place: bool) -> i32 {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -120,51 +156,26 @@ pub fn supervise(dir: &StateDir) -> i32 {
             let _ = writeln!(f, "{} pid={} {line}", chrono::Local::now().to_rfc3339(), std::process::id());
         }
     };
-    // One supervisor at a time. Since a supervisor can hand over to a newer build (below), the one
-    // running is not always the task's own process, and `start` could otherwise add a second
-    let me = std::process::id();
-    let taking_over: Option<u32> = std::env::var(TAKEOVER_ENV).ok().and_then(|v| v.parse().ok());
-    // (A pid in the file may since have been given to a `serve`, which is agentgw too: not a supervisor)
-    let serving: Option<u32> = std::fs::read_to_string(pid_file(dir)).ok().and_then(|s| s.trim().parse().ok());
-    if let Some(other) = supervisor_pid(dir).filter(|&p| p != me && Some(p) != taking_over && Some(p) != serving) {
-        note(&format!("another supervise (pid {other}) is already running — leaving it to that one"));
-        return 0;
-    }
-    let _ = std::fs::write(supervisor_pid_file(dir), me.to_string());
-    // Started by a `serve` to take the place of a supervisor from before these checks: wait for
-    // that one to take the stop it was asked for and go, and for its `serve` to be gone
-    if std::env::var_os(AFTER_OLD_ENV).is_some() {
-        note("taking over from an older supervise — waiting for it to stop");
-        let gone = wait_for(60_000, || !control_dir(dir).join(Request::StopSupervising.file()).exists() && serve_pid(dir).is_none());
-        // Give it a moment past taking the request, to finish removing its files
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        if !gone {
-            clear(dir, Request::StopSupervising);
-            note("the older supervise did not stop within 60s — going on anyway");
+    // Stopping in place: the older supervisor above must stop too, so the request is left for it
+    let stop = |note: &dyn Fn(&str)| -> i32 {
+        note("asked to stop — not starting serve again");
+        if in_place {
+            let _ = ask(dir, Request::StopSupervising);
         }
-        let _ = std::fs::write(supervisor_pid_file(dir), me.to_string());
-    }
-    // A stop asked for while nothing was supervising is stale: drop it, or this would quit at once.
-    // Not on a takeover: a stop asked for during the handover is meant for this one
-    if taking_over.is_none() {
-        clear(dir, Request::StopSupervising);
-    }
-    note(&format!("supervising {}{}", exe.display(), taking_over.map(|p| format!(" (took over from pid {p})")).unwrap_or_default()));
+        0
+    };
+    note(&format!("supervising {}{}", exe.display(), if in_place { " (in place of an older supervisor)" } else { "" }));
     let built_at = modified(&exe);
     let mut quick = 0u32;
     loop {
-        // `update` put a new build in place: hand over to it, so the supervisor is new as well (it
-        // used to go on running the build it started as until the PC restarted — weeks on one machine)
-        if modified(&exe) != built_at {
-            if let Some(next) = hand_over(dir, &exe, me) {
-                note(&format!("a new build is in place — handed over to a new supervise (pid {next})"));
-                return 0;
-            }
-            note("a new build is in place, but the new supervise did not take over — going on");
+        // In place: a newer build is there, so step down and let the older supervisor start it
+        if in_place && modified(&exe) != built_at {
+            note("a new build is in place — stepping down so it takes over");
+            return 0;
         }
         let out = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("agentgw.out.log"));
         let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("serve").env("AGENTGW_STATE_DIR", dir.path()).env(SUPERVISOR_ENV, "watching");
+        cmd.arg("serve").env("AGENTGW_STATE_DIR", dir.path()).env(SUPERVISOR_ENV, SUPERVISOR_GENERATION);
         if let Ok(f) = out {
             if let Ok(f2) = f.try_clone() {
                 cmd.stdout(f).stderr(f2);
@@ -185,7 +196,8 @@ pub fn supervise(dir: &StateDir) -> i32 {
         note(&format!("serve started (pid {pid})"));
         match watch_serve(dir, &mut child) {
             Watched::Exited(status) => {
-                note(&format!("serve exited ({status:?}) after {}s", started.elapsed().as_secs()))
+                note(&format!("serve exited ({status:?}) after {}s", started.elapsed().as_secs()));
+                quick = if started.elapsed() < std::time::Duration::from_secs(30) { quick + 1 } else { 0 };
             }
             Watched::Silent => {
                 let secs = u64::from(crate::alive::SILENT_CHECKS) * crate::alive::WRITE_EVERY.as_secs();
@@ -197,125 +209,21 @@ pub fn supervise(dir: &StateDir) -> i32 {
                     // Let go of it and start a new one; a port it still holds is retried below
                     Err(why) => note(&format!("serve (pid {pid}) did not go ({why}) — leaving it and starting a new one")),
                 }
-                // Never counted as dying young: it ran, then stopped working
+                // Not counted as dying young: it ran, then stopped working
                 quick = 0;
-                drop(child);
-                let _ = std::fs::remove_file(pid_file(dir));
-                if take(dir, Request::StopSupervising) {
-                    note("asked to stop — not starting serve again");
-                    return 0;
-                }
-                std::thread::sleep(backoff(quick));
-                continue;
             }
         }
+        drop(child);
         let _ = std::fs::remove_file(pid_file(dir));
         if take(dir, Request::StopSupervising) {
-            note("asked to stop — not starting serve again");
-            return 0;
+            return stop(&note);
         }
-        quick = if started.elapsed() < std::time::Duration::from_secs(30) { quick + 1 } else { 0 };
         std::thread::sleep(backoff(quick));
     }
 }
 
-/// Set by a supervisor that watches `alive.json` for the `serve` it starts. A `serve` started
-/// without it is under a supervisor from before (see [`replace_old_supervisor`]).
-const SUPERVISOR_ENV: &str = "AGENTGW_SUPERVISOR";
-
-/// Set for a `supervise` started by a `serve` to replace an older supervisor.
-const AFTER_OLD_ENV: &str = "AGENTGW_SUPERVISE_AFTER_OLD";
-
-/// **A supervisor never replaces itself on its own** — it goes on running the build it started as,
-/// for weeks, while `update` changes the `serve` it starts. So a new `serve` that finds itself under
-/// a supervisor from before the `alive.json` checks asks that one to stop, starts a new supervisor
-/// from its own build, and steps down at once (before anything else has started): the old
-/// supervisor takes the stop and goes, and the new one starts `serve` again. True = step down now.
-pub fn replace_old_supervisor(dir: &StateDir) -> bool {
-    if !cfg!(windows) || std::env::var_os(SUPERVISOR_ENV).is_some() {
-        return false;
-    }
-    // Under a supervisor at all: it wrote this process's pid down when it started it
-    let me = std::process::id();
-    let named: Option<u32> = std::fs::read_to_string(pid_file(dir)).ok().and_then(|s| s.trim().parse().ok());
-    if named != Some(me) {
-        return false;
-    }
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    if ask(dir, Request::StopSupervising).is_err() {
-        return false;
-    }
-    use std::process::Stdio;
-    let started = std::process::Command::new(&exe)
-        .args(["supervise", "--state-dir"])
-        .arg(dir.path())
-        .env(AFTER_OLD_ENV, "1")
-        .env_remove("AGENTGW_STATE_DIR")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    match started {
-        Ok(child) => {
-            crate::log::LogCtx::default().info(
-                "bridge",
-                &format!("the supervisor is from an older build — started a new one (pid {}) and stepping down for it", child.id()),
-            );
-            true
-        }
-        Err(e) => {
-            clear(dir, Request::StopSupervising);
-            crate::log::LogCtx::default().error("bridge", &format!("could not start a new supervisor: {e}"));
-            false
-        }
-    }
-}
-
-/// Set for a `supervise` started by the one it takes over from (its pid).
-const TAKEOVER_ENV: &str = "AGENTGW_SUPERVISE_TAKEOVER";
-
-fn supervisor_pid_file(dir: &StateDir) -> PathBuf {
-    dir.join("supervise.pid")
-}
-
-/// The pid of the running `supervise`, if it is still an agentgw process.
-fn supervisor_pid(dir: &StateDir) -> Option<u32> {
-    let pid: u32 = std::fs::read_to_string(supervisor_pid_file(dir)).ok()?.trim().parse().ok()?;
-    let out = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .output()
-        .ok()?;
-    let line = String::from_utf8_lossy(&out.stdout).to_lowercase();
-    (line.contains(&format!("\"{pid}\"")) && line.contains("agentgw")).then_some(pid)
-}
-
 fn modified(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-/// Starts a `supervise` from the new build and waits for it to take the supervisor's place.
-fn hand_over(dir: &StateDir, exe: &Path, me: u32) -> Option<u32> {
-    use std::process::Stdio;
-    let child = std::process::Command::new(exe)
-        .args(["supervise", "--state-dir"])
-        .arg(dir.path())
-        .env(TAKEOVER_ENV, me.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let next = child.id();
-    for _ in 0..40 {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let named: Option<u32> = std::fs::read_to_string(supervisor_pid_file(dir)).ok().and_then(|s| s.trim().parse().ok());
-        if named == Some(next) {
-            return Some(next);
-        }
-    }
-    None
 }
 
 /// How watching one `serve` ended.
