@@ -131,6 +131,16 @@ impl<'a> Message<'a> {
         (first.to_lowercase() == verb).then(|| words.map(str::to_string).collect())
     }
 
+    /// The words after `verb` with the marks a copy from Slack brings along taken off (`*bold*`,
+    /// `` `code` ``, `_italic_`, `~strike~`), and words left empty by that dropped. For account names:
+    /// a name copied out of the `account` list arrives as `*3dm-eu*`. (Seen 2026-12-06.)
+    pub fn verb_names(&self, verb: &str) -> Option<Vec<String>> {
+        let marks: &[char] = &['*', '`', '_', '~', '\u{200b}', '\u{a0}'];
+        self.verb_args(verb).map(|words| {
+            words.iter().map(|w| w.trim_matches(|c: char| marks.contains(&c) || c.is_whitespace()).to_string()).filter(|w| !w.is_empty()).collect()
+        })
+    }
+
     /// Whether the body mentions **us** (`containsSelfMention`).
     /// In a channel, a message is delivered only if this holds or the thread is active.
     pub fn mentions_bot(&self) -> bool {
@@ -304,13 +314,13 @@ impl Cmd {
         }
         // `login <name>` / `logout <name>`: one word after the verb (a sentence is not a command)
         for (verb, make) in [("login", Cmd::LoginAs as fn(String) -> Cmd), ("logout", Cmd::LogoutAs)] {
-            if let Some(args) = msg.verb_args(verb)
+            if let Some(args) = msg.verb_names(verb)
                 && let [name] = args.as_slice()
             {
                 return Some(make(name.clone()));
             }
         }
-        if let Some(args) = msg.verb_args("account").or_else(|| msg.verb_args("accounts")) {
+        if let Some(args) = msg.verb_names("account").or_else(|| msg.verb_names("accounts")) {
             match args.as_slice() {
                 [] => return Some(Cmd::Account(None)),
                 [name] => return Some(Cmd::Account(Some(name.clone()))),
@@ -1186,6 +1196,12 @@ mod tests {
         assert_eq!(parse("account 3dm-jp"), Some(Cmd::Account(Some("3dm-jp".into()))));
         assert_eq!(parse("account for the new project please"), None, "a sentence is not a command");
         assert_eq!(parse("login to the dashboard"), None);
+        // Copied out of the `account` list or a reply, the name brings its marks along
+        for t in ["account *3dm-eu*", "account * 3dm-eu *", "account `3dm-eu`", "account _3dm-eu_", "account ~3dm-eu~", "account\u{3000}3dm-eu\u{3000}", "account *3dm-eu* "] {
+            assert_eq!(parse(t), Some(Cmd::Account(Some("3dm-eu".into()))), "{t:?}");
+        }
+        assert_eq!(parse("login *personal*"), Some(Cmd::LoginAs("personal".into())));
+        assert_eq!(parse("logout `personal`"), Some(Cmd::LogoutAs("personal".into())));
     }
 
     #[test]

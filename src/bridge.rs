@@ -1800,6 +1800,7 @@ impl Bridge {
                     timed!(slow, "account-usage", b.account_usage_kick());
                     timed!(slow, "account-sign-in", b.account_sign_in_kick());
                     timed!(slow, "held", b.release_held().await);
+                    timed!(slow, "switched", b.stop_switched().await);
                     if !slow.is_empty() {
                         LogCtx::default().info(
                             "bridge",
@@ -8419,6 +8420,44 @@ mod tests {
         settle().await;
         assert_eq!(b.access.owner, "U_OWNER");
         assert!(slack.calls().iter().any(|c| c.contains("Signed out of Claude Code on *test-machine*")), "{:?}", slack.calls());
+    }
+
+    /// `account <name>` restarts the channel's running conversations on the new account: each is
+    /// stopped once it has finished its turn (not in the middle of one), and the next message carries
+    /// it on, as the same conversation, on the new account.
+    #[tokio::test]
+    async fn switching_account_restarts_the_channels_conversations_once_quiet() {
+        let (d, slack, agent, clock) = flow_deps("account-switch-restart");
+        let eu = crate::accounts::folder(d.dir.path(), "U_OWNER", "eu");
+        std::fs::create_dir_all(&eu).unwrap();
+        crate::accounts::mark_signed_in(&eu);
+        let (mut b, _fx) = Bridge::for_test(d);
+        let sid = running_thread(&mut b, &agent).await;
+        let key = ThreadKey::new("C1", ROOT);
+        b.on_inbound(&channel_msg("1782000009.000100", "U_OWNER", "<@U_BOT> account eu")).await;
+        settle().await;
+        assert!(slack.calls().iter().any(|c| c.contains("restart on it")), "{:?}", slack.calls());
+        // In the middle of its turn: left running, and its thread now says `eu`
+        assert!(b.workers.window_of(&sid).is_some(), "not stopped mid-turn");
+        assert_eq!(b.threads.get(ROOT).and_then(|e| e.account.clone()).as_deref(), Some("eu"));
+        b.stop_switched().await;
+        assert!(b.workers.window_of(&sid).is_some(), "still mid-turn");
+        // The turn ends: stopped on the next pass
+        b.ledger.dispose_all(&key);
+        b.activity.lock().unwrap().turn_end(&key, crate::clock::Clock::now_ms(clock.as_ref()));
+        b.stop_switched().await;
+        settle().await;
+        assert!(b.workers.window_of(&sid).is_none(), "stopped once quiet");
+        assert!(b.accounts.switching.is_empty());
+        // The next message carries the same conversation on, on `eu`
+        let mut next = channel_msg("1782000010.000100", "U_OWNER", "go on");
+        next.thread_ts = Some(ROOT.into());
+        b.on_inbound(&next).await;
+        settle().await;
+        let spawned = agent.spawned.lock().unwrap();
+        let last = spawned.last().unwrap();
+        assert_eq!(last.resume_from.as_ref().map(|s| s.as_str().to_string()), Some(sid.clone()), "the same conversation");
+        assert_eq!(last.config_dir.as_deref(), Some(eu.to_str().unwrap()), "on the new account");
     }
 
     /// `logout <name>` signs out that account's folder and stops only its conversations.

@@ -52,6 +52,9 @@ pub struct AccountState {
     /// When each account's usage was last measured.
     pub usage_polled: HashMap<String, u64>,
     pub sign_in_checked_at: u64,
+    /// Conversations to stop because their channel switched account, once they are quiet: their
+    /// thread then carries on on the new account with the next message (`account <name>`).
+    pub switching: Vec<ThreadKey>,
 }
 
 impl Bridge {
@@ -447,15 +450,23 @@ impl Bridge {
             }
         };
         LogCtx::default().info("bridge", &format!("account: {channel} now uses {name}"));
-        let mut text = if email.is_empty() {
+        // Known here at once (the gateway's list is read again only every few minutes)
+        if name == accounts::DEFAULT {
+            self.accounts.map.remove(channel);
+        } else {
+            self.accounts.map.insert(channel.to_string(), serde_json::json!({"name": name, "from": "", "from_name": "", "channel_name": channel, "machine": self.machine_name}));
+        }
+        let running = self.switch_channel_threads(channel, name);
+        let who = if email.is_empty() { format!("`{name}`") } else { format!("`{name}` ({email})") };
+        let mut text = if running == 0 {
             crate::t!(
-                "New conversations in this channel will use `{name}`. Conversations already running stay as they are.",
-                "このチャンネルの新しい会話は、`{name}` で動かします。今動いている会話は、そのままです。"
+                "This channel now uses {who}. New conversations start on it.",
+                "このチャンネルは、これから {who} で動きます。新しい会話から、このアカウントになります。"
             )
         } else {
             crate::t!(
-                "New conversations in this channel will use `{name}` ({email}). Conversations already running stay as they are.",
-                "このチャンネルの新しい会話は、`{name}`({email})で動かします。今動いている会話は、そのままです。"
+                "This channel now uses {who}. Its running conversations restart on it, keeping what was said: each one stops once it has finished what it is doing, and carries on on {who} with the next message.",
+                "このチャンネルの会話を、{who} で起動し直します。動いている会話は、今の返事が終わったところで止め、次に書いた時に、続きから {who} で動きます。"
             )
         };
         if answer["role"].as_str() == Some("lead")
@@ -468,6 +479,68 @@ impl Bridge {
         }
         self.post(channel, root_ts, text, &key);
         self.accounts_read_now();
+        self.stop_switched().await;
+    }
+
+    /// The channel switched to `name`: every thread of it carries on on `name` from now on (its
+    /// record says which account it runs on), and the conversations running in it are stopped once
+    /// they are quiet. Threads of channels that only follow it (a Lead's Repo channels) are left as
+    /// they are. Returns how many were running.
+    fn switch_channel_threads(&mut self, channel: &str, name: &str) -> usize {
+        let roots: Vec<String> = self
+            .threads
+            .entries
+            .iter()
+            .filter(|(_, e)| e.channel_id.as_deref() == Some(channel))
+            .map(|(ts, _)| ts.clone())
+            .collect();
+        let mut running = 0;
+        for root in roots {
+            self.record_thread_account(&root, Some(name));
+            let live = self.threads.get(&root).and_then(|e| e.agent_id.clone()).is_some_and(|sid| self.workers.window_of(&sid).is_some());
+            if live {
+                running += 1;
+                let key = ThreadKey::new(channel, &root);
+                if !self.accounts.switching.contains(&key) {
+                    self.accounts.switching.push(key);
+                }
+            }
+        }
+        running
+    }
+
+    /// Stops the conversations waiting in [`AccountState::switching`] that are quiet now: not in a
+    /// turn, nothing waiting to be handed to them, no one's answer or permission pending. Run on
+    /// every tick and right after `account <name>`.
+    pub(super) async fn stop_switched(&mut self) {
+        if self.accounts.switching.is_empty() {
+            return;
+        }
+        let waiting: HashSet<ThreadKey> = self.perm_pending.values().map(|p| ThreadKey::new(&p.channel, &p.thread_ts)).collect();
+        let keys = std::mem::take(&mut self.accounts.switching);
+        for key in keys {
+            let (_, root) = key.split();
+            let root = root.unwrap_or_default();
+            let Some(sid) = self.threads.get(&root).and_then(|e| e.agent_id.clone()) else { continue };
+            if self.workers.window_of(&sid).is_none() {
+                continue; // gone already: the next message starts it on the new account
+            }
+            let in_turn = !matches!(self.activity.lock().map(|a| a.settled(&key)), Ok(Some(true)) | Ok(None));
+            let owed = self.threads.get(&root).is_some_and(|e| !e.ask_owed.is_empty());
+            let busy = in_turn
+                || owed
+                || self.workers.is_starting(&sid)
+                || !self.ledger.pending(&key).is_empty()
+                || waiting.contains(&key);
+            if busy {
+                self.accounts.switching.push(key);
+                continue;
+            }
+            let account = self.threads.get(&root).and_then(|e| e.account.clone()).unwrap_or_else(|| accounts::DEFAULT.to_string());
+            LogCtx { session_id: Some(sid.clone()), thread_key: Some(key.clone()) }
+                .info("bridge", &format!("account: stopping {key} — its channel switched to {account}; the next message carries it on there"));
+            self.terminate(&key, Some(&sid), None).await;
+        }
     }
 
     /// `account <name>` on a Bridge with no gateway: the choice is kept in this state directory.
