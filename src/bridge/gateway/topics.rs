@@ -108,8 +108,13 @@ pub fn description(purpose: &str, room: usize) -> String {
     format!("{}…", text.chars().take(room - 1).collect::<String>())
 }
 
-/// The whole topic: the channel's description, then the line.
+/// The whole topic: the channel's description, then the line. Only a channel whose purpose says
+/// what it is for (`role=`) gets the description: test channels and the gateway's home show the
+/// line alone.
 pub fn topic_text(purpose: &str, line: &str) -> String {
+    if !purpose.split_whitespace().any(|w| w.starts_with("role=") && is_tag(w)) {
+        return line.to_string();
+    }
     let room = TOPIC_MAX.saturating_sub(line.chars().count() + SEP.chars().count());
     match description(purpose, room) {
         d if d.is_empty() => line.to_string(),
@@ -395,7 +400,11 @@ mod tests {
         assert_eq!(topic_text("agentgw の開発 role=repo team=ops", &l), format!("agentgw の開発 | {l}"));
         assert_eq!(topic_text("role=cos", &l), l, "no words but tags: the line alone");
         assert_eq!(topic_text("", &l), l);
-        assert!(is_ours(&topic_text("agentgw の開発", &l)));
+        // No role tag (a test channel, the gateway's home): the line alone
+        assert_eq!(topic_text("Test channel for agentgw. Harmless commands only.", &l), l);
+        assert_eq!(topic_text("OPS-145 の試験用。済んだらアーカイブする", &l), l);
+        assert_eq!(topic_text("about role= things", &l), l, "an empty role= is not a tag");
+        assert!(is_ours(&topic_text("agentgw の開発 role=repo", &l)));
         assert!(!is_ours("machines: are fun | not ours"));
         // Too long for Slack's 250: up to the first 。, else cut
         let room = 250 - l.chars().count() - 3;
