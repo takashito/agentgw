@@ -214,14 +214,15 @@ pub async fn of(channel: &str, thread_ts: &str, parent: Option<(&str, &str)>) ->
         return had.unwrap_or_else(usual);
     }
     let k = key(channel, thread_ts);
+    // **The guard is dropped before any fallback.** `usual()` takes the same lock, and std's Mutex
+    // does not re-enter: returning `had.unwrap_or_else(usual)` from inside this block hung the
+    // thread for good the first time two reads of a new thread met, and with it the whole process
     let api = {
         let mut b = book();
-        if !b.reading.insert(k.clone()) {
-            // Someone is reading it already: go with what is on record meanwhile
-            return had.unwrap_or_else(usual);
-        }
-        b.api.clone()
+        if b.reading.insert(k.clone()) { Some(b.api.clone()) } else { None }
     };
+    // Someone is reading it already: go with what is on record meanwhile
+    let Some(api) = api else { return had.unwrap_or_else(usual) };
     let mut found = None;
     let mut answered = false;
     if let Some((api, bot)) = api {
@@ -525,5 +526,23 @@ mod tests {
         book().rows.get_mut(&key("C_TL_CMD", "1796520108.790619")).unwrap().at = 0; // read long ago
         assert_eq!(of("C_TL_CMD", "1796520108.790619", None).await, Lang::Ja);
         assert_eq!(recorded("C_TL_CMD", "1796520108.790619"), Some(Lang::Ja));
+    }
+
+    /// Two reads of a thread with nothing on record: the second goes by the usual language while the
+    /// first reads. It used to fetch that fallback with the book still locked, and the book's lock does
+    /// not re-enter, so the second read hung for good (three machines stopped answering, 2026-12-06).
+    /// Run on a thread of its own so a hang fails the test instead of stopping the run.
+    #[test]
+    fn a_second_read_of_the_same_new_thread_does_not_hang() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            open(None, std::sync::Arc::new(crate::chat::fake::FakeChat::default()), None);
+            set("C_TL_ELSE", "1.1", Lang::Ja);
+            book().reading.insert(key("C_TL_NEW", "2.2")); // the first read is under way
+            let _ = tx.send(rt.block_on(of("C_TL_NEW", "2.2", None)));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the second read hung");
+        assert_eq!(got, Lang::Ja);
     }
 }

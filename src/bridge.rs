@@ -1242,6 +1242,7 @@ impl Bridge {
             "bridge",
             &format!("starting — state dir {}", dir.path().display()),
         );
+        watch_liveness();
 
         let (msg_tx, mut msg_rx) = mpsc::channel(64);
         let (click_tx, mut click_rx) = mpsc::channel(16);
@@ -2180,6 +2181,52 @@ fn version_frame() -> crate::bridge::gateway::link::LinkFrame {
 /// When this process started (set first thing in `Bridge::run`), for [`version_frame`]'s `up_secs`.
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// How often the async runtime proves it is still running, and how long without that proof the process
+/// takes as hung.
+const LIVENESS_BEAT: std::time::Duration = std::time::Duration::from_secs(5);
+const LIVENESS_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// **A hung process ends itself, so the service brings a new one up.** A task stuck for good on a lock
+/// can stop the whole runtime: no socket is read, no timer fires, nothing is logged, and the process
+/// stays up looking healthy to its supervisor. Three machines sat like that for 20 minutes
+/// (2026-12-06) until each was restarted by hand. A task on the runtime marks the time every few
+/// seconds; a plain thread outside it checks the mark and exits the process when it is stale. The
+/// agents live on in tmux and the next process picks them up, as on any restart.
+fn watch_liveness() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_BEAT_MS: AtomicU64 = AtomicU64::new(0);
+    fn now_ms() -> u64 {
+        PROCESS_START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    }
+    LAST_BEAT_MS.store(now_ms(), Ordering::SeqCst);
+    tokio::spawn(async {
+        let mut tick = tokio::time::interval(LIVENESS_BEAT);
+        loop {
+            tick.tick().await;
+            LAST_BEAT_MS.store(now_ms(), Ordering::SeqCst);
+        }
+    });
+    let spawned = std::thread::Builder::new().name("liveness".into()).spawn(|| loop {
+        std::thread::sleep(LIVENESS_BEAT);
+        let quiet = now_ms().saturating_sub(LAST_BEAT_MS.load(Ordering::SeqCst));
+        if hung(quiet) {
+            LogCtx::default().error(
+                "bridge",
+                &format!("the runtime has not run for {}s — exiting so the service starts a new process", quiet / 1000),
+            );
+            std::process::exit(70);
+        }
+    });
+    if let Err(e) = spawned {
+        LogCtx::default().error("bridge", &format!("could not start the liveness watch: {e}"));
+    }
+}
+
+/// Whether `quiet_ms` without a beat means the runtime is hung.
+fn hung(quiet_ms: u64) -> bool {
+    quiet_ms >= LIVENESS_LIMIT.as_millis() as u64
+}
+
 /// **Who handles which channel is the gateway's record.** A machine that was the gateway once keeps its
 /// old assignments in access.json, and then names the wrong machine for a channel it now handles itself.
 /// Dropped at start-up; a route left with nothing in it goes too.
@@ -2752,6 +2799,17 @@ fn offline_notice(label: &str, version: &str, reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A beat every 5 seconds: a few missed beats are a busy moment, 90 seconds without one is a hang.
+    #[test]
+    fn ninety_seconds_without_a_beat_is_a_hang() {
+        assert!(!hung(0));
+        assert!(!hung(30_000));
+        assert!(!hung(89_999));
+        assert!(hung(90_000));
+        assert!(hung(20 * 60_000));
+        assert!(LIVENESS_BEAT * 10 < LIVENESS_LIMIT);
+    }
 
     /// `verbose` is the one word that turns the per-machine notices back on; anything else is quiet.
     #[test]
