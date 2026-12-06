@@ -1996,7 +1996,9 @@ fn split_on_lines(text: &str, max: usize) -> Vec<&str> {
     while rest.len() > max {
         // Back off to the last line break inside the budget; a single line longer than the budget
         // has to go whole, since cutting it would corrupt it
-        let cut = match rest[..max].rfind('\n') {
+        // On a character boundary: the budget is in bytes, and slicing inside a multi-byte
+        // character (any Japanese conversation) panics and ends the process
+        let cut = match rest[..rest.floor_char_boundary(max)].rfind('\n') {
             Some(at) => at + 1,
             None => rest.find('\n').map(|at| at + 1).unwrap_or(rest.len()),
         };
@@ -6674,6 +6676,13 @@ mod tests {
         let parts = split_on_lines(long, 4);
         assert_eq!(parts, vec!["xxxxxxxxxxxxxxxxxxxx\n", "yy\n"]);
         assert_eq!(parts.concat(), long);
+
+        // **A budget that ends inside a character** (3 bytes each here) is not a place to cut:
+        // it used to panic, which took the process down while moving a Japanese conversation
+        let ja = "書書\n書書\n";
+        for max in 1..ja.len() {
+            assert_eq!(split_on_lines(ja, max).concat(), ja, "budget {max}");
+        }
     }
 
     /// The conversation lands under **the new folder's** name. `--resume` looks only where it is
