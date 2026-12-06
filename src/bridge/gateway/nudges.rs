@@ -127,6 +127,18 @@ impl Fleet {
         self.save_nudges(&book);
     }
 
+    /// When the Owner last posted in `channel`/`thread`, as kept for the nudges.
+    pub(super) fn owner_posted_ms(&self, channel: &str, thread: &str) -> Option<u64> {
+        self.nudge_book().rows.get(&(channel.to_string(), thread.to_string())).map(|r| r.owner_ms)
+    }
+
+    /// Whether the Owner is following `channel`/`thread` at `now`: posted there within
+    /// `AGENTGW_LIST_NUDGE_OWNER_MINUTES`. Shared with the watched relay (`watched.rs`).
+    pub(super) fn owner_following(&self, channel: &str, thread: &str, now: u64) -> bool {
+        let recent = minutes_setting(self.setting(&OWNER_MINUTES_KEY), DEFAULT_OWNER_MINUTES);
+        self.owner_posted_ms(channel, thread).is_some_and(|o| o > 0 && now.saturating_sub(o) <= recent)
+    }
+
     /// The progress copy of an ask made from `channel`/`thread` changed (the asked thread sent a
     /// progress report, a step of its plan or its answer). Counts only where the Owner is followed.
     pub(super) fn note_copy_progress(&self, channel: &str, thread: &str, at_ms: u64) {
