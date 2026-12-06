@@ -30,6 +30,7 @@ pub mod plan_reports;
 pub mod sweep;
 pub mod held;
 pub mod schedules;
+pub mod topics;
 
 pub mod link {
     //! The Relay ⇄ Bridge link protocol — the frames carried over WebSocket and the connection
@@ -14172,6 +14173,35 @@ mod ask_tests {
         let got = r.fleet.read_accounts().await.unwrap();
         assert_eq!(got["channels"]["C2"]["name"], "3dm-jp", "{got}");
         assert_eq!(got["channels"]["C2"]["from"], "C1", "{got}");
+    }
+
+    /// The gateway writes a channel's line into its topic once it settles, moving the old topic to the
+    /// purpose first and deleting Slack's "set the channel topic" lines; only the channels switched on.
+    #[tokio::test]
+    async fn the_gateway_writes_each_channels_line_into_its_topic() {
+        let r = rig("topics", FakeChat::in_channels(&[("C1", "app"), ("C2", "other")]));
+        r.api.set_info.lock().unwrap().insert("C1".into(), (Some("role=repo team=ops The app".into()), Some(String::new())));
+        let mut book = topics::Book::default();
+        let t0 = now_ms();
+        r.fleet.topic_round(&mut book, t0).await;
+        assert!(book.channels.is_empty(), "off by default");
+        stall_env(&r, "AGENTGW_CHANNEL_TOPICS=C1\n");
+        r.fleet.topic_round(&mut book, t0).await;
+        r.fleet.topic_round(&mut book, t0 + 60_000).await;
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("set_topic")), "not settled yet");
+        r.fleet.topic_round(&mut book, t0 + 120_000).await;
+        let said = calls(&r.api);
+        let at = |prefix: &str| said.iter().position(|c| c.starts_with(prefix)).unwrap_or_else(|| panic!("{prefix}: {said:?}"));
+        assert!(said[at("set_purpose C1")].ends_with("role=repo team=ops The app"), "{said:?}");
+        assert!(at("set_purpose C1") < at("set_topic C1") && at("set_topic C1") < at("delete_change_notices C1"), "{said:?}");
+        assert!(said[at("set_topic C1")].contains("/ Account: `default` / Active Session: "), "{said:?}");
+        assert!(!said.iter().any(|c| c.contains(" C2")), "C2 is not switched on: {said:?}");
+        let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(r.fleet.dir.path().join("channel-topics.json")).unwrap()).unwrap();
+        assert_eq!(kept["channels"]["C1"]["before_topic"], "role=repo team=ops The app");
+        // Nothing changed: nothing written again
+        let n = calls(&r.api).len();
+        r.fleet.topic_round(&mut book, t0 + 900_000).await;
+        assert!(!calls(&r.api)[n..].iter().any(|c| c.starts_with("set_")), "{:?}", &calls(&r.api)[n..]);
     }
 
     /// The list of which account each channel uses asks every connected machine what runs there.

@@ -530,6 +530,9 @@ pub trait Chat: Send + Sync + 'static {
     async fn set_channel_topic(&self, channel: &str, topic: &str) -> Result<(), String>;
     /// Replace a channel's purpose, Slack's "description" (`conversations.setPurpose`). An empty string clears it.
     async fn set_channel_purpose(&self, channel: &str, purpose: &str) -> Result<(), String>;
+    /// Delete the bot's own "set the channel topic / description" lines among a channel's newest few
+    /// messages — Slack posts one for every change. Returns how many went.
+    async fn delete_change_notices(&self, channel: &str) -> Result<usize, String>;
     /// Create a public channel (`conversations.create`); the bot that creates it is in it. Returns its ID.
     async fn create_channel(&self, name: &str) -> Result<String, String>;
     /// Put the bot into a public channel (`conversations.join`). Joining one it is already in is fine.
@@ -869,6 +872,10 @@ pub mod fake {
             self.record(format!("set_purpose {c} {purpose}"))?;
             self.set_info.lock().unwrap().entry(c.to_string()).or_default().1 = Some(purpose.to_string());
             Ok(())
+        }
+        async fn delete_change_notices(&self, c: &str) -> Result<usize, String> {
+            self.record(format!("delete_change_notices {c}"))?;
+            Ok(1)
         }
         async fn create_channel(&self, name: &str) -> Result<String, String> {
             self.record(format!("create_channel {name}"))?;

@@ -20,15 +20,16 @@ const TOPICS_TTL_MS: u64 = 10 * 60_000;
 pub struct ChannelRow {
     pub id: String,
     pub name: String,
-    /// Its topic and purpose (Slack's description) as one text: the tags may sit in either, since
-    /// agentgw writes the topic itself and they move to the purpose.
     pub topic: String,
+    /// Slack's "description". The tags may sit here as well as in the topic: agentgw writes the
+    /// topic itself (`topics`), and they move here.
+    pub purpose: String,
 }
 
 impl ChannelRow {
     /// The value of tag `key=` in the topic (`role=lead team=ops` → `team` → `ops`), lowercased.
     pub fn tag(&self, key: &str) -> Option<String> {
-        self.topic.split_whitespace().find_map(|w| {
+        self.topic.split_whitespace().chain(self.purpose.split_whitespace()).find_map(|w| {
             let (k, v) = w.split_once('=')?;
             (k.eq_ignore_ascii_case(key) && !v.is_empty()).then(|| v.to_ascii_lowercase())
         })
@@ -207,14 +208,17 @@ impl Fleet {
             let (api, id) = (self.api.clone(), id.clone());
             reading.spawn(async move { (i, api.channel_info(&id).await.ok()) });
         }
-        let mut topics: Vec<Option<String>> = vec![None; channels.len()];
+        let mut infos: Vec<Option<(String, String)>> = vec![None; channels.len()];
         while let Some(Ok((i, info))) = reading.join_next().await {
-            topics[i] = info.map(|(_, topic, purpose)| format!("{topic} {purpose}"));
+            infos[i] = info.map(|(_, topic, purpose)| (topic, purpose));
         }
         let rows: Vec<ChannelRow> = channels
             .into_iter()
-            .zip(topics)
-            .map(|((id, name), topic)| ChannelRow { id, name, topic: topic.unwrap_or_default() })
+            .zip(infos)
+            .map(|((id, name), info)| {
+                let (topic, purpose) = info.unwrap_or_default();
+                ChannelRow { id, name, topic, purpose }
+            })
             .collect();
         *self.channel_rows.lock().await = (now, rows.clone());
         rows
@@ -235,7 +239,6 @@ impl Fleet {
     /// [`channel_uses`] with what only the gateway can gather: the channels and their accounts,
     /// and each online machine's running conversations, asked of all of them at once (a machine
     /// that does not answer within 5 seconds counts as not saying).
-    #[allow(dead_code)] // called once how the list is shown is decided
     pub(crate) async fn read_channel_uses(self: &std::sync::Arc<Self>) -> Vec<ChannelUse> {
         let rows = self.channel_rows(false).await;
         let in_slack: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
@@ -311,7 +314,7 @@ mod tests {
     use super::*;
 
     fn row(id: &str, topic: &str) -> ChannelRow {
-        ChannelRow { id: id.into(), name: format!("n{id}"), topic: topic.into() }
+        ChannelRow { id: id.into(), name: format!("n{id}"), topic: topic.into(), purpose: String::new() }
     }
 
     #[test]
@@ -408,5 +411,7 @@ mod tests {
         assert_eq!(r.tag("role").as_deref(), Some("lead"));
         assert_eq!(r.tag("team").as_deref(), Some("ops"));
         assert_eq!(r.tag("linear"), None);
+        let moved = ChannelRow { purpose: "The team's lead. role=lead team=ops".into(), ..row("B", "machine: dock") };
+        assert_eq!(moved.tag("role").as_deref(), Some("lead"), "read from the purpose too");
     }
 }
