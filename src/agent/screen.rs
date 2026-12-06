@@ -995,7 +995,9 @@ fn dialog_head(head: &[&str], footer: &str) -> (String, Vec<String>) {
             !t.is_empty() && t.chars().all(|c| c == '\u{2500}' || c == '\u{2501}')
         })
         .map_or(head, |i| &head[i + 1..]);
-    let paragraphs: Vec<Vec<String>> = head
+    // **The title is looked for under the rule too.** A read block's screen asks no question,
+    // and a `?` in the conversation above (a link's query) was taken for its title (2026-12-06)
+    let paragraphs: Vec<Vec<String>> = modal
         // A rule is a separator like a blank line, not a line of text: the model screen draws
         // one above its title, and joining it in wrote box-drawing characters into the thread
         .split(|l| l.trim().is_empty() || is_rule(l))
@@ -1008,7 +1010,7 @@ fn dialog_head(head: &[&str], footer: &str) -> (String, Vec<String>) {
         .filter(|p: &Vec<String>| !p.is_empty())
         .collect();
     // A boxed block shows what the call runs: a `?` in it (a URL's query) is not the modal asking
-    let boxed: Vec<bool> = head
+    let boxed: Vec<bool> = modal
         .split(|l| l.trim().is_empty() || is_rule(l))
         .filter(|p| p.iter().any(|l| !strip_modal_decoration(l.trim()).trim_end().is_empty()))
         .map(|p| p.iter().all(|l| l.trim().is_empty() || l.trim_start().starts_with('\u{2502}')))
@@ -1838,6 +1840,62 @@ Enter to select \u{b7} \u{2191}/\u{2193} to navigate \u{b7} ctrl+g to edit in VS
                 "d=/tmp/claude-1000/s/1/scratchpad/w424pdf; mkdir -p $d; cd $d curl -s -o wide.pdf 'https://uploads.example/a?sig=x' file *.pdf; ls -la",
             ]
         );
+    }
+
+    /// A read block's screen that asks no question: a `?` in the conversation above its rule (a
+    /// link's query in a message) is not its title (seen on a real screen, 2026-12-06).
+    #[test]
+    fn a_question_above_the_modal_rule_is_not_its_title() {
+        let pane = concat!(
+            "\u{276f} see https://example.slack.com/archives/C1/p1?thread_ts=1 and run it again\n",
+            "\n",
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n",
+            " Bash command\n",
+            "\n",
+            "   d=/mnt/dev/agentgw; head -3 $d/README.md\n",
+            "   Read the first 3 lines of the README\n",
+            "\n",
+            " Reads outside the working directories are blocked (permissions.blockReadsOutsideWorkingDirectories).\n",
+            "\n",
+            " \u{276f} 1. Yes\n",
+            "   2. No\n",
+            "\n",
+            " Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+x r to report unwanted prompt\n",
+        );
+        let d = Pane::new(pane).dialog().expect("a modal is up");
+        assert!(d.title.starts_with("Reads outside the working directories are blocked"), "{}", d.title);
+        assert!(d.context.iter().all(|c| !c.contains("thread_ts")), "{:?}", d.context);
+        assert!(d.context.iter().any(|c| c.contains("head -3 $d/README.md")), "{:?}", d.context);
+    }
+
+    /// The same, on the screen as it was captured (boxed lines, the question under the warning).
+    #[test]
+    fn a_question_mark_above_the_modal_is_not_its_title_on_the_captured_screen() {
+        let pane = concat!(
+            "  <https://example.slack.com/archives/C1/p1?thread_ts=1.2&cid=C1> about the buttons\n",
+            "  One more time, please: run this one line.\n",
+            "\n",
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n",
+            " Bash command\n",
+            " \u{2502} OPS-147 test: read the first 3 lines of the README via a path in a variable\n",
+            "\n",
+            "\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\n",
+            " d=/mnt/dev/agentgw; head -3 $d/README.md\n",
+            "\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\n",
+            "\n",
+            " \u{2502} Reads outside the working directories are blocked (permissions.blockReadsOutsideWorkingDirectories). Add the directory with /add-dir, or remove\n",
+            " \u{2502} that setting.\n",
+            "\n",
+            " Do you want to proceed?\n",
+            " \u{276f} 1. Yes\n",
+            "   2. No\n",
+            "\n",
+            " Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+x r to report unwanted prompt\n",
+        );
+        let d = Pane::new(pane).dialog().expect("a modal is up");
+        assert!(d.title.starts_with("Reads outside the working directories"), "{}", d.title);
+        assert!(!d.title.contains("thread_ts"), "{}", d.title);
+        assert!(d.context.iter().any(|l| l == "d=/mnt/dev/agentgw; head -3 $d/README.md"), "{:?}", d.context);
     }
 
     /// Why the reading refuses an empty row: under a modal the input box keeps its own

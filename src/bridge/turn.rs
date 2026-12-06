@@ -309,6 +309,9 @@ pub(super) struct PermPending {
     tool_use_id: String,
     /// ts of the posted prompt. Kept only to **delete** it on expiry.
     pub(super) prompt_ts: String,
+    /// What the prompt said under its heading (what for, and the command or the place), in the
+    /// thread's language. Kept under the answer, so the thread can still tell what was allowed.
+    detail: String,
     /// Expiry (epoch ms). Cut a little inside the hook's own wait.
     deadline_ms: u64,
 }
@@ -2308,6 +2311,11 @@ impl Bridge {
         // From here the agent is silent waiting for a person. Stop the watch
         self.suspend_stall_for_perm(&ThreadKey::new(&channel, &thread_ts));
         self.remember_perm_prompt(&thread_ts, &prompt_ts);
+        // Rendered here, inside the thread's language: the answer may come from anywhere
+        let detail = slack::perm_prompt_body(&tool, &input)
+            .split_once('\n')
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or_default();
         self.perm_pending.insert(
             req_id,
             PermPending {
@@ -2320,6 +2328,7 @@ impl Bridge {
                     .unwrap_or_default()
                     .to_string(),
                 prompt_ts,
+                detail,
                 deadline_ms: self.deps.clock.now_ms() + PERM_WAIT_MS,
             },
         );
@@ -2694,10 +2703,16 @@ impl Bridge {
             "deny" => "denied",
             other => other,
         };
-        let done = format!("{mark} `{}` — {did} by {}", p.tool_name, slack::who(by));
+        let mut done = format!("{mark} `{}` — {did} by {}", p.tool_name, slack::who(by));
+        // **What was answered stays.** The line alone left the thread unable to tell later
+        // which command or file had been allowed (2026-12-06)
+        if !p.detail.is_empty() {
+            done.push('\n');
+            done.push_str(&p.detail);
+        }
         if let Err(e) = self
             .deps.slack
-            .update_message(&p.channel, &p.prompt_ts, &done)
+            .update_markdown(&p.channel, &p.prompt_ts, &done)
             .await
         {
             ctx.debug("bridge", &format!("perm prompt update failed: {e}"));

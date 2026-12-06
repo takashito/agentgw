@@ -1435,6 +1435,7 @@ impl Bridge {
                 renaming: Default::default(),
                 asks: tokio::sync::Mutex::new(crate::bridge::state::Threads::load(&dir).asked()),
                 reads: Default::default(),
+                late_perm_answers: Default::default(),
                 channel_rows: Default::default(),
                 closed_with: Default::default(),
                 departed: Default::default(),
@@ -5013,7 +5014,8 @@ mod tests {
         assert!(
             slack
                 .calls()
-                .contains(&format!("update C1 {prompt_ts} ✅ `Bash` — allowed by <@U_OWNER>")),
+                // The command stays under the answer, so the thread can tell what was allowed
+                .contains(&format!("update_md C1 {prompt_ts} ✅ `Bash` — allowed by <@U_OWNER>\n• Runs:\n```cargo test```")),
             "{:?}",
             slack.calls()
         );

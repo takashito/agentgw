@@ -2905,6 +2905,9 @@ pub struct Fleet {
     pub asks: AsyncMutex<HashMap<String, (String, crate::bridge::state::AskedFrom)>>,
     /// `list_channels` waiting for a machine to read a folder's notes (req_id → the answer).
     pub reads: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>,
+    /// Answers to permission prompts whose machine did not say in time whether it took them
+    /// (req_id → the answer), so its word, when it comes late, still settles the prompt. Memory only.
+    pub(crate) late_perm_answers: std::sync::Mutex<HashMap<String, perms::LateAnswer>>,
     /// The channels' topics for account choices, and when they were read (`accounts`).
     pub(crate) channel_rows: AsyncMutex<(u64, Vec<accounts::ChannelRow>)>,
     /// Ended thread (channel, ts) → the requests closed with it, held for its [`link::LinkFrame::Farewell`]
@@ -4471,7 +4474,7 @@ impl Fleet {
                     .await
             }
             link::LinkFrame::PermClosed { conf_id, by, outcome, .. } => self.on_perm_closed(&conf_id, &by, &outcome).await,
-            link::LinkFrame::PermApplied { req_id, result } => self.on_perm_applied(&req_id, result),
+            link::LinkFrame::PermApplied { req_id, result } => self.on_perm_applied(&req_id, result).await,
             // Off the link loop: the answer goes down to a machine (maybe this one) and waits for it
             link::LinkFrame::AnswerPermission { req_id, from_channel, from_thread, conf_id, allow, escalate, reason } => {
                 let (fleet, machine) = (self.clone(), bridge_id.to_string());
@@ -9770,6 +9773,7 @@ mod tests {
             renaming: Default::default(),
             asks: Default::default(),
             reads: Default::default(),
+            late_perm_answers: Default::default(),
             channel_rows: Default::default(),
             closed_with: Default::default(),
             departed: Default::default(),
@@ -12331,6 +12335,7 @@ mod ask_tests {
             tunnels: Default::default(),
             renaming: Default::default(),
             reads: Default::default(),
+            late_perm_answers: Default::default(),
             channel_rows: Default::default(),
             closed_with: Default::default(),
             departed: Default::default(),
@@ -14411,8 +14416,14 @@ mod ask_tests {
         tokio::spawn(async move {
             while let Some(f) = downs.recv().await {
                 if let crate::bridge::machine::FromRelay::PermDecision { req_id, conf_id, allow, lead, by, .. } = f {
+                    // A machine that says nothing in time: its req_id is kept where `by` goes, for
+                    // the test to give its word late
+                    if answer.as_ref().err().is_some_and(|e| e == "SILENT") {
+                        log.lock().unwrap().push((conf_id, allow, lead, req_id));
+                        continue;
+                    }
                     log.lock().unwrap().push((conf_id, allow, lead, by));
-                    fleet.on_perm_applied(&req_id, answer.clone());
+                    fleet.on_perm_applied(&req_id, answer.clone()).await;
                 }
             }
         });
@@ -14782,6 +14793,30 @@ mod ask_tests {
         assert!(notice.contains("did not answer in 3 minutes") && notice.contains("perm:owner-allow:k3"), "{notice}");
         let k3: Vec<String> = records(&r).iter().filter(|v| v["confirmation_id"] == "k3").map(|v| format!("{} {}", v["event"].as_str().unwrap(), v["how"].as_str().unwrap_or(""))).collect();
         assert_eq!(k3, ["opened ", "passed_up timeout", "passed_up timeout", "owner_asked timeout"]);
+    }
+
+    /// 2026-12-06 17:55 JST: the machine took an allow 20 seconds after it was sent. The prompt was
+    /// left open here and went up to the next thread 3 minutes later, already answered. Now it is
+    /// not passed up while the answer is on its way, and the machine's late word settles it.
+    #[tokio::test]
+    async fn an_answer_the_machine_takes_late_still_settles_the_prompt() {
+        let (r, thread, seen) = perm_rig("late", "on", Err("SILENT".into())).await;
+        r.fleet.on_machine_frame("parent", perm_ask(&thread, "l1", "ls", crate::bridge::perm_class::Class::Lead)).await;
+        let out = r.fleet.answer_permission("parent", "C1", "1.1", "l1", true, false, "reads only").await.unwrap();
+        assert!(out["result"].as_str().unwrap().contains("has not said yet"), "{out}");
+        let opened = r.fleet.perms.lock().unwrap()["l1"].opened_ms;
+        let sent = r.fleet.perms.lock().unwrap()["l1"].answer_sent_ms;
+        assert!(sent != 0);
+        // Its 3 minutes are up, but the answer is on its way: not passed up
+        r.fleet.escalate_lead_perms(opened.max(sent) + perms::LEAD_WAIT_MS - 1).await;
+        assert!(r.fleet.perms.lock().unwrap()["l1"].settled.is_none());
+        assert!(!records(&r).iter().any(|v| v["event"] == "passed_up"), "not passed up");
+        // The machine's word comes late
+        let req_id = seen.lock().unwrap().last().unwrap().3.clone();
+        r.fleet.on_perm_applied(&req_id, Ok("allowed Bash through its permission prompt".into())).await;
+        assert!(r.fleet.perms.lock().unwrap()["l1"].settled.is_some(), "settled by the late word");
+        let events: Vec<String> = records(&r).iter().filter(|v| v["confirmation_id"] == "l1").map(|v| v["event"].as_str().unwrap().to_string()).collect();
+        assert_eq!(events, ["opened", "late", "answered"]);
     }
 
     #[tokio::test]
