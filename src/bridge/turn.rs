@@ -1479,7 +1479,7 @@ impl Bridge {
         if is_default {
             self.usage_at_risk = at_risk;
         }
-        self.accounts.usage.insert(name.to_string(), (super::limits::usage_words(&rows), now));
+        self.accounts.usage.insert(name.to_string(), (super::accounts::usage_line(&rows, now), now));
         ctx.info(
             "bridge",
             &format!(
@@ -4110,19 +4110,15 @@ pub(crate) fn load_owner_zone(dir: &crate::state_dir::StateDir) {
 /// The one reply to a request that arrives while the usage limit is hit, in the zone times are shown
 /// in (`TZ` — see [`crate::clock::zone_label`]).
 pub fn limited_notice(limited_until_ms: u64) -> String {
-    limited_notice_at(
-        WallClock::here(limited_until_ms),
-        &crate::clock::zone_label(),
-        &crate::clock::zone_abbrev_at(limited_until_ms),
-    )
+    limited_notice_at(WallClock::here(limited_until_ms), &crate::clock::zone_abbrev_at(limited_until_ms))
 }
 
-/// `zone` names the zone in English (`Asia/Tokyo`), `abbr` in Japanese (`JST`).
-fn limited_notice_at(reset: WallClock, zone: &str, abbr: &str) -> String {
+/// `zone` is the zone's short name (`JST`).
+fn limited_notice_at(reset: WallClock, zone: &str) -> String {
     let at = reset.format("%-m/%-d %H:%M");
     crate::t!(
-        "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around {at} ({zone}) — send yours again after that.",
-        "⏸️ Claude Code の利用上限に達しました。{at}({abbr})ごろのリセットまで新しい依頼は受け付けません。リセット後にもう一度送ってください。"
+        "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around {at} {zone} — send yours again after that.",
+        "⏸️ Claude Code の利用上限に達しました。{at} {zone} ごろのリセットまで新しい依頼は受け付けません。リセット後にもう一度送ってください。"
     )
 }
 
@@ -5098,14 +5094,14 @@ mod tests {
     fn format_limit_reply_names_the_reset_time() {
         let tokyo = tokyo_wall;
         // Measured values (checked with Python zoneinfo): epoch ms → Asia/Tokyo wall clock
-        let out = limited_notice_at(tokyo(1_782_635_400_000), "Asia/Tokyo", "JST"); // 2026-06-28 17:30 JST
+        let out = limited_notice_at(tokyo(1_782_635_400_000), "JST"); // 2026-06-28 17:30 JST
         assert_eq!(
             out,
-            "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 6/28 17:30 (Asia/Tokyo) — send yours again after that."
+            "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 6/28 17:30 JST — send yours again after that."
         );
         // An example where minutes are zero-padded
-        let out = limited_notice_at(tokyo(1_785_283_500_000), "Asia/Tokyo", "JST"); // 2026-07-29 09:05 JST
-        assert!(out.contains("7/29 09:05 (Asia/Tokyo)"), "{out}");
+        let out = limited_notice_at(tokyo(1_785_283_500_000), "JST"); // 2026-07-29 09:05 JST
+        assert!(out.contains("7/29 09:05 JST"), "{out}");
     }
 
     /// The notice of 2026-11-29 said `11/28 18:09 (Asia/Tokyo)` for a reset at 18:09 UTC.
@@ -5116,8 +5112,8 @@ mod tests {
         for text in ["You've hit your 5-hour limit · resets 6:09pm (UTC)", "resets Nov 28, 6:09pm (UTC)"] {
             let reset = WallClock::parse_reset_epoch_in(text, now, 0).unwrap();
             assert_eq!(
-                limited_notice_at(tokyo_wall(reset), "Asia/Tokyo", "JST"),
-                "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 11/29 03:09 (Asia/Tokyo) — send yours again after that.",
+                limited_notice_at(tokyo_wall(reset), "JST"),
+                "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 11/29 03:09 JST — send yours again after that.",
                 "{text}"
             );
         }
@@ -5128,8 +5124,8 @@ mod tests {
     fn limit_notice_in_another_shown_zone() {
         let reset = WallClock::parse_reset_epoch_in("resets 6:09pm (UTC)", 1_795_881_900_000, 0).unwrap();
         assert_eq!(
-            limited_notice_at(WallClock::at_offset(reset, -5 * 3_600_000), "America/New_York", "EST"),
-            "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 11/28 13:09 (America/New_York) — send yours again after that."
+            limited_notice_at(WallClock::at_offset(reset, -5 * 3_600_000), "EST"),
+            "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 11/28 13:09 EST — send yours again after that."
         );
     }
 

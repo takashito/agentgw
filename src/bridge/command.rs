@@ -20,8 +20,8 @@
 //! 5. Execution          `SignIn` and the entry point `handle_command`. The bodies split into those acting on
 //!    the thread's agent (`command/agent.rs`) and those about the Bridge itself (`command/bridge.rs`)
 
-mod agent;
-mod bridge;
+pub(in crate::bridge) mod agent;
+pub(in crate::bridge) mod bridge;
 
 use crate::clock::WallClock;
 

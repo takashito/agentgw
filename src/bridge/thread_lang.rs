@@ -8,7 +8,9 @@
 //!
 //! A thread with nothing on record (it predates this, or nobody wrote in it yet) is read from Slack
 //! **once**, the first time something is posted there: the last post a person wrote, or failing that
-//! the last request posted into it. Still nothing: the thread that asked it, if known; then English.
+//! the last request posted into it. Still nothing: the thread that asked it, if known; then the
+//! language people last wrote in anywhere ([`usual`]), so a bare command (`account`) is answered in
+//! the Owner's language; English when nobody wrote yet.
 //!
 //! When people switch language, what is posted next follows; nothing already posted is rewritten,
 //! except posts rewritten in place (the ask board, progress copies, progress messages), which take the
@@ -132,6 +134,12 @@ fn save(b: &Book) {
     }
 }
 
+/// The language people last wrote in, in any thread: the fallback for a thread where nothing says
+/// (a bare command like `account` has no words to go by). English when nobody wrote anything yet.
+pub fn usual() -> Lang {
+    book().rows.values().filter(|r| !r.read).max_by_key(|r| r.at).map(|r| r.lang).unwrap_or(Lang::En)
+}
+
 /// What the book says, without reading Slack.
 pub fn recorded(channel: &str, thread_ts: &str) -> Option<Lang> {
     book().rows.get(&key(channel, thread_ts)).map(|r| r.lang)
@@ -157,7 +165,7 @@ pub fn current(channel: &str, thread_ts: &str) -> Lang {
             });
         }
     }
-    recorded(channel, thread_ts).unwrap_or(Lang::En)
+    recorded(channel, thread_ts).unwrap_or_else(usual)
 }
 
 /// Record `lang` for the thread (saved when it changed).
@@ -203,14 +211,14 @@ pub fn note(channel: &str, thread_ts: &str, text: &str) {
 pub async fn of(channel: &str, thread_ts: &str, parent: Option<(&str, &str)>) -> Lang {
     let had = recorded(channel, thread_ts);
     if channel.is_empty() || thread_ts.is_empty() || !wants_read(channel, thread_ts) {
-        return had.unwrap_or(Lang::En);
+        return had.unwrap_or_else(usual);
     }
     let k = key(channel, thread_ts);
     let api = {
         let mut b = book();
         if !b.reading.insert(k.clone()) {
             // Someone is reading it already: go with what is on record meanwhile
-            return had.unwrap_or(Lang::En);
+            return had.unwrap_or_else(usual);
         }
         b.api.clone()
     };
@@ -228,7 +236,7 @@ pub async fn of(channel: &str, thread_ts: &str, parent: Option<(&str, &str)>) ->
         // Read, nothing says: a language already on record stands
         (None, Some(l), _) => l,
         (None, None, Some((pc, pt))) if (pc, pt) != (channel, thread_ts) => Box::pin(of(pc, pt, None)).await,
-        _ => Lang::En,
+        _ => usual(),
     };
     if answered || had.is_none() {
         put(channel, thread_ts, lang, true);
@@ -268,7 +276,7 @@ pub async fn scoped_inbound<F: std::future::Future>(msg: &crate::chat::InboundMs
 /// Run `f` in what is on record for the thread (English for nothing), without reading Slack: for
 /// events that are not a person's post, such as our own posts coming back, which say nothing new.
 pub async fn scoped_known<F: std::future::Future>(channel: &str, thread_ts: &str, f: F) -> F::Output {
-    crate::i18n::scoped(recorded(channel, thread_ts).unwrap_or(Lang::En), f).await
+    crate::i18n::scoped(recorded(channel, thread_ts).unwrap_or_else(usual), f).await
 }
 
 /// [`scoped`] for a thread key (`channel:thread_ts`); `None` runs `f` as is.

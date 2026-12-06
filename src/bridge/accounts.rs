@@ -282,70 +282,112 @@ impl Bridge {
         self.post(channel, root_ts, signed_out_text(&machine, name), &key);
     }
 
-    /// `account`: this machine's accounts (T5).
+    /// `account`: this machine's accounts (T5), one heading each, with their sign-in, the channels
+    /// using them and their usage **measured now** (every signed-in account, all at once).
     pub(super) async fn account_list(&mut self, channel: &str, root_ts: &str) {
         let key = ThreadKey::new(channel, root_ts);
         let _thinking = self.presence_hold(&key, crate::bridge::turn::Reason::Command("account"));
         let (state, owner) = (self.deps.dir.path().to_path_buf(), self.access.owner.clone());
         let mut names = accounts::names(&state, &owner);
-        if !names.iter().any(|n| n == accounts::DEFAULT) {
-            names.insert(0, accounts::DEFAULT.to_string());
-        }
-        // `claude auth status` for each, all at once
+        names.retain(|n| n != accounts::DEFAULT);
+        names.insert(0, accounts::DEFAULT.to_string());
+        // `claude auth status` and `/usage` for each, all at once. `default` without its own
+        // sign-in is measured on the sign-in it runs on
         let mut asking = tokio::task::JoinSet::new();
         for (i, name) in names.iter().enumerate() {
             let dir = accounts::folder(&state, &owner, name);
-            let folder = accounts::holds_sign_in(&dir).then(|| dir.to_string_lossy().into_owned());
-            let made = dir.is_dir();
+            let holds = accounts::holds_sign_in(&dir);
+            let folder = holds.then(|| dir.to_string_lossy().into_owned());
             let agent = self.deps.agent.clone();
-            asking.spawn(async move { (i, made, folder.is_some(), agent.auth_status(folder).await) });
+            asking.spawn(async move {
+                let a = agent.auth_status(folder.clone()).await;
+                let usage = match &a {
+                    Some(a) if a.logged_in => {
+                        let raw = agent.probe_as(agent.usage_argv(), crate::bridge::Host::home(), folder).await.ok();
+                        raw.and_then(|r| agent.usage_rows(&r))
+                    }
+                    _ => None,
+                };
+                (i, holds, a, usage)
+            });
         }
-        let mut status = vec![(false, false, None); names.len()];
-        while let Some(Ok((i, made, holds, a))) = asking.join_next().await {
-            status[i] = (made, holds, a);
+        let mut found: Vec<(bool, Option<crate::agent::AuthStatus>, Option<Vec<crate::agent::UsageRow>>)> = vec![(false, None, None); names.len()];
+        while let Some(Ok((i, holds, a, usage))) = asking.join_next().await {
+            found[i] = (holds, a, usage);
         }
-        let machine = self.machine_name.clone();
+        let (machine, now) = (self.machine_name.clone(), self.deps.clock.now_ms());
+        let bullet = crate::t!("•", "・");
         let mut lines = vec![crate::t!("*Accounts on {machine}*", "*{machine} のアカウント*")];
-        for (name, (_, holds, a)) in names.iter().zip(&status) {
-            if let Some(a) = a
-                && !a.email.is_empty()
-                && *holds
-            {
-                self.accounts.emails.insert(name.clone(), a.email.clone());
+        for (name, (holds, a, usage)) in names.iter().zip(found) {
+            let email = a.as_ref().map(|a| a.email.clone()).unwrap_or_default();
+            if !email.is_empty() && holds {
+                self.accounts.emails.insert(name.clone(), email.clone());
             }
-            let email = a.as_ref().map(|a| a.email.clone()).filter(|e| !e.is_empty()).unwrap_or_else(|| "?".into());
-            if name == accounts::DEFAULT && !holds {
-                lines.push(crate::t!(
-                    "• `default` — not signed in yet. Conversations use the current sign-in ({email}) until you send `login`.",
-                    "• `default` — まだサインインしていません。`login` と送るまでは、今のサインイン({email})で動きます"
-                ));
-                continue;
-            }
-            let state = match a {
-                Some(a) if a.logged_in && !self.accounts.signed_out.contains(name) => crate::t!("signed in", "サインイン済み"),
-                Some(_) => crate::t!("signed out", "サインインしていません"),
-                None => crate::t!("unknown", "確かめられません"),
+            let usage_text = match &usage {
+                Some(rows) => {
+                    let text = usage_line(rows, now);
+                    self.accounts.usage.insert(name.clone(), (text.clone(), now));
+                    text
+                }
+                None => crate::t!("couldn't be read", "読み取れませんでした"),
             };
-            let users: Vec<String> = self
-                .accounts
-                .map
-                .iter()
-                .filter(|(_, v)| v["name"].as_str() == Some(name.as_str()) && v["machine"].as_str() == Some(machine.as_str()))
-                .map(|(_, v)| format!("#{}", v["channel_name"].as_str().unwrap_or("?")))
-                .collect();
-            let channels = if users.is_empty() { crate::t!("none", "なし") } else { users.join(crate::t!(", ", "・").as_str()) };
-            let usage = self.usage_summary(name);
-            lines.push(crate::t!(
-                "• `{name}` — {email} · {state} · used by: {channels} · {usage}",
-                "• `{name}` — {email}・{state}・使っているチャンネル: {channels}・{usage}"
-            ));
+            let signed_in = a.as_ref().is_some_and(|a| a.logged_in) && !self.accounts.signed_out.contains(name);
+            if name == accounts::DEFAULT {
+                if holds {
+                    lines.push(crate::t!("*default* (standard) — {email}", "*default*(標準)— {email}"));
+                } else {
+                    lines.push(crate::t!("*default* (standard)", "*default*(標準)"));
+                    lines.push(if email.is_empty() {
+                        crate::t!(
+                            "{bullet} Not signed in here with `login` yet, so it runs on the sign-in made before. Nothing needs doing; send `login` only to give it a sign-in of its own.",
+                            "{bullet}まだ `login` していないので、これまでのサインインで動いています。このままで使えます。default だけのサインインにしたい時に `login` と送ってください。"
+                        )
+                    } else {
+                        crate::t!(
+                            "{bullet} Not signed in here with `login` yet, so it runs on the sign-in made before ({email}). Nothing needs doing; send `login` only to give it a sign-in of its own.",
+                            "{bullet}まだ `login` していないので、これまでのサインイン({email})で動いています。このままで使えます。default だけのサインインにしたい時に `login` と送ってください。"
+                        )
+                    });
+                    if signed_in {
+                        lines.push(crate::t!("{bullet} Usage: {usage_text}", "{bullet}利用量: {usage_text}"));
+                    }
+                    continue;
+                }
+            } else if email.is_empty() {
+                lines.push(format!("*{name}*"));
+            } else {
+                lines.push(format!("*{name}* — {email}"));
+            }
+            let state = match &a {
+                Some(_) if signed_in => crate::t!("signed in", "済み"),
+                Some(_) => crate::t!("signed out — send `login {name}` to sign in again", "切れています(`login {name}` と送るとサインインし直せます)"),
+                None => crate::t!("couldn't be checked", "確かめられませんでした"),
+            };
+            lines.push(crate::t!("{bullet} Sign-in: {state}", "{bullet}サインイン: {state}"));
+            if name != accounts::DEFAULT {
+                let users: Vec<String> = self
+                    .accounts
+                    .map
+                    .iter()
+                    .filter(|(_, v)| v["name"].as_str() == Some(name.as_str()) && v["machine"].as_str() == Some(machine.as_str()))
+                    .map(|(c, _)| format!("<#{c}>"))
+                    .collect();
+                let channels = if users.is_empty() { crate::t!("none", "なし") } else { users.join(crate::t!(", ", "・").as_str()) };
+                lines.push(crate::t!("{bullet} Channels using it: {channels}", "{bullet}使っているチャンネル: {channels}"));
+            }
+            if signed_in {
+                lines.push(crate::t!("{bullet} Usage: {usage_text}", "{bullet}利用量: {usage_text}"));
+            }
         }
         let mine = self.channel_account(channel);
-        let mut last = crate::t!("This channel uses `{mine}`.", "このチャンネルは `{mine}` を使っています。");
-        if let Some(lead) = self.channel_account_from(channel) {
-            last = format!("{last}{}", crate::t!(" (set in #{lead})", "(#{lead} で決めた物)"));
-        }
-        lines.push(last);
+        let from = self
+            .channel_account_from(channel)
+            .map(|lead| crate::t!(" (chosen in #{lead})", "(#{lead} で決めた物)"))
+            .unwrap_or_default();
+        lines.push(crate::t!(
+            "This channel uses `{mine}`{from}. To switch, send `account <name>`.",
+            "このチャンネルは `{mine}` を使っています{from}。切り替えるには `account <名前>` と送ってください。"
+        ));
         self.post(channel, root_ts, lines.join("\n"), &key);
     }
 
@@ -386,18 +428,24 @@ impl Bridge {
             Err(e) => {
                 LogCtx::default().error("bridge", &format!("account: could not record {name} for {channel}: {e}"));
                 self.post(channel, root_ts, crate::t!(
-                    "Couldn't change this channel's account: {e}",
-                    "このチャンネルのアカウントを変えられませんでした: {e}"
+                    "Couldn't change this channel's account (the gateway didn't answer, or the change couldn't be saved). Send it again in a moment.",
+                    "このチャンネルのアカウントを変えられませんでした(ゲートウェイが答えなかったか、記録に書けませんでした)。少し待ってから、もう一度送ってください。"
                 ), &key);
                 return;
             }
         };
         LogCtx::default().info("bridge", &format!("account: {channel} now uses {name}"));
-        let who = if email.is_empty() { "?".to_string() } else { email };
-        let mut text = crate::t!(
-            "New conversations in this channel will use `{name}` ({who}). Conversations already running stay as they are.",
-            "このチャンネルの新しい会話は、`{name}`({who})で動かします。今動いている会話は、そのままです。"
-        );
+        let mut text = if email.is_empty() {
+            crate::t!(
+                "New conversations in this channel will use `{name}`. Conversations already running stay as they are.",
+                "このチャンネルの新しい会話は、`{name}` で動かします。今動いている会話は、そのままです。"
+            )
+        } else {
+            crate::t!(
+                "New conversations in this channel will use `{name}` ({email}). Conversations already running stay as they are.",
+                "このチャンネルの新しい会話は、`{name}`({email})で動かします。今動いている会話は、そのままです。"
+            )
+        };
         if answer["role"].as_str() == Some("lead")
             && let Some(team) = answer["team"].as_str().filter(|t| !t.is_empty())
         {
@@ -424,17 +472,6 @@ impl Bridge {
         Ok(serde_json::json!({}))
     }
 
-    /// The account's usage as last measured, for `account` (`5-hour limit 42%, …`).
-    fn usage_summary(&self, name: &str) -> String {
-        match self.accounts.usage.get(name) {
-            Some((rows, at)) => {
-                let w = crate::clock::WallClock::here(*at).format("%H:%M");
-                let (zone, abbr) = (crate::clock::zone_label(), crate::clock::zone_abbrev_at(*at));
-                crate::t!("{rows} (as of {w} {zone})", "{rows}({w} {abbr} 時点)")
-            }
-            None => crate::t!("usage not measured yet", "利用量はまだ測っていません"),
-        }
-    }
 }
 
 fn bad_name_text() -> String {
@@ -445,10 +482,10 @@ fn bad_name_text() -> String {
 }
 
 fn already_signed_in_text(machine: &str, name: &str, email: &str) -> String {
-    let who = if email.is_empty() { "?" } else { email };
+    let who = if email.is_empty() { String::new() } else { crate::t!(" as {email}", " {email} で") };
     crate::t!(
-        "`{name}` on {machine} is already signed in as {who}. To sign in with another Claude account, send `logout {name}`, then `login {name}`.",
-        "{machine} の `{name}` は、既に {who} でサインインしています。別の Claude のアカウントでサインインし直すには、`logout {name}` のあとに `login {name}` を送ってください。"
+        "`{name}` on {machine} is already signed in{who}. To sign in with another Claude account, send `logout {name}`, then `login {name}`.",
+        "{machine} の `{name}` は、既に{who}サインインしています。別の Claude のアカウントでサインインし直すには、`logout {name}` のあとに `login {name}` を送ってください。"
     )
 }
 
@@ -475,7 +512,88 @@ fn signed_out_text(machine: &str, name: &str) -> String {
 
 fn one_account_text(machine: &str) -> String {
     crate::t!(
-        "{machine} can hold only one account (macOS keeps the sign-in in the Keychain). Only `default` works here.",
-        "{machine} では、アカウントを1つしか持てません(macOS はサインインをキーチェーンに置くため)。ここで使えるのは `default` だけです。"
+        "On {machine}, only the `default` account can be used; other accounts can't be added. (macOS keeps the sign-in in the Keychain, and keeping several apart there hasn't been checked yet.)",
+        "{machine} で使えるのは `default` のアカウントだけで、ほかのアカウントは足せません(macOS はサインインをキーチェーンに置き、そこで複数を分けておけるかを、まだ確かめていないため)。"
     )
+}
+
+/// Short names of `/usage`'s rows: `5-hour` / `weekly` / `weekly (Fable)`.
+fn short_limit(label: &str) -> String {
+    let l = label.to_ascii_lowercase();
+    if l.contains("current session") {
+        return crate::t!("5-hour", "5時間");
+    }
+    if l.contains("current week") {
+        let inner = label
+            .find('(')
+            .zip(label.rfind(')'))
+            .filter(|(a, b)| a < b)
+            .map(|(a, b)| label[a + 1..b].trim().to_string())
+            .filter(|x| !x.eq_ignore_ascii_case("all models") && !x.is_empty());
+        return match inner {
+            Some(x) => {
+                let ja = x.strip_suffix(" only").map(|m| format!("{m} だけ")).unwrap_or_else(|| x.clone());
+                crate::t!("weekly ({x})", "1週間({ja})")
+            }
+            None => crate::t!("weekly", "1週間"),
+        };
+    }
+    label.to_string()
+}
+
+/// One account's usage in words: `5-hour 14%, weekly 15% (as of 10:14 JST)`, or, at a limit,
+/// which limit and when it comes back.
+pub(super) fn usage_line(rows: &[crate::agent::UsageRow], now: u64) -> String {
+    let rows: Vec<&crate::agent::UsageRow> = rows.iter().filter(|r| crate::agent::UsageRow::window_minutes(&r.label, 300).is_some()).collect();
+    let full: Vec<&&crate::agent::UsageRow> = rows.iter().filter(|r| r.pct.parse::<f64>().unwrap_or(0.0) >= 100.0).collect();
+    if !full.is_empty() {
+        // The one that comes back last is the one that holds
+        let at = full
+            .iter()
+            .filter_map(|r| crate::clock::WallClock::parse_reset_epoch(&r.reset, now).map(|ms| (ms, *r)))
+            .max_by_key(|(ms, _)| *ms);
+        return match at {
+            Some((ms, r)) => {
+                let limit = short_limit(&r.label);
+                let when = format!("{} {}", crate::clock::WallClock::here(ms).format("%-m/%-d %H:%M"), crate::clock::zone_abbrev_at(ms));
+                crate::t!("reached the {limit} limit; it comes back at {when}", "{limit}の上限に達しています。戻るのは {when} です")
+            }
+            None => {
+                let limit = short_limit(&full[0].label);
+                crate::t!("reached the {limit} limit", "{limit}の上限に達しています")
+            }
+        };
+    }
+    let parts: Vec<String> = rows.iter().map(|r| format!("{} {}%", short_limit(&r.label), r.pct)).collect();
+    let at = format!("{} {}", crate::clock::WallClock::here(now).format("%H:%M"), crate::clock::zone_abbrev_at(now));
+    let parts = parts.join(crate::t!(", ", "・").as_str());
+    crate::t!("{parts} (as of {at})", "{parts}({at} 時点)")
+}
+
+/// Every text these accounts post that cannot be made on the spot, with where it appears: printed
+/// by `show_the_account_texts` for review.
+#[cfg(test)]
+pub(crate) fn sample_texts() -> Vec<(&'static str, String)> {
+    use crate::bridge::command::agent::{login_url_text, signed_in_text};
+    use crate::bridge::limits as l;
+    let reset = 1_796_709_600_000u64; // 12/8 15:00 JST
+    vec![
+        ("T1 login 3dm-jp (thread)", login_url_text("dock", Some("3dm-jp"), "https://claude.ai/oauth/authorize?…")),
+        ("T1 login (thread)", login_url_text("dock", Some("default"), "https://claude.ai/oauth/authorize?…")),
+        ("T2 signed in, default (thread)", signed_in_text("dock", "default", "tito@puramatrix.com")),
+        ("T2 signed in, 3dm-jp (thread)", signed_in_text("dock", "3dm-jp", "tito@3d-matrix.co.jp")),
+        ("T3 already signed in (thread)", already_signed_in_text("dock", "3dm-jp", "tito@3d-matrix.co.jp")),
+        ("T4 bad name (thread)", bad_name_text()),
+        ("T7 no such account (thread)", no_such_account_text("dock", "3dm-us")),
+        ("T8 not signed in (thread)", not_signed_in_text("dock", "3dm-jp")),
+        ("T9 logout 3dm-jp (thread)", signed_out_text("dock", "3dm-jp")),
+        ("T10 account missing here (thread, once)", missing_notice("3dm-jp", "nucbox")),
+        ("T10b account signed out, request not run (thread)", signed_out_notice("3dm-jp")),
+        ("T11 limit (Owner's DM)", l::limit_dm_text("dock", "3dm-jp", "tito@3d-matrix.co.jp", &["<#C0CG6UJ578U>".into(), "<#C0CK0HLSKN1>".into()], reset)),
+        ("T12 request kept (thread)", l::held_notice("3dm-jp", reset)),
+        ("T13 kept request passed on (thread)", l::released_notice()),
+        ("limit more than a day away (thread)", crate::bridge::turn::limited_notice(reset)),
+        ("T14 sign-in expired (Owner's DM)", l::signed_out_dm_text("dock", "3dm-jp", "tito@3d-matrix.co.jp")),
+        ("T16 laptop Mac, login <name> (thread)", one_account_text("3dm-mbpti")),
+    ]
 }

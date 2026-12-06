@@ -34,17 +34,32 @@ const CODE_POLL_MAX: u32 = 90;
 /// masked: the code is single-use, but it has no business sitting in a channel.
 /// A named account signed in (T2). For `default` there is nothing more to do, so the second
 /// sentence is left out.
+/// The sign-in link posted in the thread (T1). `name` = the account, when `login` named one or
+/// signs in `default`'s own folder.
+pub(in crate::bridge) fn login_url_text(machine: &str, name: Option<&str>, url: &str) -> String {
+    match name {
+        Some(name) => crate::t!(
+            "🔐 Signing in to the account `{name}` on {machine}. Open this link in your browser and sign in to Claude, then paste the code it shows as your *next message* in this thread:\n{url}",
+            "🔐 {machine} のアカウント `{name}` にサインインします。このリンクをブラウザで開いて Claude にサインインし、表示されたコードを、このスレッドの *次のメッセージ* として貼ってください:\n{url}"
+        ),
+        None => crate::t!(
+            "🔐 Open this link in your browser and sign in to Claude, then paste the code it shows as your *next message* in this thread:\n{url}",
+            "🔐 このリンクをブラウザで開いて Claude にサインインし、表示されたコードを、このスレッドの *次のメッセージ* として貼ってください:\n{url}"
+        ),
+    }
+}
+
 pub(in crate::bridge) fn signed_in_text(machine: &str, name: &str, email: &str) -> String {
-    let who = if email.is_empty() { "?" } else { email };
+    let (who, who_ja) = if email.is_empty() { (String::new(), String::new()) } else { (format!(" as {email}"), format!(" {email} で")) };
     if name == crate::accounts::DEFAULT {
         crate::t!(
-            "Signed in to the account `{name}` on {machine} as {who}.",
-            "{machine} のアカウント `{name}` に {who} でサインインしました。"
+            "Signed in to the account `{name}` on {machine}{who}. New conversations in channels that haven't chosen another account use it.",
+            "{machine} のアカウント `{name}` に{who_ja}サインインしました。ほかのアカウントを選んでいないチャンネルの新しい会話は、これで動きます。"
         )
     } else {
         crate::t!(
-            "Signed in to the account `{name}` on {machine} as {who}. To use it in a channel, send `account {name}` there.",
-            "{machine} のアカウント `{name}` に {who} でサインインしました。チャンネルで使うには、そのチャンネルで `account {name}` と送ってください。"
+            "Signed in to the account `{name}` on {machine}{who}. To use it in a channel, send `account {name}` there.",
+            "{machine} のアカウント `{name}` に{who_ja}サインインしました。チャンネルで使うには、そのチャンネルで `account {name}` と送ってください。"
         )
     }
 }
@@ -1085,16 +1100,7 @@ impl Bridge {
                 api.post_now(&channel, &reply_ts, text, &key).await;
                 return;
             };
-            let text = match &folder {
-                Some((name, _)) => crate::t!(
-                    "🔐 Signing in to the account `{name}` on {machine}. Open this link in your browser and sign in to Claude, then paste the code it shows as your *next message* in this thread:\n{url}",
-                    "🔐 {machine} のアカウント `{name}` にサインインします。このリンクをブラウザで開いて Claude にサインインし、表示されたコードを、このスレッドの *次のメッセージ* として貼ってください:\n{url}"
-                ),
-                None => crate::t!(
-                    "🔐 Open this link in your browser and sign in to Claude, then paste the code it shows as your *next message* in this thread:\n{url}",
-                    "🔐 このリンクをブラウザで開いて Claude にサインインし、表示されたコードを、このスレッドの *次のメッセージ* として貼ってください:\n{url}"
-                ),
-            };
+            let text = login_url_text(&machine, folder.as_ref().map(|(n, _)| n.as_str()), &url);
             api.post_now(&channel, &reply_ts, text, &key).await;
             ctx.info(
                 "bridge",
@@ -1847,10 +1853,10 @@ pub(super) fn help_sections(agent: &dyn Agent) -> Vec<(String, Vec<(String, Stri
         (
             crate::t!("Account", "アカウント"),
             vec![
-                ("login [name]".to_string(), crate::t!("sign Claude Code in to an account (`default` if no name); a new name adds an account", "Claude Code をアカウントにサインインする(名前が無ければ `default`)。新しい名前ならアカウントを足す")),
-                ("logout [name]".to_string(), crate::t!("sign out and stop the conversations running on that account", "サインアウトして、そのアカウントで動いている会話を止める")),
-                ("account".to_string(), crate::t!("list the accounts: email, sign-in, channels, usage", "アカウントの一覧(メール・サインイン・使うチャンネル・使用量)")),
-                ("account <name>".to_string(), crate::t!("new conversations in this channel use that account", "このチャンネルの新しい会話を、そのアカウントで動かす")),
+                (crate::t!("login [name]", "login [名前]"), crate::t!("sign Claude Code in to an account (`default` if no name); a new name adds an account", "Claude Code をアカウントにサインインする(名前が無ければ `default`)。新しい名前ならアカウントを足す")),
+                (crate::t!("logout [name]", "logout [名前]"), crate::t!("sign out and stop the conversations running on that account", "サインアウトして、そのアカウントで動いている会話を止める")),
+                ("account".to_string(), crate::t!("list the accounts: email, sign-in, channels using it, usage", "アカウントの一覧(メール・サインイン・使っているチャンネル・利用量)")),
+                (crate::t!("account <name>", "account <名前>"), crate::t!("new conversations in this channel use that account", "このチャンネルの新しい会話を、そのアカウントで動かす")),
                 ("usage / usg".to_string(), crate::t!("show your Claude subscription usage", "Claude のサブスクリプションの使用状況")),
             ],
         ),

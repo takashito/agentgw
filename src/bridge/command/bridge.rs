@@ -1003,7 +1003,7 @@ fn with_warnings(message: &str, warnings: &[String]) -> String {
 /// `machines` decides whether the machine commands (`pwd <machine>`, `route`) are listed: true on the
 /// gateway and on any machine linked to one (it passes those commands up). A Bridge on its own has
 /// nobody to hand a channel to, so it doesn't offer.
-pub(super) fn help(machines: bool, agent: &dyn crate::agent::Agent) -> String {
+pub(in crate::bridge) fn help(machines: bool, agent: &dyn crate::agent::Agent) -> String {
     fn section<C: std::fmt::Display>(lines: &mut Vec<String>, title: String, rows: Vec<(C, String)>) {
         lines.push(format!("*{title}*"));
         for (cmd, desc) in rows {

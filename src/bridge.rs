@@ -8381,6 +8381,94 @@ mod tests {
         assert!(slack.calls().iter().any(|c| c.contains("`nope`")), "{:?}", slack.calls());
     }
 
+    /// `account` lists each account under its own heading, with its usage measured on the spot,
+    /// in the language people write in when the command itself says none (seen 2026-12-06: a bare
+    /// `account` came out in English on one line, with times as `Asia/Tokyo`).
+    #[tokio::test]
+    async fn the_account_list_is_one_heading_per_account_in_the_owners_language() {
+        let (d, slack, agent, _clock) = flow_deps("account-list");
+        let eu = crate::accounts::folder(d.dir.path(), "U_OWNER", "3dm-eu");
+        std::fs::create_dir_all(&eu).unwrap();
+        crate::accounts::mark_signed_in(&eu);
+        *agent.usage.lock().unwrap() = Some(vec![
+            crate::agent::UsageRow { label: "Current session".into(), pct: "14".into(), reset: "".into() },
+            crate::agent::UsageRow { label: "Current week (all models)".into(), pct: "15".into(), reset: "".into() },
+        ]);
+        let (mut b, _fx) = Bridge::for_test(d);
+        crate::bridge::thread_lang::set("C9", "1782000000.000900", crate::i18n::Lang::Ja);
+        // As the receive loop does: the reply goes out in the thread's language
+        let m = channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> account");
+        crate::bridge::thread_lang::scoped_inbound(&m, b.on_inbound(&m)).await;
+        settle().await;
+        let post = slack.calls().into_iter().find(|c| c.contains("のアカウント")).unwrap_or_else(|| panic!("{:?}", slack.calls()));
+        assert!(post.contains("*default*(標準)\n・まだ `login` していないので"), "{post}");
+        assert!(post.contains("*3dm-eu*"), "{post}");
+        assert!(post.contains("・サインイン: 済み\n・使っているチャンネル: なし\n・利用量: 5時間 14%・1週間 15%("), "{post}");
+        assert!(post.contains("このチャンネルは `default` を使っています。切り替えるには `account <名前>` と送ってください。"), "{post}");
+        assert!(!post.contains("used by") && !post.contains("Asia/Tokyo"), "{post}");
+    }
+
+    /// Not a check: prints what the account commands post, built by the real code with **this
+    /// machine's real accounts** (their sign-in and `/usage` are only read). Run on dock with
+    /// `cargo test --lib show_the_account_texts -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn show_the_account_texts() {
+        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+        let real = home.join(".local/state/agentgw");
+        let owner = serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(real.join("access.json")).unwrap()).unwrap()["owner"].as_str().unwrap().to_string();
+        crate::clock::set_owner_zone("Asia/Tokyo");
+        for (lang, ch) in [(crate::i18n::Lang::Ja, "C_JA"), (crate::i18n::Lang::En, "C_EN")] {
+            let path = std::env::temp_dir().join(format!("agentgw-show-{ch}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("access.json"), format!(r#"{{"owner":"{owner}"}}"#)).unwrap();
+            for name in crate::accounts::names(&real, &owner) {
+                let from = crate::accounts::folder(&real, &owner, &name);
+                std::os::unix::fs::symlink(&from, crate::accounts::folder(&path, &owner, &name)).unwrap();
+            }
+            let slack = Arc::new(FakeChat::in_channels(&[(ch, "agentgw")]));
+            let agent: crate::agent::AgentRef = Arc::new(crate::agent::claude::Claude::new(crate::agent::tmux::Tmux::real()));
+            let d = Deps { slack: slack.clone(), agent, clock: Arc::new(crate::clock::SystemClock), dir: crate::state_dir::StateDir::at(path) };
+            let (mut b, _fx) = Bridge::for_test(d);
+            b.machine_name = "dock".into();
+            let root = "1796520108.790619";
+            crate::i18n::scoped(lang, async {
+                b.account_list(ch, root).await;
+                b.account_set(ch, root, "3dm-eu").await;
+                b.account_set(ch, root, "default").await;
+                b.account_set(ch, root, "nope").await;
+                b.account_set(ch, root, "Bad_Name").await;
+            }).await;
+            crate::i18n::with(lang, || {
+                for (what, text) in crate::bridge::accounts::sample_texts() {
+                    println!("==== {lang:?} {what}\n{text}\n");
+                }
+                let help = crate::bridge::command::bridge::help(true, b.deps.agent.as_ref());
+                let account = help.split("\n\n").find(|p| p.contains("`login [")).unwrap_or(&help).to_string();
+                println!("==== {lang:?} help (the account section)\n{account}\n");
+            });
+            settle().await;
+            for c in slack.calls() {
+                if let Some(text) = c.strip_prefix(&format!("post {ch} {root} ")) {
+                    println!("---- {lang:?}\n{text}\n");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_limit_says_which_and_when_it_comes_back() {
+        crate::clock::set_owner_zone("Asia/Tokyo");
+        let now = 1_796_518_440_000u64; // 2026-12-06T01:34:00Z
+        let rows = vec![
+            crate::agent::UsageRow { label: "Current session".into(), pct: "0".into(), reset: "".into() },
+            crate::agent::UsageRow { label: "Current week (all models)".into(), pct: "100".into(), reset: "Dec 8, 6am (UTC)".into() },
+        ];
+        let ja = crate::i18n::with(crate::i18n::Lang::Ja, || crate::bridge::accounts::usage_line(&rows, now));
+        assert_eq!(ja, "1週間の上限に達しています。戻るのは 12/8 15:00 JST です");
+    }
+
     #[tokio::test]
     async fn signing_in_again_keeps_the_owner() {
         let (d, _slack, _agent, _clock) = flow_deps("login-keeps-owner");

@@ -300,58 +300,48 @@ impl Bridge {
     }
 }
 
-/// `default`'s rows, or another account's, in words for `account` (`5-hour limit 42%, …`).
-pub(super) fn usage_words(rows: &[crate::agent::UsageRow]) -> String {
-    rows.iter()
-        .filter(|r| crate::agent::UsageRow::window_minutes(&r.label, 300).is_some())
-        .map(|r| format!("{} {}%", super::turn::limit_name(&r.label), r.pct))
-        .collect::<Vec<_>>()
-        .join(crate::t!(", ", "・").as_str())
-}
-
-/// The time a notice names, and its zone: `Asia/Tokyo` in English, `JST` in Japanese.
-fn at_and_zone(ms: u64) -> (String, String, String) {
-    let at = crate::clock::WallClock::here(ms).format("%-m/%-d %H:%M");
-    (at.to_string(), crate::clock::zone_label(), crate::clock::zone_abbrev_at(ms))
+/// The time a notice names, with its zone's short name: `12/8 15:00 JST`.
+pub fn when(ms: u64) -> String {
+    format!("{} {}", crate::clock::WallClock::here(ms).format("%-m/%-d %H:%M"), crate::clock::zone_abbrev_at(ms))
 }
 
 /// The thread is told its request is kept for the reset (T12).
 pub fn held_notice(name: &str, until: u64) -> String {
-    let (at, zone, abbr) = at_and_zone(until);
+    let at = when(until);
     crate::t!(
-        "⏸️ `{name}` has reached its Claude Code usage limit. This request is kept and will be sent again around {at} ({zone}).",
-        "⏸️ `{name}` が Claude Code の利用上限に達しています。この依頼は預かり、{at}({abbr})ごろに Claude に渡します。"
+        "⏸️ `{name}` has reached its Claude Code usage limit. This request is kept and will be passed to Claude around {at}.",
+        "⏸️ `{name}` が Claude Code の利用上限に達しています。この依頼は預かり、{at} ごろに Claude に渡します。"
     )
 }
 
 /// The thread is told the kept request went to Claude (T13).
 pub fn released_notice() -> String {
     crate::t!(
-        "▶️ The usage limit has reset, so the request kept here has been sent.",
+        "▶️ The usage limit has reset, so the request kept here has been passed to Claude.",
         "▶️ 利用上限が戻ったので、預かっていた依頼を Claude に渡しました。"
     )
 }
 
 /// The Owner's DM when an account reaches its limit (T11).
-fn limit_dm_text(machine: &str, name: &str, email: &str, channels: &[String], reset: u64) -> String {
-    let (at, zone, abbr) = at_and_zone(reset);
+pub(super) fn limit_dm_text(machine: &str, name: &str, email: &str, channels: &[String], reset: u64) -> String {
+    let at = when(reset);
     let who = if email.is_empty() { String::new() } else { format!(" ({email})") };
     let who_ja = if email.is_empty() { String::new() } else { format!("({email})") };
     if channels.is_empty() {
         return crate::t!(
-            "`{name}`{who} on {machine} has reached its usage limit, so Claude on it has stopped. It comes back around {at} ({zone}). Requests that arrive until then will be sent again at that time.",
-            "{machine} の `{name}`{who_ja}が利用上限に達し、このアカウントの Claude が止まっています。戻るのは {at}({abbr})ごろです。それまでに届いた依頼は、その時刻に Claude に渡します。"
+            "`{name}`{who} on {machine} has reached its usage limit, so Claude on it has stopped. It comes back around {at}. Requests that arrive until then will be passed to Claude at that time.",
+            "{machine} の `{name}`{who_ja}が利用上限に達し、このアカウントの Claude が止まっています。戻るのは {at} ごろです。それまでに届いた依頼は、その時刻に Claude に渡します。"
         );
     }
     let (en, ja) = (channels.join(", "), channels.join("・"));
     crate::t!(
-        "`{name}`{who} on {machine} has reached its usage limit, so Claude in {en} has stopped. It comes back around {at} ({zone}). Requests that arrive until then will be sent again at that time.",
-        "{machine} の `{name}`{who_ja}が利用上限に達し、{ja} の Claude が止まっています。戻るのは {at}({abbr})ごろです。それまでに届いた依頼は、その時刻に Claude に渡します。"
+        "`{name}`{who} on {machine} has reached its usage limit, so Claude in {en} has stopped. It comes back around {at}. Requests that arrive until then will be passed to Claude at that time.",
+        "{machine} の `{name}`{who_ja}が利用上限に達し、{ja} の Claude が止まっています。戻るのは {at} ごろです。それまでに届いた依頼は、その時刻に Claude に渡します。"
     )
 }
 
 /// The Owner's DM when an account's sign-in has expired (T14).
-fn signed_out_dm_text(machine: &str, name: &str, email: &str) -> String {
+pub(super) fn signed_out_dm_text(machine: &str, name: &str, email: &str) -> String {
     let who = if email.is_empty() { String::new() } else { format!(" ({email})") };
     let who_ja = if email.is_empty() { String::new() } else { format!("({email})") };
     crate::t!(
@@ -369,10 +359,10 @@ mod tests {
         crate::clock::set_owner_zone("Asia/Tokyo");
         let reset = 1_796_709_600_000u64; // 2026-12-08T06:00:00Z = 15:00 JST
         let ja = crate::i18n::with(crate::i18n::Lang::Ja, || held_notice("3dm-jp", reset));
-        assert!(ja.contains("12/8 15:00(JST)ごろに Claude に渡します"), "{ja}");
+        assert!(ja.contains("12/8 15:00 JST ごろに Claude に渡します"), "{ja}");
         let en = crate::i18n::with(crate::i18n::Lang::En, || held_notice("3dm-jp", reset));
-        assert!(en.contains("around 12/8 15:00 (Asia/Tokyo)"), "{en}");
+        assert!(en.contains("around 12/8 15:00 JST."), "{en}");
         let dm = crate::i18n::with(crate::i18n::Lang::Ja, || limit_dm_text("dock", "3dm-jp", "a@b.c", &["<#C1>".into(), "<#C2>".into()], reset));
-        assert!(dm.contains("dock の `3dm-jp`(a@b.c)が利用上限に達し、<#C1>・<#C2> の Claude が止まっています。戻るのは 12/8 15:00(JST)ごろです。"), "{dm}");
+        assert!(dm.contains("dock の `3dm-jp`(a@b.c)が利用上限に達し、<#C1>・<#C2> の Claude が止まっています。戻るのは 12/8 15:00 JST ごろです。"), "{dm}");
     }
 }

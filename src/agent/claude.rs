@@ -285,6 +285,7 @@ impl Claude {
 
     /// Puts the account's config folder in front of a launch line: Claude Code reads the sign-in,
     /// settings and state from `CLAUDE_CONFIG_DIR`. `None` = the config folder agentgw itself has.
+    #[cfg_attr(windows, allow(dead_code))]
     fn with_config_sh(dir: Option<&str>, line: String) -> String {
         match dir {
             Some(d) => format!("CLAUDE_CONFIG_DIR={} {line}", Self::single_quote(d)),
