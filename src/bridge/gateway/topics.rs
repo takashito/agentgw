@@ -64,8 +64,8 @@ impl Which {
 /// topic read back is the same text.
 pub fn line(u: &ChannelUse) -> String {
     let dot = if u.online { ":large_green_circle:" } else { ":red_circle:" };
-    let path = u.folder.as_deref().filter(|p| !p.is_empty()).unwrap_or("?");
-    let active = u.active.map(|n| n.to_string()).unwrap_or_else(|| "?".to_string());
+    let path = u.folder.as_deref().filter(|p| !p.is_empty()).unwrap_or("unknown");
+    let active = u.active.map(|n| n.to_string()).unwrap_or_else(|| "unknown".to_string());
     format!("{MARK}{dot} `{}` / path: `{path}` / Account: `{}` / Active Session: {active}", u.machine, u.account)
 }
 
@@ -86,15 +86,20 @@ const TOPIC_MAX: usize = 250;
 const SEP: &str = " | ";
 
 /// What a channel is for, as its topic starts: its purpose without the tags. When it does not fit
-/// in `room` characters, up to the first `。`; when even that does not fit, cut with `…`.
+/// in `room` characters, its first sentence (up to `。`, or `. ` in English); when even that does
+/// not fit, cut with `…`.
 pub fn description(purpose: &str, room: usize) -> String {
     let text = purpose.split_whitespace().filter(|w| !is_tag(w)).collect::<Vec<_>>().join(" ");
     if text.chars().count() <= room {
         return text;
     }
-    if let Some((first, _)) = text.split_once('。')
-        && first.chars().count() <= room
-    {
+    let first = match (text.find('。'), text.find(". ")) {
+        (Some(a), Some(b)) if b < a => Some(&text[..b + 1]),
+        (Some(a), _) => Some(&text[..a]),
+        (None, Some(b)) => Some(&text[..b + 1]),
+        (None, None) => None,
+    };
+    if let Some(first) = first.filter(|f| f.chars().count() <= room) {
         return first.to_string();
     }
     if room == 0 {
@@ -315,7 +320,7 @@ mod tests {
             "machine: :large_green_circle: `build-box` / path: `/srv/app` / Account: `work` / Active Session: 5"
         );
         let away = ChannelUse { folder: None, ..use_of(false, None) };
-        assert_eq!(line(&away), "machine: :red_circle: `build-box` / path: `?` / Account: `work` / Active Session: ?");
+        assert_eq!(line(&away), "machine: :red_circle: `build-box` / path: `unknown` / Account: `work` / Active Session: unknown");
         assert!(is_ours(&line(&away)));
         assert!(!is_ours("role=repo team=ops"));
     }
@@ -400,6 +405,9 @@ mod tests {
         let t = topic_text(&longer, &l);
         assert_eq!(t.chars().count(), 250);
         assert!(t.starts_with('う') && t.contains("う… | machine: "), "{t}");
+        // English: the first sentence ends at ". "
+        let english = format!("A test channel. {} role=repo", "x".repeat(room));
+        assert_eq!(topic_text(&english, &l), format!("A test channel. | {l}"));
     }
 
     /// A purpose that already says what the channel is (`role=`) was written in its final form:
