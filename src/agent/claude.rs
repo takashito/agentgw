@@ -283,6 +283,24 @@ impl Claude {
         }
     }
 
+    /// Puts the account's config folder in front of a launch line: Claude Code reads the sign-in,
+    /// settings and state from `CLAUDE_CONFIG_DIR`. `None` = the config folder agentgw itself has.
+    fn with_config_sh(dir: Option<&str>, line: String) -> String {
+        match dir {
+            Some(d) => format!("CLAUDE_CONFIG_DIR={} {line}", Self::single_quote(d)),
+            None => line,
+        }
+    }
+
+    /// [`Self::with_config_sh`] for the PowerShell launch line.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn with_config_pwsh(dir: Option<&str>, line: String) -> String {
+        match dir {
+            Some(d) => format!("$env:CLAUDE_CONFIG_DIR={}; {line}", Self::pwsh_quote(d)),
+            None => line,
+        }
+    }
+
     /// PowerShell single-quoting. A `'` inside is doubled.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn pwsh_quote(s: &str) -> String {
@@ -401,12 +419,15 @@ impl Claude {
         // The rules every agent writes by, at the end of its system prompt (`system_prompt`)
         let system_prompt = crate::system_prompt::for_spawn();
         #[cfg(not(windows))]
-        let line = Self::with_zone_sh(
-            tz.as_deref(),
-            self.launch_line(&mode, &req.hooks_file, &req.mcp_config, system_prompt.as_deref(), &prompt),
+        let line = Self::with_config_sh(
+            req.config_dir.as_deref(),
+            Self::with_zone_sh(
+                tz.as_deref(),
+                self.launch_line(&mode, &req.hooks_file, &req.mcp_config, system_prompt.as_deref(), &prompt),
+            ),
         );
         #[cfg(windows)]
-        let line = Self::with_zone_pwsh(
+        let line = Self::with_config_pwsh(req.config_dir.as_deref(), Self::with_zone_pwsh(
             tz.as_deref(),
             Self::launch_line_pwsh(
                 &Self::claude_bin(),
@@ -416,13 +437,23 @@ impl Claude {
                 system_prompt.as_deref(),
                 &Self::write_prompt_file(&req.hooks_file, mode.session_id(), &prompt)?,
             ),
-        );
+        ));
+        // The account's folder: shared parts linked, MCP servers copied over
+        if let Some(dir) = &req.config_dir {
+            for problem in crate::accounts::refresh(std::path::Path::new(dir)) {
+                LogCtx::default().error("spawn", &format!("account folder {dir}: {problem}"));
+            }
+        }
         // Settle the trust confirmation without answering on screen (the official way). Failing to write does not stop startup —
         // if the confirmation appears, the startup-screen watcher answers it
-        match Self::pre_answer_dialogs(&req.cwd) {
+        match Self::pre_answer_dialogs(&req.cwd, req.config_dir.as_deref()) {
             Ok(written) if !written.is_empty() => LogCtx::default().info(
                 "spawn",
-                &format!("recorded in ~/.claude.json (no dialog): {}", written.join(", ")),
+                &format!(
+                    "recorded in {} (no dialog): {}",
+                    crate::accounts::settings_file(req.config_dir.as_deref().map(std::path::Path::new)).display(),
+                    written.join(", ")
+                ),
             ),
             Ok(_) => {}
             Err(e) => LogCtx::default().error("spawn", &format!("could not pre-answer dialogs for {}: {e}", req.cwd)),
@@ -447,13 +478,16 @@ impl Claude {
     /// Returns what it wrote, for the log. These are Claude Code's own keys and it may rename them
     /// again — when that happens the dialog simply shows up as before, and the startup-screen
     /// watcher is still there to answer it.
-    fn pre_answer_dialogs(cwd: &str) -> Result<Vec<String>, String> {
+    ///
+    /// `config_dir` is the account's config folder: its `.claude.json` is the one Claude Code reads
+    /// there (`None` = agentgw's own: `$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`).
+    fn pre_answer_dialogs(cwd: &str, config_dir: Option<&str>) -> Result<Vec<String>, String> {
         // Tests spawn with made-up folders: never touch the real user's config from a test
         if cfg!(test) {
             return Ok(Vec::new());
         }
         let home = crate::state_dir::home_env().ok_or("the home directory is not set")?;
-        let path = std::path::Path::new(&home).join(".claude.json");
+        let path = crate::accounts::settings_file(config_dir.map(std::path::Path::new));
         let config: serde_json::Value = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
@@ -501,13 +535,7 @@ impl Claude {
         }
         // Claude Code rewrites this file too: write a sibling and rename, so a reader never
         // sees half a file. Keep the original's permissions (it is private to the user).
-        let tmp = path.with_extension("json.agentgw-tmp");
-        let body = serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        if let Ok(meta) = std::fs::metadata(&path) {
-            let _ = std::fs::set_permissions(&tmp, meta.permissions());
-        }
-        std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::accounts::write_private(&path, &updated)?;
         Ok(written)
     }
 
@@ -1524,12 +1552,18 @@ impl Claude {
     }
 
     /// Starts sign-in. The caller waits with [`Claude::login_url`] **until the URL appears**.
-    pub fn login_begin(&self, cwd: &str) -> Result<(), String> {
+    ///
+    /// `config_dir` is the account's config folder (`None` = agentgw's own).
+    pub fn login_begin(&self, cwd: &str, config_dir: Option<&str>) -> Result<(), String> {
         // Start clean every time — drop leftovers, then start in a wide pane (so the URL prints on one line)
         self.login_kill();
+        #[cfg(not(windows))]
+        let line = Self::with_config_sh(config_dir, "claude auth login".to_string());
+        #[cfg(windows)]
+        let line = Self::with_config_pwsh(config_dir, "claude auth login".to_string());
         self.login_start(cwd).and_then(|()| {
             self.tmux
-                .send_command(&self.login_window(), "claude auth login")
+                .send_command(&self.login_window(), &line)
         })
     }
 
@@ -1567,8 +1601,12 @@ impl Claude {
 
     /// Signs out. Runs the real command once. `Failed` is a non-zero exit (its content describes the
     /// exit status), `Errored` is a failure to launch at all — the caller shows different text for each.
-    pub async fn logout(&self) -> Result<(), ProbeErr> {
-        let run = tokio::process::Command::new("claude")
+    pub async fn logout(&self, config_dir: Option<&str>) -> Result<(), ProbeErr> {
+        let mut cmd = tokio::process::Command::new("claude");
+        if let Some(d) = config_dir {
+            cmd.env("CLAUDE_CONFIG_DIR", d);
+        }
+        let run = cmd
             .args(["auth", "logout"])
             .stdin(std::process::Stdio::null())
             .output()
@@ -1587,7 +1625,17 @@ impl Claude {
     /// Whether Claude Code is signed in on this machine, by `claude auth status`. Reads the
     /// JSON it prints, not its exit code (it exits 1 when signed out). `None` = no answer.
     pub async fn signed_in(&self) -> Option<bool> {
-        let run = tokio::process::Command::new("claude")
+        self.auth_status(None).await.map(|a| a.logged_in)
+    }
+
+    /// `claude auth status` for the account whose config folder is `config_dir` (`None` =
+    /// agentgw's own): whether it is signed in, and as whom.
+    pub async fn auth_status(&self, config_dir: Option<&str>) -> Option<crate::agent::AuthStatus> {
+        let mut cmd = tokio::process::Command::new("claude");
+        if let Some(d) = config_dir {
+            cmd.env("CLAUDE_CONFIG_DIR", d);
+        }
+        let run = cmd
             .args(["auth", "status"])
             .env_remove("AGENTGW_SESSION_ID")
             .stdin(std::process::Stdio::null())
@@ -1596,7 +1644,16 @@ impl Claude {
             .output();
         // The watcher is called inside the Bridge's select loop — if it hangs, do not stall long (normally under 1 second)
         let out = tokio::time::timeout(AUTH_STATUS_TIMEOUT, run).await.ok()?.ok()?;
-        Self::auth_status_signed_in(&String::from_utf8_lossy(&out.stdout))
+        Self::auth_status_of(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// `loggedIn` and `email` of `claude auth status`'s JSON.
+    pub fn auth_status_of(json: &str) -> Option<crate::agent::AuthStatus> {
+        let v = serde_json::from_str::<serde_json::Value>(json).ok()?;
+        Some(crate::agent::AuthStatus {
+            logged_in: v["loggedIn"].as_bool()?,
+            email: v["email"].as_str().unwrap_or_default().to_string(),
+        })
     }
 
     /// `loggedIn` of `claude auth status`'s JSON.
@@ -1605,10 +1662,18 @@ impl Claude {
     }
 
     pub async fn probe(&self, argv: Vec<String>, cwd: String) -> Result<String, ProbeErr> {
+        self.probe_in(argv, cwd, None).await
+    }
+
+    /// [`Self::probe`] on the account whose config folder is `config_dir` (`None` = agentgw's own).
+    pub async fn probe_in(&self, argv: Vec<String>, cwd: String, config_dir: Option<&str>) -> Result<String, ProbeErr> {
         let Some((bin, args)) = argv.split_first() else {
             return Err(ProbeErr::Errored("empty probe argv".to_string()));
         };
         let mut cmd = tokio::process::Command::new(bin);
+        if let Some(d) = config_dir {
+            cmd.env("CLAUDE_CONFIG_DIR", d);
+        }
         // `/usage` writes its reset times in the zone they are shown in (the Owner's — see `clock`)
         if let Some(tz) = crate::clock::tz_env() {
             cmd.env("TZ", tz);
@@ -1767,7 +1832,11 @@ impl crate::agent::Agent for Claude {
         Some(Claude::cd(self, w, path, key, ctx).await)
     }
     fn pre_answer_dialogs(&self, cwd: &str) -> Result<Vec<String>, String> {
-        Self::pre_answer_dialogs(cwd)
+        Self::pre_answer_dialogs(cwd, None)
+    }
+
+    fn pre_answer_dialogs_as(&self, cwd: &str, config_dir: Option<&str>) -> Result<Vec<String>, String> {
+        Self::pre_answer_dialogs(cwd, config_dir)
     }
 
     async fn set_model(
@@ -1930,6 +1999,14 @@ impl crate::agent::Agent for Claude {
         Claude::signed_in(self).await
     }
 
+    async fn probe_as(&self, argv: Vec<String>, cwd: String, config_dir: Option<String>) -> Result<String, ProbeErr> {
+        Claude::probe_in(self, argv, cwd, config_dir.as_deref()).await
+    }
+
+    async fn auth_status(&self, config_dir: Option<String>) -> Option<super::AuthStatus> {
+        Claude::auth_status(self, config_dir.as_deref()).await
+    }
+
     fn context_report(&self, raw: &str) -> Option<super::ContextReport> {
         Pane::new(raw).context_report()
     }
@@ -1939,7 +2016,11 @@ impl crate::agent::Agent for Claude {
     }
 
     fn login_begin(&self, cwd: &str) -> Result<(), String> {
-        Claude::login_begin(self, cwd)
+        Claude::login_begin(self, cwd, None)
+    }
+
+    fn login_begin_as(&self, cwd: &str, config_dir: Option<&str>) -> Result<(), String> {
+        Claude::login_begin(self, cwd, config_dir)
     }
 
     fn login_url(&self) -> Option<String> {
@@ -1959,7 +2040,11 @@ impl crate::agent::Agent for Claude {
     }
 
     async fn logout(&self) -> Result<(), ProbeErr> {
-        Claude::logout(self).await
+        Claude::logout(self, None).await
+    }
+
+    async fn logout_as(&self, config_dir: Option<String>) -> Result<(), ProbeErr> {
+        Claude::logout(self, config_dir.as_deref()).await
     }
 }
 
@@ -2543,6 +2628,7 @@ mod tests {
             hooks_file: "/st/h.json".to_string(),
             mcp_config: "/st/m.json".to_string(),
             moved_from: None,
+            config_dir: None,
         }
     }
 
@@ -3532,6 +3618,9 @@ mod tests {
         assert_eq!(Claude::auth_status_signed_in(r#"{"loggedIn": true, "authMethod": "claude.ai"}"#), Some(true));
         assert_eq!(Claude::auth_status_signed_in(r#"{"loggedIn": false, "authMethod": "none"}"#), Some(false));
         assert_eq!(Claude::auth_status_signed_in("not json"), None);
+        let a = Claude::auth_status_of(r#"{"loggedIn": true, "email": "a@example.com"}"#).unwrap();
+        assert!(a.logged_in);
+        assert_eq!(a.email, "a@example.com");
         assert_eq!(Claude::auth_status_signed_in(r#"{"authMethod": "none"}"#), None);
     }
 

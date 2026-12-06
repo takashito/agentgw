@@ -18,6 +18,7 @@
 //! were separate files grep could check that; now that they share a module, this ordering and how the tests run are the guard.
 
 // ── Section 1: protocol ─────────────────────────────────────
+pub mod accounts;
 pub mod admin;
 pub mod board;
 pub mod notify;
@@ -358,6 +359,12 @@ pub mod link {
         /// machine → gateway: one scheduled run reached its agent (`started`, with the Claude Code
         /// session it is in) or was replaced by a newer run of its task waiting in the same thread.
         ScheduleEvent { run_id: String, event: String, #[serde(default, skip_serializing_if = "String::is_empty")] session_id: String },
+        /// machine → gateway: which account each channel's new conversations use (`account`). Answered
+        /// with [`LinkFrame::AskAnswer`]: `{"channels": {<id>: {"name", "from", …}}}`.
+        ReadAccounts { req_id: String },
+        /// machine → gateway: `account <name>` in `channel`. Answered with [`LinkFrame::AskAnswer`]:
+        /// the channel's name, role and team.
+        SetAccount { req_id: String, channel: String, name: String },
         /// machine → gateway: the channels an agent may ask (`list_channels`). Answered with [`LinkFrame::AskAnswer`].
         ListChannels {
             req_id: String,
@@ -2889,6 +2896,8 @@ pub struct Fleet {
     pub asks: AsyncMutex<HashMap<String, (String, crate::bridge::state::AskedFrom)>>,
     /// `list_channels` waiting for a machine to read a folder's notes (req_id → the answer).
     pub reads: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>,
+    /// The channels' topics for account choices, and when they were read (`accounts`).
+    pub(crate) channel_rows: AsyncMutex<(u64, Vec<accounts::ChannelRow>)>,
     /// Ended thread (channel, ts) → the requests closed with it, held for its [`link::LinkFrame::Farewell`]
     /// so the line and the list go out as one post. Memory only.
     pub(crate) closed_with: std::sync::Mutex<HashMap<(String, String), Vec<ClosedLine>>>,
@@ -4479,6 +4488,9 @@ impl Fleet {
                         rlog("info", &format!("{machine}: could not return the scheduled tasks answer (link dropped)"));
                     }
                 });
+            }
+            f @ (link::LinkFrame::ReadAccounts { .. } | link::LinkFrame::SetAccount { .. }) => {
+                self.on_account_frame(bridge_id, f);
             }
             link::LinkFrame::ListChannels { req_id, channel_id } => {
                 let (fleet, machine) = (self.clone(), bridge_id.to_string());
@@ -9648,6 +9660,7 @@ mod tests {
             renaming: Default::default(),
             asks: Default::default(),
             reads: Default::default(),
+            channel_rows: Default::default(),
             closed_with: Default::default(),
             departed: Default::default(),
             offline_told: Default::default(),
@@ -12203,6 +12216,7 @@ mod ask_tests {
             tunnels: Default::default(),
             renaming: Default::default(),
             reads: Default::default(),
+            channel_rows: Default::default(),
             closed_with: Default::default(),
             departed: Default::default(),
             offline_told: Default::default(),

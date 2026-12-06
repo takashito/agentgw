@@ -213,6 +213,11 @@ pub struct ThreadEntry {
     /// place and the same files are not promised to be here.
     #[serde(rename = "movedFrom", skip_serializing_if = "Option::is_none")]
     pub moved_from: Option<MovedFrom>,
+    /// The Claude Code account this thread's conversation was started on (`account <name>`).
+    /// Woken again (`--resume`) on the same one; absent = `default` (or a thread from before
+    /// accounts).
+    #[serde(rename = "account", default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     /// The machine this thread is being handled by. **Written and read by the gateway only** — a
     /// machine has no use for it, since everything reaching a machine is already its own.
     ///

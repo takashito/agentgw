@@ -944,9 +944,36 @@ impl Bridge {
             return;
         }
 
+        // Which Claude Code account an agent started for this message runs on: a new conversation
+        // takes its channel's choice, one woken again keeps the account it started on. **An account
+        // that is signed out runs nothing** — it is not quietly run as another account
+        let account = match Dispatch::decide(entry.as_ref(), state) {
+            Dispatch::SpawnNew => Some(self.new_conversation_account(&key, &msg.channel)),
+            Dispatch::SpawnResume(_) => Some(self.thread_account(&root_ts)),
+            Dispatch::Deliver | Dispatch::Queue => None,
+        };
+        let account = match account {
+            None => None,
+            Some(Ok(a)) => Some(a),
+            Some(Err(text)) => {
+                ctx(None).info("bridge", &format!("accounts: not starting an agent for {key} — its account is signed out"));
+                self.tell_asker(&key, "refused", "the Claude account this channel uses is signed out".into());
+                self.settle_told(&key);
+                self.post_error_frame(msg.channel.clone(), root_ts.clone(), text);
+                return;
+            }
+        };
+        let (account_name, config_dir) = account.clone().unzip();
+        let config_dir = config_dir.flatten();
+
         // A new thread checks the pool before a cold spawn. If it's empty, fall through to decide below.
-        // A copy of a thread's conversation is never a pool agent: it starts from that conversation
-        if bridge::Threads::should_claim_pool(entry.as_ref()) && fork_from.is_none() {
+        // A copy of a thread's conversation is never a pool agent: it starts from that conversation.
+        // Nor is an agent started on another account than this conversation's
+        let pool_fits = self
+            .workers
+            .pool(&bridge::PoolKey::of_cwd(&cwd))
+            .is_some_and(|p| self.pool_runs_on(&p.session_id, &config_dir));
+        if bridge::Threads::should_claim_pool(entry.as_ref()) && fork_from.is_none() && pool_fits {
             let key_pool = bridge::PoolKey::of_cwd(&cwd);
             if let Some(claimed) = self.claim_pool_worker(&key_pool) {
                 // Same topic as SpawnNew (trimmed, first 60 characters, counted in chars)
@@ -968,6 +995,7 @@ impl Bridge {
                     &ctx(None),
                 );
                 if assigned.is_ok() {
+                    self.record_thread_account(&root_ts, account_name.as_deref());
                     self.schedule_started(scheduled.as_ref(), &root_ts);
                 }
                 // Assignment itself can fail before any delivery starts (threads.json, the pool). The
@@ -995,6 +1023,7 @@ impl Bridge {
                 e.agent_id = Some(sid.clone());
                 e.channel_id = Some(msg.channel.clone());
                 e.repo_path = Some(cwd.clone());
+                e.account = account_name.clone().filter(|n| n != crate::accounts::DEFAULT);
                 // The topic used as the link text in status: trimmed, first 60 characters
                 // (counted in chars so multi-byte text isn't split)
                 let topic: String = msg.text.trim().chars().take(60).collect();
@@ -1022,6 +1051,7 @@ impl Bridge {
                     mcp_config: mcp,
                     // A conversation starting here has no record from anywhere else
                     moved_from: None,
+                    config_dir: config_dir.clone(),
                 };
                 self.spawn_worker(&req, &key, &ctx(Some(&sid)), &sid);
                 self.schedule_started(scheduled.as_ref(), &root_ts);
@@ -1044,6 +1074,7 @@ impl Bridge {
                     // **Said once, on the waking that follows the move.** Cleared below, so the rest
                     // of the conversation is not prefaced with it again
                     moved_from: self.threads.get(&root_ts).and_then(|e| e.moved_from.clone()),
+                    config_dir: config_dir.clone(),
                 };
                 self.spawn_worker(&req, &key, &ctx(Some(&sid)), &sid);
                 self.schedule_started(scheduled.as_ref(), &root_ts);
@@ -1645,6 +1676,14 @@ impl Bridge {
             ctx.info("bridge", &format!("cut off: {key} has nothing left to re-send"));
             return false;
         };
+        // Woken on the account it started on; not at all when that account is signed out
+        let config_dir = match self.thread_account(&root_ts) {
+            Ok((_, dir)) => dir,
+            Err(_) => {
+                ctx.info("bridge", &format!("cut off: {key} not resumed — its account is signed out"));
+                return false;
+            }
+        };
         let Some((hooks_file, mcp)) = self.write_agent_files(&sid, ctx) else {
             return false;
         };
@@ -1659,6 +1698,7 @@ impl Bridge {
             hooks_file,
             mcp_config: mcp,
             moved_from: None,
+            config_dir: config_dir.clone(),
         };
         self.spawn_worker(&req, key, ctx, &sid);
         // A failed start already told the thread and settled it (`agent_never_started`)

@@ -270,7 +270,8 @@ impl Bridge {
         };
         // Answer the trust prompt in the record, the way spawning already does, so `/cd` doesn't stop
         // on a modal nobody is watching
-        if let Err(e) = self.deps.agent.pre_answer_dialogs(path) {
+        let config_dir = self.thread_account(root_ts).ok().and_then(|(_, d)| d);
+        if let Err(e) = self.deps.agent.pre_answer_dialogs_as(path, config_dir.as_deref()) {
             ctx.error("bridge", &format!("cd: could not pre-answer dialogs for {path}: {e}"));
         }
         if self.deps.agent.cd(&target, path, key, ctx).await != Some(true) {

@@ -22,6 +22,7 @@ pub mod plan;
 pub mod perm_class;
 pub mod thread_lang;
 pub mod owner_todos;
+pub mod accounts;
 
 use crate::agent::claude::HookIntake;
 use crate::agent::claude::Claude;
@@ -292,6 +293,8 @@ pub struct Bridge {
     /// Reset time of the usage limit (epoch ms). While now is below it, new deliveries are blocked.
     /// 0 = gate open. The periodic polling is what actually fills it.
     limited_until_ms: u64,
+    /// Account choices and sign-ins ([`accounts`]).
+    accounts: accounts::AccountState,
     /// The usage-limit watch: when `/usage` was last read, whether the limit is expected,
     /// and how far warnings have gone.
     usage_polled_at_ms: u64,
@@ -409,6 +412,8 @@ pub enum ProbeDone {
     Usage(Result<String, crate::agent::ProbeErr>),
     /// Whether this machine's agent is signed in. `None` = the question could not be answered.
     SignIn(Option<bool>),
+    /// The gateway's account choices for every channel (`ReadAccounts`), or why they could not be read.
+    Accounts(Result<serde_json::Value, String>),
 }
 
 /// Where a progress message's **first** post reports its ts. `None` = it did not land.
@@ -575,6 +580,7 @@ impl Bridge {
             sign_in: command::SignIn::default(),
             restarting: false,
             limited_until_ms: 0,
+            accounts: Default::default(),
             usage_polled_at_ms: 0,
             limit_told: HashMap::new(),
             owner_zone_due_ms: Default::default(),
@@ -1413,6 +1419,7 @@ impl Bridge {
                 renaming: Default::default(),
                 asks: tokio::sync::Mutex::new(crate::bridge::state::Threads::load(&dir).asked()),
                 reads: Default::default(),
+                channel_rows: Default::default(),
                 closed_with: Default::default(),
                 departed: Default::default(),
                 offline_told: Default::default(),
@@ -1660,6 +1667,7 @@ impl Bridge {
                 activity: activity.clone(),
             },
         );
+        b.accounts.ask = gateway_ask.clone();
         // **Only a machine reports.** The gateway's own access already holds its folders, and among them
         // the copies it keeps of other machines' — reporting those would claim them as its own
         if up_is_linked
@@ -1751,6 +1759,7 @@ impl Bridge {
                 Some(p) = probe_rx.recv() => match p {
                     ProbeDone::Usage(out) => b.on_usage_probe(out).await,
                     ProbeDone::SignIn(v) => b.on_sign_in_probe(v).await,
+                    ProbeDone::Accounts(v) => b.on_accounts_read(v),
                 },
                 Some(c) = click_rx.recv() => {
                     let key = b.key_of_click(&c);
@@ -1780,6 +1789,7 @@ impl Bridge {
                     timed!(slow, "usage", b.usage_kick());
                     timed!(slow, "owner-zone", b.owner_zone_kick());
                     timed!(slow, "sign-in", b.sign_in_kick());
+                    timed!(slow, "accounts", b.accounts_kick());
                     if !slow.is_empty() {
                         LogCtx::default().info(
                             "bridge",
@@ -3239,6 +3249,7 @@ mod tests {
                 hooks_file: String::new(),
                 mcp_config: String::new(),
                 moved_from: None,
+                config_dir: None,
             },
         )
         .unwrap();
@@ -6179,6 +6190,7 @@ mod tests {
                     hooks_file: String::new(),
                     mcp_config: String::new(),
                     moved_from: None,
+                    config_dir: None,
                 })
                 .unwrap();
                 ThreadKey::new("C1", &ts)
@@ -6894,6 +6906,7 @@ mod tests {
             hooks_file: String::new(),
             mcp_config: String::new(),
             moved_from: None,
+            config_dir: None,
         };
         let w = agent.spawn(&req).unwrap();
         b.workers.insert_pool(
@@ -6986,6 +6999,7 @@ mod tests {
                 hooks_file: String::new(),
                 mcp_config: String::new(),
                 moved_from: None,
+                config_dir: None,
             })
             .unwrap()
     }

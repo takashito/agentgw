@@ -299,6 +299,17 @@ pub struct SpawnReq {
     /// **Said to the agent before anything else.** Its whole record was written somewhere else: the
     /// paths in it are the old machine's, and nothing promises the same files are here.
     pub moved_from: Option<crate::bridge::state::MovedFrom>,
+    /// The Claude Code config folder of the account this conversation runs on
+    /// (`CLAUDE_CONFIG_DIR`). `None` = the one agentgw itself runs with.
+    pub config_dir: Option<String>,
+}
+
+/// What `claude auth status` says about one account.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AuthStatus {
+    pub logged_in: bool,
+    /// Empty when it did not say
+    pub email: String,
 }
 
 /// The envelope handed to an agent — one inbound message, in a form that can go straight into the prompt.
@@ -807,6 +818,11 @@ pub trait Agent: Send + Sync + 'static {
     async fn cd(&self, w: &Window, path: &str, key: &ThreadKey, ctx: &LogCtx) -> Option<bool>;
     /// Record the answers to the dialogs that would otherwise stop a move or a start on screen.
     fn pre_answer_dialogs(&self, cwd: &str) -> Result<Vec<String>, String>;
+    /// [`Agent::pre_answer_dialogs`] for the account whose config folder is `config_dir`.
+    fn pre_answer_dialogs_as(&self, cwd: &str, config_dir: Option<&str>) -> Result<Vec<String>, String> {
+        let _ = config_dir;
+        self.pre_answer_dialogs(cwd)
+    }
     async fn set_model(
         &self,
         w: &Window,
@@ -870,10 +886,26 @@ pub trait Agent: Send + Sync + 'static {
     async fn probe(&self, argv: Vec<String>, cwd: String) -> Result<String, ProbeErr>;
     /// Whether the agent is signed in right now. `None` = couldn't find out.
     async fn signed_in(&self) -> Option<bool>;
+    /// [`Agent::probe`] on the account whose config folder is `config_dir` (`None` = agentgw's own).
+    async fn probe_as(&self, argv: Vec<String>, cwd: String, config_dir: Option<String>) -> Result<String, ProbeErr> {
+        let _ = config_dir;
+        self.probe(argv, cwd).await
+    }
+    /// Whether the account whose config folder is `config_dir` is signed in, and as whom.
+    /// `None` = couldn't find out.
+    async fn auth_status(&self, config_dir: Option<String>) -> Option<AuthStatus> {
+        let _ = config_dir;
+        self.signed_in().await.map(|logged_in| AuthStatus { logged_in, email: String::new() })
+    }
     fn context_report(&self, raw: &str) -> Option<ContextReport>;
     fn usage_rows(&self, raw: &str) -> Option<Vec<UsageRow>>;
 
     fn login_begin(&self, cwd: &str) -> Result<(), String>;
+    /// [`Agent::login_begin`] into the account whose config folder is `config_dir`.
+    fn login_begin_as(&self, cwd: &str, config_dir: Option<&str>) -> Result<(), String> {
+        let _ = config_dir;
+        self.login_begin(cwd)
+    }
     fn login_url(&self) -> Option<String>;
     fn login_submit_code(&self, code: &str) -> Result<(), String>;
     fn login_outcome(&self) -> LoginOutcome;
@@ -882,6 +914,11 @@ pub trait Agent: Send + Sync + 'static {
         String::new()
     }
     async fn logout(&self) -> Result<(), ProbeErr>;
+    /// [`Agent::logout`] of the account whose config folder is `config_dir`.
+    async fn logout_as(&self, config_dir: Option<String>) -> Result<(), ProbeErr> {
+        let _ = config_dir;
+        self.logout().await
+    }
 }
 
 pub type AgentRef = std::sync::Arc<dyn Agent>;

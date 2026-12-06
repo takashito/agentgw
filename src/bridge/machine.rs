@@ -474,6 +474,8 @@ impl FromRelay {
             | F::ThreadActivity { .. }
             | F::ActivityRead { .. }
             | F::ListChannels { .. }
+            | F::ReadAccounts { .. }
+            | F::SetAccount { .. }
             | F::Schedule { .. }
             | F::Schedules { .. }
             | F::ScheduleEvent { .. }

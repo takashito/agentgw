@@ -932,9 +932,15 @@ impl Bridge {
                 session_id: Some(sid.clone()),
                 thread_key: None,
             };
+            // Pool agents run on `default`; none while it is signed out
+            let Ok(config_dir) = self.pool_config_dir() else {
+                ctx.info("bridge", "pool: default account is signed out — not starting a pool agent");
+                continue;
+            };
             let Some((hooks_file, mcp)) = self.write_agent_files(&sid, &ctx) else {
                 continue;
             };
+            self.accounts.pool_dirs.insert(sid.clone(), config_dir.clone());
             // Pool and assigned agents follow the same window-name rule — no rename on claim
             let window_id = match self.deps.agent.spawn(&SpawnReq {
                 session_id: sid.clone().into(),
@@ -943,6 +949,7 @@ impl Bridge {
                 prompt: None,
                 // A pool agent is nobody's conversation yet, so it was never moved
                 moved_from: None,
+                config_dir: config_dir.clone(),
                 resume_from: nominated.clone().map(SessionId::from),
                 fork: false,
                 window: SessionId::from(sid.clone()).window_name(),
