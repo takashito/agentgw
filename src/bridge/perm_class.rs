@@ -724,6 +724,9 @@ fn bash_part(words: &[&str], place: &Place) -> Verdict {
         "node" | "deno" | "bun" | "perl" | "ruby" | "php" | "java" if matches!(args, ["--version" | "-v" | "-V" | "version"]) => {
             Verdict::lead(crate::t!("only shows a version", "版を見るだけです"))
         }
+        "agentgw" | "claude" | "codex" | "tmux" if matches!(args, ["--build" | "--version" | "-V" | "-v"]) => {
+            Verdict::lead(crate::t!("only shows a version", "版を見るだけです"))
+        }
         "docker" | "podman" if docker_lists(args) => Verdict::lead(crate::t!("only lists or shows a version", "一覧か版を見るだけです")),
         "gh" if gh_reads(args) => Verdict::lead(crate::t!("reads only", "読むだけです")),
         "tee" => match args.iter().filter(|a| !a.starts_with('-')).find(|a| {
@@ -1046,7 +1049,43 @@ fn awk_reads(args: &[&str]) -> bool {
         }
     }
     let Some(prog) = args.get(i) else { return false };
-    !(prog.contains("system") || prog.contains('|') || prog.contains('>') || prog.contains("getline") || prog.contains("close("))
+    let prog = unquote_dollar(prog);
+    !(prog.contains("system(") || awk_pipes_to_a_command(&prog) || awk_prints_to_a_file(&prog))
+}
+
+/// `print | "sort"` or `"date" | getline`: a `|` (not `||`) followed by a string or `getline`.
+fn awk_pipes_to_a_command(prog: &str) -> bool {
+    let b = prog.as_bytes();
+    (0..b.len()).any(|i| {
+        b[i] == b'|' && b.get(i + 1) != Some(&b'|') && (i == 0 || b[i - 1] != b'|') && {
+            let rest = prog[i + 1..].trim_start();
+            rest.starts_with('"') || rest.starts_with("getline") || rest.starts_with('&')
+        }
+    })
+}
+
+/// `print > "out"` / `printf … >> f`: a `>` in a print statement. A `>` elsewhere (`NR>=10`,
+/// `if (a > b)`) compares.
+fn awk_prints_to_a_file(prog: &str) -> bool {
+    let mut rest = prog;
+    while let Some(i) = rest.find("print") {
+        let stmt = &rest[i..];
+        let end = stmt.find([';', '}', '\n']).unwrap_or(stmt.len());
+        let stmt = &stmt[..end];
+        // A `>` in parentheses compares (`print (a > b)`); outside them it writes
+        let mut depth = 0i32;
+        let b = stmt.as_bytes();
+        for (j, c) in b.iter().enumerate() {
+            match c {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b'>' if depth <= 0 && b.get(j + 1) != Some(&b'=') => return true,
+                _ => {}
+            }
+        }
+        rest = &rest[i + 5..];
+    }
+    false
 }
 
 /// `python3 --version`, or `python3 -c` with a program that only imports and prints versions or
@@ -1603,6 +1642,23 @@ mod tests {
         });
         assert_eq!(bash_class("for f in a; do rm -rf ~/x; done"), Class::Owner);
         assert_eq!(bash_class("while true; do curl x; done"), Class::Owner);
+        // 17:05 and 17:07 JST, during the acceptance check
+        assert_eq!(bash_class("awk 'NR>=1454 && NR<=1640' src/bridge/perm_class.rs | head -50"), Class::Lead);
+        assert_eq!(bash_class("awk '{ if ($3 > 10 || $1 == \"x\") print $0 }' a.txt"), Class::Lead);
+        assert_eq!(bash_class("awk '{print ($1 > 2)}' a"), Class::Lead);
+        assert_eq!(bash_class("~/.local/bin/agentgw --build"), Class::Lead);
+        assert_eq!(bash_class("agentgw --version"), Class::Lead);
+        for cmd in [
+            "awk '{print > \"out.txt\"}' a",
+            "awk '{print $1 >> f}' a",
+            "awk '{print | \"sort\"}' a",
+            "awk 'BEGIN { \"date\" | getline d; print d }'",
+            "awk '{system(\"rm \" $1)}' a",
+            "agentgw restart",
+            "agentgw update local",
+        ] {
+            assert_eq!(bash_class(cmd), Class::Owner, "{cmd}");
+        }
         assert_eq!(bash_class("rm -rf $d/x"), Class::Owner);
         assert_eq!(bash_class("$CMD x"), Class::Owner);
         // A command this reader cannot follow is the asking agent's to read whole (as since 2026-12-04)

@@ -215,6 +215,13 @@ impl Bridge {
                 }
                 c.name = names[&c.channel_id].clone();
             }
+            // Reading every process takes a moment and blocks, so it runs off the event loop. Tests
+            // do not read the real machine (it is slow, and its numbers are not theirs to check)
+            let memory = if cfg!(test) {
+                None
+            } else {
+                tokio::task::spawn_blocking(crate::memory::read).await.ok().flatten()
+            };
             let report = StatusReport {
                 bridge_version: crate::build_label::LABEL.to_string(),
                 machine,
@@ -222,6 +229,7 @@ impl Bridge {
                 now_ms: clock.now_ms(),
                 home,
                 channels,
+                memory,
             }
             .render();
             api.post_now(&channel, &root, report, &key).await;
@@ -756,6 +764,8 @@ pub struct StatusReport {
     pub home: String,
     /// The channels this machine handles, each with its folder and what is running in it.
     pub channels: Vec<StatusChannel>,
+    /// This machine's memory, when it could be read.
+    pub memory: Option<crate::memory::MemUse>,
 }
 
 /// One channel this machine handles.
@@ -865,6 +875,30 @@ impl StatusReport {
             }
             StatusRole::Alone => lines.push(who),
         }
+        // **This machine's memory, beside its name** (Owner, 2026-12-06): a bar like `usg`'s, and under
+        // it what the memory goes to
+        if let Some(m) = r.memory.as_ref().filter(|m| m.total > 0) {
+            let pct = m.used as f64 / m.total as f64 * 100.0;
+            let bar = super::agent::UsageReport::bar(pct, 24);
+            let pct = pct.round() as u64;
+            lines[0].push_str(&crate::t!("  `{bar}` {pct}% used", "　`{bar}` {pct}% 使用"));
+            let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
+            let mut parts = Vec::new();
+            // Without Claude's share, "other" would be everything: leave both out
+            if let Some(c) = m.claude {
+                let other = m.used.saturating_sub(c).saturating_sub(m.kernel.unwrap_or(0));
+                parts.push(format!("Claude {}", gb(c)));
+                parts.push(crate::t!("everything else {}", "Claude 以外 {}", gb(other)));
+            }
+            if let Some(k) = m.kernel {
+                parts.push(crate::t!("kernel {}", "カーネル {}", gb(k)));
+            }
+            if !parts.is_empty() {
+                let total = gb(m.total);
+                let parts = parts.join(" · ");
+                lines.insert(1, crate::t!("\u{3000}Memory, {total} in all: {parts}", "\u{3000}メモリ {total} のうち: {parts}"));
+            }
+        }
         // A bare blank line only gives a paragraph gap in Slack, which loses to the bullet spacing below,
         // so the heading looks glued to the body. A line with one full-width space survives as a tall line
         lines.push("　".to_string());
@@ -876,16 +910,16 @@ impl StatusReport {
         let active: Vec<&StatusChannel> = r.channels.iter().filter(|c| !c.threads.is_empty()).collect();
         if r.channels.is_empty() {
             lines.push(crate::t!(
-                "*My channels* — none yet",
-                "*このマシンのチャンネル* — まだありません"
+                "*Sessions on this machine* — none yet",
+                "*このマシンの上のセッション* — まだありません"
             ));
         } else if active.is_empty() {
             lines.push(crate::t!(
-                "*My channels* — nothing running",
-                "*このマシンのチャンネル* — 動いている会話はありません"
+                "*Sessions on this machine* — nothing running",
+                "*このマシンの上のセッション* — 動いているセッションはありません"
             ));
         } else {
-            lines.push(crate::t!("*My channels*", "*このマシンのチャンネル*"));
+            lines.push(crate::t!("*Sessions on this machine*", "*このマシンの上のセッション*"));
         }
         for (i, c) in active.into_iter().enumerate() {
             // Blank lines only **between** channels; right after the heading it looks detached
@@ -1014,7 +1048,7 @@ pub(in crate::bridge) fn help(machines: bool, agent: &dyn crate::agent::Agent) -
         &mut lines,
         crate::t!("Agent Gateway", "Agent Gateway"),
         vec![
-            ("status", crate::t!("version, connected gateway, assigned channels, active threads", "版・つながっているゲートウェイ・受け持つチャンネル・動いているスレッド")),
+            ("status", crate::t!("version, memory, connected gateway, sessions running on this machine", "版・メモリ・つながっているゲートウェイ・このマシンの上で動いているセッション")),
             ("machines", crate::t!("the gateway and every machine, with where each can be reached", "ゲートウェイと各マシン、それぞれの居場所")),
             ("rename-machine <old> <new>", crate::t!("give a machine a new name (it has to be connected)", "マシンの名前を変える(つながっているマシンだけ)")),
             ("restart", crate::t!("restart agentgw (picks up a new version)", "agentgw を再起動する(新しい版を読み込む)")),
@@ -1178,6 +1212,45 @@ mod tests {
                 machines: vec![("build-box".into(), true), ("mac".into(), false)],
             },
             channels: vec![],
+            memory: None,
+        }
+    }
+
+    /// The machine's memory: a bar beside its name like `usg`'s, and under it what the memory goes
+    /// to (Owner, 2026-12-06). A value that could not be read is left out with its label.
+    #[test]
+    fn status_shows_the_machines_memory_beside_its_name() {
+        use crate::memory::MemUse;
+        let gib = |g: f64| (g * (1u64 << 30) as f64) as u64;
+        let r = StatusReport {
+            memory: Some(MemUse { total: gib(24.0), used: gib(9.84), claude: Some(gib(5.3)), kernel: Some(gib(0.3)) }),
+            ..sample_report()
+        };
+        let _ja = crate::i18n::pin(crate::i18n::Lang::Ja);
+        let out = r.render();
+        assert!(out.starts_with("*マシン*: `hub` `0.1.0-rs`(ゲートウェイ)　`██████████░░░░░░░░░░░░░░` 41% 使用\n　メモリ 24.0 GB のうち: Claude 5.3 GB · Claude 以外 4.2 GB · カーネル 0.3 GB\n*つながっているマシン*"), "{out}");
+        let _en = crate::i18n::pin(crate::i18n::Lang::En);
+        let out = r.render();
+        assert!(out.starts_with("*machine id*: `hub` `0.1.0-rs` (gateway)  `██████████░░░░░░░░░░░░░░` 41% used\n\u{3000}Memory, 24.0 GB in all: Claude 5.3 GB · everything else 4.2 GB · kernel 0.3 GB\n"), "{out}");
+        // Inside a container the kernel is not known
+        let r = StatusReport { memory: Some(MemUse { kernel: None, ..r.memory.clone().unwrap() }), ..sample_report() };
+        assert!(r.render().contains("Memory, 24.0 GB in all: Claude 5.3 GB · everything else 4.5 GB\n"), "{}", r.render());
+        // Without Claude's share, only the bar
+        let r = StatusReport { memory: Some(MemUse { total: gib(24.0), used: gib(12.0), claude: None, kernel: None }), ..sample_report() };
+        let out = r.render();
+        assert!(out.contains("50% used\n*connected machines*"), "{out}");
+        assert!(!out.contains("Memory"), "{out}");
+    }
+
+    /// Prints the head of `status` with this machine's real memory, in both languages, for a person to
+    /// read: `cargo test --lib prints_this_machines_status_head -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn prints_this_machines_status_head() {
+        let r = StatusReport { memory: crate::memory::read(), ..sample_report() };
+        for lang in [crate::i18n::Lang::Ja, crate::i18n::Lang::En] {
+            let _l = crate::i18n::pin(lang);
+            println!("{}\n", r.render());
         }
     }
 
@@ -1213,7 +1286,7 @@ mod tests {
             ..sample_report()
         };
         let out = r.render();
-        assert!(out.contains("*My channels*\n"), "{out}");
+        assert!(out.contains("*Sessions on this machine*\n"), "{out}");
         // Folder next to the channel, warm flag only where it is on
         assert!(out.contains("<#C1|general> · `~/dev/x` (warm on)\n"), "{out}");
         // A channel with nothing running is not listed at all
@@ -1242,10 +1315,10 @@ mod tests {
             ..sample_report()
         };
         let out = r.render();
-        assert!(out.ends_with("*My channels* — nothing running"), "{out}");
+        assert!(out.ends_with("*Sessions on this machine* — nothing running"), "{out}");
         assert!(!out.contains("C9") && !out.contains("waiting"), "{out}");
         let _ja = crate::i18n::pin(crate::i18n::Lang::Ja);
-        assert!(r.render().ends_with("*このマシンのチャンネル* — 動いている会話はありません"));
+        assert!(r.render().ends_with("*このマシンの上のセッション* — 動いているセッションはありません"));
     }
 
     /// A DM has no channel name of its own and no route; it still shows what is running.
@@ -1269,7 +1342,7 @@ mod tests {
             channels: vec![],
             ..sample_report()
         };
-        assert!(empty.render().contains("*My channels* — none yet"));
+        assert!(empty.render().contains("*Sessions on this machine* — none yet"));
     }
 
     /// Net for the hand-written token scan (the three replaces) that avoids regex.
@@ -1307,6 +1380,7 @@ mod tests {
             now_ms: 0,
             home: "/root".into(),
             channels: vec![],
+            memory: None,
         }
         .render();
 
