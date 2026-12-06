@@ -2,6 +2,7 @@
 
 Usage: topic-probe.py <channel> info | set <topic> | all | delete <ts> | post <file> [thread_ts]
        | wait <text> [seconds]   (until the topic contains the text)
+       | backup | report   (the channel argument is ignored: any value)
 `set` also deletes the "set the channel topic" notice it causes. Prints no secrets."""
 import json, sys, time, urllib.parse, urllib.request, pathlib
 
@@ -76,6 +77,28 @@ elif mode == "wait":
     i = call("conversations.info", channel=CH).get("channel", {})
     print(json.dumps({"topic": i.get("topic", {}).get("value"), "purpose": i.get("purpose", {}).get("value")}, ensure_ascii=False))
     print(last())
+elif mode == "backup":
+    # Which channels the gateway's channel-topics.json holds the old topic of, and which it has written
+    book = json.loads((env.parent / "channel-topics.json").read_text()).get("channels", {})
+    for k, v in book.items():
+        print(k, "before" if "before_topic" in v else "-", "written" if v.get("written") else "")
+elif mode == "report":
+    # Every channel: topic, purpose, and the "set the channel topic/description" notices among the
+    # last 10 messages. The channel argument is not used
+    cur, out = None, []
+    while True:
+        p = {"types": "public_channel,private_channel", "limit": 200, "exclude_archived": "true"}
+        if cur: p["cursor"] = cur
+        r = call("users.conversations", **p)
+        for c in r.get("channels", []):
+            i = call("conversations.info", channel=c["id"]).get("channel", {})
+            h = call("conversations.history", channel=c["id"], limit=10).get("messages", [])
+            notices = [m.get("subtype") for m in h if m.get("subtype") in ("channel_topic", "channel_purpose")]
+            out.append({"id": c["id"], "name": i.get("name"), "topic": i.get("topic", {}).get("value"),
+                        "purpose": i.get("purpose", {}).get("value"), "notices": notices})
+        cur = r.get("response_metadata", {}).get("next_cursor")
+        if not cur: break
+    print(json.dumps(sorted(out, key=lambda c: c["name"] or ""), ensure_ascii=False, indent=1))
 elif mode == "delete":
     d = call("chat.delete", channel=CH, ts=sys.argv[3])
     print("delete", sys.argv[3], d.get("ok"), d.get("error"))
