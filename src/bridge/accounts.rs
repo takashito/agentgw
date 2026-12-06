@@ -319,7 +319,6 @@ impl Bridge {
             found[i] = (holds, a, usage);
         }
         let (machine, now) = (self.machine_name.clone(), self.deps.clock.now_ms());
-        let bullet = crate::t!("•", "・");
         // Slack reads `*` and `` ` `` as marks only with a space or punctuation beside them, so they
         // never touch a Japanese letter here
         // First the account this channel uses: what the Owner looks for first
@@ -339,8 +338,8 @@ impl Bridge {
         let mut lines = vec![
             crate::t!("👉 *This channel uses {mine}*{mine_email}{from}", "👉 *このチャンネルは {mine} を使っています*{mine_email}{from}"),
             String::new(),
-            crate::t!("*Accounts on {machine}* (as of {at})", "*{machine} のアカウント* ({at} 時点)"),
         ];
+        // One line per account: its state, email, usage and one bar for the fullest limit
         for (name, (holds, a, usage)) in names.iter().zip(found) {
             let email = a.as_ref().map(|a| a.email.clone()).unwrap_or_default();
             if !email.is_empty() && holds {
@@ -350,44 +349,32 @@ impl Bridge {
                 self.accounts.usage.insert(name.clone(), (usage_line(rows, now), now));
             }
             let signed_in = a.as_ref().is_some_and(|a| a.logged_in) && !self.accounts.signed_out.contains(name);
-            let bars = usage.as_deref().map(|rows| usage_bars(rows, now)).unwrap_or_default();
-            let at_limit = bars.iter().any(|(_, full)| *full);
-            let inherited = name == accounts::DEFAULT && !holds;
+            let summary = usage.as_deref().map(|rows| usage_summary(rows, now));
+            let at_limit = summary.as_ref().is_some_and(|(_, _, full)| *full);
             let icon = match (&a, signed_in) {
                 (None, _) => "❔",
-                (Some(_), false) if !inherited => "❌",
+                (Some(_), false) => "❌",
                 _ if at_limit => "⛔",
-                _ if inherited => "⚪",
                 _ => "✅",
             };
-            let title = if name == accounts::DEFAULT { crate::t!("*default* (standard)", "*default* (標準)") } else { format!("*{name}*") };
-            lines.push(String::new()); // a blank line sets each account apart
-            lines.push(if email.is_empty() || inherited { format!("{icon} {title}") } else { format!("{icon} {title} — {email}") });
-            if inherited {
-                lines.push(crate::t!(
-                    "{bullet} Sign-in: not yet. Send `login` to sign in",
-                    "{bullet}サインイン: まだです。 `login` と送ってサインインしてください"
-                ));
-                lines.push(if email.is_empty() {
-                    crate::t!(
-                        "{bullet} Until then, it runs on the sign-in this machine already had",
-                        "{bullet}それまでは、このマシンにもとからあるサインインで動いています"
-                    )
-                } else {
-                    crate::t!(
-                        "{bullet} Until then, it runs on the sign-in this machine already had ({email})",
-                        "{bullet}それまでは、このマシンにもとからあるサインイン ({email}) で動いています"
-                    )
-                });
-            } else {
-                match &a {
-                    Some(_) if signed_in => {}
-                    Some(_) => lines.push(crate::t!(
-                        "{bullet} Sign-in: expired. Send `login {name}` to sign in again",
-                        "{bullet}サインイン: 切れています。 `login {name}` と送るとサインインし直せます"
-                    )),
-                    None => lines.push(crate::t!("{bullet} Sign-in: couldn't be checked", "{bullet}サインイン: 確かめられませんでした")),
+            // `default` before the Owner ever signed it in: just that, nothing more (Owner, 2026-12-06)
+            if name == accounts::DEFAULT && !holds {
+                lines.push(crate::t!("⚪ *default* — sign-in: not yet", "⚪ *default* — サインイン: まだです"));
+                continue;
+            }
+            // The bar right after the icon, so the bars of every account line up
+            let bar = summary.as_ref().filter(|_| signed_in).map(|(_, b, _)| format!("{b} ")).unwrap_or_default();
+            let mut line = if email.is_empty() { format!("{icon} {bar}*{name}*") } else { format!("{icon} {bar}*{name}* {email}") };
+            match &a {
+                None => line.push_str(&crate::t!(" — sign-in couldn't be checked", " — サインインを確かめられませんでした")),
+                Some(_) if !signed_in => {
+                    let cmd = if name == accounts::DEFAULT { "login".to_string() } else { format!("login {name}") };
+                    line.push_str(&crate::t!(" — signed out. Send `{cmd}` to sign in", " — サインインが切れています。 `{cmd}` と送ってください"));
                 }
+                Some(_) => match &summary {
+                    Some((text, _, _)) => line.push_str(&format!(" — {text}")),
+                    None => line.push_str(&crate::t!(" — usage couldn't be read", " — 利用量を読み取れませんでした")),
+                },
             }
             if name != accounts::DEFAULT {
                 let users: Vec<String> = self
@@ -397,16 +384,15 @@ impl Bridge {
                     .filter(|(_, v)| v["name"].as_str() == Some(name.as_str()) && v["machine"].as_str() == Some(machine.as_str()))
                     .map(|(c, _)| format!("<#{c}>"))
                     .collect();
-                let channels = if users.is_empty() { crate::t!("none", "なし") } else { users.join(" ") };
-                lines.push(crate::t!("{bullet} Channels using it: {channels}", "{bullet}使っているチャンネル: {channels}"));
-            }
-            if signed_in || inherited {
-                if usage.is_none() {
-                    lines.push(crate::t!("{bullet} Usage: couldn't be read", "{bullet}利用量: 読み取れませんでした"));
+                if !users.is_empty() {
+                    let channels = users.join(" ");
+                    line.push_str(&crate::t!(" · used by {channels}", " ・ 使用中: {channels}"));
                 }
-                lines.extend(bars.into_iter().map(|(line, _)| format!("{bullet}{}{line}", crate::t!(" ", ""))));
             }
+            lines.push(line);
         }
+        lines.push(String::new());
+        lines.push(crate::t!("Accounts on {machine}, as of {at}", "{machine} のアカウント・{at} 時点"));
         self.post(channel, root_ts, lines.join("\n"), &key);
     }
 
@@ -659,34 +645,50 @@ pub(super) fn usage_line(rows: &[crate::agent::UsageRow], now: u64) -> String {
     crate::t!("{parts} (as of {at})", "{parts}({at} 時点)")
 }
 
-/// One account's usage as bars, one line per limit, each with whether it is used up:
-/// `5-hour \`▰▰▱▱▱▱▱▱▱▱\` 20%`; a used-up one says when it comes back, one at 80% or over is marked.
-pub(super) fn usage_bars(rows: &[crate::agent::UsageRow], now: u64) -> Vec<(String, bool)> {
-    rows.iter()
+/// One account's usage on one line: the 5-hour and weekly limits (others only when used), or only
+/// the used-up ones with when they come back; and one bar of squares for the fullest limit.
+/// Returns (text, bar, whether a limit is used up).
+pub(super) fn usage_summary(rows: &[crate::agent::UsageRow], now: u64) -> (String, String, bool) {
+    let rows: Vec<(&crate::agent::UsageRow, f64)> = rows
+        .iter()
         .filter(|r| crate::agent::UsageRow::window_minutes(&r.label, 300).is_some())
-        .map(|r| {
-            let pct = r.pct.parse::<f64>().unwrap_or(0.0);
-            let filled = ((pct.clamp(0.0, 100.0) / 10.0).round()) as usize;
-            let bar = "▰".repeat(filled) + &"▱".repeat(10 - filled);
-            let label = short_limit(&r.label);
-            let pct_text = &r.pct;
-            let full = pct >= 100.0;
-            let tail = if full {
+        .map(|r| (r, r.pct.parse::<f64>().unwrap_or(0.0)))
+        .collect();
+    let full: Vec<&(&crate::agent::UsageRow, f64)> = rows.iter().filter(|(_, p)| *p >= 100.0).collect();
+    let text = if full.is_empty() {
+        let main = |l: &str| {
+            let l = l.to_ascii_lowercase();
+            l.contains("current session") || (l.contains("current week") && (!l.contains('(') || l.contains("all models")))
+        };
+        rows.iter()
+            .filter(|(r, p)| main(&r.label) || *p > 0.0)
+            .map(|(r, _)| format!("{} {}%", short_limit(&r.label), r.pct))
+            .collect::<Vec<_>>()
+            .join(crate::t!(", ", " ・ ").as_str())
+    } else {
+        full.iter()
+            .map(|(r, _)| {
+                let limit = short_limit(&r.label);
                 match crate::clock::WallClock::parse_reset_epoch(&r.reset, now) {
                     Some(ms) => {
                         let when = crate::bridge::limits::when(ms);
-                        crate::t!(" — used up; back at {when}", " — 上限です。戻るのは {when}")
+                        crate::t!("{limit} used up (back at {when})", "{limit} 上限 ({when} に戻る)")
                     }
-                    None => crate::t!(" — used up", " — 上限です"),
+                    None => crate::t!("{limit} used up", "{limit} 上限"),
                 }
-            } else if pct >= 80.0 {
-                " ⚠️".to_string()
-            } else {
-                String::new()
-            };
-            (format!("{label} `{bar}` {pct_text}%{tail}"), full)
-        })
-        .collect()
+            })
+            .collect::<Vec<_>>()
+            .join(crate::t!(", ", " ・ ").as_str())
+    };
+    let top = rows.iter().map(|(_, p)| *p).fold(0.0_f64, f64::max).clamp(0.0, 100.0);
+    let filled = (top / 10.0).round() as usize;
+    let square = match top {
+        p if p >= 100.0 => "🟥",
+        p if p >= 80.0 => "🟧",
+        p if p >= 50.0 => "🟨",
+        _ => "🟩",
+    };
+    (text, square.repeat(filled) + &"⬜".repeat(10 - filled), !full.is_empty())
 }
 
 /// Every text these accounts post that cannot be made on the spot, with where it appears: printed

@@ -8522,10 +8522,8 @@ mod tests {
         crate::bridge::thread_lang::scoped_inbound(&m, b.on_inbound(&m)).await;
         settle().await;
         let post = slack.calls().into_iter().find(|c| c.contains("のアカウント")).unwrap_or_else(|| panic!("{:?}", slack.calls()));
-        assert!(post.contains(" 👉 *このチャンネルは default を使っています*\n\n*test-machine のアカウント* ("), "{post}");
-        assert!(post.contains("⚪ *default* (標準)\n・サインイン: まだです。 `login` と送ってサインインしてください\n・それまでは、このマシンにもとからあるサインインで動いています"), "{post}");
-        assert!(post.contains("✅ *3dm-eu*"), "{post}");
-        assert!(post.contains("・使っているチャンネル: なし\n・5時間 `▰▱▱▱▱▱▱▱▱▱` 14%\n・1週間 `▰▰▱▱▱▱▱▱▱▱` 15%"), "{post}");
+        assert!(post.contains(" 👉 *このチャンネルは default を使っています*\n\n⚪ *default* — サインイン: まだです\n✅ 🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜ *3dm-eu* — 5時間 14% ・ 1週間 15%\n\ntest-machine のアカウント・"), "{post}");
+        assert!(!post.contains("login") && !post.contains("なし"), "{post}");
         assert!(!marks_touch_japanese(&post), "{post}");
         assert!(!post.contains("切り替えるには"), "{post}");
         assert!(!post.contains("used by") && !post.contains("Asia/Tokyo"), "{post}");
