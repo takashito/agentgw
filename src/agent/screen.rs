@@ -1056,6 +1056,13 @@ fn dialog_head(head: &[&str], footer: &str) -> (String, Vec<String>) {
             context.extend(lines);
         }
     }
+    // **A heading the screen wrapped is read whole.** The title is a heading's first line only, so a
+    // sentence that runs on ("… Add the directory with /add-dir, or remove") was cut, and then
+    // shown again whole as context (2026-12-06). The whole line takes its place
+    let mut title = title;
+    if let Some(i) = context.iter().position(|c| c.len() > title.len() && c.starts_with(&title)) {
+        title = context.remove(i);
+    }
     // The title is not context
     context.retain(|c| !c.is_empty() && *c != title);
     let context = context.into_iter().map(cap).collect();
@@ -1865,7 +1872,32 @@ Enter to select \u{b7} \u{2191}/\u{2193} to navigate \u{b7} ctrl+g to edit in VS
         let d = Pane::new(pane).dialog().expect("a modal is up");
         assert!(d.title.starts_with("Reads outside the working directories are blocked"), "{}", d.title);
         assert!(d.context.iter().all(|c| !c.contains("thread_ts")), "{:?}", d.context);
+        assert!(d.context.iter().all(|c| !c.contains("Reads outside")), "{:?}", d.context);
         assert!(d.context.iter().any(|c| c.contains("head -3 $d/README.md")), "{:?}", d.context);
+    }
+
+    /// The read block's note, wrapped over two lines, is the title whole and not shown twice
+    /// (the real post, 2026-12-06: "… Add the directory with /add-dir, or remove", then the whole line again).
+    #[test]
+    fn a_wrapped_read_block_note_is_one_title() {
+        let pane = concat!(
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n",
+            " Bash command\n",
+            "\n",
+            "   g=/etc/lsb-release; head -1 $g\n",
+            "   Check the LSB name\n",
+            "\n",
+            " \u{2502} Reads outside the working directories are blocked (permissions.blockReadsOutsideWorkingDirectories). Add the directory with /add-dir, or remove\n",
+            " \u{2502} that setting.\n",
+            "\n",
+            " \u{276f} 1. Yes\n",
+            "   2. No\n",
+            "\n",
+            " Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+x r to report unwanted prompt\n",
+        );
+        let d = Pane::new(pane).dialog().expect("a modal is up");
+        assert!(d.title.ends_with("or remove that setting."), "{}", d.title);
+        assert_eq!(d.context, ["Bash command", "g=/etc/lsb-release; head -1 $g", "Check the LSB name"]);
     }
 
     /// Why the reading refuses an empty row: under a modal the input box keeps its own
