@@ -305,9 +305,15 @@ impl Bridge {
 
 /// The time an account comes back, with its zone's short name: `12/8 15:00 JST`. Rounded up to the
 /// next 5 minutes: Claude Code names a reset to the minute (`2:59pm`), and it reads as "around".
-pub fn when(ms: u64) -> String {
+/// A reset time up to the next 5 minutes: Claude Code names one minute before the hour
+/// (`11:59`) for a limit that comes back on the hour.
+pub fn round_up(ms: u64) -> u64 {
     const STEP: u64 = 5 * 60_000;
-    let ms = ms.div_ceil(STEP) * STEP;
+    ms.div_ceil(STEP) * STEP
+}
+
+pub fn when(ms: u64) -> String {
+    let ms = round_up(ms);
     format!("{} {}", crate::clock::WallClock::here(ms).format("%-m/%-d %H:%M"), crate::clock::zone_abbrev_at(ms))
 }
 

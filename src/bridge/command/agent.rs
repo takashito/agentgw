@@ -1800,7 +1800,7 @@ impl UsageReport<'_> {
 
     /// The answer to `usg` as Slack blocks: a title, then **one section per limit** (the gap between
     /// blocks keeps the limits apart; the Owner chose it over a blank line), each a bold name and
-    /// `<bar> 10% used / Resets 12/06 16:30 JST`, with the expected hit below when at risk.
+    /// `<bar> 10% used - Resets 12/06 16:30 JST`, with the expected hit below when at risk.
     /// Returns (notification text with the same contents, blocks). `account` is named in the title.
     pub fn blocks(&self, account: Option<&str>) -> (String, serde_json::Value) {
         let now_ms = crate::clock::now_ms();
@@ -1825,11 +1825,12 @@ impl UsageReport<'_> {
             let n = &r.pct;
             let mut line = crate::t!("{n}% used", "{n}% 使用");
             if !r.reset.is_empty() {
-                let when = match WallClock::parse_reset_epoch(&r.reset, now_ms) {
+                // Up to the next 5 minutes, like every reset shown (`11:59` → `12:00`)
+                let when = match WallClock::parse_reset_epoch(&r.reset, now_ms).map(crate::bridge::limits::round_up) {
                     Some(ms) => at(&WallClock::here(ms), ms),
                     None => crate::clock::reset_text_here(&r.reset),
                 };
-                line.push_str(&crate::t!(" / Resets {when}", " / {when} にリセット"));
+                line.push_str(&crate::t!(" - Resets {when}", " - {when} にリセット"));
             }
             let hit = self.projection.and_then(|(now, w)| {
                 UsageRow::window_minutes(&r.label, w)
@@ -2008,11 +2009,11 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
         assert!(out.starts_with("📊 *Claude Code usage*"), "{out}");
         assert!(out.contains("*Current week (all models)*"));
         assert!(out.contains("66% used"));
-        assert!(out.contains("66% used / Resets 08/01 ") && out.contains(":00 JST"), "{out}");
+        assert!(out.contains("66% used - Resets 08/01 ") && out.contains(":00 JST"), "{out}");
         assert!(!crate::bridge::turn::tests::has_am_pm(&out), "{out}");
         let ja = crate::i18n::with(crate::i18n::Lang::Ja, || UsageReport { rows: &rows, projection: None }.render());
         assert!(ja.starts_with("📊 *Claude Code の利用量*"), "{ja}");
-        assert!(ja.contains("*1週間*") && ja.contains("66% 使用 / 08/01 ") && ja.contains(":00 JST にリセット"), "{ja}");
+        assert!(ja.contains("*1週間*") && ja.contains("66% 使用 - 08/01 ") && ja.contains(":00 JST にリセット"), "{ja}");
         assert!(!crate::bridge::turn::tests::has_am_pm(&ja), "{ja}");
         assert_eq!(
             UsageReport::bar(50.0, 24),
@@ -2036,7 +2037,7 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
         );
     }
 
-    /// Not a check: prints `usg`'s answer for the rows Owner saw on 2026-12-06 12:12 JST.
+    /// Not a check: prints `usg`'s answer for the rows Owner saw on 2026-12-06 12:39 JST.
     /// `cargo test --lib show_the_usage_answer -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -2044,12 +2045,12 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
         crate::clock::set_owner_zone("Asia/Tokyo");
         let row = |l: &str, p: &str, r: &str| UsageRow { label: l.into(), pct: p.into(), reset: r.into() };
         let rows = vec![
-            row("Current session", "10", "Dec 6, 4:30pm (Asia/Tokyo)"),
-            row("Current week (all models)", "18", "Dec 12, 12pm (Asia/Tokyo)"),
+            row("Current session", "13", "Dec 6, 4:29pm (Asia/Tokyo)"),
+            row("Current week (all models)", "18", "Dec 12, 11:59am (Asia/Tokyo)"),
             row("Current week (Fable)", "0", "Dec 12, 12pm (Asia/Tokyo)"),
         ];
         for lang in [crate::i18n::Lang::Ja, crate::i18n::Lang::En] {
-            let now = WallClock::new(2026, 12, 6, 12, 12).unwrap();
+            let now = WallClock::new(2026, 12, 6, 12, 39).unwrap();
             let (text, blocks) = crate::i18n::with(lang, || UsageReport { rows: &rows, projection: Some((now, 300)) }.blocks(Some("default")));
             println!("==== {lang:?}\n{}", serde_json::json!({"text": text, "blocks": blocks}));
         }
@@ -2061,15 +2062,16 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
     fn usage_answer_is_one_section_per_limit() {
         crate::clock::set_owner_zone("Asia/Tokyo");
         let row = |l: &str, p: &str, r: &str| UsageRow { label: l.into(), pct: p.into(), reset: r.into() };
-        let rows = vec![row("Current session", "10", "Dec 6, 4:30pm (Asia/Tokyo)"), row("Current week (all models)", "18", "Dec 12, 12pm (Asia/Tokyo)")];
+        // Claude Code names 11:59 for a reset on the hour: shown as 12:00, like the other rows
+        let rows = vec![row("Current session", "10", "Dec 6, 4:29pm (Asia/Tokyo)"), row("Current week (all models)", "18", "Dec 12, 11:59am (Asia/Tokyo)")];
         let (text, blocks) = crate::i18n::with(crate::i18n::Lang::Ja, || UsageReport { rows: &rows, projection: None }.blocks(Some("default")));
         let b = blocks.as_array().unwrap();
         assert_eq!(b.len(), 3, "a title and one section per limit");
-        assert_eq!(b[1]["text"]["text"], "*5時間*\n`██░░░░░░░░░░░░░░░░░░░░░░` 10% 使用 / 12/06 16:30 JST にリセット");
+        assert_eq!(b[1]["text"]["text"], "*5時間*\n`██░░░░░░░░░░░░░░░░░░░░░░` 10% 使用 - 12/06 16:30 JST にリセット");
         assert!(b.iter().all(|x| !x["text"]["text"].as_str().unwrap().contains("\n\n")));
-        assert_eq!(text, "Claude Code の利用量 (default)。5時間 10% 使用 / 12/06 16:30 JST にリセット。1週間 18% 使用 / 12/12 12:00 JST にリセット");
+        assert_eq!(text, "Claude Code の利用量 (default)。5時間 10% 使用 - 12/06 16:30 JST にリセット。1週間 18% 使用 - 12/12 12:00 JST にリセット");
         let (en, _) = crate::i18n::with(crate::i18n::Lang::En, || UsageReport { rows: &rows, projection: None }.blocks(None));
-        assert_eq!(en, "Claude Code usage. Current session 10% used / Resets 12/06 16:30 JST. Current week (all models) 18% used / Resets 12/12 12:00 JST");
+        assert_eq!(en, "Claude Code usage. Current session 10% used - Resets 12/06 16:30 JST. Current week (all models) 18% used - Resets 12/12 12:00 JST");
         assert!(!crate::bridge::turn::tests::has_am_pm(&en));
     }
 

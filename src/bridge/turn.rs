@@ -4168,10 +4168,10 @@ fn shown_time(clock: &WallClock, at_ms: u64) -> String {
     format!("{} {}", clock.format("%-m/%-d %H:%M"), crate::clock::zone_abbrev_at(at_ms))
 }
 
-/// When a `/usage` row resets, as `12/8 15:00 JST`; `/usage`'s own clause (in the shown zone) only
+/// When a `/usage` row resets, as `12/8 15:00 JST` (up to the next 5 minutes, like every reset shown); `/usage`'s own clause (in the shown zone) only
 /// when it cannot be read.
 pub(crate) fn reset_shown(reset: &str, now_ms: u64) -> String {
-    match WallClock::parse_reset_epoch(reset, now_ms) {
+    match WallClock::parse_reset_epoch(reset, now_ms).map(crate::bridge::limits::round_up) {
         Some(ms) => shown_time(&WallClock::here(ms), ms),
         None => crate::clock::reset_text_here(reset),
     }
