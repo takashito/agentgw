@@ -7957,6 +7957,15 @@ async fn on_start_update_local(
     if let Err(lines) = fleet.check_local(&ask.build, &ask.files) {
         return (StatusCode::BAD_REQUEST, lines.join("\n")).into_response();
     }
+    // Another rollout is still going: say so to the caller, not only in the notice channel
+    if let Some(on) = fleet.access().update {
+        let t = on.goal();
+        return (
+            StatusCode::CONFLICT,
+            crate::t!("An update to v{t} is already under way.", "v{t} への update がすでに進んでいます。"),
+        )
+            .into_response();
+    }
     let r = crate::bridge::state::Rollout {
         source: crate::bridge::state::Rollout::LOCAL.to_string(),
         target: crate::build_label::version_of_label(&ask.build).to_string(),
@@ -7966,6 +7975,23 @@ async fn on_start_update_local(
     };
     tokio::spawn(async move { fleet.begin_rollout(&home, "", r).await });
     (StatusCode::ACCEPTED, "accepted").into_response()
+}
+
+/// One machine's place in a rollout, as `update local` prints it.
+fn step_words(state: &str, note: &str) -> String {
+    use crate::bridge::state::RolloutStep;
+    match state {
+        RolloutStep::PENDING => crate::t!("waiting its turn", "順番待ち"),
+        RolloutStep::UPDATING => crate::t!("updating", "入れ替え中"),
+        RolloutStep::DONE => crate::t!("done", "完了"),
+        RolloutStep::FAILED => crate::t!("failed: {note}", "失敗: {note}"),
+        RolloutStep::OFFLINE => crate::t!(
+            "offline, skipped (it is updated when it connects)",
+            "オフラインのため飛ばした(つながった時に入れ替わる)"
+        ),
+        RolloutStep::TOO_OLD => crate::t!("too old to be updated this way", "古すぎてこの方法では入れ替えられない"),
+        other => other.to_string(),
+    }
 }
 
 fn header(headers: &HeaderMap, name: &str) -> String {
@@ -8632,12 +8658,87 @@ impl Cli {
                     "ゲートウェイが {label} を配り始めました。進み具合は通知チャンネルに出ます。"
                 )
             );
-            0
+            // Typed on the gateway itself: the rollout is in this folder's access.json, so follow
+            // it to the end and say how each machine came out
+            if access.machines.is_empty() {
+                return 0;
+            }
+            Self::follow_rollout(dir, &label).await
         } else {
             let why = if said.trim().is_empty() { code } else { said.trim() };
-            eprintln!("{why}");
+            eprintln!(
+                "{}",
+                crate::t!(
+                    "The gateway refused to hand out {label}: {why}",
+                    "ゲートウェイに断られたので、{label} は配っていません: {why}"
+                )
+            );
             1
         }
+    }
+
+    /// Watch the rollout of `label` in access.json until it is written off, printing each machine as
+    /// it changes, then how every machine came out. 0 when every machine that was online took it.
+    async fn follow_rollout(dir: &StateDir, label: &str) -> i32 {
+        use crate::bridge::state::RolloutStep;
+        let started = std::time::Instant::now();
+        let mut seen: Option<Vec<RolloutStep>> = None;
+        let mut said: BTreeMap<String, String> = BTreeMap::new();
+        loop {
+            let now = Access::load(dir).update.filter(|r| r.goal() == label);
+            match now {
+                Some(r) => {
+                    for s in &r.machines {
+                        if said.get(&s.id) != Some(&s.state) {
+                            println!("  {}: {}", s.id, step_words(&s.state, &s.note));
+                            said.insert(s.id.clone(), s.state.clone());
+                        }
+                    }
+                    seen = Some(r.machines);
+                }
+                // Written off: it has finished (or never showed up in time)
+                None if seen.is_some() || started.elapsed().as_secs() > 30 => break,
+                None => {}
+            }
+            if started.elapsed().as_secs() > 540 {
+                eprintln!(
+                    "{}",
+                    crate::t!(
+                        "Still going after 9 minutes; see the notice channel for the rest.",
+                        "9分たってもまだ終わっていません。続きは通知チャンネルを見てください。"
+                    )
+                );
+                return 1;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+        let Some(steps) = seen else {
+            eprintln!(
+                "{}",
+                crate::t!(
+                    "The rollout did not show up; see the notice channel.",
+                    "配る予定が見つかりませんでした。通知チャンネルを見てください。"
+                )
+            );
+            return 1;
+        };
+        // The last state written before it ended: one still pending or updating then finished
+        // with the rollout, so read it off the versions the machines report now
+        let access = Access::load(dir);
+        let mut bad = 0;
+        println!("{}", crate::t!("Result:", "結果:"));
+        for s in &steps {
+            let now = access.machines.get(&s.id).map(|l| l.build.clone()).unwrap_or_default();
+            let state = match s.state.as_str() {
+                RolloutStep::PENDING | RolloutStep::UPDATING if now == label => RolloutStep::DONE,
+                st => st,
+            };
+            if state == RolloutStep::FAILED || state == RolloutStep::TOO_OLD {
+                bad += 1;
+            }
+            println!("  {}: {}", s.id, step_words(state, &s.note));
+        }
+        if bad == 0 { 0 } else { 1 }
     }
 
     /// The whole fleet is this one gateway: put its own kind's build in place, then restart.
@@ -11723,6 +11824,11 @@ mod tests {
         let r = started.expect("a rollout was written down");
         assert_eq!((r.source.as_str(), r.build.as_str(), r.target.as_str()), ("local", "0.65.0+aaa", "0.65.0"));
         assert_eq!(r.files.len(), 2);
+        // A second one while that one is going: refused to the caller with why
+        let files = serde_json::json!({ me.clone(): mine, "riscv64gc-unknown-linux-musl": theirs });
+        let (status, body) = http(addr, "POST", "/update/local", &[("x-api-token", "s3cret")], ask(files).as_bytes()).await;
+        assert!(status.contains("409"), "{status}");
+        assert!(String::from_utf8_lossy(&body).contains("already under way"), "{}", String::from_utf8_lossy(&body));
         let _ = std::fs::remove_dir_all(dir.path());
     }
 
