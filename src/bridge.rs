@@ -7991,11 +7991,10 @@ mod tests {
         );
     }
 
-    /// The gateway handles every channel nobody was assigned, so its status looks at the channels the
-    /// bot is in — but lists only those with something running (Owner, 2026-12-06), so with nothing
-    /// running anywhere it says so in the heading.
+    /// Status lists only channels with something running (Owner, 2026-12-06), so the gateway no longer
+    /// asks Slack for every channel the bot is in: those idle channels would only be dropped again.
     #[tokio::test]
-    async fn the_gateway_lists_the_channels_the_bot_is_in() {
+    async fn the_gateway_status_does_not_ask_for_the_bots_channels() {
         let (d, slack, _agent, _clock) = flow_deps("status-bot-channels");
         // What Slack says the bot is a member of
         let (mut b, _fx) = Bridge::for_test(d);
@@ -8008,7 +8007,8 @@ mod tests {
         b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> status")).await;
         settle().await;
         let out = slack.calls().join("\n");
-        assert!(out.contains("*Sessions on this machine* — nothing running"), "{out}");
+        assert!(out.contains("*Sessions on this machine* — none yet"), "{out}");
+        assert!(!out.contains("bot_channels"), "no list of the bot's channels is asked for: {out}");
         assert!(!out.contains("<#C_LAN"), "an idle channel is left out: {out}");
         assert!(!out.contains("C_THEIRS"), "a channel handed to another machine is not ours: {out}");
     }

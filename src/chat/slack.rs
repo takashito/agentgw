@@ -23,6 +23,9 @@ pub struct Api {
     /// seconds, and `conversations.info` is rate-limited: asking Slack each time ran out of quota and
     /// showed the bare id (`#C0…`) instead of the name.
     names: NameCache,
+    /// Links already asked for, by (channel, message ts). A message's link never changes, so `status`
+    /// asks Slack only for messages it has not linked before
+    links: std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
 }
 
 /// Names by id. A name is asked again after `FRESH`; until then, and whenever Slack refuses
@@ -76,6 +79,7 @@ impl Api {
             token: SlackApiToken::new(bot_token.to_string().into()),
             bot_token: bot_token.to_string(),
             names: NameCache::default(),
+            links: Default::default(),
         })
     }
 
@@ -672,6 +676,10 @@ impl Api {
 
     /// Permalink to a message (attached to each thread line of `status`).
     pub async fn get_permalink(&self, channel: &str, ts: &str) -> Result<String, String> {
+        let key = (channel.to_string(), ts.to_string());
+        if let Some(known) = self.links.lock().unwrap().get(&key) {
+            return Ok(known.clone());
+        }
         let req = SlackApiChatGetPermalinkRequest::new(channel.into(), ts.into());
         let res = self
             .client
@@ -679,7 +687,14 @@ impl Api {
             .chat_get_permalink(&req)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(res.permalink.to_string())
+        let link = res.permalink.to_string();
+        let mut links = self.links.lock().unwrap();
+        // A link is a hundred bytes; start over rather than grow without end
+        if links.len() >= 10_000 {
+            links.clear();
+        }
+        links.insert(key, link.clone());
+        Ok(link)
     }
 
     /// Mark the thread's session busy or idle.
