@@ -4118,7 +4118,7 @@ pub fn limited_notice(limited_until_ms: u64) -> String {
 fn limited_notice_at(reset: WallClock, zone: &str) -> String {
     let at = reset.format("%-m/%-d %H:%M");
     crate::t!(
-        "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around {at} {zone} — send yours again after that.",
+        "⏸️ You've reached your Claude Code usage limit. New requests are paused until it comes back around {at} {zone}; send yours again after that.",
         "⏸️ Claude Code の利用上限に達しました。{at} {zone} ごろに戻るまで、新しい依頼は受け付けません。戻った後に、もう一度送ってください。"
     )
 }
@@ -5098,7 +5098,7 @@ mod tests {
         let out = limited_notice_at(tokyo(1_782_635_400_000), "JST"); // 2026-06-28 17:30 JST
         assert_eq!(
             out,
-            "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 6/28 17:30 JST — send yours again after that."
+            "⏸️ You've reached your Claude Code usage limit. New requests are paused until it comes back around 6/28 17:30 JST; send yours again after that."
         );
         // An example where minutes are zero-padded
         let out = limited_notice_at(tokyo(1_785_283_500_000), "JST"); // 2026-07-29 09:05 JST
@@ -5114,7 +5114,7 @@ mod tests {
             let reset = WallClock::parse_reset_epoch_in(text, now, 0).unwrap();
             assert_eq!(
                 limited_notice_at(tokyo_wall(reset), "JST"),
-                "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 11/29 03:09 JST — send yours again after that.",
+                "⏸️ You've reached your Claude Code usage limit. New requests are paused until it comes back around 11/29 03:09 JST; send yours again after that.",
                 "{text}"
             );
         }
@@ -5126,7 +5126,7 @@ mod tests {
         let reset = WallClock::parse_reset_epoch_in("resets 6:09pm (UTC)", 1_795_881_900_000, 0).unwrap();
         assert_eq!(
             limited_notice_at(WallClock::at_offset(reset, -5 * 3_600_000), "EST"),
-            "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 11/28 13:09 EST — send yours again after that."
+            "⏸️ You've reached your Claude Code usage limit. New requests are paused until it comes back around 11/28 13:09 EST; send yours again after that."
         );
     }
 

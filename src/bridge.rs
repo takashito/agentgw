@@ -8401,7 +8401,7 @@ mod tests {
         crate::bridge::thread_lang::scoped_inbound(&m, b.on_inbound(&m)).await;
         settle().await;
         let post = slack.calls().into_iter().find(|c| c.contains("のアカウント")).unwrap_or_else(|| panic!("{:?}", slack.calls()));
-        assert!(post.contains("*default*(標準)\n・まだ `login` していないので"), "{post}");
+        assert!(post.contains("*default*(標準)\n・サインイン: まだです。`login` と送ってサインインしてください\n・それまでは、このマシンにもとからあるサインインで動いています"), "{post}");
         assert!(post.contains("*3dm-eu*"), "{post}");
         assert!(post.contains("・サインイン: 済み\n・使っているチャンネル: なし\n・利用量: 5時間 14%・1週間 15%("), "{post}");
         assert!(post.contains("このチャンネルは `default` を使っています。切り替えるには `account <名前>` と送ってください。"), "{post}");

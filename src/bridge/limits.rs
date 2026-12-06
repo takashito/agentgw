@@ -323,8 +323,8 @@ pub fn held_notice(name: &str, until: u64) -> String {
 /// The thread is told the kept request went to Claude (T13).
 pub fn released_notice() -> String {
     crate::t!(
-        "▶️ The usage limit has reset, so the request kept here has been passed to Claude.",
-        "▶️ 利用上限が戻ったので、預かっていた依頼を Claude に渡しました。"
+        "▶️ Claude Code can be used again, so the request kept here has been passed to Claude.",
+        "▶️ Claude Code が使えるようになったので、預かっていた依頼を Claude に渡しました。"
     )
 }
 

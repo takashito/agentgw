@@ -1856,7 +1856,7 @@ pub(super) fn help_sections(agent: &dyn Agent) -> Vec<(String, Vec<(String, Stri
                 (crate::t!("login [name]", "login [名前]"), crate::t!("sign in to an account (`default` if no name; a new name adds an account)", "アカウントにサインインする(名前が無ければ `default`。新しい名前ならアカウントを足す)")),
                 (crate::t!("logout [name]", "logout [名前]"), crate::t!("sign out and stop the conversations running on that account", "サインアウトして、そのアカウントで動いている会話を止める")),
                 ("account".to_string(), crate::t!("list the accounts: email, sign-in, channels using it, usage", "アカウントの一覧(メール・サインイン・使っているチャンネル・利用量)")),
-                (crate::t!("account <name>", "account <名前>"), crate::t!("new conversations in this channel use that account", "このチャンネルの新しい会話を、そのアカウントで動かす")),
+                (crate::t!("account <name>", "account <名前>"), crate::t!("use that account for new conversations in this channel", "このチャンネルの新しい会話を、そのアカウントで動かす")),
                 ("usage / usg".to_string(), crate::t!("show your Claude subscription usage", "Claude のサブスクリプションの利用量")),
             ],
         ),

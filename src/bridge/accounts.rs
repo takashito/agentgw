@@ -332,20 +332,25 @@ impl Bridge {
                 None => crate::t!("couldn't be read", "読み取れませんでした"),
             };
             let signed_in = a.as_ref().is_some_and(|a| a.logged_in) && !self.accounts.signed_out.contains(name);
+            lines.push(String::new()); // a blank line sets each account apart
             if name == accounts::DEFAULT {
                 if holds {
                     lines.push(crate::t!("*default* (standard) — {email}", "*default*(標準)— {email}"));
                 } else {
                     lines.push(crate::t!("*default* (standard)", "*default*(標準)"));
+                    lines.push(crate::t!(
+                        "{bullet} Sign-in: not yet. Send `login` to sign in",
+                        "{bullet}サインイン: まだです。`login` と送ってサインインしてください"
+                    ));
                     lines.push(if email.is_empty() {
                         crate::t!(
-                            "{bullet} Not signed in with `login` yet, so it uses this machine's existing sign-in. Nothing to do; send `login` only if you want a sign-in separate from the terminal's `claude`.",
-                            "{bullet}まだ `login` していないので、このマシンのこれまでのサインインで動いています。このままで使えます。端末の `claude` と分けてサインインしたい時だけ、`login` と送ってください。"
+                            "{bullet} Until then, it runs on the sign-in this machine already had",
+                            "{bullet}それまでは、このマシンにもとからあるサインインで動いています"
                         )
                     } else {
                         crate::t!(
-                            "{bullet} Not signed in with `login` yet, so it uses this machine's existing sign-in ({email}). Nothing to do; send `login` only if you want a sign-in separate from the terminal's `claude`.",
-                            "{bullet}まだ `login` していないので、このマシンのこれまでのサインイン({email})で動いています。このままで使えます。端末の `claude` と分けてサインインしたい時だけ、`login` と送ってください。"
+                            "{bullet} Until then, it runs on the sign-in this machine already had ({email})",
+                            "{bullet}それまでは、このマシンにもとからあるサインイン({email})で動いています"
                         )
                     });
                     if signed_in {
@@ -359,7 +364,7 @@ impl Bridge {
                 lines.push(format!("*{name}* — {email}"));
             }
             let state = match &a {
-                Some(_) if signed_in => crate::t!("signed in", "済み"),
+                Some(_) if signed_in => crate::t!("done", "済み"),
                 Some(_) => crate::t!("signed out — send `login {name}` to sign in again", "切れています(`login {name}` と送るとサインインし直せます)"),
                 None => crate::t!("couldn't be checked", "確かめられませんでした"),
             };
@@ -382,8 +387,9 @@ impl Bridge {
         let mine = self.channel_account(channel);
         let from = self
             .channel_account_from(channel)
-            .map(|lead| crate::t!(" (chosen in #{lead})", "(#{lead} で決めた物)"))
+            .map(|lead| crate::t!(" (taken over from #{lead})", "(#{lead} の設定を引き継いでいます)"))
             .unwrap_or_default();
+        lines.push(String::new());
         lines.push(crate::t!(
             "This channel uses `{mine}`{from}. To switch, send `account <name>`.",
             "このチャンネルは `{mine}` を使っています{from}。切り替えるには `account <名前>` と送ってください。"
