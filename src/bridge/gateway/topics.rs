@@ -13,6 +13,10 @@
 //! together are longer than Slack allows, the purpose keeps its own text with the tags in front, and
 //! the topic's text is dropped. What both held is kept in `channel-topics.json`.
 //!
+//! **What a person writes in the topic stays**, word for word, in front of the line (`kept_front`):
+//! the gateway only rewrites what it wrote itself. A person who rewrites the topic later keeps their
+//! new text, and the line is put back after it. The topic is read again right before each write.
+//!
 //! Switched by `AGENTGW_CHANNEL_TOPICS` in the gateway's `.env`: unset or `off` (the default), `all`,
 //! or channel ids separated by commas.
 
@@ -122,6 +126,57 @@ pub fn topic_text(purpose: &str, line: &str) -> String {
     }
 }
 
+/// What sits in front of the line in a topic: everything before ` | machine: `, nothing when the
+/// topic is the line alone, the whole topic when it has no line.
+pub fn front(topic: &str) -> &str {
+    let t = topic.trim();
+    match t.find(&format!("{SEP}{MARK}")) {
+        Some(i) => t[..i].trim_end(),
+        None if t.starts_with(MARK) => "",
+        None => t,
+    }
+}
+
+/// The description the gateway itself would put in front (empty for a channel without `role=`).
+fn our_front(purpose: &str, line: &str) -> String {
+    front(&topic_text(purpose, line)).to_string()
+}
+
+/// Whose text is in front of the line now: `Some` = a person's, kept as it is; `None` = ours.
+/// `topic` is the topic as read from Slack. **What a person wrote is never dropped**: the front is
+/// theirs unless it is empty, is the description we would write, or is what we wrote ourselves
+/// (the topic was read before our last write reached it, or only the count changed).
+pub fn kept_front(e: &Entry, topic: &str, purpose: &str, line: &str) -> Option<String> {
+    let now = front(topic);
+    if topic.trim() == e.written.trim() || (!e.written.is_empty() && now == front(&e.written)) {
+        return e.kept.clone();
+    }
+    if now.is_empty() || now == our_front(purpose, line) {
+        return None;
+    }
+    Some(now.to_string())
+}
+
+/// The topic to write: a person's text, then the line; or the channel's description, then the line.
+/// A person's text is never cut: when the two do not fit, the end of the line goes.
+pub fn compose(kept: Option<&str>, purpose: &str, line: &str) -> String {
+    match kept {
+        None => topic_text(purpose, line),
+        Some(h) => {
+            let full = format!("{h}{SEP}{line}");
+            if full.chars().count() <= TOPIC_MAX {
+                return full;
+            }
+            // No room for even the start of the line: the person's text alone
+            if h.chars().count() + SEP.chars().count() + MARK.chars().count() + 20 > TOPIC_MAX {
+                return h.to_string();
+            }
+            let room = TOPIC_MAX.saturating_sub(1);
+            format!("{}…", full.chars().take(room).collect::<String>())
+        }
+    }
+}
+
 /// A channel tag: `key=value`, the key a plain word.
 fn is_tag(word: &str) -> bool {
     word.split_once('=')
@@ -178,6 +233,10 @@ pub struct Entry {
     /// When the old topic was moved to the purpose (or found to need no move). 0 = not yet.
     #[serde(default)]
     pub moved_ms: u64,
+    /// Text a person wrote in front of the line, kept as it is. `None` = the front is ours (the
+    /// channel's description from its purpose, or nothing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
     /// A new line waiting to settle, and since when. Memory only.
     #[serde(skip)]
     pub pending: Option<(String, u64)>,
@@ -266,10 +325,40 @@ impl Fleet {
                     moved_purpose(&topic, &purpose).filter(|to| to != purpose.trim())
                 })
                 .flatten();
-            let line = topic_text(moving.as_deref().unwrap_or(&u.purpose), &line(u));
+            let purpose = moving.clone().unwrap_or_else(|| u.purpose.clone());
+            let bare = line(u);
+            // A person's text in front stays in front. The old topic that moves to the purpose is
+            // not kept here as well: it would show twice
+            let kept = if moving.is_some() { None } else { kept_front(e, &u.topic, &purpose, &bare) };
+            let line = compose(kept.as_deref(), &purpose, &bare);
             if !e.due(&line, now) {
                 continue;
             }
+            // **Read again right before writing**: the list above can be 10 minutes old, and a
+            // person may have rewritten the topic since. Their newest text is what stays in front
+            let (kept, line) = if moving.is_some() {
+                (kept, line)
+            } else {
+                match self.api.channel_info(channel).await {
+                    Ok((_, fresh, _)) => {
+                        let kept = kept_front(e, &fresh, &purpose, &bare);
+                        let line = compose(kept.as_deref(), &purpose, &bare);
+                        if fresh.trim() == line.trim() {
+                            // Already says it (a person put it back, or our write was not yet seen)
+                            e.written = line;
+                            e.kept = kept;
+                            e.pending = None;
+                            self.save_topics(book);
+                            continue;
+                        }
+                        (kept, line)
+                    }
+                    Err(err) => {
+                        rlog("info", &format!("topics: could not read {channel}'s topic before writing: {err}"));
+                        continue;
+                    }
+                }
+            };
             if e.moved_ms == 0 {
                 if let Some(to) = moving {
                     if let Err(err) = self.api.set_channel_purpose(channel, &to).await {
@@ -291,6 +380,7 @@ impl Fleet {
             rlog("info", &format!("topics: {channel} → {line}"));
             e.written = line;
             e.written_ms = now;
+            e.kept = kept;
             e.pending = None;
             // **Written down at once**: a round of 20 channels takes 20 seconds, and an update's
             // restart in the middle of it had the next process write the same topics again
@@ -316,6 +406,7 @@ mod tests {
             account: "work".into(),
             account_from: None,
             purpose: String::new(),
+            topic: String::new(),
             active,
             running_on: Default::default(),
         }
@@ -420,6 +511,37 @@ mod tests {
         // English: the first sentence ends at ". "
         let english = format!("A test channel. {} role=repo", "x".repeat(room));
         assert_eq!(topic_text(&english, &l), format!("A test channel. | {l}"));
+    }
+
+    /// What is in front of the line, and whose it is.
+    #[test]
+    fn a_persons_text_in_front_is_kept_and_ours_is_not() {
+        let l = line(&use_of(true, Some(2)));
+        assert_eq!(front(&format!("A lead. role=lead | {l}")), "A lead. role=lead");
+        assert_eq!(front(&l), "");
+        assert_eq!(front("A lead. role=lead"), "A lead. role=lead");
+        let ours = "agentgw の開発 role=repo team=ops";
+        let e = Entry { written: topic_text(ours, &l), ..Default::default() };
+        // Our own description in front: ours, follows the purpose
+        assert_eq!(kept_front(&e, &e.written, ours, &l), None);
+        // A person's text: kept, word for word
+        let owner = "Owner の窓口 role=cos";
+        assert_eq!(kept_front(&e, owner, "", &l).as_deref(), Some(owner));
+        assert_eq!(kept_front(&e, &format!("{owner} | {l}"), "", &l).as_deref(), Some(owner));
+        // Once kept, our own write of it read back stays theirs
+        let e = Entry { written: compose(Some(owner), "", &l), kept: Some(owner.into()), ..Default::default() };
+        assert_eq!(kept_front(&e, &e.written, "", &l).as_deref(), Some(owner));
+        assert_eq!(kept_front(&e, owner, "", &l).as_deref(), Some(owner), "read before our write reached it");
+        // The line alone, or nothing: ours
+        assert_eq!(kept_front(&Entry::default(), &l, ours, &l), None);
+        assert_eq!(kept_front(&Entry::default(), "", ours, &l), None);
+        // Composed: theirs, then the line; never cut
+        assert_eq!(compose(Some(owner), "", &l), format!("{owner} | {l}"));
+        let long = "あ".repeat(200);
+        let t = compose(Some(&long), "", &l);
+        assert!(t.starts_with(&long) && t.chars().count() == 250 && is_ours(&t), "{t}");
+        let longer = "い".repeat(240);
+        assert_eq!(compose(Some(&longer), "", &l), longer, "no room: their text alone");
     }
 
     /// A purpose that already says what the channel is (`role=`) was written in its final form:
