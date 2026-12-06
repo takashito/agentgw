@@ -292,7 +292,10 @@ impl Fleet {
             e.written = line;
             e.written_ms = now;
             e.pending = None;
-            changed = true;
+            // **Written down at once**: a round of 20 channels takes 20 seconds, and an update's
+            // restart in the middle of it had the next process write the same topics again
+            self.save_topics(book);
+            changed = false;
         }
         if changed {
             self.save_topics(book);

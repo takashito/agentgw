@@ -2411,10 +2411,11 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
         // The list of which account each channel uses: the gateway asks what runs here
         machine::FromRelay::ReadLive { req_id } => {
             let threads = bridge::Threads::load(dir);
-            let alive = |sid: &str| match &agent {
-                Some(agent) => agent.pid_of(None, &crate::agent::SessionId::from(sid.to_string()).window_name()).is_some(),
-                None => false,
-            };
+            // **One window listing for all of them**: asking per conversation ran `tmux list-windows`
+            // once for each of the 1000+ the book holds, and the answer missed the gateway's wait
+            let names: std::collections::HashSet<String> =
+                agent.as_ref().map(|a| a.windows().into_iter().map(|w| w.name).collect()).unwrap_or_default();
+            let alive = |sid: &str| names.contains(&crate::agent::SessionId::from(sid.to_string()).window_name());
             let activity = crate::bridge::gateway::accounts::live_counts(&threads, &alive);
             let _ = up.send(crate::bridge::gateway::link::LinkFrame::ActivityRead { req_id, activity });
         }
