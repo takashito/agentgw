@@ -1242,15 +1242,31 @@ mod tests {
         assert!(!out.contains("Memory"), "{out}");
     }
 
-    /// Prints the head of `status` with this machine's real memory, in both languages, for a person to
-    /// read: `cargo test --lib prints_this_machines_status_head -- --ignored --nocapture`.
+    /// Writes the head of `status` with this machine's real memory and name, in both languages, to
+    /// `target/status-head-{ja,en}.txt` for a person to read or post:
+    /// `scripts/test-clean.sh --lib prints_this_machines_status_head -- --ignored`.
+    /// `target/status-machines.txt` (`name:1,name:0`, 1 = connected) stands in for the gateway's
+    /// machine list.
     #[test]
     #[ignore]
     fn prints_this_machines_status_head() {
-        let r = StatusReport { memory: crate::memory::read(), ..sample_report() };
-        for lang in [crate::i18n::Lang::Ja, crate::i18n::Lang::En] {
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let machines = std::fs::read_to_string(format!("{dir}/target/status-machines.txt"))
+            .unwrap_or_default()
+            .trim()
+            .split(',')
+            .filter_map(|m| m.split_once(':').map(|(n, on)| (n.to_string(), on == "1")))
+            .collect();
+        let r = StatusReport {
+            bridge_version: crate::build_label::LABEL.to_string(),
+            machine: std::fs::read_to_string("/etc/hostname").map(|h| h.trim().to_string()).unwrap_or_default(),
+            role: StatusRole::Gateway { machines },
+            memory: crate::memory::read(),
+            ..sample_report()
+        };
+        for (lang, name) in [(crate::i18n::Lang::Ja, "ja"), (crate::i18n::Lang::En, "en")] {
             let _l = crate::i18n::pin(lang);
-            println!("{}\n", r.render());
+            std::fs::write(format!("{dir}/target/status-head-{name}.txt"), r.render()).unwrap();
         }
     }
 
