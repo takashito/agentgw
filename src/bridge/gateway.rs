@@ -14655,7 +14655,8 @@ mod ask_tests {
         let notice = calls(&r.api).into_iter().find(|c| c.starts_with("post_blocks C1 8.1 ")).expect("the Owner is asked");
         for part in ["の Claude が、Owner の許可を待っています", "何のための作業か: 試験用のサーバーに送る",
                      "許可すると実行されるもの: `curl -X POST http://127.0.0.1:9/` (Bash)",
-                     "Owner に聞く理由: curl は何でも実行する・システムを変える・外へ送る、のどれかができるコマンドです。<#C1> の Claude が見て、Owner に回しました(理由: 送り先は Owner のサーバーで、ほかに方法が無い)。",
+                     "Owner に聞く理由: curl は何でも実行する・システムを変える・外へ送る、のどれかができるコマンドです。\\n",
+                     "ここに届いた経緯: <#C1> の Claude が見て、Owner に回しました(理由: 送り先は Owner のサーバーで、ほかに方法が無い)。",
                      "「許可」か「拒否」を押してください", "30分たつと",
                      "この Claude のスレッドを開く", "\"許可\"", "\"拒否\""] {
             assert!(notice.contains(part), "missing {part}: {notice}");
@@ -14909,6 +14910,7 @@ mod ask_tests {
         r.fleet.on_machine_frame("parent", screen).await;
         let heard: Vec<String> = std::iter::from_fn(|| r.msgs.try_recv().ok()).map(|m| m.text).collect();
         assert_eq!(heard.len(), 1, "one notice, about the new one: {heard:?}");
+        assert!(heard[0].contains("within 3 minutes"), "the time it has left (all of it, here): {}", heard[0]);
         assert!(heard[0].contains("confirmation_id: s1") && heard[0].contains("Only the Owner can allow it"), "not held, and still the Owner's: {}", heard[0]);
         let s1 = r.fleet.perms.lock().unwrap()["s1"].clone();
         assert_eq!((s1.opened_ms, s1.class, s1.hold_until_ms), (opened, crate::bridge::perm_class::Class::Owner, 0));
