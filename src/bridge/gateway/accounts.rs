@@ -469,6 +469,8 @@ mod tests {
         let names: std::collections::HashSet<String> = tmux.rows().into_iter().map(|w| w.name).collect();
         let alive = |sid: &str| names.contains(&crate::agent::SessionId::from(sid.to_string()).window_name());
         let here = live_counts(&threads, &alive);
+        let chosen: BTreeMap<String, String> =
+            serde_json::from_value(dir.read_json_or(FILE, serde_json::json!({}))["channels"].clone()).unwrap_or_default();
         let uses: Vec<ChannelUse> = rows
             .iter()
             .map(|r| {
@@ -483,7 +485,7 @@ mod tests {
                     name: r["name"].as_str().unwrap().into(),
                     online: r["online"].as_bool().unwrap(),
                     folder: r["folder"].as_str().map(str::to_string),
-                    account: "default".into(),
+                    account: chosen.get(&id).cloned().unwrap_or_else(|| "default".into()),
                     account_from: None,
                     active,
                     running_on: Default::default(),
