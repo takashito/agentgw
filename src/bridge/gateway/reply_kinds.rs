@@ -30,7 +30,7 @@ fn is_progress(outcome: &str, kind: &str, needs_human: bool) -> bool {
 }
 
 impl Fleet {
-    fn reply_kinds_mode(&self) -> KindsMode {
+    pub(super) fn reply_kinds_mode(&self) -> KindsMode {
         KindsMode::of(self.setting(&MODE_KEY).as_deref())
     }
 

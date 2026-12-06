@@ -1464,6 +1464,7 @@ impl Bridge {
                 perms: std::sync::Mutex::new(crate::bridge::gateway::perms::load_open(&dir)),
                 stalls: Default::default(),
                 nudges: Default::default(),
+                watched: Default::default(),
                 schedules: Default::default(),
                 boards: std::sync::Mutex::new(crate::bridge::gateway::board::load(&dir)),
             });
