@@ -153,7 +153,7 @@ fn offset_ms_in(tz: &jiff::tz::TimeZone, at: u64) -> i64 {
 }
 
 /// The shown zone's offset at epoch ms `at`.
-fn shown_offset_ms(at: u64) -> i64 {
+pub(crate) fn shown_offset_ms(at: u64) -> i64 {
     offset_ms_in(&shown_zone().1, at)
 }
 

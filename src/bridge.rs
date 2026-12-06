@@ -714,6 +714,7 @@ impl Bridge {
             return;
         }
         self.restarting = true;
+        machine::LEAVING.store(true, std::sync::atomic::Ordering::SeqCst);
         // exit(0) doesn't run Drop — restart alone skips the slack::Thinking guard and
         // **awaits** both set and clear on the spot (fire-and-forget would be killed along with its task by exit)
         if let Some((channel, root_ts)) = req {
@@ -857,6 +858,7 @@ impl Bridge {
     /// (tokio_clients_manager.rs:151-161 — it just logs at debug and doesn't end the process).
     /// signal-hook's registry allows several receivers per signal, so it coexists with this arm.
     async fn shutdown(&mut self, reason: &str) -> ! {
+        machine::LEAVING.store(true, std::sync::atomic::Ordering::SeqCst);
         let ctx = LogCtx::default();
         ctx.info(
             "bridge",
@@ -1452,12 +1454,14 @@ impl Bridge {
                 channel_rows: Default::default(),
                 closed_with: Default::default(),
                 departed: Default::default(),
+                waiting: Default::default(),
+                away: std::sync::Mutex::new(crate::bridge::gateway::away::AwayBook::load(&dir)),
                 offline_told: Default::default(),
                 // Kept in a file, so a restart hands over what was held and does not restart the count
                 held: std::sync::Mutex::new(crate::bridge::gateway::held::HeldBook::load(&dir)),
                 ask_capable: Default::default(),
                 schedule_capable: Default::default(),
-                catch_up: Default::default(),
+                catch_up: crate::bridge::gateway::CatchUp::settling(crate::bridge::gateway::CATCH_UP_SETTLE_MS),
                 resending: Default::default(),
                 joins: Default::default(),
                 admin_waits: Default::default(),
@@ -2139,6 +2143,10 @@ async fn take_build(
     sha256: &str,
 ) -> Result<Option<String>, (String, String)> {
     let named = meta["build"].as_str().unwrap_or("?").to_string();
+    // A process on its way out would be cut off mid-download, and its successor would not know
+    if machine::leaving() {
+        return Err((named, "this machine is restarting; it takes the build once it is back".into()));
+    }
     let build = crate::setup::update::build_for_this_machine(meta).map_err(|why| (named, why))?;
     if build == crate::build_label::LABEL {
         return Ok(None);

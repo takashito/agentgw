@@ -513,6 +513,19 @@ impl FromRelay {
     }
 }
 
+/// This process is on its way out (`shutdown`, or a maintenance restart stepping down). **It does not
+/// dial the gateway again, nor take a build**: a successor is coming up, and what the gateway hands a
+/// process that is leaving is lost with it. Seen 2026-12-07: a machine's old process, killed for
+/// stalling, dialled back during its last seconds, was handed a build, and was cut off mid-download by
+/// its own hard exit; the successor came up on the old build and the update failed 5 minutes later.
+/// A stop owed to one of its threads went the same way, and the successor resumed that thread.
+pub static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process is on its way out ([`LEAVING`]).
+pub fn leaving() -> bool {
+    LEAVING.load(Ordering::SeqCst)
+}
+
 pub struct RelayLink {
     url: String,
     api_token: String,
@@ -556,6 +569,10 @@ impl RelayLink {
                 }
             }
             if self.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            if leaving() {
+                LogCtx::default().info("bridge", "remote link: closed while this process is leaving — not reconnecting (its successor will)");
                 return;
             }
             LogCtx::default().info(

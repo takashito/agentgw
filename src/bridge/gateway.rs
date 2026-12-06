@@ -29,6 +29,7 @@ pub mod nudges;
 pub mod plan_reports;
 pub mod sweep;
 pub mod held;
+pub mod away;
 pub mod schedules;
 pub mod topics;
 
@@ -2914,6 +2915,11 @@ pub struct Fleet {
     /// Machines whose link dropped, and when. Their asks are only given up once they stay away past
     /// [`ASK_OFFLINE_GRACE_MS`] — a restart or an update drops the link for a moment, workers and all intact.
     pub departed: std::sync::Mutex<HashMap<String, u64>>,
+    /// Slack events for a machine that is away for a moment (see [`Fleet::briefly_away`]), in the
+    /// order they came, handed to it when it is back. Memory only.
+    pub waiting: std::sync::Mutex<Vec<Waiting>>,
+    /// The long outages the Owner was told about (see [`away`]). Kept in a file.
+    pub away: std::sync::Mutex<away::AwayBook>,
     /// Asks whose agents were told their machine went offline, by machine: (channel, thread, asking
     /// channel, asking thread). Told again when the machine is back. Memory only.
     pub offline_told: std::sync::Mutex<HashMap<String, Vec<(String, String, String, String)>>>,
@@ -2954,23 +2960,36 @@ pub struct Fleet {
 /// still behind, is not asked again until the gateway runs a newer version or restarts — a release
 /// that cannot be fetched for it must not turn into a machine restarting over and over. Machines a
 /// rollout already tried count as tried too: the ones that failed there were told once already.
+///
+/// **Not the moment it is back.** A machine that just came back has its own restart to finish,
+/// threads to resume and a queue to drain; one that went down because it stalled may go down again
+/// within a minute. An update pushed on top of that restarted it once more, or went to a process
+/// already on its way out (2026-12-07: twice in 40 minutes, both failed). So a machine is caught up
+/// only once it has stayed connected for `settle_ms` ([`CATCH_UP_SETTLE_MS`] in the gateway).
 #[derive(Default)]
 pub struct CatchUp {
     /// What each machine said it runs on the link it has now (its `MachineVersion`): version and
-    /// build. Dropped when the link goes, so a machine is judged on what it says when it is back,
-    /// never on an old record.
-    reported: std::sync::Mutex<HashMap<String, (String, String)>>,
+    /// build, and when it said so. Dropped when the link goes, so a machine is judged on what it says
+    /// when it is back, never on an old record.
+    reported: std::sync::Mutex<HashMap<String, (String, String, u64)>>,
+    /// How long a machine must have stayed connected before it is caught up (0 = at once).
+    settle_ms: u64,
     /// What each machine was already sent to: the gateway's build, or its version when it has none.
     tried: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl CatchUp {
-    /// A machine said what it runs.
-    pub fn reported(&self, id: &str, version: &str, build: &str) {
-        self.reported
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), (version.to_string(), build.to_string()));
+    /// One that waits for a machine to stay connected `settle_ms` before catching it up.
+    pub fn settling(settle_ms: u64) -> Self {
+        Self { settle_ms, ..Default::default() }
+    }
+
+    /// A machine said what it runs, at `now` (ms). A machine says it once per link, so this is when
+    /// its link came up; one said again on the same link keeps the first time.
+    pub fn reported(&self, id: &str, version: &str, build: &str, now: u64) {
+        let mut r = self.reported.lock().unwrap_or_else(|e| e.into_inner());
+        let since = r.get(id).map_or(now, |(_, _, at)| *at);
+        r.insert(id.to_string(), (version.to_string(), build.to_string(), since));
     }
 
     /// A machine's link is gone.
@@ -2992,19 +3011,21 @@ impl CatchUp {
     ///
     /// Behind = an older version, or **the same version on another build** (a deploy it was away for).
     /// **Never one on a newer version**: the fleet does not go down to the gateway.
-    pub fn next(&self, mine: &str, my_build: &str, past: &[String], connected: &[String]) -> Option<(String, String)> {
+    /// **Only one connected for `settle_ms` by `now`** — the others are left for a later look.
+    pub fn next(&self, mine: &str, my_build: &str, past: &[String], connected: &[String], now: u64) -> Option<(String, String)> {
         let goal = if my_build.is_empty() { mine } else { my_build };
         let reported = self.reported.lock().unwrap_or_else(|e| e.into_inner());
         let mut tried = self.tried.lock().unwrap_or_else(|e| e.into_inner());
         let (id, from) = reported
             .iter()
-            .filter(|(id, (v, b))| {
+            .filter(|(id, (v, b, since))| {
                 connected.contains(id)
+                    && now.saturating_sub(*since) >= self.settle_ms
                     && behind(v, b, mine, my_build, past)
                     && tried.get(*id).map(String::as_str) != Some(goal)
             })
             .min_by(|a, b| a.0.cmp(b.0))
-            .map(|(id, (v, b))| (id.clone(), if b.is_empty() { v.clone() } else { b.clone() }))?;
+            .map(|(id, (v, b, _))| (id.clone(), if b.is_empty() { v.clone() } else { b.clone() }))?;
         tried.insert(id.clone(), goal.to_string());
         Some((id, from))
     }
@@ -3173,6 +3194,25 @@ fn asked_line(to: &str, title: &str, link: &str, follow_up: bool) -> String {
         format!("[**{}**]({link})", crate::bridge::asks::link_text(title))
     };
     format!(":outbox_tray: **{label}** {title}")
+}
+
+/// How long a machine that came back behind the gateway must stay connected before it is caught up
+/// ([`CatchUp`]). Longer than a restart and the resumes after it take, and than a stalled machine
+/// took to go down again (about a minute, 2026-12-07).
+pub const CATCH_UP_SETTLE_MS: u64 = 180_000;
+
+/// How long a post for a machine that is away for a moment waits for it before the person is told
+/// it is offline. An update or a restart takes a few seconds (3 seconds, 2026-12-07 03:12 JST): told
+/// "offline" for that, a person reads the machine as down and sends again.
+pub const BRIEF_AWAY_MS: u64 = 60_000;
+
+/// A Slack event waiting for its machine to be back ([`Fleet::waiting`]).
+pub struct Waiting {
+    pub machine: String,
+    /// When it stops waiting and the person is told the machine is offline (ms).
+    pub until: u64,
+    pub name: String,
+    pub event: serde_json::Value,
 }
 
 /// How long a machine may be away before the threads waiting on its asks are told it went offline.
@@ -3475,6 +3515,7 @@ impl Fleet {
         drop(displaced);
         if joined == Joined::New {
             self.presence.lock().await.on_connect(bridge_id);
+            self.long_away_back(bridge_id).await;
         }
         // The first frame on acceptance — the bot token and the current home
         let _ = conn.send(&link::LinkFrame::Ready {
@@ -3485,6 +3526,8 @@ impl Fleet {
             owner: self.owner(),
             system_prompt: crate::system_prompt::load_source(&self.dir),
         });
+        // Posts that waited the few seconds it was away
+        self.hand_waiting(bridge_id);
         // Replies that waited for an asking machine to come back
         self.catch_up_asks().await;
         // Requests held while it was away, and the ones it did not confirm, go now
@@ -3514,6 +3557,8 @@ impl Fleet {
                 .await
                 .on_disconnect(bridge_id, now_ms(), expected);
             self.departed.lock().unwrap_or_else(|e| e.into_inner()).insert(bridge_id.to_string(), now_ms());
+            // When it went away, for a long outage to be told from (`away`), across gateway restarts too
+            self.seen_now(bridge_id).await;
         }
     }
 
@@ -3547,6 +3592,7 @@ impl Fleet {
     pub async fn watch_presence(self: Arc<Self>) {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         let mut n: u64 = 0;
+        let born = now_ms();
         loop {
             tick.tick().await;
             let lines = self.presence.lock().await.due(now_ms());
@@ -3554,10 +3600,14 @@ impl Fleet {
                 self.post_home(&line).await;
             }
             self.asks_check_departed(now_ms()).await;
+            self.expire_waiting(now_ms()).await;
             self.held_expire(now_ms()).await;
             n += 1;
             if n % 5 == 0 {
                 self.send_owner_if_changed();
+            }
+            if n % 30 == 0 && now_ms().saturating_sub(born) >= away::STARTUP_GRACE_MS {
+                self.tell_long_away(now_ms()).await;
             }
         }
     }
@@ -3752,6 +3802,10 @@ impl Fleet {
                         "{name} chan={channel:?} → {bridge_id} FAILED (the link just dropped)"
                     ),
                 );
+                // Just dropped: most likely a restart, back in seconds
+                if self.hold_for_return(&bridge_id, name, raw, true) {
+                    return;
+                }
                 self.cannot_deliver(
                     &ev,
                     &Delivery::offline_notice(&bridge_id, &connected),
@@ -3760,6 +3814,9 @@ impl Fleet {
                 .await;
             }
             Delivery::Offline(bridge_id) => {
+                if self.hold_for_return(&bridge_id, name, raw, false) {
+                    return;
+                }
                 rlog(
                     "info",
                     &format!("{name} chan={channel:?} — its machine \"{bridge_id}\" is offline"),
@@ -3775,6 +3832,118 @@ impl Fleet {
                 "info",
                 &format!("{name} — could not tell which channel this happened in; dropped"),
             ),
+        }
+    }
+
+    /// Tell the Owner about machines normally on that have been away for long ([`away`]).
+    pub(crate) async fn tell_long_away(&self, now: u64) {
+        let access = self.access();
+        let connected = self.links.connected();
+        let seen: Vec<away::Seen> = access
+            .machines
+            .iter()
+            .filter(|(id, _)| **id != self.self_id)
+            .map(|(id, m)| away::Seen { id, triple: &m.triple, last_seen: &m.last_seen, connected: connected.contains(id) })
+            .collect();
+        let listed = std::env::var(away::MAY_SLEEP_ENV).ok();
+        let due = {
+            let mut book = self.away.lock().unwrap_or_else(|e| e.into_inner());
+            let due = away::due(&seen, &mut book, listed.as_deref(), now);
+            if !due.is_empty() {
+                book.save(&self.dir);
+            }
+            due
+        };
+        let routes = access.bridges();
+        for (id, since) in due {
+            let channels: Vec<String> = routes.iter().filter(|(_, m)| **m == id).map(|(c, _)| c.clone()).collect();
+            rlog("info", &format!("{id}: away since {} — telling the Owner", crate::clock::iso8601(since)));
+            self.post_home(&away::away_text(&id, self.owner().as_deref(), since, now, &channels)).await;
+        }
+    }
+
+    /// A machine the Owner was told is away for long is back: say so once, in place of the
+    /// presence line (which would say it a second time).
+    async fn long_away_back(&self, id: &str) {
+        let told = {
+            let mut book = self.away.lock().unwrap_or_else(|e| e.into_inner());
+            let told = book.told.remove(id);
+            if told.is_some() {
+                book.save(&self.dir);
+            }
+            told
+        };
+        let Some(since) = told.and_then(|t| crate::clock::WallClock::parse_iso8601_ms(&t)) else { return };
+        let _ = self.presence.lock().await.take_back(id, true);
+        self.post_home(&away::back_text(id, since, now_ms())).await;
+    }
+
+    /// Whether `machine` is away only for a moment: its link dropped less than [`BRIEF_AWAY_MS`] ago,
+    /// or an update is restarting it right now.
+    fn briefly_away(&self, machine: &str, now: u64) -> bool {
+        let dropped = self.departed.lock().unwrap_or_else(|e| e.into_inner()).get(machine).copied();
+        dropped.is_some_and(|at| now.saturating_sub(at) < BRIEF_AWAY_MS)
+            || self.access().update.is_some_and(|r| r.updating(machine))
+    }
+
+    /// Keep a Slack event for a machine away for a moment (or whose link `just_dropped`), to hand it
+    /// over when the machine is back ([`Self::hand_waiting`]) instead of telling the person it is
+    /// offline. `false` = not away for a moment: answer as before.
+    fn hold_for_return(&self, machine: &str, name: &str, event: &serde_json::Value, just_dropped: bool) -> bool {
+        let now = now_ms();
+        if !just_dropped && !self.briefly_away(machine, now) {
+            return false;
+        }
+        rlog("info", &format!("{name} for {machine}, away for a moment — held until it is back (at most {}s)", BRIEF_AWAY_MS / 1000));
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).push(Waiting {
+            machine: machine.to_string(),
+            until: now + BRIEF_AWAY_MS,
+            name: name.to_string(),
+            event: event.clone(),
+        });
+        true
+    }
+
+    /// `machine` is back: hand it the events kept for it, in the order they came.
+    fn hand_waiting(&self, machine: &str) {
+        let mine: Vec<Waiting> = {
+            let mut w = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            let (mine, rest): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut *w).into_iter().partition(|x| x.machine == machine);
+            *w = rest;
+            mine
+        };
+        if mine.is_empty() {
+            return;
+        }
+        let mut sent = 0;
+        for x in &mine {
+            if self.links.send_to(machine, &link::LinkFrame::Event { name: x.name.clone(), event: x.event.clone() }) {
+                sent += 1;
+            }
+        }
+        rlog("info", &format!("{machine}: back — handed {sent}/{} event(s) held while it was away", mine.len()));
+    }
+
+    /// The events whose machine did not come back in time: the people who wrote them are told it is
+    /// offline, as they would have been at once.
+    async fn expire_waiting(self: &Arc<Self>, now: u64) {
+        let due: Vec<Waiting> = {
+            let mut w = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            let (due, rest): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut *w).into_iter().partition(|x| now >= x.until);
+            *w = rest;
+            due
+        };
+        for x in due {
+            let ev = Event::new(&x.name, &x.event);
+            rlog("info", &format!("{} for {} — it did not come back within {}s; telling it is offline", x.name, x.machine, BRIEF_AWAY_MS / 1000));
+            let connected = self.links.connected();
+            let at = ev.channel().zip(ev.thread().or_else(|| ev.str_at("ts"))).map(|(c, t)| (c.to_string(), t.to_string()));
+            let text = Delivery::offline_notice(&x.machine, &connected);
+            let say = self.cannot_deliver(&ev, &text, "machine offline");
+            match at {
+                Some((c, t)) => crate::bridge::thread_lang::scoped_known(&c, &t, say).await,
+                None => say.await,
+            }
         }
     }
 
@@ -4452,7 +4621,7 @@ impl Fleet {
                 if let Some(line) = back {
                     self.post_home(&line).await;
                 }
-                self.catch_up.reported(&id, &version, &build);
+                self.catch_up.reported(&id, &version, &build, now_ms());
                 {
                     let mut able = self.ask_capable.lock().unwrap_or_else(|e| e.into_inner());
                     if asks {
@@ -4807,7 +4976,7 @@ impl Fleet {
         let fleet = self.fleet_build();
         let my_build = fleet.as_str();
         let past = self.access().last_local.map(|l| l.past).unwrap_or_default();
-        let Some((id, from)) = self.catch_up.next(mine, my_build, &past, &self.links.connected()) else {
+        let Some((id, from)) = self.catch_up.next(mine, my_build, &past, &self.links.connected(), now_ms()) else {
             return;
         };
         let Some(mut r) = self.catch_up_rollout(&id, &from).await else {
@@ -9899,6 +10068,8 @@ mod tests {
             channel_rows: Default::default(),
             closed_with: Default::default(),
             departed: Default::default(),
+            waiting: Default::default(),
+            away: Default::default(),
             offline_told: Default::default(),
             held: Default::default(),
             ask_capable: Default::default(),
@@ -10188,6 +10359,103 @@ mod tests {
         assert!(calls[0].starts_with("post C2 1.1 ") && calls[0].contains("*mac*"), "{calls:?}");
     }
 
+    /// A post for a machine whose link dropped a moment ago (an update restarting it) is not
+    /// answered "offline": it waits, and goes to the machine when it is back. One whose machine
+    /// stays away past the wait is answered as before.
+    #[tokio::test]
+    async fn a_post_for_a_machine_away_for_a_moment_waits_for_it() {
+        let dir = StateDir::at(std::env::temp_dir().join(format!("agentgw-brief-away-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let mut access = Access::default();
+        access.owner = "U_OWNER".into();
+        access.routes.entry("C1".to_string()).or_default().bridge = Some("nuc".into());
+        access.save(&dir).unwrap();
+        let api = Arc::new(crate::chat::fake::FakeChat::default());
+        let (fleet, _rx) = a_fleet_with(dir.clone(), api.clone());
+        *fleet.bot_user_id.lock().await = Some("U_BOT".into());
+        let post = |ts: &str| serde_json::json!({"channel": "C1", "user": "U_OWNER", "text": format!("<@U_BOT> hi {ts}"), "ts": ts});
+
+        // Its link dropped just now (an update)
+        let (c, _) = conn();
+        fleet.links.register("nuc", c.clone());
+        fleet.detach("nuc", &c).await;
+        fleet.on_event("message", &post("5.1")).await;
+        fleet.on_event("message", &post("5.2")).await;
+        assert!(posts(&api).is_empty(), "not told offline: {}", posts(&api));
+
+        // Back: both go to it, in order
+        let (c, mut frames) = conn();
+        fleet.links.register("nuc", c);
+        fleet.hand_waiting("nuc");
+        let got: Vec<String> = std::iter::from_fn(|| frames.try_recv().ok())
+            .filter_map(|f| match link::decode(&f)? {
+                link::LinkFrame::Event { event, .. } => event["ts"].as_str().map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, vec!["5.1".to_string(), "5.2".to_string()]);
+        assert!(posts(&api).is_empty(), "{}", posts(&api));
+
+        // Away again, and not back within the wait: told offline then, not before
+        let c = fleet.links.connected();
+        assert_eq!(c, vec!["nuc".to_string()]);
+        let (c2, _) = conn();
+        fleet.links.register("nuc", c2.clone());
+        fleet.detach("nuc", &c2).await;
+        fleet.on_event("message", &post("5.3")).await;
+        fleet.expire_waiting(now_ms() + BRIEF_AWAY_MS - 5_000).await;
+        assert!(posts(&api).is_empty(), "{}", posts(&api));
+        fleet.expire_waiting(now_ms() + BRIEF_AWAY_MS).await;
+        assert!(posts(&api).contains("*nuc*"), "{}", posts(&api));
+
+        // Long gone: answered at once, as before
+        fleet.departed.lock().unwrap().insert("nuc".into(), now_ms() - BRIEF_AWAY_MS - 1);
+        api.calls.lock().unwrap().clear();
+        *fleet.cooldown.lock().await = Default::default();
+        fleet.on_event("message", &post("5.4")).await;
+        assert!(posts(&api).contains("*nuc*"), "{}", posts(&api));
+    }
+
+    /// A machine normally on that stays away is told to the Owner once, from its record (a gateway
+    /// restart forgets nothing), a sleeping Mac is not, and its return is said once.
+    #[tokio::test]
+    async fn a_long_outage_is_told_to_the_owner_once_and_its_end_too() {
+        let dir = StateDir::at(std::env::temp_dir().join(format!("agentgw-long-away-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let since = now_ms() - away::LONG_AWAY_MS - 1_000;
+        let mut access = Access::default();
+        access.owner = "U_OWNER".into();
+        access.home_channel = Some("C_HOME".into());
+        access.routes.entry("C1".to_string()).or_default().bridge = Some("nuc".into());
+        for (id, triple) in [("nuc", "x86_64-pc-windows-gnullvm"), ("mbp", "aarch64-apple-darwin")] {
+            let m = access.machines.entry(id.to_string()).or_default();
+            m.triple = triple.into();
+            m.last_seen = crate::clock::iso8601(since);
+        }
+        access.save(&dir).unwrap();
+        let api = Arc::new(crate::chat::fake::FakeChat::default());
+        let (fleet, _rx) = a_fleet_with(dir.clone(), api.clone());
+
+        fleet.tell_long_away(now_ms()).await;
+        let said = posts(&api);
+        assert_eq!(said.matches("has been offline").count(), 1, "{said}");
+        assert!(said.contains("<@U_OWNER> *nuc* has been offline for 15 min") && said.contains("<#C1>"), "{said}");
+        assert!(!said.contains("mbp"), "a Mac may sleep: {said}");
+
+        // Again, and after a gateway restart (a new book read from the file): nothing more
+        fleet.tell_long_away(now_ms()).await;
+        *fleet.away.lock().unwrap() = away::AwayBook::load(&dir);
+        fleet.tell_long_away(now_ms()).await;
+        assert_eq!(posts(&api).matches("has been offline").count(), 1, "{}", posts(&api));
+
+        // Back: one line, and the book forgets it
+        let _ = fleet.attach("nuc").await;
+        assert!(posts(&api).contains("*nuc* is connected again after 15 min offline"), "{}", posts(&api));
+        assert!(fleet.away.lock().unwrap().told.is_empty());
+    }
+
     /// **The old records are dropped** (user's decision, 2026-09-30): they were written for every
     /// thread, the bot's or not. A row left empty goes; a row with anything else keeps it.
     #[test]
@@ -10363,29 +10631,48 @@ mod tests {
     fn catch_up_picks_each_machine_behind_once_per_version() {
         let c = CatchUp::default();
         let on = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        c.reported("mac", "0.73.0", "");
-        c.reported("pve", "0.73.2", "");
-        c.reported("win", "0.74.0", "");
-        c.reported("old", "", "");
+        c.reported("mac", "0.73.0", "", 0);
+        c.reported("pve", "0.73.2", "", 0);
+        c.reported("win", "0.74.0", "", 0);
+        c.reported("old", "", "", 0);
         // Away: nothing, and nothing is spent on it
-        assert_eq!(c.next("0.73.2", "", &[], &on(&["pve", "win", "old"])), None);
-        assert_eq!(c.next("0.73.2", "", &[], &on(&["mac", "pve", "win", "old"])), Some(("mac".into(), "0.73.0".into())));
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["pve", "win", "old"]), 0), None);
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["mac", "pve", "win", "old"]), 0), Some(("mac".into(), "0.73.0".into())));
         // Comes back still behind (the update failed): not again for the same version
         c.gone("mac");
-        c.reported("mac", "0.73.0", "");
-        assert_eq!(c.next("0.73.2", "", &[], &on(&["mac", "pve"])), None);
+        c.reported("mac", "0.73.0", "", 0);
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["mac", "pve"]), 0), None);
         // A newer gateway tries again
-        assert_eq!(c.next("0.74.0", "", &[], &on(&["mac", "pve"])), Some(("mac".into(), "0.73.0".into())));
-        assert_eq!(c.next("0.74.0", "", &[], &on(&["mac", "pve"])), Some(("pve".into(), "0.73.2".into())));
+        assert_eq!(c.next("0.74.0", "", &[], &on(&["mac", "pve"]), 0), Some(("mac".into(), "0.73.0".into())));
+        assert_eq!(c.next("0.74.0", "", &[], &on(&["mac", "pve"]), 0), Some(("pve".into(), "0.73.2".into())));
         // A machine a rollout already told counts as tried
         let c = CatchUp::default();
-        c.reported("nuc", "0.73.0", "");
+        c.reported("nuc", "0.73.0", "", 0);
         c.tried("nuc", "0.73.2");
-        assert_eq!(c.next("0.73.2", "", &[], &on(&["nuc"])), None);
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["nuc"]), 0), None);
         // A link that went away leaves nothing to judge it on
-        c.reported("pi", "0.70.0", "");
+        c.reported("pi", "0.70.0", "", 0);
         c.gone("pi");
-        assert_eq!(c.next("0.73.2", "", &[], &on(&["pi"])), None);
+        assert_eq!(c.next("0.73.2", "", &[], &on(&["pi"]), 0), None);
+    }
+
+    /// A machine that just came back is not caught up until it has stayed connected for the settle
+    /// time: one that drops before then starts the wait again, and saying what it runs again on the
+    /// same link does not.
+    #[test]
+    fn catch_up_waits_for_a_machine_to_stay_connected() {
+        let c = CatchUp::settling(CATCH_UP_SETTLE_MS);
+        let on = vec!["nuc".to_string()];
+        c.reported("nuc", "0.73.0", "", 1_000);
+        assert_eq!(c.next("0.73.2", "", &[], &on, 1_000), None, "just back");
+        c.reported("nuc", "0.73.0", "", 1_000 + CATCH_UP_SETTLE_MS - 1);
+        assert_eq!(c.next("0.73.2", "", &[], &on, 1_000 + CATCH_UP_SETTLE_MS - 1), None, "not yet");
+        // Dropped and back: the wait starts over, and nothing was spent on it
+        c.gone("nuc");
+        c.reported("nuc", "0.73.0", "", 1_000 + CATCH_UP_SETTLE_MS);
+        assert_eq!(c.next("0.73.2", "", &[], &on, 1_000 + CATCH_UP_SETTLE_MS), None, "back again");
+        let later = 1_000 + 2 * CATCH_UP_SETTLE_MS;
+        assert_eq!(c.next("0.73.2", "", &[], &on, later), Some(("nuc".into(), "0.73.0".into())));
     }
 
     /// The same version on another build: behind only when the fleet ran that build before (a
@@ -10402,9 +10689,9 @@ mod tests {
         // Tried once per gateway build
         let c = CatchUp::default();
         let on = vec!["mbp".to_string()];
-        c.reported("mbp", "0.80.0", "0.80.0+b646ef8");
-        assert_eq!(c.next("0.80.0", "0.80.0+44a9b05", &past, &on), Some(("mbp".into(), "0.80.0+b646ef8".into())));
-        assert_eq!(c.next("0.80.0", "0.80.0+44a9b05", &past, &on), None);
+        c.reported("mbp", "0.80.0", "0.80.0+b646ef8", 0);
+        assert_eq!(c.next("0.80.0", "0.80.0+44a9b05", &past, &on, 0), Some(("mbp".into(), "0.80.0+b646ef8".into())));
+        assert_eq!(c.next("0.80.0", "0.80.0+44a9b05", &past, &on, 0), None);
     }
 
     /// The list of past builds keeps what each machine was on when a rollout reached it, each once,
@@ -12560,6 +12847,8 @@ mod ask_tests {
             channel_rows: Default::default(),
             closed_with: Default::default(),
             departed: Default::default(),
+            waiting: Default::default(),
+            away: Default::default(),
             offline_told: Default::default(),
             ask_capable: Default::default(),
             schedule_capable: Default::default(),
