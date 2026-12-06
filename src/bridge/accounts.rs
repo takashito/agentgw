@@ -56,6 +56,9 @@ pub struct AccountState {
     /// Conversations to stop because their channel switched account, once they are quiet: their
     /// thread then carries on on the new account with the next message (`account <name>`).
     pub switching: Vec<ThreadKey>,
+    /// The messages handed to a conversation in [`Self::switching`] (still on its old account):
+    /// kept so that, if that account is at its limit, they can be handed again on the new one.
+    pub switch_sent: HashMap<ThreadKey, Vec<crate::chat::InboundMsg>>,
 }
 
 impl Bridge {
@@ -149,6 +152,43 @@ impl Bridge {
     pub(super) fn thread_account(&self, root_ts: &str) -> Result<(String, Option<String>), String> {
         let name = self.threads.get(root_ts).and_then(|e| e.account.clone()).unwrap_or_else(|| accounts::DEFAULT.to_string());
         self.account_dir(&name).map(|d| (name, d)).map_err(|n| signed_out_notice(&n))
+    }
+
+    /// The account thread `root_ts`'s conversation **really runs on** now: the one whose config
+    /// folder its process has (read from the process where it can be, else the folder it was
+    /// started with). Not the thread's record alone: switching the channel rewrites the record at
+    /// once, while the running conversation stays on the old account until it is stopped. Falls
+    /// back to the record when no account has that folder.
+    pub(super) fn running_account(&self, root_ts: &str) -> String {
+        let Some(e) = self.threads.get(root_ts) else { return accounts::DEFAULT.to_string() };
+        let recorded = e.account.clone().unwrap_or_else(|| accounts::DEFAULT.to_string());
+        let mut has = e.config_dir.clone();
+        if let Some(sid) = e.agent_id.as_deref() {
+            let name = SessionId::from(sid.to_string()).window_name();
+            if let Some(pid) = self.deps.agent.pid_of(self.workers.window_of(sid).as_deref(), &name)
+                && let Some(real) = self.deps.agent.config_dir_of(pid)
+            {
+                has = real;
+            }
+        }
+        if self.account_dir(&recorded).ok().as_ref() == Some(&has) {
+            return recorded;
+        }
+        let mut names = accounts::names(self.deps.dir.path(), &self.access.owner);
+        if !names.iter().any(|n| n == accounts::DEFAULT) {
+            names.insert(0, accounts::DEFAULT.to_string());
+        }
+        names.into_iter().find(|n| self.account_dir(n).ok().as_ref() == Some(&has)).unwrap_or(recorded)
+    }
+
+    /// Whether thread `key`'s conversation (one in [`AccountState::switching`]) is still running on
+    /// the account its channel switched away from, and that account is at its limit: it can do
+    /// nothing more there, so it is stopped at once and its requests go to the new account.
+    pub(super) fn switched_off_a_limit(&self, key: &ThreadKey) -> bool {
+        let root = key.split().1.unwrap_or_default();
+        let running = self.running_account(&root);
+        let recorded = self.threads.get(&root).and_then(|e| e.account.clone()).unwrap_or_else(|| accounts::DEFAULT.to_string());
+        running != recorded && self.limit_of(&running) > self.deps.clock.now_ms()
     }
 
     /// Writes down the account thread `root_ts`'s conversation started on (`default` is left
@@ -591,15 +631,44 @@ impl Bridge {
                 || self.workers.is_starting(&sid)
                 || !self.ledger.pending(&key).is_empty()
                 || waiting.contains(&key);
-            if busy {
+            // On an account at its limit it will never be quiet in a useful way (its turn fails, the
+            // answer it owes never comes): stop it now, so its requests run on the new account
+            let at_limit = self.switched_off_a_limit(&key);
+            if busy && !at_limit {
                 self.accounts.switching.push(key);
                 continue;
             }
+            if at_limit {
+                self.requeue_switched(&key);
+            }
+            self.accounts.switch_sent.remove(&key);
             let account = self.threads.get(&root).and_then(|e| e.account.clone()).unwrap_or_else(|| accounts::DEFAULT.to_string());
+            let why = if at_limit { format!("its old account {} is at its limit", self.running_account(&root)) } else { "it is quiet".to_string() };
             LogCtx { session_id: Some(sid.clone()), thread_key: Some(key.clone()) }
-                .info("bridge", &format!("account: stopping {key} — its channel switched to {account}; the next message carries it on there"));
+                .info("bridge", &format!("account: stopping {key} ({why}) — its channel switched to {account}; the next message carries it on there"));
             self.terminate(&key, Some(&sid), None).await;
         }
+        let still = &self.accounts.switching;
+        self.accounts.switch_sent.retain(|k, _| still.contains(k));
+    }
+
+    /// Before stopping a conversation left on an account at its limit: the messages it was handed
+    /// since the switch and has not answered are kept again, under that old account, so the next
+    /// tick hands them to the thread's new account (`release_held`).
+    pub(super) fn requeue_switched(&mut self, key: &ThreadKey) {
+        let Some(sent) = self.accounts.switch_sent.remove(key) else { return };
+        let pending = self.ledger.pending(key);
+        let root = key.split().1.unwrap_or_default();
+        let old = self.running_account(&root);
+        let mut ids = Vec::new();
+        for msg in sent.into_iter().filter(|m| pending.contains(&m.ts)) {
+            LogCtx { session_id: None, thread_key: Some(key.clone()) }
+                .info("bridge", &format!("account: {old} is at its limit — keeping msg={} to hand to the thread's new account", msg.ts));
+            ids.push(msg.ts.clone());
+            self.hold(&old, self.deps.clock.now_ms(), msg);
+        }
+        // Handed again later: no longer owed by this conversation
+        self.ledger.disposed(key, &ids);
     }
 
     /// `account <name>` on a Bridge with no gateway: the choice is kept in this state directory.

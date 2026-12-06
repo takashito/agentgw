@@ -73,16 +73,31 @@ impl Bridge {
     pub(super) fn limit_gate(&mut self, msg: &InboundMsg, key: &ThreadKey, root_ts: &str) -> bool {
         let account = self.message_account(&msg.channel, root_ts);
         let (now, until) = (self.deps.clock.now_ms(), self.limit_of(&account));
-        if now >= until {
-            return false;
-        }
         let plain = msg.reaction.is_none() && msg.deleted_ts.is_none() && msg.edited.is_none();
         let ctx = LogCtx { session_id: None, thread_key: Some(key.clone()) };
+        if now >= until {
+            if !self.accounts.switching.contains(key) {
+                return false;
+            }
+            // The channel switched, but this thread's conversation still runs on the old account
+            if plain && self.switched_off_a_limit(key) {
+                // That account is at its limit: handing it there fails. Kept for a moment instead,
+                // and handed to the new account once the old conversation is stopped (next tick)
+                let old = self.running_account(root_ts);
+                ctx.info("bridge", &format!("usage limit: {key} still runs on {old}, which is at its limit — keeping msg={} for {account}", msg.ts));
+                self.hold(&old, now, msg.clone());
+                return true;
+            }
+            // Remembered, in case the old account turns out to be at its limit on this turn
+            let sent = self.accounts.switch_sent.entry(key.clone()).or_default();
+            if plain && sent.len() < 20 {
+                sent.push(msg.clone());
+            }
+            return false;
+        }
         if plain && until - now <= HOLD_MAX_MS {
-            self.load_held();
             ctx.info("bridge", &format!("usage limit: {account} is at its limit until {until} — keeping msg={} until then", msg.ts));
-            self.accounts.held.push(Held { account: account.clone(), until_ms: until, held_at_ms: now, msg: msg.clone() });
-            self.save_held();
+            self.hold(&account, until, msg.clone());
             self.limit_dm(&account, until, Some(&msg.channel));
             self.post(&msg.channel, root_ts, held_notice(&account, until), key);
             return true;
@@ -95,6 +110,15 @@ impl Bridge {
         }
         self.post(&msg.channel, root_ts, super::turn::limited_notice(until), key);
         true
+    }
+
+    /// Keeps `msg` for `account`, to be handed to Claude at `until` or as soon as its thread runs on
+    /// another account that is not at its limit (`release_held`).
+    pub(super) fn hold(&mut self, account: &str, until: u64, msg: InboundMsg) {
+        self.load_held();
+        let now = self.deps.clock.now_ms();
+        self.accounts.held.push(Held { account: account.to_string(), until_ms: until, held_at_ms: now, msg });
+        self.save_held();
     }
 
     fn load_held(&mut self) {
@@ -121,9 +145,22 @@ impl Bridge {
             return;
         }
         let now = self.deps.clock.now_ms();
+        // Due at its account's reset, or as soon as its thread would run on another account that is
+        // not at its limit (the channel switched). Not while the thread's conversation is still
+        // running on the old account: it is stopped first, so the request starts on the new one
         let due: Vec<Held> = {
-            let (due, keep): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.accounts.held).into_iter().partition(|h| now >= h.until_ms);
-            self.accounts.held = keep;
+            let mut due = Vec::new();
+            for h in std::mem::take(&mut self.accounts.held) {
+                let root = h.msg.thread_ts.clone().unwrap_or_else(|| h.msg.ts.clone());
+                let key = ThreadKey::new(&h.msg.channel, &root);
+                let current = self.message_account(&h.msg.channel, &root);
+                let moved = current != h.account && self.limit_of(&current) <= now;
+                if (now >= h.until_ms || moved) && !self.accounts.switching.contains(&key) {
+                    due.push(h);
+                } else {
+                    self.accounts.held.push(h);
+                }
+            }
             due
         };
         if due.is_empty() {
@@ -134,6 +171,13 @@ impl Bridge {
             let root_ts = h.msg.thread_ts.clone().unwrap_or_else(|| h.msg.ts.clone());
             let key = ThreadKey::new(&h.msg.channel, &root_ts);
             let ctx = LogCtx { session_id: None, thread_key: Some(key.clone()) };
+            // The account it runs on now: the channel may have switched since it was kept
+            let current = self.message_account(&h.msg.channel, &root_ts);
+            let switched = current != h.account;
+            if switched {
+                ctx.info("bridge", &format!("usage limit: msg={} was kept for {}; its thread runs on {current} now", h.msg.ts, h.account));
+                h.account = current.clone();
+            }
             let until = self.limit_of(&h.account);
             if now < until {
                 if until.saturating_sub(h.held_at_ms) <= HOLD_MAX_MS {
@@ -149,7 +193,7 @@ impl Bridge {
                 continue;
             }
             ctx.info("bridge", &format!("usage limit: {} is back — handing msg={} to Claude", h.account, h.msg.ts));
-            let text = crate::bridge::thread_lang::scoped(&h.msg.channel, &root_ts, async { released_notice() }).await;
+            let text = crate::bridge::thread_lang::scoped(&h.msg.channel, &root_ts, async { if switched { switched_notice(&current) } else { released_notice() } }).await;
             self.post(&h.msg.channel, &root_ts, text, &key);
             self.accounts.releasing = Some(super::inbound::dedup_key(&h.msg));
             let msg = h.msg.clone();
@@ -331,6 +375,14 @@ pub fn released_notice() -> String {
     crate::t!(
         "▶️ Claude Code can be used again, so the request kept here has been passed to Claude.",
         "▶️ Claude Code が使えるようになったので、預かっていた依頼を Claude に渡しました。"
+    )
+}
+
+/// The thread is told the kept request went to Claude on the account its channel switched to.
+pub fn switched_notice(name: &str) -> String {
+    crate::t!(
+        "▶️ This channel now uses `{name}`, so the request kept here has been passed to Claude on `{name}`.",
+        "▶️ このチャンネルが `{name}` に切り替わったので、預かっていた依頼を `{name}` の Claude に渡しました。"
     )
 }
 
