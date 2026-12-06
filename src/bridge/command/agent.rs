@@ -374,7 +374,7 @@ impl Bridge {
         );
         let thinking = self.presence_hold(&key, Reason::Command("context"));
         let agent = self.deps.agent.clone();
-        tokio::spawn(async move {
+        crate::i18n::spawn(async move {
             let _thinking = thinking; // Drop = clear (goes away even if the probe fails)
             let ctx = LogCtx {
                 session_id: Some(sid),
@@ -448,7 +448,7 @@ impl Bridge {
         let dir = self.account_dir(&account).ok().flatten();
         let named = account != crate::accounts::DEFAULT
             || crate::accounts::names(self.deps.dir.path(), &self.access.owner).iter().any(|n| n != crate::accounts::DEFAULT);
-        tokio::spawn(async move {
+        crate::i18n::spawn(async move {
             let _thinking = thinking; // Drop = clear
             let ctx = LogCtx {
                 session_id: None,
@@ -577,7 +577,7 @@ impl Bridge {
         // An earlier version set "thinking" here and re-set it each tick with the seconds.
         // The progress checklist (the sticky that run_compact posts and keeps editing) already shows
         // the same thing, so a shimmer on top was judged redundant (**not a porting omission**).
-        tokio::spawn(Self::run_compact(api, self.deps.agent.clone(), channel, root, key, target, sid));
+        crate::i18n::spawn(Self::run_compact(api, self.deps.agent.clone(), channel, root, key, target, sid));
     }
 
     /// `model`. With a name, types
@@ -616,7 +616,7 @@ impl Bridge {
         );
         let thinking = self.presence_hold(&key, Reason::Command("model"));
         let agent = self.deps.agent.clone();
-        tokio::spawn(async move {
+        crate::i18n::spawn(async move {
             let _thinking = thinking; // Drop = clear (goes away even if the TUI never confirms)
             let ctx = LogCtx {
                 session_id: Some(sid),
@@ -731,7 +731,7 @@ impl Bridge {
         );
         // Bare `effort` only reads the current value — no status is shown
         let Some(level) = level else {
-            tokio::spawn(Self::run_effort_show(
+            crate::i18n::spawn(Self::run_effort_show(
                 api,
                 self.deps.agent.clone(),
                 channel,
@@ -744,7 +744,7 @@ impl Bridge {
         };
         let thinking = self.presence_hold(&key, Reason::Command("effort"));
         let agent = self.deps.agent.clone();
-        tokio::spawn(async move {
+        crate::i18n::spawn(async move {
             let _thinking = thinking; // Drop = clear
             let ctx = LogCtx {
                 session_id: Some(sid),
@@ -804,7 +804,7 @@ impl Bridge {
         );
         let thinking = self.presence_hold(&key, Reason::Command("mode"));
         let agent = self.deps.agent.clone();
-        tokio::spawn(async move {
+        crate::i18n::spawn(async move {
             let _thinking = thinking; // Drop = clear
             let done = agent.set_mode(&target, &name, &key, &ctx).await == Some(true);
             let out = if done {
@@ -1051,7 +1051,7 @@ impl Bridge {
         let thinking = self.presence_hold(&ThreadKey::new(&channel, &reply_ts), Reason::Command("login"));
         let agent = self.deps.agent.clone();
         let machine = self.machine_name.clone();
-        tokio::spawn(async move {
+        crate::i18n::spawn(async move {
             let _thinking = thinking; // Drop = clear, whichever path exits
             let ctx = LogCtx::default();
             let started = agent.login_begin_as(&home, folder.as_ref().map(|(_, d)| d.as_str()));
@@ -1131,7 +1131,7 @@ impl Bridge {
         // login_start's guard dropped once the URL was shown, so set it again here
         let thinking = self.presence_hold(&ThreadKey::new(&channel, &reply_ts), Reason::Command("code"));
         let agent = self.deps.agent.clone();
-        tokio::spawn(async move {
+        crate::i18n::spawn(async move {
             let _thinking = thinking; // Drop = clear
             let ctx = LogCtx::default();
             let mut outcome = "timeout";
@@ -1258,7 +1258,7 @@ impl Bridge {
         if folder.is_some() {
             self.on_account_signed_in(crate::accounts::DEFAULT, false, String::new());
         }
-        tokio::spawn(async move {
+        crate::i18n::spawn(async move {
             let _thinking = thinking; // Drop = clear
             let ctx = LogCtx::default();
             ctx.info("bridge", "logout: signing out (claude auth logout)");
@@ -1307,7 +1307,7 @@ impl Bridge {
             return;
         }
         let (agent, tx) = (self.deps.agent.clone(), self.probe_tx.clone());
-        tokio::spawn(async move {
+        crate::i18n::spawn(async move {
             let answer = agent.signed_in().await;
             let _ = tx.send(crate::bridge::ProbeDone::SignIn(answer)).await;
         });

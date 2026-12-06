@@ -8348,6 +8348,66 @@ mod tests {
         assert!(slack.calls().iter().any(|c| c.contains(said)), "{:?}", slack.calls());
     }
 
+    /// Every text the account commands post goes by the thread's language, including what `login`
+    /// posts from a task of its own while it waits for the URL and the code. (Seen 2026-12-06: in a
+    /// Japanese thread `account` answered in Japanese, and `login` posted its link and its "signed in"
+    /// in English.)
+    #[tokio::test]
+    async fn every_account_text_is_in_the_threads_language() {
+        let (d, slack, agent, _clock) = flow_deps("account-texts-lang");
+        *agent.signed_in.lock().unwrap() = Some(Some(false));
+        let eu = crate::accounts::folder(d.dir.path(), "U_OWNER", "3dm-eu");
+        std::fs::create_dir_all(&eu).unwrap();
+        crate::accounts::mark_signed_in(&eu);
+        let (mut b, mut fx) = Bridge::for_test(d);
+        let root = "1782000001.000100";
+        crate::bridge::thread_lang::set("C1", root, crate::i18n::Lang::Ja);
+        let mut n = 1;
+        let mut said = |text: &str| {
+            n += 1;
+            let mut m = channel_msg(&format!("17820000{n:02}.000100"), "U_OWNER", text);
+            if n > 2 {
+                m.thread_ts = Some(root.into());
+            } else {
+                m.ts = root.into();
+            }
+            m
+        };
+        let mut msgs = vec![said("<@U_BOT> login")];
+        msgs.push(said("abc-123#xyz")); // the code pasted after the link
+        for t in ["account", "account 3dm-eu", "account default", "account nope", "account BAD", "login BAD", "logout 3dm-eu"] {
+            msgs.push(said(t));
+        }
+        let posts = |slack: &FakeChat| slack.calls().into_iter().filter(|c| c.starts_with("post ")).collect::<Vec<_>>();
+        for m in &msgs {
+            crate::bridge::thread_lang::scoped_inbound(m, b.on_inbound(m)).await;
+            settle().await;
+            if m.text.ends_with("login") || m.text.contains('#') {
+                // `login` posts from its own task, after polling the sign-in screen once a second
+                let before = posts(&slack).len();
+                for _ in 0..50 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if posts(&slack).len() > before {
+                        break;
+                    }
+                }
+            }
+            // What the commands hand back to the receive loop is said there, in the thread's language
+            while let Ok(f) = fx.try_recv() {
+                let key = f.thread_key();
+                crate::bridge::thread_lang::scoped_key(key.as_ref(), b.on_cmd_fx(f)).await;
+            }
+            settle().await;
+        }
+        let posts = posts(&slack);
+        for want in ["サインインします", "サインインしました", "のアカウント", "3dm-eu", "`nope` というアカウントはありません", "アカウントの名前に使えるのは", "サインアウトしました"] {
+            assert!(posts.iter().any(|p| p.contains(want)), "{want}: {posts:#?}");
+        }
+        let japanese = |p: &str| p.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c));
+        let english: Vec<_> = posts.iter().filter(|p| !japanese(p)).collect();
+        assert!(english.is_empty(), "posted in English: {english:#?}");
+    }
+
     /// `logout` signs this machine's Claude Code out; the Owner stays, so later messages and `login`
     /// are still served. (Seen 2026-11-28: clearing it made everything drop as `no-owner`.)
     #[tokio::test]

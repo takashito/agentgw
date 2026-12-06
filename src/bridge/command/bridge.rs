@@ -172,7 +172,7 @@ impl Bridge {
         let thinking =
             self.presence_hold(&key, Reason::Command("status"));
         let (slack, clock) = (self.deps.slack.clone(), self.deps.clock.clone());
-        tokio::spawn(async move {
+        crate::i18n::spawn(async move {
             let _thinking = thinking; // Drop = clear. It goes away whichever path exits
             let ctx = LogCtx {
                 session_id: None,

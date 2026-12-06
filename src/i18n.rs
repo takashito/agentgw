@@ -89,6 +89,17 @@ pub async fn scoped<F: std::future::Future>(l: Lang, f: F) -> F::Output {
     SCOPE.scope(l, f).await
 }
 
+/// `tokio::spawn` that keeps speaking the language of the task spawning it. A command that posts
+/// from a task of its own (`login` waits for the URL and the code there) would otherwise say it in
+/// English, whatever its thread is in.
+pub fn spawn<F>(f: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(scoped(lang(), f))
+}
+
 /// Run the synchronous `f` speaking `l`.
 pub fn with<R>(l: Lang, f: impl FnOnce() -> R) -> R {
     let _p = pin(l);
