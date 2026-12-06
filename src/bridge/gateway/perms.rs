@@ -156,6 +156,149 @@ fn screen_lines(input: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What a confirmation read off the screen does, sorted out of its lines for the Owner's notice.
+/// The screen's own words ("Bash command", "Reads outside the working directories are blocked
+/// (permissions.…)") are English setting names the Owner cannot judge by (2026-12-06, OPS-147):
+/// the notice says what it is for, what runs or what it reads, and what allowing does, in words.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct ScreenAsk {
+    /// What the call is for, in the agent's own words (the line under the screen's heading)
+    pub purpose: Option<String>,
+    /// What the call does: run a command, read, write or open a URL
+    pub kind: ScreenKind,
+    /// The command, or the file or URL, as the screen shows it
+    pub target: Option<String>,
+    /// The screen's heading says it reads outside the work folder
+    pub reads_outside: bool,
+    /// Whole paths in the command or the file (the folder it reads)
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Clone, Copy)]
+pub(crate) enum ScreenKind {
+    Run,
+    Read,
+    Write,
+    Url,
+    #[default]
+    Unknown,
+}
+
+/// A line that reads as a command rather than as words: shell signs, a path, a flag.
+fn looks_like_command(l: &str) -> bool {
+    l.contains(['/', '\\', ';', '|', '$', '=', '&', '>', '<', '\'', '"', '*', '`']) || l.contains(" -")
+}
+
+/// Whole paths named in a command (`/…` or `~/…`), in order, without repeats.
+fn whole_paths(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tok in s.split(|c: char| c.is_whitespace() || ";|&<>'\"(),=".contains(c)) {
+        let t = tok.trim_end_matches([':', '.', ',']);
+        if (t.starts_with('/') || t.starts_with("~/")) && t.len() > 1 && !t.contains('$') && t != "/dev/null" && !out.iter().any(|o| o == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+pub(crate) fn screen_ask(input: &serde_json::Value, title: &str) -> ScreenAsk {
+    let mut a = ScreenAsk { reads_outside: title.starts_with("Reads outside the working directories"), ..Default::default() };
+    let mut rest: Vec<String> = Vec::new();
+    for l in screen_lines(input) {
+        let l = l.trim().to_string();
+        // The screen's heading for the kind of call ("Bash command", "Read file")
+        let words: Vec<&str> = l.split(' ').collect();
+        if words.len() == 2 && words[0].chars().next().is_some_and(|c| c.is_ascii_uppercase()) && words[0].chars().all(|c| c.is_ascii_alphabetic()) {
+            let kind = match (words[0], words[1]) {
+                (_, "command") => Some(ScreenKind::Run),
+                ("Read", "file") => Some(ScreenKind::Read),
+                ("Edit" | "Write" | "Create", "file") => Some(ScreenKind::Write),
+                _ => None,
+            };
+            if let Some(k) = kind {
+                a.kind = k;
+                continue;
+            }
+        }
+        if l == "Fetch" {
+            a.kind = ScreenKind::Url;
+            continue;
+        }
+        // A tool's call as the screen writes it: `Read(/path)`
+        if let Some((tool, arg)) = l.strip_suffix(')').and_then(|s| s.split_once('(')) {
+            let kind = match tool {
+                "Read" | "Grep" | "Glob" | "LS" => Some(ScreenKind::Read),
+                "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => Some(ScreenKind::Write),
+                "WebFetch" | "Fetch" => Some(ScreenKind::Url),
+                _ => None,
+            };
+            if let Some(k) = kind {
+                a.kind = k;
+                a.target = Some(arg.to_string());
+                continue;
+            }
+        }
+        rest.push(l);
+    }
+    // The command (or file) is the line that reads as one; the purpose is the line in words
+    for l in rest {
+        if a.target.is_none() && looks_like_command(&l) {
+            a.target = Some(l);
+        } else if a.purpose.is_none() && !looks_like_command(&l) {
+            a.purpose = Some(l);
+        }
+    }
+    if a.kind == ScreenKind::Unknown && a.target.is_some() {
+        a.kind = ScreenKind::Run;
+    }
+    if let Some(t) = &a.target {
+        a.paths = whole_paths(t);
+    }
+    a
+}
+
+/// The lines of the Owner's notice for a confirmation read off the screen: what it is for (when
+/// the call's own description is not already said), what runs or what it touches, and what
+/// allowing does, in the language in scope.
+fn screen_notice_lines(a: &ScreenAsk, purpose_said: bool) -> String {
+    let mut out = String::new();
+    if let (Some(d), false) = (&a.purpose, purpose_said) {
+        let d = d.replace('`', "'");
+        out.push_str(&crate::t!("\u{2022} What it is for: {d}\n", "\u{2022} 何のための作業か: {d}\n"));
+    }
+    let code = |s: &str| format!("`{}` ", s.replace('`', "'"));
+    let paths = a.paths.iter().map(|p| code(p)).collect::<Vec<_>>();
+    let (paths_en, paths_ja) = (paths.join("and "), paths.join("・"));
+    let target = a.target.as_deref().map(code).unwrap_or_default();
+    let effect = match (a.kind, a.reads_outside) {
+        (ScreenKind::Run, outside) => {
+            out.push_str(&crate::t!("\u{2022} The command it runs: {target}\n", "\u{2022} 流すコマンド: {target}\n"));
+            match (outside, paths.is_empty()) {
+                (true, false) => crate::t!(
+                    "it runs this command once, and reads {paths_en}outside its work folder",
+                    "このコマンドを1回だけ流し、作業フォルダの外にある {paths_ja}を読みます"
+                ),
+                (true, true) => crate::t!(
+                    "it runs this command once, and reads outside its work folder",
+                    "このコマンドを1回だけ流し、作業フォルダの外を読みます"
+                ),
+                _ => crate::t!("it runs this command once", "このコマンドを1回だけ流します"),
+            }
+        }
+        (ScreenKind::Read, true) => crate::t!("it reads {target}outside its work folder", "作業フォルダの外にある {target}を読みます"),
+        (ScreenKind::Read, false) => crate::t!("it reads {target}", "{target}を読みます"),
+        (ScreenKind::Write, true) => crate::t!("it writes to {target}outside its work folder", "作業フォルダの外にある {target}に書き込みます"),
+        (ScreenKind::Write, false) => crate::t!("it writes to {target}", "{target}に書き込みます"),
+        (ScreenKind::Url, _) => crate::t!("it opens {target}", "{target}を開きます"),
+        (ScreenKind::Unknown, _) => crate::t!(
+            "it answers Yes to the confirmation on Claude Code's screen. This Claude's thread shows what it is",
+            "Claude Code の画面の確認に「はい」と答えます。中身は、この Claude のスレッドで見られます"
+        ),
+    };
+    out.push_str(&crate::t!("\u{2022} If you allow: {effect}", "\u{2022} 許可すると: {effect}"));
+    out
+}
+
 /// The command whole, secrets masked, for the asking agent to read before it decides.
 fn whole_command(input: &serde_json::Value) -> Option<String> {
     let c = input.get("command").and_then(|v| v.as_str())?;
@@ -628,23 +771,10 @@ impl Fleet {
                 .map(|d| crate::t!("\u{2022} What it is for: {d}\n", "\u{2022} 何のための作業か: {d}\n"))
                 .unwrap_or_default();
             let doing = if tool.is_empty() {
-                // **Which call, and what for**: the first line alone ("Reads outside the working
-                // directories are blocked") names no folder (2026-12-06)
-                let lines = screen_lines(&p.input);
-                let what = if lines.is_empty() {
-                    String::new()
-                } else {
-                    let list: String = lines.iter().map(|l| format!("\n    \u{25e6} `{l}` ")).collect();
-                    crate::t!(
-                        "\u{2022} What it wants to do (as Claude Code's screen shows it):{list}\n",
-                        "\u{2022} しようとしていること(Claude Code の画面のまま):{list}\n"
-                    )
-                };
-                let answer = crate::t!(
-                    "\u{2022} If you allow: it answers \u{201c}Yes\u{201d} to the confirmation on Claude Code's screen: \u{201c}{shown}\u{201d}",
-                    "\u{2022} 許可すると: Claude Code の画面の確認「{shown}」に「はい」と答えます"
-                );
-                format!("{what}{answer}")
+                // **What it does, in words**: the screen's own lines ("Bash command", "Reads outside
+                // the working directories are blocked (permissions.…)") are English setting names
+                // the Owner cannot judge by (2026-12-06, OPS-147)
+                screen_notice_lines(&screen_ask(&p.input, shown), !purpose.is_empty())
             } else {
                 // **A space after the closing backtick**: a full-width bracket right after it let
                 // Slack stretch a URL in the command past the backtick and break the code span
@@ -1135,6 +1265,42 @@ mod tests {
         assert_eq!(left_words(61_000), "2 minutes");
         assert_eq!(left_words(57_000), "a minute");
         assert_eq!(left_words(0), "a minute");
+    }
+
+    /// The screen's lines are sorted into what it is for, what runs and what it reads; the
+    /// screen's own headings are not kept (the Owner's notice of 2026-12-06 18:59 JST showed them).
+    #[test]
+    fn a_screens_lines_are_sorted_into_purpose_command_and_place() {
+        let outside = "Reads outside the working directories are blocked (permissions.blockReadsOutsideWorkingDirectories).";
+        // The real screen: relative paths, so no whole path to name
+        let a = screen_ask(
+            &serde_json::json!({"screen": ["Bash command", "agentgw が起動時に渡す設定の作り方を読む", "sed -n 1640,1675p src/bridge.rs; sed -n 225,245p src/bridge/perm_class.rs"]}),
+            outside,
+        );
+        assert_eq!(a.kind, ScreenKind::Run);
+        assert_eq!(a.purpose.as_deref(), Some("agentgw が起動時に渡す設定の作り方を読む"));
+        assert_eq!(a.target.as_deref(), Some("sed -n 1640,1675p src/bridge.rs; sed -n 225,245p src/bridge/perm_class.rs"));
+        assert!(a.reads_outside && a.paths.is_empty(), "{a:?}");
+        // The command before its purpose, with whole paths
+        let b = screen_ask(&serde_json::json!({"screen": ["Bash command", "d=/mnt/dev/agentgw; head -3 /mnt/dev/agentgw/README.md >/dev/null", "Read the first 3 lines"]}), outside);
+        assert_eq!(b.purpose.as_deref(), Some("Read the first 3 lines"));
+        assert_eq!(b.paths, ["/mnt/dev/agentgw", "/mnt/dev/agentgw/README.md"]);
+        // A tool's call as the screen writes it
+        let c = screen_ask(&serde_json::json!({"screen": ["Read file", "Read(/mnt/dev/app/reports/after/01.png)"]}), outside);
+        assert_eq!((c.kind, c.target.as_deref()), (ScreenKind::Read, Some("/mnt/dev/app/reports/after/01.png")));
+        // Nothing to go by
+        let d = screen_ask(&serde_json::json!({}), "Do you want to proceed?");
+        assert_eq!(d, ScreenAsk::default());
+        crate::i18n::with(crate::i18n::Lang::Ja, || {
+            assert_eq!(
+                screen_notice_lines(&a, false),
+                "\u{2022} 何のための作業か: agentgw が起動時に渡す設定の作り方を読む\n\
+                 \u{2022} 流すコマンド: `sed -n 1640,1675p src/bridge.rs; sed -n 225,245p src/bridge/perm_class.rs` \n\
+                 \u{2022} 許可すると: このコマンドを1回だけ流し、作業フォルダの外を読みます"
+            );
+            assert_eq!(screen_notice_lines(&c, true), "\u{2022} 許可すると: 作業フォルダの外にある `/mnt/dev/app/reports/after/01.png` を読みます");
+            assert!(screen_notice_lines(&d, false).contains("中身は、この Claude のスレッドで見られます"));
+        });
     }
 
     #[test]
