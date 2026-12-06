@@ -133,7 +133,7 @@ impl<'a> Message<'a> {
 
     /// The words after `verb` with the marks a copy from Slack brings along taken off (`*bold*`,
     /// `` `code` ``, `_italic_`, `~strike~`), and words left empty by that dropped. For account names:
-    /// a name copied out of the `account` list arrives as `*3dm-eu*`. (Seen 2026-12-06.)
+    /// a name copied out of the `account` list arrives as `*acc-eu*`. (Seen 2026-12-06.)
     pub fn verb_names(&self, verb: &str) -> Option<Vec<String>> {
         let marks: &[char] = &['*', '`', '_', '~', '\u{200b}', '\u{a0}'];
         self.verb_args(verb).map(|words| {
@@ -1237,17 +1237,17 @@ mod tests {
         let agent = crate::agent::fake::FakeAgent::default();
         let parse = |t: &str| Cmd::parse(&Message::new(t, Some("UBOT")), &agent);
         assert_eq!(parse("login"), Some(Cmd::Login));
-        assert_eq!(parse("login 3dm-eu"), Some(Cmd::LoginAs("3dm-eu".into())));
+        assert_eq!(parse("login acc-eu"), Some(Cmd::LoginAs("acc-eu".into())));
         assert_eq!(parse("<@UBOT> logout eu"), Some(Cmd::LogoutAs("eu".into())));
         assert_eq!(parse("logout"), Some(Cmd::Logout));
         assert_eq!(parse("account"), Some(Cmd::Account(None)));
         assert_eq!(parse("accounts"), Some(Cmd::Account(None)));
-        assert_eq!(parse("account 3dm-jp"), Some(Cmd::Account(Some("3dm-jp".into()))));
+        assert_eq!(parse("account acc-jp"), Some(Cmd::Account(Some("acc-jp".into()))));
         assert_eq!(parse("account for the new project please"), None, "a sentence is not a command");
         assert_eq!(parse("login to the dashboard"), None);
         // Copied out of the `account` list or a reply, the name brings its marks along
-        for t in ["account *3dm-eu*", "account * 3dm-eu *", "account `3dm-eu`", "account _3dm-eu_", "account ~3dm-eu~", "account\u{3000}3dm-eu\u{3000}", "account *3dm-eu* "] {
-            assert_eq!(parse(t), Some(Cmd::Account(Some("3dm-eu".into()))), "{t:?}");
+        for t in ["account *acc-eu*", "account * acc-eu *", "account `acc-eu`", "account _acc-eu_", "account ~acc-eu~", "account\u{3000}acc-eu\u{3000}", "account *acc-eu* "] {
+            assert_eq!(parse(t), Some(Cmd::Account(Some("acc-eu".into()))), "{t:?}");
         }
         assert_eq!(parse("login *personal*"), Some(Cmd::LoginAs("personal".into())));
         assert_eq!(parse("logout `personal`"), Some(Cmd::LogoutAs("personal".into())));

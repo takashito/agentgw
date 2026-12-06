@@ -470,8 +470,8 @@ mod tests {
         assert_eq!((kept.as_deref(), empty), (Some(purpose), true));
         assert_eq!(compose(kept.as_deref(), &l), format!("{purpose} | {l}"));
         // Tags first in the purpose: the text first in the topic
-        let (kept, _) = plan(&Entry::default(), "", "role=repo team=pc the nucbox channel", &l);
-        assert_eq!(kept.as_deref(), Some("the nucbox channel role=repo team=pc"));
+        let (kept, _) = plan(&Entry::default(), "", "role=repo team=pc the winpc channel", &l);
+        assert_eq!(kept.as_deref(), Some("the winpc channel role=repo team=pc"));
         // Our description cut short at another length (the line was longer then): still ours
         let cut = format!("{}… | {l}", "agentgw の");
         assert_eq!(plan(&Entry::default(), &cut, purpose, &l), (Some(purpose.into()), true));
@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(topic_text("", &l), l);
         // No role tag (a test channel, the gateway's home): the line alone
         assert_eq!(topic_text("Test channel for agentgw. Harmless commands only.", &l), l);
-        assert_eq!(topic_text("OPS-145 の試験用。済んだらアーカイブする", &l), l);
+        assert_eq!(topic_text("権限の試験用。済んだらアーカイブする", &l), l);
         assert_eq!(topic_text("about role= things", &l), l, "an empty role= is not a tag");
         assert!(is_ours(&topic_text("agentgw の開発 role=repo", &l)));
         assert!(!is_ours("machines: are fun | not ours"));

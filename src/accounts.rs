@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn names_take_lowercase_letters_digits_and_dashes() {
-        for ok in ["default", "3dm-jp", "a", "eu2"] {
+        for ok in ["default", "acc-jp", "a", "eu2"] {
             assert!(valid_name(ok), "{ok}");
         }
         for bad in ["", "3DM", "jp_eu", "-jp", "jp-", "a/b", "..", "日本", &"a".repeat(33)] {
@@ -333,16 +333,16 @@ mod tests {
 
     #[test]
     fn the_folder_carries_the_owner_and_the_name() {
-        assert_eq!(folder(Path::new("/s"), "U1", "3dm-jp"), PathBuf::from("/s/.claude-U1-3dm-jp"));
+        assert_eq!(folder(Path::new("/s"), "U1", "acc-jp"), PathBuf::from("/s/.claude-U1-acc-jp"));
     }
 
     #[test]
     fn listing_puts_default_first_and_skips_other_owners() {
         let s = temp("list");
-        for d in [".claude-U1-zz", ".claude-U1-default", ".claude-U1-3dm-jp", ".claude-U2-other", "logs"] {
+        for d in [".claude-U1-zz", ".claude-U1-default", ".claude-U1-acc-jp", ".claude-U2-other", "logs"] {
             std::fs::create_dir_all(s.join(d)).unwrap();
         }
-        assert_eq!(names(&s, "U1"), vec!["default", "3dm-jp", "zz"]);
+        assert_eq!(names(&s, "U1"), vec!["default", "acc-jp", "zz"]);
         assert!(names(&s, "").is_empty());
     }
 
@@ -361,21 +361,21 @@ mod tests {
             "signed in once, then expired: stops, never back to the old sign-in"
         );
         assert_eq!(config_dir(&s, "U1", DEFAULT, &|n| n == DEFAULT), Err(DEFAULT.to_string()));
-        assert_eq!(config_dir(&s, "U1", "3dm-jp", &|n| n == DEFAULT), Err(DEFAULT.to_string()), "a missing account falls back to default, which is signed out");
+        assert_eq!(config_dir(&s, "U1", "acc-jp", &|n| n == DEFAULT), Err(DEFAULT.to_string()), "a missing account falls back to default, which is signed out");
     }
 
     #[test]
     fn a_missing_account_runs_on_default_and_a_signed_out_one_does_not_run() {
         let s = temp("choose");
         let none = |_: &str| false;
-        assert_eq!(choose(&s, "U1", "3dm-jp", &none), Choice::Missing);
-        assert_eq!(config_dir(&s, "U1", "3dm-jp", &none), Ok(None), "missing -> default -> inherited");
-        let jp = prepare(&s, "U1", "3dm-jp", &temp("base-c")).unwrap();
-        assert_eq!(choose(&s, "U1", "3dm-jp", &none), Choice::SignedOut);
-        assert_eq!(config_dir(&s, "U1", "3dm-jp", &none), Err("3dm-jp".to_string()));
+        assert_eq!(choose(&s, "U1", "acc-jp", &none), Choice::Missing);
+        assert_eq!(config_dir(&s, "U1", "acc-jp", &none), Ok(None), "missing -> default -> inherited");
+        let jp = prepare(&s, "U1", "acc-jp", &temp("base-c")).unwrap();
+        assert_eq!(choose(&s, "U1", "acc-jp", &none), Choice::SignedOut);
+        assert_eq!(config_dir(&s, "U1", "acc-jp", &none), Err("acc-jp".to_string()));
         std::fs::write(jp.join(".credentials.json"), "{}").unwrap();
-        assert_eq!(config_dir(&s, "U1", "3dm-jp", &none), Ok(Some(jp.clone())));
-        assert_eq!(config_dir(&s, "U1", "3dm-jp", &|n| n == "3dm-jp"), Err("3dm-jp".to_string()), "the watch saw it expire");
+        assert_eq!(config_dir(&s, "U1", "acc-jp", &none), Ok(Some(jp.clone())));
+        assert_eq!(config_dir(&s, "U1", "acc-jp", &|n| n == "acc-jp"), Err("acc-jp".to_string()), "the watch saw it expire");
     }
 
     #[cfg(unix)]

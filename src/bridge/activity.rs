@@ -71,7 +71,7 @@ struct ThreadActivity {
     /// command: telling the asker again then is the same news twice.
     person_told: bool,
     /// The permission prompt the agent is stopped at, as the gateway was told of it: its
-    /// confirmation id, what it runs, and who decides (`bridge::perm_class`).
+    /// confirmation id and what it runs.
     permission: Option<serde_json::Value>,
 }
 
@@ -358,10 +358,7 @@ impl ActivityBook {
                     .to_string(),
             )
         } else if let Some(p) = row.permission.as_ref().filter(|_| row.waiting_for_person) {
-            let whose = match p["class"].as_str() {
-                Some("lead") => "the asking thread may decide it with answer_permission",
-                _ => "only the Owner can allow it (the asking thread may deny it)",
-            };
+            let whose = "the thread it waits on may decide it with answer_permission";
             (
                 "waiting_for_permission",
                 format!(
