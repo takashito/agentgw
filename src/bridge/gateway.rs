@@ -3622,7 +3622,7 @@ impl Fleet {
             && let Some(c) = ev.channel()
             && let Some(t) = ev.thread().or_else(|| ev.str_at("ts"))
         {
-            crate::bridge::thread_lang::note(c, t, ev.text().unwrap_or(""));
+            crate::bridge::thread_lang::note_person(c, t, ev.str_at("user"), ev.text().unwrap_or(""));
         }
     }
 
