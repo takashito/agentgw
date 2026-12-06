@@ -8467,6 +8467,10 @@ mod tests {
         ];
         let ja = crate::i18n::with(crate::i18n::Lang::Ja, || crate::bridge::accounts::usage_line(&rows, now));
         assert_eq!(ja, "1週間の上限に達しています。戻るのは 12/8 15:00 JST です");
+        // Claude Code names it `2:59pm`: shown as the next 5 minutes, like the other notices
+        let rows = vec![crate::agent::UsageRow { label: "Current week (all models)".into(), pct: "100".into(), reset: "Dec 8, 5:59am (UTC)".into() }];
+        let ja = crate::i18n::with(crate::i18n::Lang::Ja, || crate::bridge::accounts::usage_line(&rows, now));
+        assert_eq!(ja, "1週間の上限に達しています。戻るのは 12/8 15:00 JST です");
     }
 
     #[tokio::test]

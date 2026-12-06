@@ -473,7 +473,7 @@ impl Bridge {
                                      output for {channel}:{root}"
                                 ),
                             );
-                            crate::t!("Couldn't read your usage.", "使用状況を読み取れませんでした。")
+                            crate::t!("Couldn't read your usage.", "利用量を読み取れませんでした。")
                         }
                     }
                 }
@@ -485,14 +485,14 @@ impl Bridge {
                             "slack-events: usage command probe failed for {channel}:{root}: {e}"
                         ),
                     );
-                    crate::t!("Couldn't get your usage. Try again.", "使用状況を取得できませんでした。もう一度試してください。")
+                    crate::t!("Couldn't get your usage. Try again.", "利用量を取得できませんでした。もう一度試してください。")
                 }
                 Err(ProbeErr::Errored(e)) => {
                     ctx.error(
                         "bridge",
                         &format!("slack-events: usage command errored for {channel}:{root}: {e}"),
                     );
-                    crate::t!("Something went wrong while getting your usage.", "使用状況を取得する途中でエラーが起きました。")
+                    crate::t!("Something went wrong while getting your usage.", "利用量を取得する途中でエラーが起きました。")
                 }
             };
             let out = if named { format!("`{account}`: {out}") } else { out };
@@ -1853,11 +1853,11 @@ pub(super) fn help_sections(agent: &dyn Agent) -> Vec<(String, Vec<(String, Stri
         (
             crate::t!("Account", "アカウント"),
             vec![
-                (crate::t!("login [name]", "login [名前]"), crate::t!("sign Claude Code in to an account (`default` if no name); a new name adds an account", "Claude Code をアカウントにサインインする(名前が無ければ `default`)。新しい名前ならアカウントを足す")),
+                (crate::t!("login [name]", "login [名前]"), crate::t!("sign in to an account (`default` if no name; a new name adds an account)", "アカウントにサインインする(名前が無ければ `default`。新しい名前ならアカウントを足す)")),
                 (crate::t!("logout [name]", "logout [名前]"), crate::t!("sign out and stop the conversations running on that account", "サインアウトして、そのアカウントで動いている会話を止める")),
                 ("account".to_string(), crate::t!("list the accounts: email, sign-in, channels using it, usage", "アカウントの一覧(メール・サインイン・使っているチャンネル・利用量)")),
                 (crate::t!("account <name>", "account <名前>"), crate::t!("new conversations in this channel use that account", "このチャンネルの新しい会話を、そのアカウントで動かす")),
-                ("usage / usg".to_string(), crate::t!("show your Claude subscription usage", "Claude のサブスクリプションの使用状況")),
+                ("usage / usg".to_string(), crate::t!("show your Claude subscription usage", "Claude のサブスクリプションの利用量")),
             ],
         ),
     ]

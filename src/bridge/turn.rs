@@ -4110,7 +4110,8 @@ pub(crate) fn load_owner_zone(dir: &crate::state_dir::StateDir) {
 /// The one reply to a request that arrives while the usage limit is hit, in the zone times are shown
 /// in (`TZ` — see [`crate::clock::zone_label`]).
 pub fn limited_notice(limited_until_ms: u64) -> String {
-    limited_notice_at(WallClock::here(limited_until_ms), &crate::clock::zone_abbrev_at(limited_until_ms))
+    let ms = limited_until_ms.div_ceil(5 * 60_000) * (5 * 60_000);
+    limited_notice_at(WallClock::here(ms), &crate::clock::zone_abbrev_at(ms))
 }
 
 /// `zone` is the zone's short name (`JST`).
@@ -4118,7 +4119,7 @@ fn limited_notice_at(reset: WallClock, zone: &str) -> String {
     let at = reset.format("%-m/%-d %H:%M");
     crate::t!(
         "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around {at} {zone} — send yours again after that.",
-        "⏸️ Claude Code の利用上限に達しました。{at} {zone} ごろのリセットまで新しい依頼は受け付けません。リセット後にもう一度送ってください。"
+        "⏸️ Claude Code の利用上限に達しました。{at} {zone} ごろに戻るまで、新しい依頼は受け付けません。戻った後に、もう一度送ってください。"
     )
 }
 

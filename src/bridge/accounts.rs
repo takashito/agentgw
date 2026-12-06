@@ -339,13 +339,13 @@ impl Bridge {
                     lines.push(crate::t!("*default* (standard)", "*default*(標準)"));
                     lines.push(if email.is_empty() {
                         crate::t!(
-                            "{bullet} Not signed in here with `login` yet, so it runs on the sign-in made before. Nothing needs doing; send `login` only to give it a sign-in of its own.",
-                            "{bullet}まだ `login` していないので、これまでのサインインで動いています。このままで使えます。default だけのサインインにしたい時に `login` と送ってください。"
+                            "{bullet} Not signed in with `login` yet, so it uses this machine's existing sign-in. Nothing to do; send `login` only if you want a sign-in separate from the terminal's `claude`.",
+                            "{bullet}まだ `login` していないので、このマシンのこれまでのサインインで動いています。このままで使えます。端末の `claude` と分けてサインインしたい時だけ、`login` と送ってください。"
                         )
                     } else {
                         crate::t!(
-                            "{bullet} Not signed in here with `login` yet, so it runs on the sign-in made before ({email}). Nothing needs doing; send `login` only to give it a sign-in of its own.",
-                            "{bullet}まだ `login` していないので、これまでのサインイン({email})で動いています。このままで使えます。default だけのサインインにしたい時に `login` と送ってください。"
+                            "{bullet} Not signed in with `login` yet, so it uses this machine's existing sign-in ({email}). Nothing to do; send `login` only if you want a sign-in separate from the terminal's `claude`.",
+                            "{bullet}まだ `login` していないので、このマシンのこれまでのサインイン({email})で動いています。このままで使えます。端末の `claude` と分けてサインインしたい時だけ、`login` と送ってください。"
                         )
                     });
                     if signed_in {
@@ -555,7 +555,7 @@ pub(super) fn usage_line(rows: &[crate::agent::UsageRow], now: u64) -> String {
         return match at {
             Some((ms, r)) => {
                 let limit = short_limit(&r.label);
-                let when = format!("{} {}", crate::clock::WallClock::here(ms).format("%-m/%-d %H:%M"), crate::clock::zone_abbrev_at(ms));
+                let when = crate::bridge::limits::when(ms);
                 crate::t!("reached the {limit} limit; it comes back at {when}", "{limit}の上限に達しています。戻るのは {when} です")
             }
             None => {
