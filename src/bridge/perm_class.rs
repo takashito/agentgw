@@ -496,6 +496,8 @@ fn bash(line: &str, place: &Place) -> Verdict {
         return Verdict::owner(crate::t!("changes folder and deletes in one command (Claude Code's own safety check may stand behind it)", "フォルダを移ってから消す操作を1つのコマンドでしています(Claude Code 自身の安全確認が控えている形です)"));
     }
     let mut whys: Vec<String> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    let mut loops = false;
     for part in toks.split(|t| *t == Tok::Sep) {
         if part.is_empty() {
             continue;
@@ -519,14 +521,28 @@ fn bash(line: &str, place: &Place) -> Verdict {
         if words.is_empty() {
             continue;
         }
-        match bash_part(&words, place) {
-            Verdict { class: Class::Owner, why } => return Verdict::owner(why),
+        let Some(words) = after_shell_words(&words) else {
+            loops = true;
+            continue;
+        };
+        match bash_part(words, place) {
+            Verdict { class: Class::Owner, why } => return Verdict::owner(plain_why(why)),
             Verdict { why, .. } => {
-                if !whys.contains(&why) {
+                if let Some(name) = why.strip_prefix(UNKNOWN_MARK) {
+                    if !unknown.iter().any(|n| n == name) {
+                        unknown.push(name.to_string());
+                    }
+                } else if !whys.contains(&why) {
                     whys.push(why);
                 }
             }
         }
+    }
+    if !unknown.is_empty() {
+        whys.push(unknown_commands_why(&unknown));
+    }
+    if whys.is_empty() && loops {
+        return Verdict::lead(crate::t!("a loop or condition with nothing else in it", "繰り返しか条件の書き方だけです"));
     }
     if whys.is_empty() {
         return Verdict::owner(crate::t!("empty command", "コマンドが空です"));
@@ -731,10 +747,43 @@ fn bash_part(words: &[&str], place: &Place) -> Verdict {
         // **Not knowing a command is no reason to ask the Owner** (the Owner, 2026-12-06: "そもそも、
         // あげんなよ"). The asking agent reads the whole command and decides; what is known to be
         // dangerous is above.
-        _ => Verdict::lead(crate::t!(
-            "agentgw does not know {name}, and nothing in it deletes, writes outside the scratch folders, sends data out or touches a secret",
-            "agentgw の知らないコマンド {name} ですが、消す・一時フォルダの外に書く・外へ送る・秘密に触れる、のどれも見当たりません"
-        )),
+        // Marked for [`bash`], which names every unknown command in one sentence
+        _ => Verdict::lead(format!("{UNKNOWN_MARK}{name}")),
+    }
+}
+
+/// Starts the reason [`bash_part`] gives for a command it does not know; the name follows.
+const UNKNOWN_MARK: char = '\u{E001}';
+
+/// One sentence for the commands agentgw does not know, named once each.
+fn unknown_commands_why(names: &[String]) -> String {
+    let names = names.join(&crate::t!(", ", "・"));
+    crate::t!(
+        "agentgw does not know {names}, and nothing in it deletes, writes outside the scratch folders, sends data out or touches a secret",
+        "agentgw の知らないコマンド {names} ですが、消す・一時フォルダの外に書く・外へ送る・秘密に触れる、のどれも見当たりません"
+    )
+}
+
+/// Words of the shell's own grammar at the head of a part: not a command. Returns what follows
+/// them, or None for a part that runs nothing (`for d in a b`, `done`, `case x in`).
+fn after_shell_words<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        match *w {
+            "for" | "select" | "case" | "function" => return None,
+            "done" | "fi" | "esac" | "else" if words.len() == i + 1 => return None,
+            "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" | "done" | "fi" | "esac" => i += 1,
+            _ => break,
+        }
+    }
+    (i < words.len()).then(|| &words[i..])
+}
+
+/// The reason of one part, with an unknown command's mark read back.
+fn plain_why(why: String) -> String {
+    match why.strip_prefix(UNKNOWN_MARK) {
+        Some(name) => unknown_commands_why(&[name.to_string()]),
+        None => why,
     }
 }
 
@@ -1262,7 +1311,8 @@ fn ps_part(words: &[String], place: &Place) -> Verdict {
         "git" | "git.exe" => git(&args),
         "cargo" | "cargo.exe" | "npm" | "npm.cmd" | "pytest" | "go" => {
             let as_bash: Vec<&str> = std::iter::once(cmd.trim_end_matches(".exe").trim_end_matches(".cmd")).chain(args.iter().copied()).collect();
-            bash_part(&as_bash, place)
+            let v = bash_part(&as_bash, place);
+            Verdict { class: v.class, why: plain_why(v.why) }
         }
         "remove-item" | "rm" | "del" | "erase" | "rd" | "rmdir" | "ri" | "new-item" | "ni" | "mkdir" | "md" => {
             ps_scratch(cmd, &args, place)
@@ -1543,6 +1593,16 @@ mod tests {
         // 2026-12-06 16:49 JST, after the first deploy: a loop that lists folders, and a heredoc
         // script that searches Claude's settings for a name
         assert_eq!(bash_class("for d in a b; do ls $d; done"), Class::Lead);
+        // 16:57 JST: the shell's own words are not commands, and each unknown command is named once
+        crate::i18n::with(crate::i18n::Lang::Ja, || {
+            let v = classify("Bash", &json!({"command": "for f in a b; do lsof $f; done; if test -f x; then ps aux; fi; lsof -i; ps"}), &place());
+            assert_eq!(v.class, Class::Lead);
+            assert!(!v.why.contains("for") && !v.why.contains("done") && !v.why.contains("then"), "{}", v.why);
+            assert_eq!(v.why.matches("知らないコマンド").count(), 1, "{}", v.why);
+            assert!(v.why.contains("lsof・ps"), "{}", v.why);
+        });
+        assert_eq!(bash_class("for f in a; do rm -rf ~/x; done"), Class::Owner);
+        assert_eq!(bash_class("while true; do curl x; done"), Class::Owner);
         assert_eq!(bash_class("rm -rf $d/x"), Class::Owner);
         assert_eq!(bash_class("$CMD x"), Class::Owner);
         // A command this reader cannot follow is the asking agent's to read whole (as since 2026-12-04)
