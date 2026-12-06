@@ -9032,7 +9032,7 @@ mod tests {
              \n\
              *default* サインイン: まだです\n\
              \n\
-             *acc-eu*\n\u{2003}`5時間 ███░░░░░░░░░░░░░░░░░░░░░` 14% 使用\n\u{2003}`1週間 ████░░░░░░░░░░░░░░░░░░░░` 15% 使用"
+             *acc-eu*\n\u{2003}`5時間 ███░░░░░░░░░░░░░░░░░░` 14%\n\u{2003}`1週間 ███░░░░░░░░░░░░░░░░░░` 15%"
         );
         assert!(!post.contains("時点"), "{post}");
         assert!(!post.contains("login") && !post.contains("なし"), "{post}");
@@ -9076,6 +9076,44 @@ mod tests {
         }
     }
 
+    /// A limit's line in `account` is the Owner's sample (2026-12-07) character for character:
+    /// percentage, two spaces, 🔄, the reset, and the time left, with the expected hit inside it.
+    #[test]
+    fn a_limits_line_is_the_owners_sample() {
+        let limit = |pct: &str, hit: Option<&str>, reset_ms: Option<u64>| crate::bridge::command::agent::Limit {
+            label: "1週間".into(),
+            bar: String::new(),
+            pct: pct.into(),
+            full: false,
+            reset: Some("12/12 12:00 JST".into()),
+            hit: hit.map(str::to_string),
+            reset_ms,
+        };
+        let now = 1_000_000_000_000;
+        let (m, h, d) = (60_000, 3_600_000, 86_400_000);
+        crate::i18n::with(crate::i18n::Lang::Ja, || {
+            let tail = |l| crate::bridge::accounts::limit_tail(&l, now);
+            assert_eq!(tail(limit("9", None, Some(now + h + 55 * m))), "9%  :arrows_counterclockwise: 12/12 12:00 JST ( あと 1時間55分 )");
+            assert_eq!(
+                tail(limit("41", Some("12/09 05:09 JST"), Some(now + 4 * d + 11 * h + 20 * m))),
+                "41%  :arrows_counterclockwise: 12/12 12:00 JST ( あと 4日11時間 :warning: 12/09 05:09 JST ごろに上限に達します)"
+            );
+            assert_eq!(tail(limit("3", None, Some(now + 12 * m))), "3%  :arrows_counterclockwise: 12/12 12:00 JST ( あと 12分 )");
+            // No reset time read: the percentage alone
+            let mut none = limit("0", None, None);
+            none.reset = None;
+            assert_eq!(tail(none), "0%");
+            // A reset written as text that could not be read as a moment: no time left
+            assert_eq!(tail(limit("5", None, None)), "5%  :arrows_counterclockwise: 12/12 12:00 JST");
+        });
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert_eq!(
+                crate::bridge::accounts::limit_tail(&limit("41", Some("12/09 05:09 JST"), Some(now + 4 * d + 11 * h)), now),
+                "41%  :arrows_counterclockwise: 12/12 12:00 JST ( 4d 11h left :warning: expected to reach limit at 12/09 05:09 JST)"
+            );
+        });
+    }
+
     /// The restart notice is in the language of the thread it goes to (seen 2026-12-06: English in a
     /// Japanese thread).
     #[tokio::test]
@@ -9100,9 +9138,10 @@ mod tests {
             let b = crate::bridge::accounts::account_block_text("work", true, Some(&auth("a@example.com")), true, Some(&rows("18")), &mut seen, &["<#C1>".into()]);
             assert_eq!(b, "*work* a@example.com — default と同じアカウントなので、利用量も同じです ・ 使用中: <#C1>");
             let full = crate::bridge::accounts::account_block_text("jp", true, Some(&auth("b@example.com")), true, Some(&rows("100")), &mut seen, &[]);
-            assert!(full.starts_with("⛔ *jp* b@example.com\n"), "{full}");
-            // 2:59pm is shown as the next 5 minutes, and a used-up limit says when it comes back
-            assert!(full.ends_with(" 100% 使用 - 12/08 15:00 JST に戻る"), "{full}");
+            // The mark after the name and email (the Owner, 2026-12-07)
+            assert!(full.starts_with("*jp* b@example.com ⛔\n"), "{full}");
+            // 2:59pm is shown as the next 5 minutes; a used-up limit takes the same form as the others
+            assert!(full.contains(" 100%  :arrows_counterclockwise: 12/08 15:00 JST ( あと "), "{full}");
             let out = crate::bridge::accounts::account_block_text("jp", true, Some(&auth("b@example.com")), false, None, &mut seen, &[]);
             assert_eq!(out, "❌ *jp* b@example.com - サインインが切れています。 `login jp` と送ってください");
             for t in [&a, &b, &full, &out] {

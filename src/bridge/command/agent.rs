@@ -1834,6 +1834,8 @@ pub struct Limit {
     pub reset: Option<String>,
     /// When it is expected to be used up at this pace, `12/11 04:50 JST`.
     pub hit: Option<String>,
+    /// The reset as a moment (epoch ms, rounded like `reset`), when it could be read.
+    pub reset_ms: Option<u64>,
 }
 
 impl Limit {
@@ -1911,7 +1913,10 @@ impl UsageReport<'_> {
                     crate::i18n::Lang::Ja => crate::bridge::accounts::short_limit(&r.label),
                     crate::i18n::Lang::En => r.label.clone(),
                 };
-                let reset = (!r.reset.is_empty()).then(|| match WallClock::parse_reset_epoch(&r.reset, now_ms).map(crate::bridge::limits::round_up) {
+                let reset_ms = (!r.reset.is_empty())
+                    .then(|| WallClock::parse_reset_epoch(&r.reset, now_ms).map(crate::bridge::limits::round_up))
+                    .flatten();
+                let reset = (!r.reset.is_empty()).then(|| match reset_ms {
                     Some(ms) => at(&WallClock::here(ms), ms),
                     None => crate::clock::reset_text_here(&r.reset),
                 });
@@ -1927,7 +1932,7 @@ impl UsageReport<'_> {
                             .and_then(|p| p.projected_hit)
                     })
                     .map(|h| at(&h, now_ms));
-                Limit { label, bar: Self::bar(pct, 24), pct: r.pct.clone(), full: pct >= 100.0, reset, hit }
+                Limit { label, bar: Self::bar(pct, 24), pct: r.pct.clone(), full: pct >= 100.0, reset, hit, reset_ms }
             })
             .collect()
     }

@@ -754,7 +754,7 @@ pub(crate) fn account_block_text(
         crate::bridge::command::agent::UsageReport { rows, projection: Some((crate::clock::WallClock::now_here(), 300)) }.limits()
     });
     let full = limits.as_ref().is_some_and(|l| l.iter().any(|l| l.full));
-    let mut head = if full { format!("⛔ *{name}*") } else { format!("*{name}*") };
+    let mut head = format!("*{name}*");
     // The same Claude account as one above: its usage is that one's, so it is not shown twice
     let mut same_as = None;
     if !email.is_empty() {
@@ -764,6 +764,10 @@ pub(crate) fn account_block_text(
             Some((_, first)) => same_as = Some(first.clone()),
             None => seen.push((email.clone(), name.to_string())),
         }
+    }
+    // A used-up account's mark goes after its name and email (the Owner, 2026-12-07)
+    if full {
+        head.push_str(" ⛔");
     }
     if let Some(first) = &same_as {
         head.push_str(&crate::t!(
@@ -786,17 +790,59 @@ pub(crate) fn account_block_text(
             // fixed width, and the names differ only in Latin letters (`5時間` / `1週間(Fable)`), so
             // padding to the same number of letters lines the bars up whatever a Japanese letter's width
             let widest = limits.iter().map(|l| l.label.chars().count()).max().unwrap_or(0);
+            let now = crate::clock::now_ms();
             for l in &limits {
                 let pad = " ".repeat(widest - l.label.chars().count() + 1);
-                let mut line = format!("\u{2003}`{}{pad}{}` {}", l.label, l.bar, l.used_line(true));
-                if let Some(when) = &l.hit {
-                    line.push_str(&crate::t!(" (expected to reach limit at {when})", " (このペースだと {when} ごろに上限に達します)"));
-                }
-                lines.push(line);
+                lines.push(format!("\u{2003}`{}{pad}{}` {}", l.label, account_bar(&l.pct), limit_tail(l, now)));
             }
         }
     }
     lines.join("\n")
+}
+
+/// The bar of a limit in `account`'s list: 21 wide, as in the Owner's sample (2026-12-07).
+fn account_bar(pct: &str) -> String {
+    crate::bridge::command::agent::UsageReport::bar(pct.parse().unwrap_or(0.0), 21)
+}
+
+/// What follows a limit's bar in `account`'s list, in the form the Owner wrote (2026-12-07):
+/// `9%  🔄 12/07 02:30 JST ( あと 1時間55分 )`, and with an expected hit
+/// `41%  🔄 12/12 12:00 JST ( あと 4日11時間 ⚠️ 12/09 05:09 JST ごろに上限に達します)`.
+/// A limit with no reset time is its percentage alone.
+pub(crate) fn limit_tail(l: &crate::bridge::command::agent::Limit, now_ms: u64) -> String {
+    let mut out = format!("{}%", l.pct);
+    let Some(when) = &l.reset else { return out };
+    out.push_str(&format!("  :arrows_counterclockwise: {when} "));
+    let left = l.reset_ms.filter(|ms| *ms > now_ms).map(|ms| time_left(ms - now_ms));
+    match (left, &l.hit) {
+        (Some(left), Some(hit)) => out.push_str(&crate::t!(
+            "( {left} left :warning: expected to reach limit at {hit})",
+            "( あと {left} :warning: {hit} ごろに上限に達します)"
+        )),
+        (Some(left), None) => out.push_str(&crate::t!("( {left} left )", "( あと {left} )")),
+        (None, Some(hit)) => out.push_str(&crate::t!(
+            "( :warning: expected to reach limit at {hit})",
+            "( :warning: {hit} ごろに上限に達します)"
+        )),
+        (None, None) => {
+            out.pop();
+        }
+    }
+    out
+}
+
+/// How long until a moment, the two largest units: `4日11時間` / `1時間55分` / `12分`
+/// (English `4d 11h` / `1h 55m` / `12m`).
+fn time_left(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    let (d, h, m) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+    if d > 0 {
+        crate::t!("{d}d {h}h", "{d}日{h}時間")
+    } else if h > 0 {
+        crate::t!("{h}h {m}m", "{h}時間{m}分")
+    } else {
+        crate::t!("{m}m", "{m}分")
+    }
 }
 
 /// Short names of `/usage`'s rows: `5-hour` / `weekly` / `weekly (Fable)`.
