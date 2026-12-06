@@ -392,8 +392,10 @@ impl<'a> Pane<'a> {
             return None;
         }
         let selected = rows.iter().position(|(i, _, _)| *i == cursor)?;
+        let (title, context) = dialog_head(&lines[from..top], footer);
         Some(crate::agent::Dialog {
-            title: dialog_title(&lines[from..top], footer),
+            title,
+            context,
             footer: footer.trim().to_string(),
             selected,
             asked: false,
@@ -980,7 +982,19 @@ const DIALOG_TITLE_CAP: usize = 300;
 /// question entirely and fell back to the hint. Only the lines above the rows are searched:
 /// a `?` taken from the whole pane would pick up something a person said that is still in the
 /// scrollback.
-fn dialog_title(head: &[&str], footer: &str) -> String {
+/// The modal's title (see above) and what it shows above and under that title: on a
+/// permission screen, the kind of call ("Bash command", "Read file"), the line saying what it is
+/// for, and the command or the path itself — a title such as "Reads outside the working
+/// directories are blocked" says nothing of *which* folder (2026-12-06: the Owner could not judge
+/// one). Only the lines below the modal's top rule count: above it is the conversation.
+fn dialog_head(head: &[&str], footer: &str) -> (String, Vec<String>) {
+    let modal = head
+        .iter()
+        .rposition(|l| {
+            let t = l.trim();
+            !t.is_empty() && t.chars().all(|c| c == '\u{2500}' || c == '\u{2501}')
+        })
+        .map_or(head, |i| &head[i + 1..]);
     let paragraphs: Vec<Vec<String>> = head
         // A rule is a separator like a blank line, not a line of text: the model screen draws
         // one above its title, and joining it in wrote box-drawing characters into the thread
@@ -993,24 +1007,57 @@ fn dialog_title(head: &[&str], footer: &str) -> String {
         })
         .filter(|p: &Vec<String>| !p.is_empty())
         .collect();
+    // A boxed block shows what the call runs: a `?` in it (a URL's query) is not the modal asking
+    let boxed: Vec<bool> = head
+        .split(|l| l.trim().is_empty() || is_rule(l))
+        .filter(|p| p.iter().any(|l| !strip_modal_decoration(l.trim()).trim_end().is_empty()))
+        .map(|p| p.iter().all(|l| l.trim().is_empty() || l.trim_start().starts_with('\u{2502}')))
+        .collect();
+    let asks = |i: usize, p: &Vec<String>| !boxed.get(i).copied().unwrap_or(false) && p.iter().any(|l| l.contains('?'));
     let chosen = paragraphs
         .iter()
+        .enumerate()
         .rev()
-        .find(|p| p.iter().any(|l| l.contains('?')))
-        .or_else(|| paragraphs.last());
+        .find(|(i, p)| asks(*i, p))
+        .or_else(|| paragraphs.iter().enumerate().last())
+        .map(|(i, p)| (asks(i, p), p));
     let title = match chosen {
         // **A question is joined, a heading is not.** The screen wraps a question over several
         // lines, so its words have to be put back together; a heading is followed by its own
         // blurb, and reading that out as well buried the two words that said what was being
         // asked ("Select model", under a paragraph about default models).
-        Some(p) if p.iter().any(|l| l.contains('?')) => p.join(" "),
-        Some(p) => p[0].clone(),
+        Some((true, p)) => p.join(" "),
+        Some((false, p)) => p[0].clone(),
         None => footer.trim().to_string(),
     };
-    if title.chars().count() <= DIALOG_TITLE_CAP {
-        return title;
+    let cap = |s: String| {
+        if s.chars().count() <= DIALOG_TITLE_CAP {
+            s
+        } else {
+            s.chars().take(DIALOG_TITLE_CAP - 1).collect::<String>() + "\u{2026}"
+        }
+    };
+    // What the modal shows besides its title, line by line. A boxed block (`│ …`, a command the
+    // screen wrapped over several lines) is put back together as one line.
+    let clean = |l: &str| strip_modal_decoration(l.trim()).trim_end().to_string();
+    let mut context: Vec<String> = Vec::new();
+    for p in modal.split(|l| l.trim().is_empty() || is_rule(l)).filter(|p| !p.is_empty()) {
+        let lines: Vec<String> = p.iter().map(|l| clean(l)).filter(|l| !l.is_empty()).collect();
+        // The title's own paragraph, when the title is a question put back together from it
+        if lines.is_empty() || lines.join(" ") == title {
+            continue;
+        }
+        let boxed = p.iter().all(|l| l.trim_start().starts_with('\u{2502}'));
+        if boxed {
+            context.push(lines.join(" "));
+        } else {
+            context.extend(lines);
+        }
     }
-    title.chars().take(DIALOG_TITLE_CAP - 1).collect::<String>() + "\u{2026}"
+    // The title is not context
+    context.retain(|c| !c.is_empty() && *c != title);
+    let context = context.into_iter().map(cap).collect();
+    (cap(title), context)
 }
 
 /// A multi-choice row's box, ticked or not (`[ ] Alpha`, `[\u{2714}] Bravo`), is not part of its
@@ -1744,8 +1791,53 @@ Enter to select \u{b7} \u{2191}/\u{2193} to navigate \u{b7} ctrl+g to edit in VS
         assert_eq!(d.options, ["Yes", "No"]);
         assert_eq!(d.selected, 0);
         assert_eq!(d.title, "PowerShell command");
+        assert_eq!(
+            d.context,
+            [
+                "Find keymap.ahk on the dock dev share",
+                "Get-ChildItem \\\\DOCK\\dev -Recurse -Include *.ahk",
+                "PowerShell can load code while reading `#requires`, so Claude Code did not let it read",
+            ]
+        );
         // The working footer is not a modal's
         assert_eq!(Pane::new(" \u{276f} \u{a0}\n esc to interrupt \u{b7} ctrl+t to hide").dialog(), None);
+    }
+
+    /// The read block's screen names no folder in its title, so the command and what it is for
+    /// come with it (a real screen, 2026-12-06; the conversation above the modal's rule is left out).
+    #[test]
+    fn a_read_block_screen_carries_its_command_and_purpose() {
+        let pane = concat!(
+            "\u{25cf} Downloading the PDFs into my scratchpad to read them.\n",
+            "\n",
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n",
+            " Bash command\n",
+            " Download the before and after PDFs to read them\n",
+            "\n",
+            "\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\n",
+            " \u{2502} d=/tmp/claude-1000/s/1/scratchpad/w424pdf; mkdir -p $d; cd $d\n",
+            " \u{2502} curl -s -o wide.pdf 'https://uploads.example/a?sig=x'\n",
+            " \u{2502} file *.pdf; ls -la\n",
+            "\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\n",
+            "\n",
+            " \u{2502} file names a path that is computed at run time, which cannot be checked against the read block (permissions.blockReadsOutsideWorkingDirectories)\n",
+            "\n",
+            " Do you want to proceed?\n",
+            " \u{276f} 1. Yes\n",
+            "   2. No\n",
+            "\n",
+            " Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+x r to report unwanted prompt\n",
+        );
+        let d = Pane::new(pane).dialog().expect("a modal is up");
+        assert!(d.title.starts_with("file names a path that is computed at run time"), "{}", d.title);
+        assert_eq!(
+            d.context,
+            [
+                "Bash command",
+                "Download the before and after PDFs to read them",
+                "d=/tmp/claude-1000/s/1/scratchpad/w424pdf; mkdir -p $d; cd $d curl -s -o wide.pdf 'https://uploads.example/a?sig=x' file *.pdf; ls -la",
+            ]
+        );
     }
 
     /// Why the reading refuses an empty row: under a modal the input box keeps its own

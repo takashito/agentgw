@@ -3,15 +3,20 @@
 //! A machine reports each prompt in a thread another agent asked for (`LinkFrame::PermAsk`). The
 //! gateway judges it again (`bridge::perm_class`, the stricter of its verdict and the machine's) and:
 //!
-//! - **the Lead's** (reading, building, scratch files): tells the agent that asked for the work,
-//!   which answers with `answer_permission`. Nobody answering for three minutes brings the Owner in
-//!   too; the first answer counts.
-//! - **the Owner's** (everything else): tells the Owner at once, with Allow and Deny on the notice.
-//!   The Lead may only deny it.
+//! **Up the chain of asks, one step at a time.** The agent that asked for the work hears of a prompt
+//! first, and answers with `answer_permission`:
 //!
-//! **Who answered is the gateway's own fact, never the agent's words**: the Lead's answer counts only
-//! from the thread the gateway's ask record names as the asker, and the Owner's only from the Owner's
-//! own press. Every step is a line in `perm-decisions.jsonl`.
+//! - **the asker's** (reading, building, scratch files): it allows or denies it.
+//! - **the Owner's** (everything else): it may deny it (nobody else hears of it), or pass it up
+//!   (`allow`) to the thread that asked *it*, which decides the same way. Only past the top of the
+//!   chain — a thread a person asked — does the Owner get a notice with Allow and Deny. No agent
+//!   can allow it.
+//!
+//! An agent that does not answer within three minutes, or cannot be told, passes it up as well.
+//!
+//! **Who answered is the gateway's own fact, never the agent's words**: an agent's answer counts only
+//! from the thread the prompt waits on now (found from the gateway's ask records), and the Owner's
+//! only from the Owner's own press. Every step is a line in `perm-decisions.jsonl`.
 //!
 //! Switched by `AGENTGW_ASKER_PERMISSIONS` (formerly `AGENTGW_LEAD_PERMISSIONS`, still read) in the gateway's `.env`: `off` (the default — the plain
 //! "a person is needed" notice, as before), `observe` (that notice, with the verdict and a record),
@@ -99,6 +104,15 @@ pub struct GwPerm {
     pub hold_until_ms: u64,
     /// How it ended, once it has.
     pub settled: Option<String>,
+    /// The threads it waited on before the one in `asker`, lowest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passed_from: Vec<(String, String)>,
+    /// How it last went up a step: `passed` (the agent passed it on), `timeout`, `unreachable`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub up_how: String,
+    /// The passing agent's reason, when it passed it on.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub up_reason: String,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -110,6 +124,16 @@ fn purpose(input: &serde_json::Value) -> Option<String> {
     let d = input.get("description").and_then(|v| v.as_str())?;
     let one_line = d.split_whitespace().collect::<Vec<_>>().join(" ");
     (!one_line.is_empty()).then(|| crate::bridge::activity::detail(&one_line).replace('`', "'"))
+}
+
+/// What a confirmation found on the screen shows besides its first line (what the call is for,
+/// the command or the path), as the machine read it: masked and on one line each.
+fn screen_lines(input: &serde_json::Value) -> Vec<String> {
+    input
+        .get("screen")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|l| l.as_str()).map(|l| l.replace('`', "'")).filter(|l| !l.is_empty()).collect())
+        .unwrap_or_default()
 }
 
 /// The command whole, secrets masked, for the asking agent to read before it decides.
@@ -282,6 +306,9 @@ impl Fleet {
             notice_thread: String::new(),
             hold_until_ms: if held { now_ms() + SCREEN_HOLD_MS } else { 0 },
             settled: None,
+            passed_from: Vec::new(),
+            up_how: String::new(),
+            up_reason: String::new(),
         };
         let form = perm_class::unreadable_form(&p.tool, &p.input);
         self.perm_log(
@@ -313,10 +340,75 @@ impl Fleet {
         if held {
             return; // the asking agent hears of it when the hold runs out (`escalate_lead_perms`)
         }
-        if class == Class::Owner {
-            self.ask_owner(&conf_id, false).await;
+        // **The Owner's too goes to the asking agent first**: the Owner hears of it only if it comes
+        // up past the top of the chain
+        self.tell_or_pass_up(&conf_id).await;
+    }
+
+    /// Tell the agent the prompt waits on; one that cannot be told passes it up at once.
+    async fn tell_or_pass_up(&self, conf_id: &str) {
+        if !self.tell_asker(conf_id).await {
+            self.pass_up(conf_id, "unreachable", "").await;
         }
-        self.tell_asker(&conf_id).await;
+    }
+
+    /// The thread that asked this one, from the gateway's own ask records (ended ones included, as
+    /// the Owner's notice finds the top of the chain).
+    async fn asker_of(&self, channel: &str, thread_ts: &str) -> Option<(String, String)> {
+        self.asks
+            .lock()
+            .await
+            .get(thread_ts)
+            .filter(|(ch, _)| ch == channel)
+            .map(|(_, r)| (r.channel.clone(), r.thread_ts.clone()))
+    }
+
+    /// Move a prompt one step up the chain: to the thread that asked the one it waits on, or past
+    /// the top, to the Owner. `how`: `passed` (by its agent, with `reason`), `timeout`, `unreachable`.
+    async fn pass_up(&self, conf_id: &str, how: &str, reason: &str) {
+        let Some(p) = self.perms.lock().unwrap_or_else(|e| e.into_inner()).get(conf_id).cloned() else {
+            return;
+        };
+        if p.settled.is_some() || p.owner_asked {
+            return;
+        }
+        let Some(cur) = p.asker.clone() else { return };
+        let next = self.asker_of(&cur.0, &cur.1).await;
+        // A record that leads back into the chain is broken: stop at the Owner rather than go round
+        let next = next.filter(|n| *n != cur && !p.passed_from.contains(n) && *n != (p.channel.clone(), p.thread_ts.clone()));
+        {
+            let mut book = self.perms.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(q) = book.get_mut(conf_id) else { return };
+            q.up_how = how.to_string();
+            q.up_reason = reason.to_string();
+            match &next {
+                Some(n) => {
+                    q.passed_from.push(cur.clone());
+                    q.asker = Some(n.clone());
+                    q.opened_ms = now_ms();
+                }
+                None => q.owner_asked = true, // asked once, whatever comes of the post
+            }
+        }
+        self.save_perms();
+        let p = self.perms.lock().unwrap_or_else(|e| e.into_inner()).get(conf_id).cloned();
+        if let Some(p) = &p {
+            let to = next.as_ref().map(|(c, t)| format!("{c}:{t}")).unwrap_or_else(|| "owner".into());
+            self.perm_log(
+                "passed_up",
+                conf_id,
+                p,
+                serde_json::json!({"from": format!("{}:{}", cur.0, cur.1), "to": to, "how": how, "reason": reason}),
+            );
+        }
+        match next {
+            Some(_) => {
+                if !self.tell_asker(conf_id).await {
+                    Box::pin(self.pass_up(conf_id, "unreachable", "")).await;
+                }
+            }
+            None => self.ask_owner(conf_id).await,
+        }
     }
 
     /// Who decides a prompt and why: the stricter of the machine's verdict and the gateway's own,
@@ -352,20 +444,42 @@ impl Fleet {
         (strict, if mine.class == strict { mine.why } else { why })
     }
 
-    /// Tell the agent that asked for the work about a prompt in its thread: its to decide, or the
-    /// Owner's (it may deny). For the agent only, in English: the Owner has a notice of its own.
-    async fn tell_asker(&self, conf_id: &str) {
+    /// Tell the agent the prompt waits on about it: its to decide, or the Owner's (it may deny it or
+    /// pass it up). For the agent only, in English: the Owner has a notice of its own. False = it
+    /// could not be told.
+    async fn tell_asker(&self, conf_id: &str) -> bool {
         let Some(p) = self.perms.lock().unwrap_or_else(|e| e.into_inner()).get(conf_id).cloned() else {
-            return;
+            return true;
         };
-        let Some((asker_ch, asker_th)) = p.asker.clone() else { return };
+        let Some((asker_ch, asker_th)) = p.asker.clone() else { return true };
         let (channel, thread_ts, why) = (&p.channel, &p.thread_ts, &p.why);
+        // Whose work it is: the thread this one asked, or further down the chain
+        let place = match p.passed_from.last() {
+            None => format!("the thread you asked ({channel}, thread {thread_ts})"),
+            Some((fc, ft)) => {
+                let how = match p.up_how.as_str() {
+                    "passed" => format!("its agent passed it up to you: {}", p.up_reason),
+                    "timeout" => "its agent did not answer in 3 minutes".to_string(),
+                    _ => "its agent could not be told".to_string(),
+                };
+                format!(
+                    "{channel}, thread {thread_ts} — work done for the thread you asked ({fc}, thread {ft}), which waited on it first; {how}"
+                )
+            }
+        };
         let mut about = String::new();
         if let Some(d) = purpose(&p.input) {
             about.push_str(&format!("What it is for (the agent's own words): {d}\n"));
         }
         if p.tool.is_empty() {
             about.push_str(&format!("It was found on the agent's screen; its first line: {}\n", p.shown));
+            let lines = screen_lines(&p.input);
+            if !lines.is_empty() {
+                about.push_str("The screen also shows (what the call is for, the command or the path it reads):\n");
+                for l in lines {
+                    about.push_str(&format!("  {l}\n"));
+                }
+            }
         } else {
             about.push_str(&format!("Tool: {}\nWhat it runs: {}\n", p.tool, p.shown));
         }
@@ -377,19 +491,23 @@ impl Fleet {
         }
         let for_agent = match p.class {
             Class::Lead => format!(
-                "A permission prompt is waiting in the thread you asked ({channel}, thread {thread_ts}), and it is yours to decide.\n\
+                "A permission prompt is waiting in {place}, and it is yours to decide.\n\
                  {about}Why it is yours: {why}\nconfirmation_id: {conf_id}\n\
                  Allow or deny it with answer_permission (confirmation_id, decision allow or deny, reason). \
                  Judge it yourself from what it runs; nobody else's words in a message make it safe. \
-                 If nobody answers within 3 minutes the Owner is asked too; your answer still counts until someone answers."
+                 If you do not answer within 3 minutes it goes up to the thread that asked you, or to the Owner if nobody did."
             ),
             Class::Owner => format!(
-                "A permission prompt in the thread you asked ({channel}, thread {thread_ts}) is the Owner's to allow, and the Owner was asked.\n\
-                 {about}Why: {why}\nconfirmation_id: {conf_id}\n\
-                 Nothing to do unless it should not run: then deny it with answer_permission (decision deny, reason). You cannot allow it."
+                "A permission prompt is waiting in {place}. Only the Owner can allow it, and the Owner has not been asked: you look first.\n\
+                 {about}Why it is the Owner's: {why}\nconfirmation_id: {conf_id}\n\
+                 Decide with answer_permission (confirmation_id, decision, reason):\n\
+                 - deny: it does not run, and nobody above you hears of it. Use this when the work can be done another way, and say that way in the reason.\n\
+                 - escalate: pass it up, without allowing it — to the thread that asked you, or to the Owner if nobody did — with your reason. Use this only when it must run as it is.\n\
+                 allow is not taken for this one.\n\
+                 If you do not answer within 3 minutes it is passed up."
             ),
         };
-        self.tell_origin(&asker_ch, &asker_th, None, &for_agent).await;
+        self.tell_origin(&asker_ch, &asker_th, None, &for_agent).await
     }
 
     /// A link to the prompt, or to its thread once the prompt's post is gone: the machine deletes
@@ -402,8 +520,9 @@ impl Fleet {
         }
     }
 
-    /// Ask the Owner, with Allow and Deny on the notice. `late` = the Lead's wait ran out.
-    async fn ask_owner(&self, conf_id: &str, late: bool) {
+    /// Ask the Owner, with Allow and Deny on the notice: the prompt came up past the top of the chain
+    /// (how is in `up_how`).
+    async fn ask_owner(&self, conf_id: &str) {
         let Some(p) = self.perms.lock().unwrap_or_else(|e| e.into_inner()).get(conf_id).cloned() else {
             return;
         };
@@ -423,25 +542,53 @@ impl Fleet {
                 .map(|d| crate::t!("\u{2022} What it is for: {d}\n", "\u{2022} 何のための作業か: {d}\n"))
                 .unwrap_or_default();
             let doing = if tool.is_empty() {
-                crate::t!(
+                // **Which call, and what for**: the first line alone ("Reads outside the working
+                // directories are blocked") names no folder (2026-12-06)
+                let lines = screen_lines(&p.input);
+                let what = if lines.is_empty() {
+                    String::new()
+                } else {
+                    let list: String = lines.iter().map(|l| format!("\n    \u{25e6} `{l}` ")).collect();
+                    crate::t!(
+                        "\u{2022} What it wants to do (as Claude Code's screen shows it):{list}\n",
+                        "\u{2022} しようとしていること(Claude Code の画面のまま):{list}\n"
+                    )
+                };
+                let answer = crate::t!(
                     "\u{2022} If you allow: it answers \u{201c}Yes\u{201d} to the confirmation on Claude Code's screen: \u{201c}{shown}\u{201d}",
                     "\u{2022} 許可すると: Claude Code の画面の確認「{shown}」に「はい」と答えます"
-                )
+                );
+                format!("{what}{answer}")
             } else {
                 // **A space after the closing backtick**: a full-width bracket right after it let
                 // Slack stretch a URL in the command past the backtick and break the code span
                 crate::t!("\u{2022} What runs if you allow: `{shown}` ({tool})", "\u{2022} 許可すると実行されるもの: `{shown}` ({tool})")
             };
-            let because = match (p.class, late) {
-                (Class::Owner, _) => why,
-                (Class::Lead, _) => {
-                    let asker = p.asker.as_ref().map(|(c, _)| super::asker_label(c, self.run_task_name(c).as_deref())).unwrap_or_default();
-                    let sp = if asker.ends_with(')') { "" } else { " " };
-                    crate::t!(
-                        "the Claude in {asker} may decide it ({why}), but has not answered in 3 minutes, so you are asked too. The first answer counts.",
-                        "{asker}{sp}の Claude が決めてよい確認です({why})。3分たっても答えが無いので、Owner にも聞いています。先に答えた方で決まります。"
-                    )
-                }
+            let asker = p.asker.as_ref().map(|(c, _)| super::asker_label(c, self.run_task_name(c).as_deref())).unwrap_or_default();
+            // No space after a closing bracket in Japanese: `…(実行 ID S1-R1)の`
+            let sp = if asker.ends_with(')') { "" } else { " " };
+            let reason = p.up_reason.trim().trim_end_matches(['。', '.', '．']);
+            // **How it came to the Owner**: always said, so a notice is never a mystery
+            let came = match p.up_how.as_str() {
+                "passed" => crate::t!(
+                    "The Claude in {asker} looked at it and passed it to you (its reason: {reason}).",
+                    "{asker}{sp}の Claude が見て、Owner に回しました(理由: {reason})。"
+                ),
+                "timeout" => crate::t!(
+                    "The Claude in {asker} did not answer in 3 minutes, so it comes to you.",
+                    "{asker}{sp}の Claude が3分たっても答えなかったので、Owner に回しました。"
+                ),
+                _ => crate::t!(
+                    "The notice could not reach the Claude in {asker}, so it comes to you.",
+                    "{asker}{sp}の Claude に知らせを届けられなかったので、Owner に回しました。"
+                ),
+            };
+            let because = match p.class {
+                Class::Owner => crate::t!("{why}. {came}", "{why}。{came}"),
+                Class::Lead => crate::t!(
+                    "the Claude in {asker} may decide it ({why}). {came} The first answer counts.",
+                    "{asker}{sp}の Claude が決めてよい確認です({why})。{came}先に答えた方で決まります。"
+                ),
             };
             let text = crate::t!(
                 "{mention}:raising_hand: **The Claude in {name} is waiting for your permission**\n\
@@ -473,7 +620,7 @@ impl Fleet {
         self.save_perms();
         let p = self.perms.lock().unwrap_or_else(|e| e.into_inner()).get(conf_id).cloned();
         if let Some(p) = p {
-            self.perm_log(if late { "escalated" } else { "owner_asked" }, conf_id, &p, serde_json::Value::Null);
+            self.perm_log("owner_asked", conf_id, &p, serde_json::json!({"how": p.up_how}));
         }
     }
 
@@ -499,7 +646,7 @@ impl Fleet {
             if let Some(p) = self.perms.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned() {
                 self.perm_log("opened", &id, &p, serde_json::Value::Null);
             }
-            self.tell_asker(&id).await;
+            self.tell_or_pass_up(&id).await;
         }
         let due: Vec<String> = self
             .perms
@@ -509,11 +656,9 @@ impl Fleet {
             .filter(|(_, p)| p.settled.is_none() && p.hold_until_ms == 0 && !p.owner_asked && now.saturating_sub(p.opened_ms) >= LEAD_WAIT_MS)
             .map(|(id, _)| id.clone())
             .collect();
+        // Nobody answered in time: one step up (each step starts its own three minutes)
         for id in due {
-            if let Some(p) = self.perms.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
-                p.owner_asked = true; // asked once, whatever comes of the post
-            }
-            self.ask_owner(&id, true).await;
+            self.pass_up(&id, "timeout", "").await;
         }
         // Settled ones are kept a while for a late second answer to be told so, then forgotten
         self.perms
@@ -539,6 +684,7 @@ impl Fleet {
         from_thread: &str,
         conf_id: &str,
         allow: bool,
+        escalate: bool,
         reason: &str,
     ) -> Result<serde_json::Value, String> {
         if self.lead_mode() != LeadMode::On {
@@ -557,28 +703,39 @@ impl Fleet {
             Err(_) => false,
         };
         let refuse = |why: &str| {
-            self.perm_log("refused", conf_id, &p, serde_json::json!({"by": format!("{from_channel}:{from_thread}"), "decision": if allow {"allow"} else {"deny"}, "reason": reason, "refused": why}));
+            self.perm_log("refused", conf_id, &p, serde_json::json!({"by": format!("{from_channel}:{from_thread}"), "decision": if escalate {"escalate"} else if allow {"allow"} else {"deny"}, "reason": reason, "refused": why}));
             Err(why.to_string())
         };
         if !runs_it {
             return refuse("this thread is not run by the machine that sent the answer");
         }
-        // **The gateway's own record of who asked**, never anything the agent says
-        let asker = self
-            .asks
-            .lock()
-            .await
-            .get(&p.thread_ts)
-            .filter(|(ch, _)| *ch == p.channel)
-            .map(|(_, r)| (r.channel.clone(), r.thread_ts.clone()));
-        if asker.as_ref() != Some(&(from_channel.to_string(), from_thread.to_string())) {
-            return refuse("only the thread that asked for this work can answer its permission prompts");
-        }
-        if allow && p.class == Class::Owner {
-            return refuse("only the Owner can allow this prompt; you may deny it");
+        // **The thread the prompt waits on now**, as the gateway's own ask records led it there; never
+        // anything the agent says
+        if p.asker.as_ref() != Some(&(from_channel.to_string(), from_thread.to_string())) {
+            return refuse("only the thread this prompt is waiting on can answer it (the thread that asked for the work, or the one it was passed up to)");
         }
         if reason.trim().is_empty() {
             return Err("give a reason: it is kept in the record".into());
+        }
+        // **No agent can allow the Owner's**: it denies it or passes it up
+        if allow && p.class == Class::Owner {
+            return refuse(if p.owner_asked {
+                "only the Owner can allow this prompt, and the Owner has been asked; you may deny it (decision deny)"
+            } else {
+                "only the Owner can allow this prompt, so allow is not taken. Choose deny (it does not run; say in the reason how the work can be done instead) or escalate (pass it up, to the thread that asked you or to the Owner)"
+            });
+        }
+        if escalate {
+            if p.owner_asked {
+                return refuse("the Owner has been asked already; you may deny it (decision deny)");
+            }
+            self.pass_up(conf_id, "passed", reason).await;
+            let now = self.perms.lock().unwrap_or_else(|e| e.into_inner()).get(conf_id).cloned();
+            let to = match now.as_ref().and_then(|q| if q.owner_asked { None } else { q.asker.clone() }) {
+                Some((c, t)) => format!("the thread that asked you ({c}, thread {t}), whose agent now decides"),
+                None => "the Owner, with your reason".to_string(),
+            };
+            return Ok(serde_json::json!({"status": "passed_up", "result": format!("you cannot allow this one; it was passed up to {to}")}));
         }
         // Named by its channel alone: `allowed by #channel` (no role word — a channel is just a channel)
         let by = super::asker_label(from_channel, self.run_task_name(from_channel).as_deref());
@@ -718,19 +875,31 @@ impl Fleet {
                 rlog("debug", &format!("perm: could not rewrite the Owner's notice: {e}"));
             }
         }
+        let line = line_in(crate::i18n::Lang::En);
+        let for_agent = format!(
+            "The permission prompt {conf_id} ({}, thread {}) is settled: {line} Nothing to do about it.",
+            p.channel, p.thread_ts
+        );
+        // The agents that passed it up hear how it ended
+        for (fc, ft) in &p.passed_from {
+            self.tell_origin(fc, ft, None, &for_agent).await;
+        }
         if let Some((ach, ath)) = &p.asker {
             let name = self.channel_label(&p.channel).await;
-            // The Lead hears of an answer it did not give; its own comes back as the tool's result
+            // An agent's own answer comes back to it as the tool's result; its thread gets one line —
+            // **but not the Owner's thread**, where an answer the Owner was never asked about is noise
             if who.contains(':') {
-                let lang = crate::bridge::thread_lang::of(ach, ath, None).await;
-                let shown = format!(":closed_lock_with_key: {name}: {}", line_in(lang));
-                let _ = self.api.post_markdown(ach, &shown, Some(ath)).await;
+                let top = {
+                    let asks = self.asks.lock().await;
+                    let targets = crate::bridge::asks::notify_targets_closed_too(&asks, &p.channel, &p.thread_ts);
+                    targets.iter().find(|t| t.mention_owner).or(targets.first()).map(|t| (t.channel.clone(), t.thread_ts.clone()))
+                };
+                if top.as_ref() != Some(&(ach.clone(), ath.clone())) {
+                    let lang = crate::bridge::thread_lang::of(ach, ath, None).await;
+                    let shown = format!(":closed_lock_with_key: {name}: {}", line_in(lang));
+                    let _ = self.api.post_markdown(ach, &shown, Some(ath)).await;
+                }
             } else {
-                let line = line_in(crate::i18n::Lang::En);
-                let for_agent = format!(
-                    "The permission prompt {conf_id} in the thread you asked ({}, thread {}) is settled: {line} Nothing to do about it.",
-                    p.channel, p.thread_ts
-                );
                 self.tell_origin(ach, ath, None, &for_agent).await;
             }
         }
@@ -790,6 +959,7 @@ mod tests {
             input: serde_json::Value::Null, place: Place::default(),
             shown: "ls".into(), what: String::new(), todo: String::new(), opened_ms: 1, owner_asked: false,
             owner_notice: None, notice_thread: String::new(), hold_until_ms: 0, settled: None,
+            passed_from: Vec::new(), up_how: String::new(), up_reason: String::new(),
         };
         let all: HashMap<String, GwPerm> = [("c1".to_string(), p)].into();
         dir.write_atomic(OPEN_FILE, &serde_json::to_string(&all).unwrap()).unwrap();

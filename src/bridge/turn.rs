@@ -81,11 +81,22 @@ impl HumanNotice {
     pub fn screen(d: &Dialog) -> Self {
         let title = notice_snippet(&d.title);
         let rows = notice_snippet(&d.options.join(" / "));
-        Self {
-            what: crate::t!(
+        // The first line may name no folder ("Reads outside the working directories are
+        // blocked"): what the screen shows above it says which call, and what for
+        let shows = d.context.iter().map(|c| format!("`{}` ", notice_snippet(c))).collect::<Vec<_>>().join("/ ");
+        let what = if shows.is_empty() {
+            crate::t!(
                 "its agent is stopped at a confirmation on its screen: `{title}`",
                 "エージェントが画面の確認で止まっています: `{title}`"
-            ),
+            )
+        } else {
+            crate::t!(
+                "its agent is stopped at a confirmation on its screen: `{title}` \u{2014} what it wants to do: {shows}",
+                "エージェントが画面の確認で止まっています: `{title}` \u{2014} しようとしていること: {shows}"
+            )
+        };
+        Self {
+            what,
             todo: crate::t!(
                 "To let it go on, open it and press one of its buttons ({rows}).",
                 "進めるには、開いて、ボタンのどれかを押してください({rows})。"
@@ -2386,6 +2397,7 @@ impl Bridge {
             details: first.details.clone(),
             selected: 0,
             asked: true,
+            context: Vec::new(),
         };
         if !self
             .put_dialog(&window, shown, questions, channel, thread_ts, ctx)
@@ -2444,9 +2456,11 @@ impl Bridge {
         let n = NEXT_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let req_id = format!("d{:x}-{n}", self.deps.clock.now_ms());
         let posted = if questions.is_empty() {
+            // What the screen shows besides its title goes out with secrets masked
+            let masked = Dialog { context: d.context.iter().map(|c| notice_snippet(c)).collect(), ..d.clone() };
             self.deps
                 .slack
-                .post_dialog_prompt(channel, thread_ts, &req_id, &d)
+                .post_dialog_prompt(channel, thread_ts, &req_id, &masked)
                 .await
         } else {
             self.deps
@@ -2771,7 +2785,14 @@ impl Bridge {
             LeadConf::save(&self.deps.dir, &self.lead_confs);
         }
         let place = self.perm_place(channel, thread_ts, "");
-        self.send_perm_ask(req_id, channel, thread_ts, prompt_ts, "", &serde_json::Value::Null, &place, v, HumanNotice::screen(d), true, "", notice_snippet(&d.title));
+        // What the screen shows besides its first line (what the call is for, the command or the
+        // path), for the notices: the first line alone may not say which folder it reads
+        let input = if d.context.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!({ "screen": d.context.iter().map(|c| notice_snippet(c)).collect::<Vec<_>>() })
+        };
+        self.send_perm_ask(req_id, channel, thread_ts, prompt_ts, "", &input, &place, v, HumanNotice::screen(d), true, "", notice_snippet(&d.title));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4452,16 +4473,17 @@ pub async fn execute_ask_tool(
         let Some(conf_id) = opt("confirmation_id") else {
             return Err("confirmation_id is required".into());
         };
-        let allow = match opt("decision").as_deref() {
-            Some("allow") => true,
-            Some("deny") => false,
-            _ => return Err("decision must be allow or deny".into()),
+        let (allow, escalate) = match opt("decision").as_deref() {
+            Some("allow") => (true, false),
+            Some("deny") => (false, false),
+            Some("escalate") => (false, true),
+            _ => return Err("decision must be allow, deny or escalate".into()),
         };
         let Some(reason) = opt("reason") else {
             return Err("reason is required: it is kept in the record".into());
         };
         let out = ask
-            .ask(|req_id| LinkFrame::AnswerPermission { req_id, from_channel, from_thread, conf_id, allow, reason })
+            .ask(|req_id| LinkFrame::AnswerPermission { req_id, from_channel, from_thread, conf_id, allow, escalate, reason })
             .await?;
         return Ok(out.to_string());
     }

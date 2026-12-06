@@ -506,6 +506,9 @@ pub mod link {
             from_thread: String,
             conf_id: String,
             allow: bool,
+            /// Pass it up the chain instead (`decision: escalate`). Absent from an older machine.
+            #[serde(default)]
+            escalate: bool,
             reason: String,
         },
         /// gateway → machine: answer this prompt. `lead` = the answer is the Lead's (an allow is
@@ -4470,10 +4473,10 @@ impl Fleet {
             link::LinkFrame::PermClosed { conf_id, by, outcome, .. } => self.on_perm_closed(&conf_id, &by, &outcome).await,
             link::LinkFrame::PermApplied { req_id, result } => self.on_perm_applied(&req_id, result),
             // Off the link loop: the answer goes down to a machine (maybe this one) and waits for it
-            link::LinkFrame::AnswerPermission { req_id, from_channel, from_thread, conf_id, allow, reason } => {
+            link::LinkFrame::AnswerPermission { req_id, from_channel, from_thread, conf_id, allow, escalate, reason } => {
                 let (fleet, machine) = (self.clone(), bridge_id.to_string());
                 tokio::spawn(async move {
-                    let result = fleet.answer_permission(&machine, &from_channel, &from_thread, &conf_id, allow, &reason).await;
+                    let result = fleet.answer_permission(&machine, &from_channel, &from_thread, &conf_id, allow, escalate, &reason).await;
                     if !fleet.send_frame(&machine, &link::LinkFrame::AskAnswer { req_id, result }).await {
                         rlog("info", &format!("{machine}: could not return a permission answer's result (link dropped)"));
                     }
@@ -14349,7 +14352,7 @@ mod ask_tests {
         let said = calls(&r.api)[before..].to_vec();
         assert!(said.iter().any(|c| c.starts_with("post_md C1 1.1 ") && c.contains("A person is needed")), "{said:?}");
         assert!(records(&r).is_empty(), "nothing is recorded while it is off");
-        let refused = r.fleet.answer_permission("parent", "C1", "1.1", "c1", true, "scratch").await;
+        let refused = r.fleet.answer_permission("parent", "C1", "1.1", "c1", true, false, "scratch").await;
         assert!(refused.unwrap_err().contains("not switched on"));
     }
 
@@ -14362,7 +14365,7 @@ mod ask_tests {
         let notice = said.iter().find(|c| c.starts_with("post_md C1 1.1 ")).expect("the plain notice");
         assert!(notice.contains("A person is needed") && notice.contains("<#C1> could decide this"), "{notice}");
         assert_eq!(records(&r)[0]["event"], "observed");
-        let refused = r.fleet.answer_permission("parent", "C1", "1.1", "c1", true, "scratch").await;
+        let refused = r.fleet.answer_permission("parent", "C1", "1.1", "c1", true, false, "scratch").await;
         assert!(refused.unwrap_err().contains("not switched on"));
         assert!(seen.lock().unwrap().is_empty());
     }
@@ -14379,7 +14382,7 @@ mod ask_tests {
         let delivered = r.msgs.try_recv().expect("delivered to the asker");
         assert!(format!("{delivered:?}").contains("confirmation_id: c1"), "{delivered:?}");
 
-        let out = r.fleet.answer_permission("parent", "C1", "1.1", "c1", true, "only a scratch file").await.unwrap();
+        let out = r.fleet.answer_permission("parent", "C1", "1.1", "c1", true, false, "only a scratch file").await.unwrap();
         assert_eq!(out["status"], "allowed");
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
@@ -14391,7 +14394,7 @@ mod ask_tests {
         assert_eq!(rec[1]["by"], "C1:1.1");
         assert_eq!(rec[1]["reason"], "only a scratch file");
         // A second answer finds it settled
-        let again = r.fleet.answer_permission("parent", "C1", "1.1", "c1", false, "changed my mind").await;
+        let again = r.fleet.answer_permission("parent", "C1", "1.1", "c1", false, false, "changed my mind").await;
         assert!(again.unwrap_err().contains("already settled"));
     }
 
@@ -14400,29 +14403,29 @@ mod ask_tests {
         let (r, thread, seen) = perm_rig("refuse", "on", Ok("denied".into())).await;
         r.fleet.on_machine_frame("parent", perm_ask(&thread, "lead1", "ls", crate::bridge::perm_class::Class::Lead)).await;
         // The asked thread's own agent, approving itself
-        let own = r.fleet.answer_permission("parent", "C2", &thread, "lead1", true, "fine").await;
-        assert!(own.unwrap_err().contains("only the thread that asked"));
+        let own = r.fleet.answer_permission("parent", "C2", &thread, "lead1", true, false, "fine").await;
+        assert!(own.unwrap_err().contains("only the thread this prompt is waiting on"));
         // Another thread of the asking channel is not the asker either
-        let other = r.fleet.answer_permission("parent", "C1", "7.7", "lead1", true, "fine").await;
-        assert!(other.unwrap_err().contains("only the thread that asked"));
+        let other = r.fleet.answer_permission("parent", "C1", "7.7", "lead1", true, false, "fine").await;
+        assert!(other.unwrap_err().contains("only the thread this prompt is waiting on"));
         // A machine that does not run the asking thread
-        let elsewhere = r.fleet.answer_permission("pve", "C1", "1.1", "lead1", true, "fine").await;
+        let elsewhere = r.fleet.answer_permission("pve", "C1", "1.1", "lead1", true, false, "fine").await;
         assert!(elsewhere.unwrap_err().contains("not run by the machine"));
 
         let before = calls(&r.api).len();
         r.fleet.on_machine_frame("parent", perm_ask(&thread, "own1", "git push origin main", crate::bridge::perm_class::Class::Owner)).await;
-        let said = calls(&r.api)[before..].to_vec();
-        let notice = said.iter().find(|c| c.starts_with("post_blocks C1 1.1 ")).expect("the Owner is asked at once");
-        assert!(notice.contains("<@U_OWNER>") && notice.contains("perm:owner-allow:own1") && notice.contains("perm:owner-deny:own1"), "{notice}");
-        let allow = r.fleet.answer_permission("parent", "C1", "1.1", "own1", true, "looks fine").await;
-        assert!(allow.unwrap_err().contains("only the Owner can allow"));
+        let allow = r.fleet.answer_permission("parent", "C1", "1.1", "own1", true, false, "looks fine").await;
+        let why = allow.unwrap_err();
+        assert!(why.contains("only the Owner can allow") && why.contains("escalate") && why.contains("deny"), "says what it may choose: {why}");
         assert!(seen.lock().unwrap().is_empty(), "nothing reached the machine");
-        // …but the asker may deny it
-        r.fleet.answer_permission("parent", "C1", "1.1", "own1", false, "not now").await.unwrap();
+        // …but the asker may deny it, and the Owner never hears of it
+        r.fleet.answer_permission("parent", "C1", "1.1", "own1", false, false, "not now").await.unwrap();
         assert_eq!(seen.lock().unwrap().len(), 1);
+        let said = calls(&r.api)[before..].to_vec();
+        assert!(!said.iter().any(|c| c.starts_with("post_blocks") || c.starts_with("post_md C1 1.1 ")), "nothing in the Owner's thread: {said:?}");
         // The gateway judges the call itself: a machine that calls a push the asker's is overruled
         r.fleet.on_machine_frame("parent", perm_ask(&thread, "own2", "git push origin main", crate::bridge::perm_class::Class::Lead)).await;
-        let lied = r.fleet.answer_permission("parent", "C1", "1.1", "own2", true, "fine").await;
+        let lied = r.fleet.answer_permission("parent", "C1", "1.1", "own2", true, false, "fine").await;
         assert!(lied.unwrap_err().contains("only the Owner can allow"));
         let refused = records(&r).iter().filter(|v| v["event"] == "refused").count();
         assert_eq!(refused, 5, "{:?}", records(&r));
@@ -14441,18 +14444,20 @@ mod ask_tests {
         r.fleet.escalate_lead_perms(opened + perms::LEAD_WAIT_MS * 2).await;
         assert_eq!(calls(&r.api).iter().filter(|c| c.starts_with("post_blocks")).count(), 1, "asked once");
         // The asker answers after all: it counts, and the Owner's notice loses its buttons
-        r.fleet.answer_permission("parent", "C1", "1.1", "c9", true, "scratch output").await.unwrap();
+        r.fleet.answer_permission("parent", "C1", "1.1", "c9", true, false, "scratch output").await.unwrap();
         assert_eq!(seen.lock().unwrap().len(), 1);
         let rewritten = calls(&r.api).into_iter().find(|c| c.starts_with("update_md C1 ") && c.contains("waiting for your permission")).expect("the notice rewritten");
         assert!(rewritten.contains("allowed by <#C1>") && !rewritten.contains("Lead") && rewritten.contains("scratch output"), "{rewritten}");
         let events: Vec<String> = records(&r).iter().map(|v| v["event"].as_str().unwrap().to_string()).collect();
-        assert_eq!(events, ["opened", "escalated", "answered"]);
+        assert_eq!(events, ["opened", "passed_up", "owner_asked", "answered"]);
     }
 
     #[tokio::test]
     async fn the_owners_buttons_count_only_for_the_owner() {
         let (mut r, thread, seen) = perm_rig("owner", "on", Ok("allowed".into())).await;
         r.fleet.on_machine_frame("parent", perm_ask(&thread, "o1", "git push", crate::bridge::perm_class::Class::Owner)).await;
+        let up = r.fleet.answer_permission("parent", "C1", "1.1", "o1", false, true, "it must run as it is").await.unwrap();
+        assert_eq!(up["status"], "passed_up");
         let press = |by: &str| PermClick {
             req_id: "o1".into(),
             action: crate::chat::slack::OWNER_ALLOW.into(),
@@ -14472,7 +14477,7 @@ mod ask_tests {
         assert_eq!(pressed["by"], "U_OWNER");
         assert_eq!(pressed["notice"], "C1:9.7");
         let order: Vec<&str> = rec.iter().map(|v| v["event"].as_str().unwrap()).collect();
-        assert_eq!(order, ["opened", "owner_asked", "press_ignored", "pressed", "answered"]);
+        assert_eq!(order, ["opened", "passed_up", "owner_asked", "press_ignored", "pressed", "answered"]);
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen, vec![("o1".to_string(), true, false, "<@U_OWNER>".to_string())]);
         // The asking agent hears the Owner answered; nothing is posted for it in its thread
@@ -14512,10 +14517,13 @@ mod ask_tests {
             *input = serde_json::json!({"command": "curl -X POST http://127.0.0.1:9/", "description": "試験用のサーバーに送る"});
         }
         r.fleet.on_machine_frame("parent", f).await;
+        assert!(!calls(&r.api).iter().any(|c| c.starts_with("post_blocks")), "the asking agent looks first");
+        r.fleet.answer_permission("parent", "C1", "8.1", "j1", false, true, "送り先は Owner のサーバーで、ほかに方法が無い。").await.unwrap();
         let notice = calls(&r.api).into_iter().find(|c| c.starts_with("post_blocks C1 8.1 ")).expect("the Owner is asked");
         for part in ["の Claude が、Owner の許可を待っています", "何のための作業か: 試験用のサーバーに送る",
                      "許可すると実行されるもの: `curl -X POST http://127.0.0.1:9/` (Bash)",
-                     "Owner に聞く理由: curl は何でも実行する・システムを変える・外へ送る、のどれかができるコマンドです", "「許可」か「拒否」を押してください", "30分たつと",
+                     "Owner に聞く理由: curl は何でも実行する・システムを変える・外へ送る、のどれかができるコマンドです。<#C1> の Claude が見て、Owner に回しました(理由: 送り先は Owner のサーバーで、ほかに方法が無い)。",
+                     "「許可」か「拒否」を押してください", "30分たつと",
                      "この Claude のスレッドを開く", "\"許可\"", "\"拒否\""] {
             assert!(notice.contains(part), "missing {part}: {notice}");
         }
@@ -14523,7 +14531,7 @@ mod ask_tests {
             assert!(!notice.contains(word), "{word}: {notice}");
         }
         assert!(!notice.contains("j1") || notice.contains("perm:owner-allow:j1"), "the id only in the button: {notice}");
-        r.fleet.answer_permission("parent", "C1", "8.1", "j1", false, "試験なので実行しない。").await.unwrap();
+        r.fleet.answer_permission("parent", "C1", "8.1", "j1", false, false, "試験なので実行しない。").await.unwrap();
         let rewritten = calls(&r.api).into_iter().find(|c| c.starts_with("update_md C1 ") && c.contains("Owner の許可を待っています")).expect("rewritten");
         assert!(rewritten.contains("<#C1> が拒否しました(理由: 試験なので実行しない)。実行されません"), "{rewritten}");
         assert!(!rewritten.contains("。。"), "one full stop: {rewritten}");
@@ -14592,14 +14600,82 @@ mod ask_tests {
         let notice = calls(&r.api).into_iter().find(|c| c.starts_with("post_blocks C1 1.1 ")).expect("the Owner is asked");
         assert!(notice.contains("confirmation on Claude Code's screen"), "{notice}");
 
-        // Claude Code's own safety check is the Owner's at once
+        // Claude Code's own safety check is the Owner's: not held, the asking agent hears at once
+        // (and the Owner only if it is passed up)
         let mut f = screen("s3");
         if let link::LinkFrame::PermAsk { shown, .. } = &mut f {
             *shown = "Dangerous rm operation on working directory or its ancestor: /x".into();
         }
         let before = calls(&r.api).iter().filter(|c| c.starts_with("post_blocks")).count();
         r.fleet.on_machine_frame("parent", f).await;
-        assert_eq!(calls(&r.api).iter().filter(|c| c.starts_with("post_blocks")).count(), before + 1, "asked at once");
+        assert_eq!(calls(&r.api).iter().filter(|c| c.starts_with("post_blocks")).count(), before, "not the Owner yet");
+        let told = r.msgs.try_recv().expect("the asker is told at once").text;
+        assert!(told.contains("Only the Owner can allow it") && told.contains("confirmation_id: s3"), "{told}");
+    }
+
+    /// OPS-146: the Owner's prompt goes up the chain of asks one step at a time. Each agent may deny
+    /// it (nobody above hears of it) or escalate it; only past the top does the Owner get buttons.
+    /// One that does not answer in 3 minutes passes it up too.
+    #[tokio::test]
+    async fn the_owners_prompt_goes_up_the_chain_one_step_at_a_time() {
+        let (mut r, mid, seen) = perm_rig("chain", "on", Ok("denied Bash through its permission prompt".into())).await;
+        // C1:1.1 (a person's thread) asked C2:mid, which asked C1:low
+        let out = r.fleet.ask("C2", &mid, "C1", None, "the part below", None, &[]).await.unwrap();
+        let low = out["thread_ts"].as_str().unwrap().to_string();
+        while r.msgs.try_recv().is_ok() {}
+        let ask = |conf: &str| {
+            let mut f = perm_ask(&low, conf, "git push origin main", crate::bridge::perm_class::Class::Owner);
+            if let link::LinkFrame::PermAsk { channel, .. } = &mut f {
+                *channel = "C1".into();
+            }
+            f
+        };
+        let blocks = |r: &Rig| calls(&r.api).iter().filter(|c| c.starts_with("post_blocks")).count();
+
+        // (1) Passed up twice: C2:mid, then C1:1.1, then the Owner
+        r.fleet.on_machine_frame("parent", ask("k1")).await;
+        let told = r.msgs.try_recv().expect("the asker below is told").text;
+        assert!(told.contains("confirmation_id: k1") && told.contains("escalate"), "{told}");
+        let refused = r.fleet.answer_permission("parent", "C1", "1.1", "k1", false, true, "skip a step").await;
+        assert!(refused.unwrap_err().contains("only the thread this prompt is waiting on"), "the top cannot answer before its turn");
+        let up = r.fleet.answer_permission("parent", "C2", &mid, "k1", false, true, "the release needs it").await.unwrap();
+        assert!(up["result"].as_str().unwrap().contains("C1, thread 1.1"), "{up}");
+        assert_eq!(blocks(&r), 0, "not the Owner yet");
+        let told = r.msgs.try_recv().expect("the top is told").text;
+        assert!(told.contains("passed it up to you: the release needs it"), "{told}");
+        let late = r.fleet.answer_permission("parent", "C2", &mid, "k1", false, false, "changed my mind").await;
+        assert!(late.is_err(), "it waits on the thread above now");
+        r.fleet.answer_permission("parent", "C1", "1.1", "k1", false, true, "only the Owner can say").await.unwrap();
+        let notice = calls(&r.api).into_iter().find(|c| c.starts_with("post_blocks C1 1.1 ")).expect("the Owner is asked");
+        assert!(notice.contains("passed it to you (its reason: only the Owner can say)") && notice.contains("perm:owner-allow:k1"), "{notice}");
+        let again = r.fleet.answer_permission("parent", "C1", "1.1", "k1", false, true, "again").await;
+        assert!(again.unwrap_err().contains("asked already"));
+
+        // (2) Denied at the top before the Owner: nothing at all in the Owner's thread
+        let before = calls(&r.api).len();
+        r.fleet.on_machine_frame("parent", ask("k2")).await;
+        r.fleet.answer_permission("parent", "C2", &mid, "k2", false, true, "needed").await.unwrap();
+        r.fleet.answer_permission("parent", "C1", "1.1", "k2", false, false, "push it from the release script instead").await.unwrap();
+        assert_eq!(seen.lock().unwrap().iter().filter(|s| s.0 == "k2").count(), 1, "the deny reached the machine");
+        let said = calls(&r.api)[before..].to_vec();
+        assert!(!said.iter().any(|c| c.starts_with("post_blocks") || c.starts_with("post_md C1 1.1 ")), "nothing in the Owner's thread: {said:?}");
+        let heard: Vec<String> = std::iter::from_fn(|| r.msgs.try_recv().ok()).map(|m| m.text).collect();
+        assert!(heard.iter().any(|t| t.contains("k2") && t.contains("is settled")), "the agent that passed it up hears how it ended: {heard:?}");
+
+        // (3) Nobody answers: 3 minutes a step
+        r.fleet.on_machine_frame("parent", ask("k3")).await;
+        let opened = r.fleet.perms.lock().unwrap()["k3"].opened_ms;
+        r.fleet.escalate_lead_perms(opened + perms::LEAD_WAIT_MS).await;
+        assert_eq!(r.fleet.perms.lock().unwrap()["k3"].asker, Some(("C1".to_string(), "1.1".to_string())));
+        let b = blocks(&r);
+        let opened = r.fleet.perms.lock().unwrap()["k3"].opened_ms;
+        r.fleet.escalate_lead_perms(opened + perms::LEAD_WAIT_MS - 1).await;
+        assert_eq!(blocks(&r), b, "its own 3 minutes");
+        r.fleet.escalate_lead_perms(opened + perms::LEAD_WAIT_MS).await;
+        let notice = calls(&r.api).into_iter().filter(|c| c.starts_with("post_blocks C1 1.1 ")).last().unwrap();
+        assert!(notice.contains("did not answer in 3 minutes") && notice.contains("perm:owner-allow:k3"), "{notice}");
+        let k3: Vec<String> = records(&r).iter().filter(|v| v["confirmation_id"] == "k3").map(|v| format!("{} {}", v["event"].as_str().unwrap(), v["how"].as_str().unwrap_or(""))).collect();
+        assert_eq!(k3, ["opened ", "passed_up timeout", "passed_up timeout", "owner_asked timeout"]);
     }
 
     #[tokio::test]
@@ -14609,7 +14685,7 @@ mod ask_tests {
         r.fleet
             .on_machine_frame("parent", link::LinkFrame::PermClosed { conf_id: "c5".into(), channel: "C2".into(), thread_ts: thread.clone(), by: String::new(), outcome: "moved_on".into() })
             .await;
-        let late = r.fleet.answer_permission("parent", "C1", "1.1", "c5", true, "ok").await;
+        let late = r.fleet.answer_permission("parent", "C1", "1.1", "c5", true, false, "ok").await;
         assert!(late.unwrap_err().contains("already settled"));
         assert_eq!(records(&r).last().unwrap()["event"], "closed");
     }

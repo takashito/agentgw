@@ -2326,7 +2326,18 @@ fn dialog_body(d: &crate::agent::Dialog, open: bool) -> String {
     // of the very question it was being asked (user, 2026-09-25). A question has to be readable
     // where it is posted.
     let marker = if d.asked && open { ":speech_balloon: " } else { "" };
-    body.push_str(&format!("{marker}**{}**\n{}", d.title, rows.join("\n")));
+    body.push_str(&format!("{marker}**{}**\n", d.title));
+    // **Which call, and what for.** A title such as "Reads outside the working directories are
+    // blocked" names no folder; the screen shows the command or path above it (2026-12-06: the
+    // Owner could not judge one without it). Settled posts keep it too: they are the record
+    if !d.context.is_empty() {
+        let list: String = d.context.iter().map(|c| format!("\u{25e6} `{}` \n", c.replace('`', "'"))).collect();
+        body.push_str(&crate::t!(
+            "What it wants to do (as Claude Code's screen shows it):\n{list}",
+            "しようとしていること(Claude Code の画面のまま):\n{list}"
+        ));
+    }
+    body.push_str(&rows.join("\n"));
     // The hint is the screen's own; a question taken from the hook has none to show
     if !d.footer.is_empty() && open {
         body.push_str(&format!("\n_{}_", d.footer));
@@ -2887,6 +2898,7 @@ mod tests {
             details: vec!["now and then".into(), String::new()],
             selected: 0,
             asked: true,
+            context: Vec::new(),
         };
         let out = answered_dialog(&d, Some(1), "U_OWNER");
         // **The question first, the answer under it.** The verdict on top read as a headline
