@@ -97,6 +97,8 @@ pub struct ChannelUse {
     /// The accounts those conversations are on, with how many on each. Differs from `account`
     /// only for a conversation the switch has not restarted yet.
     pub running_on: BTreeMap<String, u64>,
+    /// Its purpose (Slack's "description") as Slack has it now. Empty when not read.
+    pub purpose: String,
 }
 
 /// A machine's answer to [`link::LinkFrame::ReadLive`]: for each channel with a conversation
@@ -175,6 +177,7 @@ pub fn channel_uses(
                 account_from,
                 active,
                 running_on,
+                purpose: String::new(),
             }
         })
         .collect()
@@ -269,7 +272,13 @@ impl Fleet {
                 _ => rlog("info", &format!("accounts: {m} did not say which conversations run")),
             }
         }
-        channel_uses(&access, &connected, &self.self_id, &self.homes().await, &in_slack, &effective, &live)
+        let mut uses = channel_uses(&access, &connected, &self.self_id, &self.homes().await, &in_slack, &effective, &live);
+        for u in &mut uses {
+            if let Some(r) = rows.iter().find(|r| r.id == u.channel) {
+                u.purpose = r.purpose.clone();
+            }
+        }
+        uses
     }
 
     /// `account <name>` in `channel`: remember it. Answers with what the machine needs to say what

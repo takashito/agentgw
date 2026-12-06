@@ -262,6 +262,7 @@ mod tests {
             folder: Some("/srv/app".into()),
             account: "work".into(),
             account_from: None,
+            purpose: String::new(),
             active,
             running_on: Default::default(),
         }
