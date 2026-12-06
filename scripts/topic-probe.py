@@ -1,0 +1,61 @@
+"""Probe a channel's topic and purpose with the bot token.
+
+Usage: topic-probe.py <channel> info | set <topic> | all | delete <ts>
+`set` also deletes the "set the channel topic" notice it causes. Prints no secrets."""
+import json, sys, time, urllib.parse, urllib.request, pathlib
+
+env = pathlib.Path.home() / ".local/state/agentgw/.env"
+TOKEN = next(l.split("=", 1)[1].strip().strip('"') for l in env.read_text().splitlines() if l.startswith("SLACK_BOT_TOKEN="))
+CH = sys.argv[1]
+mode = sys.argv[2]
+
+
+def call(method, **params):
+    data = urllib.parse.urlencode(params).encode()
+    req = urllib.request.Request(f"https://slack.com/api/{method}", data=data, headers={"Authorization": f"Bearer {TOKEN}"})
+    return json.load(urllib.request.urlopen(req))
+
+
+def last(n=3):
+    h = call("conversations.history", channel=CH, limit=n)
+    return [(m.get("ts"), m.get("subtype"), m.get("user"), m.get("bot_id"), (m.get("text") or "")[:120]) for m in h.get("messages", [])]
+
+
+if mode == "info":
+    i = call("conversations.info", channel=CH)
+    c = i.get("channel", {})
+    print(json.dumps({"ok": i.get("ok"), "error": i.get("error"), "name": c.get("name"), "is_member": c.get("is_member"),
+                      "topic": c.get("topic", {}).get("value"), "purpose": c.get("purpose", {}).get("value")}, ensure_ascii=False))
+    print(last())
+elif mode == "set":
+    topic = sys.argv[3]
+    r = call("conversations.setTopic", channel=CH, topic=topic)
+    print("setTopic", r.get("ok"), r.get("error"))
+    time.sleep(2)
+    msgs = last()
+    print(msgs)
+    for ts, sub, *_ in msgs:
+        if sub == "channel_topic":
+            d = call("chat.delete", channel=CH, ts=ts)
+            print("delete", ts, d.get("ok"), d.get("error"))
+            break
+    time.sleep(2)
+    print(last())
+elif mode == "all":
+    cur = None
+    out = []
+    while True:
+        p = {"types": "public_channel,private_channel", "limit": 200, "exclude_archived": "true"}
+        if cur: p["cursor"] = cur
+        r = call("users.conversations", **p)
+        for c in r.get("channels", []):
+            i = call("conversations.info", channel=c["id"]).get("channel", {})
+            out.append({"id": c["id"], "name": i.get("name"), "topic": i.get("topic", {}).get("value"), "purpose": i.get("purpose", {}).get("value")})
+        cur = r.get("response_metadata", {}).get("next_cursor")
+        if not cur: break
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+elif mode == "delete":
+    d = call("chat.delete", channel=CH, ts=sys.argv[3])
+    print("delete", sys.argv[3], d.get("ok"), d.get("error"))
+    time.sleep(2)
+    print(last())
