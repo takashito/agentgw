@@ -26,6 +26,7 @@ pub mod perms;
 pub mod reply_kinds;
 pub mod stalls;
 pub mod nudges;
+pub mod watched;
 pub mod plan_reports;
 pub mod sweep;
 pub mod held;
@@ -2943,6 +2944,8 @@ pub struct Fleet {
     /// Stops in asked threads already told to the threads that asked (see [`stalls`]). Memory only.
     pub stalls: std::sync::Mutex<stalls::StallBook>,
     pub nudges: std::sync::Mutex<nudges::NudgeBook>,
+    /// What moved below the threads the Owner is following, not sent yet (see [`watched`]). Memory only.
+    pub watched: std::sync::Mutex<watched::WatchedBook>,
     /// Scheduled tasks and their runs in progress (see [`schedules`]).
     pub schedules: std::sync::Mutex<schedules::ScheduleBook>,
     /// The ask boards in the threads that asked (see [`board`]).
@@ -3263,7 +3266,17 @@ impl Fleet {
             rlog("error", &format!("could not save access.json: {e}"));
             return;
         }
-        let _ = self.reload.send(()).await;
+        self.nudge_reload();
+    }
+
+    /// Tell the Bridge access.json was written. **Never waits.** The Bridge only reads these once it
+    /// has finished starting, and a gateway that has just restarted takes up to half a minute to. A
+    /// waiting send held every link that arrived in that time before it was even registered — the
+    /// machine sat connected but missing, and the rollout that had restarted the gateway skipped it
+    /// as offline. A full queue already holds a reload, and a reload reads the file as it is then,
+    /// so this write is in it.
+    fn nudge_reload(&self) {
+        let _ = self.reload.try_send(());
     }
 
     /// Rewrite access.json and make the Bridge itself reread it.
@@ -3284,7 +3297,7 @@ impl Fleet {
             rlog("error", &format!("could not save access.json: {e}"));
             return;
         }
-        let _ = self.reload.send(()).await;
+        self.nudge_reload();
     }
 
     /// The `machines` list: the gateway first, then every machine it knows, with where it can be reached
@@ -7079,6 +7092,7 @@ impl Fleet {
             rlog("info", &format!("ask: an answer from {channel}:{thread}, which nobody asked"));
             return;
         };
+        self.note_moved_reply(channel, thread, &row, outcome, kind, needs_human, &text).await;
         // A turn that ended without an answer ends nothing either: whether the asker hears of it is
         // the stall notices' to decide
         if outcome == "quiet_end" {
@@ -7092,8 +7106,11 @@ impl Fleet {
             return;
         }
         // The asked Bridge redraws the progress copy in the asking thread for a progress report, a
-        // step of the plan and the answer: progress the Owner sees there, which the list nudge counts
-        if matches!(outcome, "plan" | "reply") {
+        // step of the plan and the answer: progress the Owner sees there, which the list nudge counts.
+        // **Not a progress report**: one that says nothing new ("waiting for the report from below")
+        // restarted the ten minutes and kept the list from the Owner (2026-12-07). The work below
+        // reaches a followed thread through the watched relay instead (`watched.rs`)
+        if outcome == "plan" || (outcome == "reply" && (kind != "progress" || needs_human)) {
             self.note_copy_progress(&row.channel, &row.thread_ts, now_ms());
         }
         // A step of the asked agent's plan ends nothing either: the setting decides whether the asker hears
@@ -9937,6 +9954,7 @@ mod tests {
             perms: Default::default(),
             stalls: Default::default(),
             nudges: Default::default(),
+            watched: Default::default(),
             schedules: Default::default(),
             boards: Default::default(),
         });
@@ -12547,6 +12565,16 @@ mod ask_tests {
     }
 
     fn rig_as(dir: StateDir, api: Arc<FakeChat>, to_self: Sender<crate::bridge::machine::FromRelay>, self_id: &str) -> Rig {
+        rig_reloading(dir, api, to_self, self_id, tokio::sync::mpsc::channel(4).0)
+    }
+
+    fn rig_reloading(
+        dir: StateDir,
+        api: Arc<FakeChat>,
+        to_self: Sender<crate::bridge::machine::FromRelay>,
+        self_id: &str,
+        reload: Sender<()>,
+    ) -> Rig {
         let (msg_tx, msgs) = tokio::sync::mpsc::channel(8);
         let (remember, notes) = tokio::sync::mpsc::channel(32);
         let fleet = Arc::new(Fleet {
@@ -12565,7 +12593,7 @@ mod ask_tests {
             bot_user_id: Default::default(),
             msg_tx,
             click_tx: tokio::sync::mpsc::channel(4).0,
-            reload: tokio::sync::mpsc::channel(4).0,
+            reload,
             thread_routes: Default::default(),
             remember,
             to_self,
@@ -12587,6 +12615,7 @@ mod ask_tests {
             perms: Default::default(),
             stalls: Default::default(),
             nudges: Default::default(),
+            watched: Default::default(),
             schedules: Default::default(),
             boards: Default::default(),
         });
@@ -12595,6 +12624,33 @@ mod ask_tests {
 
     fn calls(api: &FakeChat) -> Vec<String> {
         api.calls.lock().unwrap().clone()
+    }
+
+    /// A gateway that has just restarted reads no reloads until it has finished starting (half a
+    /// minute on a real one). A link arriving then must still be registered at once — a waiting
+    /// send kept it out of the connection book, and the rollout that had restarted the gateway
+    /// skipped that machine as offline.
+    #[tokio::test]
+    async fn a_link_is_registered_while_the_bridge_is_still_starting() {
+        let dir = StateDir::at(std::env::temp_dir().join(format!("agentgw-asks-reload-full-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        Access::load(&dir).save(&dir).unwrap();
+        // Nobody reads the reloads yet, and the queue is already full
+        let (reload, mut reloads) = tokio::sync::mpsc::channel(4);
+        for _ in 0..4 {
+            reload.try_send(()).unwrap();
+        }
+        let r = rig_reloading(dir, Arc::new(FakeChat::default()), tokio::sync::mpsc::channel(4).0, "parent", reload);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            r.fleet.seen_now("pve").await;
+            r.fleet.attach("pve").await
+        })
+        .await
+        .expect("the link waited for the Bridge to read a reload");
+        assert!(r.fleet.links.is_connected("pve"));
+        assert!(r.fleet.access().machines.contains_key("pve"), "the sighting is written down all the same");
+        // The reload already queued reads the file as it is now, so nothing is lost
+        assert!(reloads.try_recv().is_ok());
     }
 
     #[tokio::test]
@@ -15402,7 +15458,7 @@ mod ask_tests {
     #[tokio::test]
     async fn a_thread_the_owner_follows_is_nudged_for_the_list_while_its_asks_are_open() {
         let (r, thread) = approved("nudge").await;
-        stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=2\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=10\nAGENTGW_REPLY_KINDS=on\n");
+        stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=2\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=15\nAGENTGW_REPLY_KINDS=on\n");
         let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
         let got = stall_machine(&r, book.clone());
         r.fleet.thread_routes.lock().await.insert("1.1".into(), "pve".into());
@@ -15416,32 +15472,37 @@ mod ask_tests {
         book.lock().unwrap().insert("1.1".into(), posted(60));
         r.fleet.nudge_round(now).await;
         assert!(next_delivery(&got).await.is_none(), "posted a minute ago");
-        // The progress copy of the ask changing is progress too: a progress report of the asked thread
+        // A progress report of the asked thread does not hold the list off: one that says nothing new
+        // ("waiting for the report from below") restarted the time and kept the Owner waiting
         book.lock().unwrap().insert("1.1".into(), posted(180));
         r.fleet.on_machine_frame("parent", kind_frame(&thread, "progress")).await;
-        r.fleet.nudge_round(now).await;
-        assert!(next_delivery(&got).await.is_none(), "the copy changed just now");
-        r.fleet.nudge_round(now + 2 * 60_000).await;
-        let m = next_delivery(&got).await.expect("two minutes since the copy changed");
+        let kept = std::fs::read_to_string(r.fleet.dir.path().join("list-nudges-state.json")).unwrap();
+        assert!(!kept.contains("\"copy_ms\""), "a progress report is not noted: {kept}");
+        // Two and a half minutes after the agent's post, a minute and a half after the progress report
+        r.fleet.nudge_round(now + 90_000).await;
+        let m = next_delivery(&got).await.expect("a progress report is not progress for the list");
+        assert!(m.text.contains("time for the list"), "{}", m.text);
+        r.fleet.nudge_round(now + 4 * 60_000).await;
+        let m = next_delivery(&got).await.expect("two minutes since the last nudge");
         assert_eq!((m.channel.as_str(), m.thread_ts.as_str()), ("C1", "1.1"));
         assert!(m.text.contains("time for the list") && m.text.contains("1 ask(s)"), "{}", m.text);
         // Nothing changed: point at the last list instead of posting it again; changed: the whole list
         assert!(m.text.contains("do not post the list again") && m.text.contains("never a shorter repeat"), "{}", m.text);
         assert!(m.text.contains("owner_todo: true"), "{}", m.text);
         assert!(!m.text.contains("do not stop at one line"), "{}", m.text);
-        r.fleet.nudge_round(now + 3 * 60_000).await;
+        r.fleet.nudge_round(now + 5 * 60_000).await;
         assert!(next_delivery(&got).await.is_none(), "not again within the time");
         // Working without posting is not progress: mid-turn, or a turn that just ended, it is told all the same
         book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "thinking", "summary": "x", "last_activity_seconds_ago": 5, "last_report": {"seconds_ago": 180}, "turn_started_seconds_ago": 900}));
-        r.fleet.nudge_round(now + 4 * 60_000).await;
+        r.fleet.nudge_round(now + 6 * 60_000).await;
         assert!(next_delivery(&got).await.is_some(), "mid-turn, no progress shown");
         book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "turn_ended", "summary": "x", "last_activity_seconds_ago": 1, "last_report": {"seconds_ago": 300}, "turn_ended_seconds_ago": 1}));
-        r.fleet.nudge_round(now + 6 * 60_000).await;
+        r.fleet.nudge_round(now + 8 * 60_000).await;
         assert!(next_delivery(&got).await.is_some(), "a turn ended without a post");
         // Nor is the ask board drawn again
-        stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=2\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=10\nAGENTGW_REPLY_KINDS=on\nAGENTGW_ASK_BOARD=on\n");
-        r.fleet.board_round(now + 7 * 60_000).await;
-        r.fleet.nudge_round(now + 8 * 60_000).await;
+        stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=2\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=15\nAGENTGW_REPLY_KINDS=on\nAGENTGW_ASK_BOARD=on\n");
+        r.fleet.board_round(now + 9 * 60_000).await;
+        r.fleet.nudge_round(now + 10 * 60_000).await;
         assert!(next_delivery(&got).await.is_some(), "the board is not progress");
         // A step of the plan is noted the same way
         r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", r#"{"plan":"x","done":1,"total":2,"finished":[],"changed":true}"#)).await;
@@ -15450,8 +15511,92 @@ mod ask_tests {
         // The ask is closed: nothing to report on
         r.fleet.end_ask("C1", "1.1", "C2", &thread, false).await.unwrap();
         while next_delivery(&got).await.is_some() {}
-        r.fleet.nudge_round(now + 9 * 60_000).await;
+        r.fleet.nudge_round(now + 11 * 60_000).await;
         assert!(next_delivery(&got).await.is_none(), "no open asks");
+    }
+
+    /// A reply frame from the asked thread `channel`/`thread` with its kind and text.
+    fn said_frame(channel: &str, thread: &str, outcome: &str, kind: &str, text: &str) -> link::LinkFrame {
+        let mut f = reply_frame(thread, outcome, text);
+        if let link::LinkFrame::AgentReply { channel: c, kind: k, .. } = &mut f {
+            *c = channel.into();
+            *k = kind.into();
+        }
+        f
+    }
+
+    fn drain(r: &mut Rig) -> Vec<InboundMsg> {
+        std::iter::from_fn(|| r.msgs.try_recv().ok()).collect()
+    }
+
+    /// The chain of the night it went wrong: the top (C0, the Owner's thread) asks a lead (C1), the
+    /// lead asks a repo (C2), and the repo reports its work done as progress. Before, nothing of it
+    /// reached the top; with the watched relay on and the Owner following the top, one notice does
+    /// within the batch time. Not following: nothing, as before.
+    #[tokio::test]
+    async fn work_two_levels_down_reaches_the_followed_top_within_minutes() {
+        let mut r = rig("watched", FakeChat::in_channels(&[("C1", "lead"), ("C2", "agentgw")]));
+        let lead = r.fleet.ask("C0", "0.1", "C1", None, "fix nucbox", None, &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        let repo = r.fleet.ask("C1", &lead, "C2", None, "fix nucbox", None, &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        drain(&mut r);
+        let to_top = |got: &[InboundMsg]| got.iter().filter(|m| m.channel == "C0").map(|m| m.text.clone()).collect::<Vec<_>>();
+        let base = "AGENTGW_REPLY_KINDS=on\nAGENTGW_PLAN_REPORTS=on\nAGENTGW_STALL_NOTICES=on\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=30\n";
+        let deployed = "Deployed the fixed build to nucbox at 02:14; it kept running through the 02:20 checks.";
+        let t0 = now_ms();
+        r.fleet.note_owner_post("C0", "0.1", t0 - 60_000);
+
+        // Before (the relay off): the repo's progress and the lead's "waiting for the repo" reach nobody at the top
+        stall_env(&r, base);
+        r.fleet.on_machine_frame("parent", said_frame("C2", &repo, "reply", "progress", deployed)).await;
+        r.fleet.on_machine_frame("parent", said_frame("C1", &lead, "reply", "progress", "Waiting for the report from #agentgw.")).await;
+        for m in [1, 5, 10, 15] {
+            r.fleet.watched_round(t0 + m * 60_000).await;
+        }
+        assert!(to_top(&drain(&mut r)).is_empty(), "before: nothing reaches the top");
+
+        // The Owner not following (wrote 40 minutes ago): nothing either, with the relay on
+        stall_env(&r, &format!("{base}AGENTGW_WATCHED_RELAY=on\n"));
+        *r.fleet.nudges.lock().unwrap() = Default::default();
+        std::fs::remove_file(r.fleet.dir.path().join("list-nudges-state.json")).ok();
+        r.fleet.note_owner_post("C0", "0.1", t0 - 40 * 60_000);
+        r.fleet.on_machine_frame("parent", said_frame("C2", &repo, "reply", "progress", deployed)).await;
+        r.fleet.watched_round(t0 + 60_000).await;
+        assert!(to_top(&drain(&mut r)).is_empty(), "not followed: the top is not woken");
+        assert!(r.fleet.watched.lock().unwrap().pending.is_empty(), "nothing queued");
+
+        // Followed: the repo's progress is queued for the top and sent once the batch time is up
+        r.fleet.note_owner_post("C0", "0.1", t0 - 60_000);
+        let at = now_ms();
+        r.fleet.on_machine_frame("parent", said_frame("C2", &repo, "reply", "progress", deployed)).await;
+        r.fleet.watched_round(at + 10_000).await;
+        assert!(to_top(&drain(&mut r)).is_empty(), "the burst may still be coming");
+        r.fleet.watched_round(at + watched::BATCH_MS + 1_000).await;
+        let got = to_top(&drain(&mut r));
+        assert_eq!(got.len(), 1, "one notice to the top: {got:?}");
+        let text = &got[0];
+        println!("--- notice to the top ---\n{text}\n---");
+        assert!(text.contains("progress report: Deployed the fixed build to nucbox") && text.contains(&repo), "{text}");
+        assert!(text.contains("asked by #C1") && text.contains("https://slack/C2/"), "who asked it, and where: {text}");
+
+        // The lead's own progress is news for the top too (it does not wake it); the repo then stops
+        r.fleet.on_machine_frame("parent", said_frame("C1", &lead, "reply", "progress", "Waiting for the report from #agentgw.")).await;
+        r.fleet.on_machine_frame("parent", said_frame("C2", &repo, "quiet_end", "", "Bash: agentgw status")).await;
+        let at2 = now_ms();
+        r.fleet.watched_round(at2 + watched::BATCH_MS + 1_000).await;
+        assert!(to_top(&drain(&mut r)).is_empty(), "at most one notice per two minutes");
+        r.fleet.watched_round(at + watched::BATCH_MS + 1_000 + watched::GAP_MS).await;
+        let got = to_top(&drain(&mut r));
+        assert_eq!(got.len(), 1, "{got:?}");
+        println!("--- second notice ---\n{}\n---", got[0]);
+        assert!(got[0].contains("progress report: Waiting for the report") && got[0].contains("ended its turn without replying (last it ran: Bash: agentgw status)"), "{}", got[0]);
+
+        // What reaches the top on its own is not sent again: the lead's result wakes it directly
+        r.fleet.on_machine_frame("parent", said_frame("C1", &lead, "reply", "done", "nucbox is fixed.")).await;
+        let got = to_top(&drain(&mut r));
+        assert_eq!(got, vec!["nucbox is fixed.".to_string()], "delivered as an answer");
+        assert!(r.fleet.watched.lock().unwrap().pending.is_empty(), "not queued as well");
+        let log = std::fs::read_to_string(r.fleet.dir.path().join("watched-relay.jsonl")).unwrap();
+        assert_eq!(log.lines().filter(|l| l.contains("\"told\"")).count(), 2, "{log}");
     }
 
     #[tokio::test]

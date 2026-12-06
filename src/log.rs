@@ -41,8 +41,12 @@ impl LogCtx {
     pub(crate) fn line(&self, level: &str, component: &str, message: &str) -> String {
         let mut msg = message.replace("\r\n", "\\n").replace('\n', "\\n");
         if msg.len() > MAX_RECORD {
-            let extra = msg.len() - MAX_RECORD;
-            msg.truncate(MAX_RECORD);
+            // **Cut on a character boundary.** `truncate` at a byte index inside a multi-byte
+            // character panics, and a panic here takes the whole process down: a long reply in
+            // Japanese stopped a gateway this way, with no line saying why
+            let cut = msg.floor_char_boundary(MAX_RECORD);
+            let extra = msg.len() - cut;
+            msg.truncate(cut);
             msg.push_str(&format!(" …[+{extra} chars truncated]"));
         }
         let sid = self.session_id.as_deref().unwrap_or("-");
@@ -143,6 +147,20 @@ mod tests {
         assert!(parts[3].starts_with("pid="));
         assert_eq!(parts[4], "session=abc");
         assert_eq!(parts[5], "hello world");
+    }
+
+    /// A record over the limit is cut where a character starts, never inside one: the cut used to
+    /// land in the middle of a Japanese character and panic, which took the gateway down
+    #[test]
+    fn a_long_record_is_cut_between_characters() {
+        let ctx = LogCtx { session_id: None, thread_key: None };
+        // One ASCII byte first, so every 3-byte character straddles a multiple of three
+        for lead in ["", "a", "ab"] {
+            let message = format!("{lead}{}", "書".repeat(MAX_RECORD / 3 + 10));
+            let line = ctx.line("info", "relay", &message);
+            assert!(line.contains("chars truncated]"), "{lead:?}: not cut");
+            assert!(line.len() < MAX_RECORD + 200, "{lead:?}: {} bytes", line.len());
+        }
     }
 
     #[test]
