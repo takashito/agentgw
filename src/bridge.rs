@@ -4592,6 +4592,54 @@ mod tests {
         assert!(agent.answered.lock().unwrap().is_empty());
     }
 
+    /// 2026-12-06 18:13 JST: Claude Code showed its modal while the hook waited, a delivery refused
+    /// by it posted the screen's rows first, and the hook's prompt came 0.7s later. The asking
+    /// thread was told twice and its answer to the second said "no longer open". Now the hook's
+    /// prompt is the one: the screen's is closed at the gateway, never weaker than it was.
+    #[tokio::test]
+    async fn the_hooks_prompt_takes_the_place_of_the_screens_for_the_same_call() {
+        let (d, _slack, agent, _clock) = flow_deps("lead-screen-first");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        on_hook_user_prompt_for_test(&mut b, &sid).await;
+        settle().await;
+        let screen = |title: &str| crate::agent::Dialog {
+            title: title.into(),
+            footer: "Esc to cancel".into(),
+            options: vec!["Yes".into(), "No".into()],
+            details: vec![String::new(), String::new()],
+            asked: false,
+            context: Vec::new(),
+            selected: 0,
+        };
+        *agent.dialog.lock().unwrap() = Some(screen("Reads outside the working directories are blocked"));
+        let window = b.workers.window_for(&sid);
+        assert!(b.offer_dialog(&window, "C_ADMIN", ROOT, &LogCtx::default()).await);
+        let (first, _) = perm_frames(&mut up);
+        assert_eq!(first.len(), 1, "{first:?}");
+        let (ev, _rx) = perm_with(&sid, "ls /tmp/claude-1000/wk195");
+        b.on_hook(ev).await;
+        let (asks, rest) = perm_frames(&mut up);
+        assert!(rest.iter().any(|f| f.contains("PermClosed") && f.contains(&first[0].0)), "the screen's is closed: {rest:?}");
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert!(b.dialog_pending.is_empty(), "the screen's rows are taken down");
+        assert_eq!(b.lead_confs.get(ROOT).map(|c| c.id.clone()), Some(asks[0].0.clone()));
+        // A safety check on the screen first: the hook's prompt for the same call stays the Owner's
+        b.on_perm_click(gateway_says(&asks[0].0, false, true)).await;
+        let _ = perm_frames(&mut up);
+        *agent.dialog.lock().unwrap() = Some(screen("Dangerous rm operation on working directory or its ancestor: /x"));
+        assert!(b.offer_dialog(&window, "C_ADMIN", ROOT, &LogCtx::default()).await);
+        let (safety, _) = perm_frames(&mut up);
+        assert_eq!(safety[0].1, crate::bridge::perm_class::Class::Owner);
+        let (ev, _rx3) = perm_with(&sid, "ls /tmp/claude-1000/wk195");
+        b.on_hook(ev).await;
+        let (asks, _) = perm_frames(&mut up);
+        assert_eq!(asks[0].1, crate::bridge::perm_class::Class::Owner, "not weaker than the screen it replaced");
+    }
+
     /// 2026-12-04 23:50 JST: the Owner's prompt for a command copying a sign-in file ran out, and
     /// Claude Code asked about the same call in its own words ("Compound command contains cd with
     /// write operation…"). The screen stays the Owner's: the asking agent cannot allow it.
