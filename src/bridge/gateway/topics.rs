@@ -8,14 +8,19 @@
 //! the channel's last write, so a busy channel does not rewrite its topic every minute. Slack posts
 //! "set the channel topic" for every change; the bot deletes that line right away.
 //!
-//! **What the topic held before moves to the purpose** (Slack's "description"), once, before the
-//! first write: the channel tags (`role=repo team=ops`) are read from either place. When the two
-//! together are longer than Slack allows, the purpose keeps its own text with the tags in front, and
-//! the topic's text is dropped. What both held is kept in `channel-topics.json`.
+//! **The topic is the channel's description and tags, then the line**:
+//! `The app's backend role=repo team=ops | machine: …` — the form the Owner gave the Leads' channels
+//! by hand, with nothing left in the purpose (Slack's "description"). A channel whose description
+//! and tags are still in its purpose (the form before) has them moved in front of the line, tags
+//! last, and its purpose emptied (`plan`). The tags are read from either place, so nothing is lost
+//! while the two are on their way. When the whole does not fit in Slack's 250 characters, the
+//! description is shortened; the tags and the line stay (`compose`).
 //!
-//! **What a person writes in the topic stays**, word for word, in front of the line (`kept_front`):
-//! the gateway only rewrites what it wrote itself. A person who rewrites the topic later keeps their
-//! new text, and the line is put back after it. The topic is read again right before each write.
+//! **What a person writes in the topic stays** in front of the line (`kept_front`): the gateway only
+//! rewrites what it wrote itself. A person who rewrites the topic later keeps their new text, and the
+//! line is put back after it. The topic is read again right before each write. What the topic and
+//! purpose held before agentgw first wrote, and each purpose it emptied, are kept in
+//! `channel-topics.json`.
 //!
 //! Switched by `AGENTGW_CHANNEL_TOPICS` in the gateway's `.env`: unset or `off` (the default), `all`,
 //! or channel ids separated by commas.
@@ -33,8 +38,6 @@ const ROUND: std::time::Duration = std::time::Duration::from_secs(60);
 pub const SETTLE_MS: u64 = 2 * 60_000;
 /// How long after a channel's last write a change of the count alone waits.
 pub const COUNT_GAP_MS: u64 = 10 * 60_000;
-/// Slack's limit on a purpose, in characters.
-const PURPOSE_MAX: usize = 250;
 /// How every line agentgw writes starts — how a topic is known to be ours.
 const MARK: &str = "machine: ";
 
@@ -151,69 +154,71 @@ pub fn kept_front(e: &Entry, topic: &str, purpose: &str, line: &str) -> Option<S
     if topic.trim() == e.written.trim() || (!e.written.is_empty() && now == front(&e.written)) {
         return e.kept.clone();
     }
-    if now.is_empty() || now == our_front(purpose, line) {
+    // Ours: the purpose's description, whole or cut short at any length (the room for it changed with
+    // the line)
+    let cut = now.trim_end_matches('…');
+    let (text, _) = split_tags(purpose);
+    if now.is_empty() || now == our_front(purpose, line) || (has_role(purpose) && !cut.is_empty() && text.starts_with(cut)) {
         return None;
     }
     Some(now.to_string())
 }
 
-/// The topic to write: a person's text, then the line; or the channel's description, then the line.
-/// A person's text is never cut: when the two do not fit, the end of the line goes.
-pub fn compose(kept: Option<&str>, purpose: &str, line: &str) -> String {
-    match kept {
-        None => topic_text(purpose, line),
-        Some(h) => {
-            let full = format!("{h}{SEP}{line}");
-            if full.chars().count() <= TOPIC_MAX {
-                return full;
-            }
-            // No room for even the start of the line: the person's text alone
-            if h.chars().count() + SEP.chars().count() + MARK.chars().count() + 20 > TOPIC_MAX {
-                return h.to_string();
-            }
-            let room = TOPIC_MAX.saturating_sub(1);
-            format!("{}…", full.chars().take(room).collect::<String>())
-        }
+/// What goes in front of the line, and whether the purpose is to be emptied. A person's text (or
+/// the text moved from the purpose before) stays. Else a purpose that says what the channel is for
+/// (`role=`) moves in front, tags last, and is emptied. Else nothing: the line alone (test channels,
+/// the gateway's home).
+pub fn plan(e: &Entry, topic: &str, purpose: &str, line: &str) -> (Option<String>, bool) {
+    if let Some(kept) = kept_front(e, topic, purpose, line) {
+        return (Some(kept), false);
     }
+    if has_role(purpose) {
+        let (text, tags) = split_tags(purpose);
+        return (Some(join(&text, &tags)), true);
+    }
+    (None, false)
+}
+
+/// The topic to write: the text in front, then the line. When the two do not fit, the description
+/// in the text is shortened (its first sentence, else cut with `…`); its tags and the line stay.
+pub fn compose(kept: Option<&str>, line: &str) -> String {
+    let Some(h) = kept.map(str::trim).filter(|h| !h.is_empty()) else {
+        return line.to_string();
+    };
+    let full = format!("{h}{SEP}{line}");
+    if full.chars().count() <= TOPIC_MAX {
+        return full;
+    }
+    let (text, tags) = split_tags(h);
+    let tail = format!("{SEP}{line}");
+    let room = TOPIC_MAX.saturating_sub(tail.chars().count() + tags.chars().count() + if tags.is_empty() { 0 } else { 1 });
+    format!("{}{tail}", join(&description(&text, room), &tags))
+}
+
+/// Two parts with a space between, either of them possibly empty.
+fn join(a: &str, b: &str) -> String {
+    match (a.is_empty(), b.is_empty()) {
+        (true, _) => b.to_string(),
+        (_, true) => a.to_string(),
+        _ => format!("{a} {b}"),
+    }
+}
+
+/// The words of a text and its tags, apart, each in their order.
+fn split_tags(s: &str) -> (String, String) {
+    let (tags, words): (Vec<&str>, Vec<&str>) = s.split_whitespace().partition(|w| is_tag(w));
+    (words.join(" "), tags.join(" "))
+}
+
+/// Whether a text says what the channel is for: a `role=` tag.
+fn has_role(s: &str) -> bool {
+    s.split_whitespace().any(|w| is_tag(w) && w.split_once('=').is_some_and(|(k, _)| k.eq_ignore_ascii_case("role")))
 }
 
 /// A channel tag: `key=value`, the key a plain word.
 fn is_tag(word: &str) -> bool {
     word.split_once('=')
         .is_some_and(|(k, v)| !k.is_empty() && !v.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-}
-
-/// The purpose a channel's old topic moves into, `None` when there is nothing to move (an empty
-/// topic, one that is already our line, or a purpose that already carries a `role=` tag: someone
-/// wrote that purpose in its final form). The topic goes after the purpose's own text; when both
-/// do not fit, the purpose keeps its own text with the topic's tags after it.
-pub fn moved_purpose(topic: &str, purpose: &str) -> Option<String> {
-    let (topic, purpose) = (topic.trim(), purpose.trim());
-    if topic.is_empty() || is_ours(topic) || purpose.split_whitespace().any(|w| w.split_once('=').is_some_and(|(k, _)| k.eq_ignore_ascii_case("role"))) {
-        return None;
-    }
-    let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
-        (true, _) => b.to_string(),
-        (_, true) => a.to_string(),
-        _ => format!("{a} {b}"),
-    };
-    let full = join(purpose, topic);
-    if full.chars().count() <= PURPOSE_MAX {
-        return Some(full);
-    }
-    let tags: Vec<&str> = topic
-        .split_whitespace()
-        .filter(|w| is_tag(w) && !purpose.split_whitespace().any(|p| p == *w))
-        .collect();
-    let tags = tags.join(" ");
-    let short = join(purpose, &tags);
-    if short.chars().count() <= PURPOSE_MAX {
-        return Some(short);
-    }
-    // Still too long: Slack would refuse it whole, so the end of the purpose's text goes and the
-    // tags stay at the end
-    let room = PURPOSE_MAX.saturating_sub(tags.chars().count() + if tags.is_empty() { 1 } else { 2 });
-    Some(join(&format!("{}…", purpose.chars().take(room).collect::<String>()), &tags))
 }
 
 /// What the gateway knows of one channel's topic.
@@ -230,13 +235,17 @@ pub struct Entry {
     pub before_topic: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_purpose: Option<String>,
-    /// When the old topic was moved to the purpose (or found to need no move). 0 = not yet.
+    /// When the channel was first looked at. 0 = not yet. (Named for what it once marked: the old
+    /// topic moved to the purpose.)
     #[serde(default)]
     pub moved_ms: u64,
-    /// Text a person wrote in front of the line, kept as it is. `None` = the front is ours (the
-    /// channel's description from its purpose, or nothing).
+    /// The text in front of the line, kept as it is: a person's, or the description and tags moved
+    /// from the purpose. `None` = nothing in front.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<String>,
+    /// The purpose as it was before the gateway emptied it (its text moved in front of the line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emptied_purpose: Option<String>,
     /// A new line waiting to settle, and since when. Memory only.
     #[serde(skip)]
     pub pending: Option<(String, u64)>,
@@ -310,82 +319,68 @@ impl Fleet {
                 };
                 if is_ours(&topic) {
                     e.written = topic;
-                    e.moved_ms = now;
                 } else {
                     e.before_topic = Some(topic);
                     e.before_purpose = Some(purpose);
                 }
-                changed = true;
-            }
-            // The purpose the description comes from: the one it will have once the old topic has
-            // moved into it, so the first write already carries it
-            let moving = (e.moved_ms == 0)
-                .then(|| {
-                    let (topic, purpose) = (e.before_topic.clone().unwrap_or_default(), e.before_purpose.clone().unwrap_or_default());
-                    moved_purpose(&topic, &purpose).filter(|to| to != purpose.trim())
-                })
-                .flatten();
-            let purpose = moving.clone().unwrap_or_else(|| u.purpose.clone());
-            let bare = line(u);
-            // A person's text in front stays in front. The old topic that moves to the purpose is
-            // not kept here as well: it would show twice
-            let kept = if moving.is_some() { None } else { kept_front(e, &u.topic, &purpose, &bare) };
-            let line = compose(kept.as_deref(), &purpose, &bare);
-            if !e.due(&line, now) {
-                continue;
-            }
-            // **Read again right before writing**: the list above can be 10 minutes old, and a
-            // person may have rewritten the topic since. Their newest text is what stays in front
-            let (kept, line) = if moving.is_some() {
-                (kept, line)
-            } else {
-                match self.api.channel_info(channel).await {
-                    Ok((_, fresh, _)) => {
-                        let kept = kept_front(e, &fresh, &purpose, &bare);
-                        let line = compose(kept.as_deref(), &purpose, &bare);
-                        if fresh.trim() == line.trim() {
-                            // Already says it (a person put it back, or our write was not yet seen)
-                            e.written = line;
-                            e.kept = kept;
-                            e.pending = None;
-                            self.save_topics(book);
-                            continue;
-                        }
-                        (kept, line)
-                    }
-                    Err(err) => {
-                        rlog("info", &format!("topics: could not read {channel}'s topic before writing: {err}"));
-                        continue;
-                    }
-                }
-            };
-            if e.moved_ms == 0 {
-                if let Some(to) = moving {
-                    if let Err(err) = self.api.set_channel_purpose(channel, &to).await {
-                        rlog("error", &format!("topics: could not move {channel}'s topic to its purpose: {err}"));
-                        continue;
-                    }
-                    rlog("info", &format!("topics: moved {channel}'s topic to its purpose"));
-                }
                 e.moved_ms = now;
                 changed = true;
             }
-            if let Err(err) = self.api.set_channel_topic(channel, &line).await {
-                rlog("error", &format!("topics: could not write {channel}'s topic: {err}"));
+            let bare = line(u);
+            let (kept, _) = plan(e, &u.topic, &u.purpose, &bare);
+            let text = compose(kept.as_deref(), &bare);
+            if !e.due(&text, now) {
                 continue;
             }
-            if let Err(err) = self.api.delete_change_notices(channel).await {
-                rlog("info", &format!("topics: could not delete the change notice in {channel}: {err}"));
+            // **Read again right before writing**: the list above can be 10 minutes old, and a
+            // person may have rewritten the topic (or the purpose) since. Their newest text is what
+            // stays in front
+            let (fresh, purpose) = match self.api.channel_info(channel).await {
+                Ok((_, topic, purpose)) => (topic, purpose),
+                Err(err) => {
+                    rlog("info", &format!("topics: could not read {channel}'s topic before writing: {err}"));
+                    continue;
+                }
+            };
+            let (kept, empty_purpose) = plan(e, &fresh, &purpose, &bare);
+            let text = compose(kept.as_deref(), &bare);
+            if fresh.trim() == text.trim() && !empty_purpose {
+                // Already says it (a person put it back, or our write was not yet seen)
+                e.written = text;
+                e.kept = kept;
+                e.pending = None;
+                self.save_topics(book);
+                continue;
             }
-            rlog("info", &format!("topics: {channel} → {line}"));
-            e.written = line;
+            if fresh.trim() != text.trim() {
+                if let Err(err) = self.api.set_channel_topic(channel, &text).await {
+                    rlog("error", &format!("topics: could not write {channel}'s topic: {err}"));
+                    continue;
+                }
+                if let Err(err) = self.api.delete_change_notices(channel).await {
+                    rlog("info", &format!("topics: could not delete the change notice in {channel}: {err}"));
+                }
+                rlog("info", &format!("topics: {channel} → {text}"));
+            }
+            e.written = text;
             e.written_ms = now;
             e.kept = kept;
             e.pending = None;
             // **Written down at once**: a round of 20 channels takes 20 seconds, and an update's
-            // restart in the middle of it had the next process write the same topics again
+            // restart in the middle of it had the next process write the same topics again. The
+            // purpose is written down before it is emptied
+            if empty_purpose {
+                e.emptied_purpose = Some(purpose);
+            }
             self.save_topics(book);
             changed = false;
+            // Only once its text is in front of the line, so it is never in neither place
+            if empty_purpose {
+                match self.api.set_channel_purpose(channel, "").await {
+                    Ok(()) => rlog("info", &format!("topics: emptied {channel}'s purpose (moved in front of the line)")),
+                    Err(err) => rlog("error", &format!("topics: could not empty {channel}'s purpose: {err}")),
+                }
+            }
         }
         if changed {
             self.save_topics(book);
@@ -407,6 +402,7 @@ mod tests {
             account_from: None,
             purpose: String::new(),
             topic: String::new(),
+            name: String::new(),
             active,
             running_on: Default::default(),
         }
@@ -462,29 +458,52 @@ mod tests {
         assert!(g.due(&c, 1_120_000));
     }
 
+    /// A channel whose description and tags sit in its purpose (the form before) gets them in front
+    /// of the line, tags last, and its purpose emptied; one without `role=` gets the line alone.
     #[test]
-    fn the_old_topic_moves_after_the_purpose() {
-        assert_eq!(moved_purpose("role=repo team=home", "").as_deref(), Some("role=repo team=home"));
-        assert_eq!(moved_purpose("role=repo team=pc nucbox", "the nucbox channel").as_deref(), Some("the nucbox channel role=repo team=pc nucbox"));
-        assert_eq!(moved_purpose("", "kept"), None);
-        assert_eq!(moved_purpose("machine: :red_circle: `x` / path: `?`", "kept"), None);
+    fn the_purpose_moves_in_front_of_the_line() {
+        let l = line(&use_of(true, Some(2)));
+        let purpose = "agentgw の開発 role=repo team=ops";
+        // As the gateway left it: our description in front, the tags in the purpose
+        let e = Entry { written: topic_text(purpose, &l), ..Default::default() };
+        let (kept, empty) = plan(&e, &e.written, purpose, &l);
+        assert_eq!((kept.as_deref(), empty), (Some(purpose), true));
+        assert_eq!(compose(kept.as_deref(), &l), format!("{purpose} | {l}"));
+        // Tags first in the purpose: the text first in the topic
+        let (kept, _) = plan(&Entry::default(), "", "role=repo team=pc the nucbox channel", &l);
+        assert_eq!(kept.as_deref(), Some("the nucbox channel role=repo team=pc"));
+        // Our description cut short at another length (the line was longer then): still ours
+        let cut = format!("{}… | {l}", "agentgw の");
+        assert_eq!(plan(&Entry::default(), &cut, purpose, &l), (Some(purpose.into()), true));
+        // Moved: from then on, it is the text in front, and the purpose is not touched again
+        let e = Entry { written: compose(Some(purpose), &l), kept: Some(purpose.into()), ..Default::default() };
+        assert_eq!(plan(&e, &e.written, "", &l), (Some(purpose.into()), false));
+        assert_eq!(plan(&e, &e.written, purpose, &l), (Some(purpose.into()), false), "the purpose read before it was emptied");
+        // A person's text in front stays, and a purpose with tags is left alone (nothing is lost)
+        let owner = "Owner の窓口";
+        assert_eq!(plan(&Entry::default(), owner, purpose, &l), (Some(owner.into()), false));
+        // No role tag (a test channel, the gateway's home): the line alone, the purpose untouched
+        assert_eq!(plan(&Entry::default(), "", "Test channel for agentgw. team=ops", &l), (None, false));
+        assert_eq!(compose(None, &l), l);
     }
 
-    /// Both together longer than Slack's 250 characters: the purpose's own text with the topic's
-    /// tags after it; the topic's text goes (a copy is kept).
+    /// Longer than Slack's 250 characters: the description is shortened, the tags and the line stay.
     #[test]
-    fn a_topic_that_does_not_fit_keeps_only_its_tags() {
-        let topic = format!("role=repo team=work {}", "あ".repeat(100));
-        let purpose = "い".repeat(160);
-        let got = moved_purpose(&topic, &purpose).unwrap();
-        assert_eq!(got, format!("{purpose} role=repo team=work"));
-        // A purpose already holding a tag does not get it twice
-        let got = moved_purpose(&topic, &format!("{purpose} team=work")).unwrap();
-        assert_eq!(got, format!("{purpose} team=work role=repo"));
-        // Even that too long: the purpose's text is cut, the tags stay at the end
-        let got = moved_purpose(&topic, &"う".repeat(249)).unwrap();
-        assert_eq!(got.chars().count(), 250);
-        assert!(got.starts_with('う') && got.ends_with("う… role=repo team=work"), "{got}");
+    fn too_long_shortens_the_description_only() {
+        let l = line(&use_of(true, Some(2)));
+        let tail = format!(" role=repo team=work | {l}");
+        let room = 250 - tail.chars().count();
+        // Up to the first 。 when that fits
+        let front = format!("{}。{} role=repo team=work", "あ".repeat(10), "い".repeat(room));
+        assert_eq!(compose(Some(&front), &l), format!("{}{tail}", "あ".repeat(10)));
+        // Else cut with …
+        let front = format!("{} role=repo team=work", "う".repeat(room + 5));
+        let t = compose(Some(&front), &l);
+        assert_eq!(t.chars().count(), 250);
+        assert!(t.starts_with('う') && t.ends_with(&format!("う…{tail}")), "{t}");
+        // Tags first in a person's text: still kept, after the shortened description
+        let front = format!("role=lead team=work {}", "え".repeat(room + 5));
+        assert!(compose(Some(&front), &l).ends_with(&format!("え…{}", tail.replace("role=repo", "role=lead"))));
     }
 
     /// The topic starts with what the channel is for — its purpose without the tags — then the line.
@@ -529,29 +548,20 @@ mod tests {
         assert_eq!(kept_front(&e, owner, "", &l).as_deref(), Some(owner));
         assert_eq!(kept_front(&e, &format!("{owner} | {l}"), "", &l).as_deref(), Some(owner));
         // Once kept, our own write of it read back stays theirs
-        let e = Entry { written: compose(Some(owner), "", &l), kept: Some(owner.into()), ..Default::default() };
+        let e = Entry { written: compose(Some(owner), &l), kept: Some(owner.into()), ..Default::default() };
         assert_eq!(kept_front(&e, &e.written, "", &l).as_deref(), Some(owner));
         assert_eq!(kept_front(&e, owner, "", &l).as_deref(), Some(owner), "read before our write reached it");
         // The line alone, or nothing: ours
         assert_eq!(kept_front(&Entry::default(), &l, ours, &l), None);
         assert_eq!(kept_front(&Entry::default(), "", ours, &l), None);
-        // Composed: theirs, then the line; never cut
-        assert_eq!(compose(Some(owner), "", &l), format!("{owner} | {l}"));
-        let long = "あ".repeat(200);
-        let t = compose(Some(&long), "", &l);
-        assert!(t.starts_with(&long) && t.chars().count() == 250 && is_ours(&t), "{t}");
-        let longer = "い".repeat(240);
-        assert_eq!(compose(Some(&longer), "", &l), longer, "no room: their text alone");
-    }
-
-    /// A purpose that already says what the channel is (`role=`) was written in its final form:
-    /// the topic is only overwritten with the line, not moved.
-    #[test]
-    fn a_purpose_with_a_role_tag_is_left_as_it_is() {
-        assert_eq!(moved_purpose("role=lead team=home linear=HOME", "The home team's lead. role=lead team=home"), None);
-        assert_eq!(moved_purpose("old words", "The app. ROLE=repo team=work"), None);
-        // team= alone does not count
-        assert_eq!(moved_purpose("old words", "The app. team=work").as_deref(), Some("The app. team=work old words"));
+        // Composed: theirs, then the line, word for word when it fits
+        assert_eq!(compose(Some(owner), &l), format!("{owner} | {l}"));
+        // Too long: shortened in what is written, but what is kept stays whole
+        let long = format!("{} role=lead", "あ".repeat(200));
+        let t = compose(Some(&long), &l);
+        assert!(t.chars().count() == 250 && t.ends_with(&format!("あ… role=lead | {l}")), "{t}");
+        let e = Entry { written: t.clone(), kept: Some(long.clone()), ..Default::default() };
+        assert_eq!(kept_front(&e, &t, "", &l), Some(long));
     }
 
     /// The tags are read wherever they sit in the purpose, and without `linear=`.
@@ -561,5 +571,10 @@ mod tests {
         let row = ChannelRow { id: "C".into(), name: "n".into(), topic: "machine: x".into(), purpose: "家のチームの Lead。 role=lead team=home".into() };
         assert_eq!((row.tag("role").as_deref(), row.tag("team").as_deref(), row.tag("linear")), (Some("lead"), Some("home"), None));
         assert!(super::super::plan_reports::is_repo("アプリの開発 role=repo team=home"));
+        // In front of the line, as the topic now holds them
+        let topic = compose(Some("アプリの開発 role=repo team=home"), &line(&use_of(true, Some(1))));
+        let row = ChannelRow { id: "C".into(), name: "n".into(), topic: topic.clone(), purpose: String::new() };
+        assert_eq!((row.tag("role").as_deref(), row.tag("team").as_deref()), (Some("repo"), Some("home")));
+        assert!(super::super::plan_reports::is_repo(&topic));
     }
 }

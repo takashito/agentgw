@@ -505,7 +505,8 @@ impl FromRelay {
             | F::UpdateFailed { .. }
             | F::RenameMachine { .. }
             | F::RenameFailed { .. }
-            | F::Machines { .. } => {
+            | F::Machines { .. }
+            | F::ChannelList { .. } => {
                 return None;
             }
         })

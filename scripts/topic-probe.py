@@ -1,8 +1,10 @@
 """Probe a channel's topic and purpose with the bot token.
 
 Usage: topic-probe.py <channel> info | set <topic> | all | delete <ts> | post <file> [thread_ts]
+       | post-md <file> [thread_ts]   (as a Markdown block, the way the gateway posts a table)
+       | rows <ts> <thread_ts>   (read a post back: its blocks, a table's rows)
        | wait <text> [seconds]   (until the topic contains the text)
-       | backup | report   (the channel argument is ignored: any value)
+       | backup | report | save <file>   (the channel argument is ignored: any value)
 `set` also deletes the "set the channel topic" notice it causes. Prints no secrets."""
 import json, sys, time, urllib.parse, urllib.request, pathlib
 
@@ -64,6 +66,48 @@ elif mode == "post":
     print("post", r.get("ok"), r.get("error"), r.get("ts"))
     if r.get("ok"):
         print(call("chat.getPermalink", channel=CH, message_ts=r["ts"]).get("permalink"))
+elif mode == "rows":
+    # Read a post back (rows <ts> <thread_ts>): its blocks, and for a table its row count and the
+    # last row's text
+    r = call("conversations.replies", channel=CH, ts=sys.argv[4], limit=50)
+    m = next((m for m in r.get("messages", []) if m.get("ts") == sys.argv[3]), {})
+    for b in m.get("blocks", []):
+        if b.get("type") == "table":
+            rows = b.get("rows", [])
+            def cell(c):
+                out = []
+                for e in c.get("elements", []):
+                    for x in e.get("elements", []):
+                        out.append(x.get("text") or ("#" + x["channel_id"] if "channel_id" in x else ":" + x.get("name", "") + ":"))
+                return "".join(out)
+            print("table:", len(rows), "rows (with the header),", len(rows[0]) if rows else 0, "columns")
+            # Every row, the padding spaces Slack kept shown as · (U+2007) and ° (U+00A0)
+            for row in rows:
+                print(" | ".join(cell(c).replace(" ", "·").replace(" ", "°") for c in row))
+            kept = sum(cell(c).count(" ") + cell(c).count(" ") for row in rows for c in row)
+            print("padding spaces kept:", kept)
+            print("last row:", " | ".join(cell(c) for c in rows[-1]))
+            print("longest cell:", max((len(cell(c)) for row in rows for c in row), default=0), "characters")
+        elif b.get("type") == "rich_text":
+            # The text as Slack keeps it, a code block between ``` lines
+            for e in b.get("elements", []):
+                text = "".join(x.get("text", "") for x in e.get("elements", []))
+                print("```\n" + text + "\n```" if e.get("type") == "rich_text_preformatted" else text)
+        else:
+            print(b.get("type"))
+elif mode == "post-md":
+    # Post a file's text as standard Markdown (Slack's `markdown` block), the way the gateway posts
+    # a table; then read the post back and show its blocks as Slack keeps them
+    text = pathlib.Path(sys.argv[3]).read_text()
+    kw = {"thread_ts": sys.argv[4]} if len(sys.argv) > 4 else {}
+    r = call("chat.postMessage", channel=CH, text=text, blocks=json.dumps([{"type": "markdown", "text": text}]), **kw)
+    print("post", r.get("ok"), r.get("error"), r.get("ts"), len(text), "characters")
+    if r.get("ok"):
+        kept = r.get("message", {}).get("blocks", [])
+        print("blocks as kept:", [b.get("type") for b in kept])
+        print(json.dumps(kept, ensure_ascii=False)[:1500])
+    if r.get("ok"):
+        print(call("chat.getPermalink", channel=CH, message_ts=r["ts"]).get("permalink"))
 elif mode == "wait":
     # Wait until the topic contains the text, at most the given seconds; then show the channel
     want, limit = sys.argv[3], float(sys.argv[4]) if len(sys.argv) > 4 else 300
@@ -82,9 +126,10 @@ elif mode == "backup":
     book = json.loads((env.parent / "channel-topics.json").read_text()).get("channels", {})
     for k, v in book.items():
         print(k, "before" if "before_topic" in v else "-", "written" if v.get("written") else "")
-elif mode == "report":
+elif mode in ("report", "save"):
     # Every channel: topic, purpose, and the "set the channel topic/description" notices among the
-    # last 10 messages. The channel argument is not used
+    # last 10 messages. The channel argument is not used. `save <file>` writes it to the file
+    # instead (a copy to put back from)
     cur, out = None, []
     while True:
         p = {"types": "public_channel,private_channel", "limit": 200, "exclude_archived": "true"}
@@ -98,7 +143,12 @@ elif mode == "report":
                         "purpose": i.get("purpose", {}).get("value"), "notices": notices})
         cur = r.get("response_metadata", {}).get("next_cursor")
         if not cur: break
-    print(json.dumps(sorted(out, key=lambda c: c["name"] or ""), ensure_ascii=False, indent=1))
+    text = json.dumps(sorted(out, key=lambda c: c["name"] or ""), ensure_ascii=False, indent=1)
+    if mode == "save":
+        pathlib.Path(sys.argv[3]).write_text(text + "\n")
+        print("saved", len(out), "channels to", sys.argv[3], time.strftime("%H:%M:%S"))
+    else:
+        print(text)
 elif mode == "delete":
     d = call("chat.delete", channel=CH, ts=sys.argv[3])
     print("delete", sys.argv[3], d.get("ok"), d.get("error"))

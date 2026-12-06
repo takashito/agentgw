@@ -203,6 +203,9 @@ pub enum Cmd {
     Routes,
     /// `machines` / `machine` — the gateway and every machine it knows, with where each can be reached.
     Machines,
+    /// `channel` / `channels` — every channel with its machine, folder, account and running
+    /// conversations, the same as its topic's line. **The gateway answers it**.
+    Channels,
     /// `schedules` — the scheduled tasks, one line each. **The gateway answers it** (it keeps them).
     Schedules,
     /// `schedules <label>`: the tasks with that label.
@@ -221,7 +224,7 @@ impl Cmd {
     /// Name, synonyms and variants sit on one row, so neither `parse` nor `label` needs another table.
     /// The five that take arguments (`model` / `effort` / `mode` / `pwd` / access verbs) can't be recognised
     /// without reading the argument, so they are parsed separately below.
-    const WORDS: [(&str, &[&str], Cmd); 15] = [
+    const WORDS: [(&str, &[&str], Cmd); 16] = [
         // stop: word, `:shortcode:`, raw emoji — Slack's `text` may send any of them
         (
             "stop",
@@ -258,6 +261,7 @@ impl Cmd {
         // parsed by shape further down — the words here only match a message that is the word alone
         ("route", &["route"], Cmd::Routes),
         ("machines", &["machines", "machine"], Cmd::Machines),
+        ("channel", &["channel", "channels"], Cmd::Channels),
         ("schedules", &["schedules"], Cmd::Schedules),
     ];
 
@@ -359,6 +363,7 @@ impl Cmd {
             Cmd::Route(_) => "route",
             Cmd::Routes => "route",
             Cmd::Machines => "machines",
+            Cmd::Channels => "channel",
             Cmd::Schedules | Cmd::SchedulesOf(_) => "schedules",
             Cmd::Update(_) => "update",
             Cmd::RenameMachine(_) => "rename-machine",
@@ -1064,6 +1069,23 @@ impl Bridge {
                     let text = crate::t!(
                         "This machine works on its own — there are no other machines.",
                         "このマシンは単独で動いていて、ほかのマシンはありません。"
+                    );
+                    self.post(&msg.channel, root_ts, text, key);
+                }
+            }
+            // Same: only the gateway knows every channel's machine and account
+            Cmd::Channels => {
+                ctx.info("bridge", &format!("slack-events: channel command msg={}", msg.ts));
+                if !self.ask_the_gateway(
+                    crate::bridge::gateway::link::LinkFrame::ChannelList {
+                        channel: msg.channel.clone(),
+                        thread_ts: root_ts.to_string(),
+                    },
+                    &ctx,
+                ) {
+                    let text = crate::t!(
+                        "This machine works on its own — there is no gateway to list the channels.",
+                        "このマシンは単独で動いていて、チャンネルの一覧を出すゲートウェイがありません。"
                     );
                     self.post(&msg.channel, root_ts, text, key);
                 }

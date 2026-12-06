@@ -101,6 +101,92 @@ pub struct ChannelUse {
     pub purpose: String,
     /// Its topic as last read from Slack (up to 10 minutes old). Empty when not read.
     pub topic: String,
+    /// Its name in Slack, without `#`. Empty when not read.
+    pub name: String,
+}
+
+/// The answer to `channel`: one table of every channel, in a code block so its columns line up —
+/// the gateway's machine first, then the others by name, and by channel name within each.
+/// Every word in the table is plain ASCII (the column names are English, as the Owner chose), so
+/// the columns line up in any language. `home` is the gateway's own home folder, shown as `~`.
+/// A table block (Slack's own) was tried first: it folds every row past the eighth.
+pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>) -> String {
+    let mut machines: Vec<&str> = Vec::new();
+    for u in uses {
+        if !machines.contains(&u.machine.as_str()) {
+            machines.push(&u.machine);
+        }
+    }
+    machines.sort_by_key(|m| (*m != self_id, m.to_string()));
+    // One group of rows a machine: [channel, machine, account, active] and the channel's folder
+    let mut groups: Vec<Vec<([String; 4], String)>> = Vec::new();
+    for machine in machines {
+        let mut here: Vec<&ChannelUse> = uses.iter().filter(|u| u.machine == machine).collect();
+        here.sort_by_key(|u| if u.name.is_empty() { u.channel.clone() } else { u.name.clone() });
+        let group = here
+            .into_iter()
+            .map(|u| {
+                let channel = if u.name.is_empty() { u.channel.clone() } else { format!("#{}", u.name) };
+                let machine = machine.to_string();
+                let path = match u.folder.as_deref().filter(|p| !p.is_empty()) {
+                    Some(p) if u.machine == self_id => home_as_tilde(p, home),
+                    Some(p) => p.to_string(),
+                    None => "unknown".to_string(),
+                };
+                let account = match &u.account_from {
+                    Some(f) => format!("{} (from #{f})", u.account),
+                    None => u.account.clone(),
+                };
+                // An offline machine can't count its conversations: say it is offline instead
+                let active = match u.active {
+                    _ if !u.online => "offline".to_string(),
+                    Some(n) => n.to_string(),
+                    None => "unknown".to_string(),
+                };
+                ([channel, machine, account, active], path)
+            })
+            .collect();
+        groups.push(group);
+    }
+    // **The folder, the widest column, goes last**: when a narrow thread pane wraps a line, only
+    // the folder wraps and the four columns on its left stay aligned. One line a channel, no
+    // blank lines: the Machine column shows where a machine's channels start
+    let rows: Vec<&([String; 4], String)> = groups.iter().flatten().collect();
+    let header = ["Channel", "Machine", "Account", "Active Session"].map(String::from);
+    let widths: Vec<usize> =
+        (0..4).map(|i| rows.iter().map(|(r, _)| shown_width(&r[i])).chain([shown_width(&header[i])]).max().unwrap_or(0)).collect();
+    let line = |cells: &[String], path: &str| {
+        let padded: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| format!("{c}{}", " ".repeat(w - shown_width(c)))).collect();
+        format!("{}  {path}", padded.join("  ")).trim_end().to_string()
+    };
+    let mut lines = vec![line(&header, "Path")];
+    lines.extend(rows.iter().map(|(r, path)| line(r, path)));
+    let n = uses.len();
+    let head = crate::t!("**Channels** — {n}", "**チャンネル** — {n}");
+    format!("{head}\n```\n{}\n```", lines.join("\n"))
+}
+
+/// How many columns a text takes in a fixed-width font: CJK and full-width characters take two
+/// (a channel's name may be Japanese).
+fn shown_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| match c as u32 {
+            0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 => 2,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// A folder inside `home` with `home` written as `~`; any other folder as it is.
+pub fn home_as_tilde(p: &str, home: Option<&str>) -> String {
+    match home.map(|h| h.trim_end_matches('/')).filter(|h| !h.is_empty()) {
+        Some(h) if p == h => "~".to_string(),
+        Some(h) => match p.strip_prefix(h).filter(|rest| rest.starts_with('/')) {
+            Some(rest) => format!("~{rest}"),
+            None => p.to_string(),
+        },
+        None => p.to_string(),
+    }
 }
 
 /// A machine's answer to [`link::LinkFrame::ReadLive`]: for each channel with a conversation
@@ -181,6 +267,7 @@ pub fn channel_uses(
                 running_on,
                 purpose: String::new(),
                 topic: String::new(),
+                name: String::new(),
             }
         })
         .collect()
@@ -288,6 +375,7 @@ impl Fleet {
             if let Some(r) = rows.iter().find(|r| r.id == u.channel) {
                 u.purpose = r.purpose.clone();
                 u.topic = r.topic.clone();
+                u.name = r.name.clone();
             }
         }
         uses
@@ -370,6 +458,110 @@ mod tests {
             account: account.map(str::to_string),
             ..Default::default()
         }
+    }
+
+    /// Not a check: renders `channel`'s answer from real data, to post where people can read it.
+    /// `target/channel-list-input.json` holds each channel's machine and folder; the gateway's own
+    /// counts are taken here the way it takes them (its threads and one tmux window listing).
+    /// Writes `target/channels-{ja,en}.txt`.
+    #[test]
+    #[ignore]
+    fn prints_the_channel_list() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(root.join("channel-list-input.json")).unwrap()).unwrap();
+        let home = std::env::var("HOME").unwrap();
+        let dir = crate::state_dir::StateDir::at(std::path::Path::new(&home).join(".local/state/agentgw"));
+        let threads = crate::bridge::state::Threads::load(&dir);
+        let tmux = crate::agent::tmux::Tmux::real();
+        let names: std::collections::HashSet<String> = tmux.rows().into_iter().map(|w| w.name).collect();
+        let alive = |sid: &str| names.contains(&crate::agent::SessionId::from(sid.to_string()).window_name());
+        let here = live_counts(&threads, &alive);
+        let uses: Vec<ChannelUse> = rows
+            .iter()
+            .map(|r| {
+                let id = r["id"].as_str().unwrap().to_string();
+                let machine = r["machine"].as_str().unwrap().to_string();
+                let active = if machine == "dock" {
+                    Some(here["channels"][&id]["active"].as_u64().unwrap_or(0))
+                } else {
+                    r["active"].as_u64()
+                };
+                ChannelUse {
+                    name: r["name"].as_str().unwrap().into(),
+                    online: r["online"].as_bool().unwrap(),
+                    folder: r["folder"].as_str().map(str::to_string),
+                    account: "default".into(),
+                    account_from: None,
+                    active,
+                    running_on: Default::default(),
+                    purpose: String::new(),
+                    topic: String::new(),
+                    channel: id,
+                    machine,
+                }
+            })
+            .collect();
+        for (lang, file) in [(crate::i18n::Lang::Ja, "channels-ja.txt"), (crate::i18n::Lang::En, "channels-en.txt")] {
+            let text = crate::i18n::with(lang, || channels_list(&uses, "dock", Some(&home)));
+            std::fs::write(root.join(file), &text).unwrap();
+            println!("{text}\n");
+        }
+    }
+
+    /// `channel`: under each machine (the gateway first), by channel name.
+    #[test]
+    fn the_channel_list_groups_channels_under_their_machine() {
+        let u = |ch: &str, name: &str, machine: &str, online: bool, active: Option<u64>, from: Option<&str>| ChannelUse {
+            channel: ch.into(),
+            name: name.into(),
+            machine: machine.into(),
+            online,
+            folder: Some(if machine == "dock" { format!("/home/alice/{name}") } else { format!("/w/{name}") }),
+            account: if from.is_some() { "3dm-jp".into() } else { "default".into() },
+            account_from: from.map(str::to_string),
+            active,
+            running_on: Default::default(),
+            purpose: String::new(),
+            topic: String::new(),
+        };
+        let uses = vec![
+            u("C3", "zeta", "dock", true, Some(2), None),
+            u("C1", "alpha", "pve", true, Some(0), Some("home-lab")),
+            u("C2", "beta", "win", false, None, None),
+            u("C4", "app", "dock", true, Some(0), None),
+        ];
+        let out = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&uses, "dock", Some("/home/alice")));
+        assert_eq!(
+            out,
+            "**Channels** — 4\n\
+             ```\n\
+             Channel  Machine  Account                  Active Session  Path\n\
+             #app     dock     default                  0               ~/app\n\
+             #zeta    dock     default                  2               ~/zeta\n\
+             #alpha   pve      3dm-jp (from #home-lab)  0               /w/alpha\n\
+             #beta    win      default                  offline         /w/beta\n\
+             ```"
+        );
+        // The same table in a Japanese thread: only the line above it changes
+        let ja = crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock", Some("/home/alice")));
+        assert_eq!(ja.replacen("**チャンネル** — 4", "**Channels** — 4", 1), out);
+        // A Japanese channel name takes two columns a character: the next column still lines up
+        let named = vec![u("C5", "開発", "dock", true, Some(1), None), u("C6", "ops", "dock", true, Some(0), None)];
+        let out = channels_list(&named, "dock", None);
+        let at = |line: &str| line.find("dock").unwrap();
+        let lines: Vec<&str> = out.lines().filter(|l| l.contains("dock")).collect();
+        assert_eq!(shown_width(&lines[0][..at(lines[0])]), shown_width(&lines[1][..at(lines[1])]), "{out}");
+    }
+
+    /// Only the gateway's own home is written as `~`; any other folder stays as it is.
+    #[test]
+    fn the_gateways_home_is_written_as_a_tilde() {
+        assert_eq!(home_as_tilde("/home/alice/dev/app", Some("/home/alice")), "~/dev/app");
+        assert_eq!(home_as_tilde("/home/alice", Some("/home/alice/")), "~");
+        assert_eq!(home_as_tilde("/home/alicex/app", Some("/home/alice")), "/home/alicex/app");
+        assert_eq!(home_as_tilde("/mnt/dev/agentgw", Some("/home/alice")), "/mnt/dev/agentgw");
+        assert_eq!(home_as_tilde("/home/alice/app", None), "/home/alice/app");
     }
 
     /// Only conversations whose process runs are counted, per channel and per account; a thread
