@@ -23,5 +23,12 @@
         ]
       }
     ]
+  },
+  "permissions": {
+    "allow": [
+      "Bash(scripts/deploy.sh:*)",
+      "Bash(./scripts/deploy.sh:*)",
+      "Bash(bash scripts/deploy.sh:*)"
+    ]
   }
 }
