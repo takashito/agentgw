@@ -9,9 +9,9 @@
 //! scratch folders, sending data out, running anything (shells, interpreters), changing the system,
 //! or touching a secret. A shell command this file does not know, but that shows none of those, is
 //! the Lead's: it reads the whole command and decides (the Owner, 2026-12-06: "そもそも、あげんなよ"
-//! — after reads such as `sed -n` reached them). Tools it does not know, and paths a write cannot
-//! place, are still the Owner's. Pure functions: the gateway and the machine both run them, and
-//! neither trusts the other's verdict for an allow.
+//! — after reads such as `sed -n` reached them). Tools it did not know, and paths a write could not
+//! place, were the Owner's too. Pure functions: the gateway and the machine both run them, and the
+//! gateway still holds an Owner verdict sent by an older machine.
 
 use serde_json::Value;
 
