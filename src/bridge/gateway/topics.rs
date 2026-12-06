@@ -407,6 +407,7 @@ mod tests {
             account_from: None,
             purpose: String::new(),
             topic: String::new(),
+            name: String::new(),
             active,
             running_on: Default::default(),
         }

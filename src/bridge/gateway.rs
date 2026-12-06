@@ -288,6 +288,10 @@ pub mod link {
         },
         /// `machines`, asked from a machine — same reason as [`LinkFrame::Routes`].
         Machines { channel: String, thread_ts: String },
+        /// `channel`, asked from a machine: the gateway posts every channel's line there. **Not named
+        /// `channels`** — that is the old name of [`LinkFrame::Routes`], still read as it.
+        #[serde(rename = "channel_list")]
+        ChannelList { channel: String, thread_ts: String },
         /// `schedules`, asked from a machine: the gateway posts the list there.
         Schedules {
             channel: String,
@@ -4285,6 +4289,7 @@ impl Fleet {
             F::ProjectSet { channel, thread_ts, .. }
             | F::Routes { channel, thread_ts }
             | F::Machines { channel, thread_ts }
+            | F::ChannelList { channel, thread_ts }
             | F::Schedules { channel, thread_ts, .. }
             | F::SetHome { channel, thread_ts }
             | F::PwdOn { channel, thread_ts, .. }
@@ -4355,6 +4360,11 @@ impl Fleet {
                 {
                     rlog("error", &format!("could not post to {channel}: {e}"));
                 }
+            }
+            link::LinkFrame::ChannelList { channel, thread_ts } => {
+                let uses = self.read_channel_uses().await;
+                let text = accounts::channels_list(&uses, &self.self_id);
+                self.post(&channel, Some(&thread_ts), &text).await;
             }
             link::LinkFrame::Schedules { channel, thread_ts, label } => {
                 let posts = crate::bridge::thread_lang::scoped(&channel, &thread_ts, self.schedules_posts(Some(label.as_str()).filter(|l| !l.is_empty()))).await;
