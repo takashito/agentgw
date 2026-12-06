@@ -1178,6 +1178,12 @@ impl Bridge {
         if !self.workers.cleanup_due(self.deps.clock.now_ms()) {
             return;
         }
+        // **Not while tmux is not answering**: its window list is then empty, and every agent would
+        // look lost or stray. The round is tried again at the next due time
+        if !self.deps.agent.windows_known() {
+            LogCtx::default().info("bridge", "cleanup: skipped — tmux is not answering, so the window list is unknown");
+            return;
+        }
         // One list for both halves — each used to fetch its own
         let live = self.live_windows();
         self.notice_lost_agents(&live);
@@ -1359,6 +1365,11 @@ impl Bridge {
     /// **A record with a live window is never dropped**, whatever the disk says: an agent that has
     /// not taken its first turn has no transcript yet, and forgetting it would strand every delivery.
     pub(super) fn forget_unresumable_threads(&mut self, ctx: &LogCtx) {
+        // An unknown window list would read as "no agent alive"
+        if !self.deps.agent.windows_known() {
+            ctx.info("bridge", "forgetting unresumable threads: skipped — tmux is not answering");
+            return;
+        }
         let before = self.threads.entries.len();
         let agent = self.deps.agent.clone();
         // One window list for the whole sweep. Asking tmux per record cost a process spawn each,

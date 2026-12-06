@@ -3,6 +3,8 @@
 
 use super::{Pid, Window, WindowRow};
 
+pub mod gate;
+
 /// The tmux session the agents live in. **tmux resolves names by prefix**, so type the
 /// full name by hand too (`-t agentgw` hits `agentgw-workers`).
 pub const TMUX_SESSION: &str = "agentgw-workers";
@@ -113,10 +115,9 @@ const SETTLE_BEFORE_ENTER: std::time::Duration = std::time::Duration::from_milli
 /// Tells one delivery's paste buffer from another's. Only uniqueness matters, so it never resets.
 static DELIVERY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The longest one tmux command may take. Every one of them answers in well under a second; one
-/// that does not is stuck, and **a caller waiting on it holds a thread of the async runtime** — the
-/// commands are run in place, not off it. Enough of them stuck at once and no task of the process
-/// runs at all: not the gateway link, not the MCP endpoint, not the request files.
+/// The longest one tmux command may run before it is killed. Every one of them answers in well
+/// under a second. **Its caller is not held this long**: the [`gate`] lets it go after its hold, and
+/// this limit only ends the stuck process (and lets the gate's probe ask again).
 pub const TMUX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// `Command::output`, but a child that has not finished within `limit` is killed (its whole tree
@@ -157,6 +158,15 @@ fn kill_tree(pid: u32) {
     let _ = kill.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
 }
 
+/// The gate for this process's tmux server (see [`gate`]).
+static GATE: std::sync::LazyLock<std::sync::Arc<gate::Gate>> = std::sync::LazyLock::new(|| gate::Gate::new(TMUX_SESSION));
+
+/// Whether this process's tmux server answers. While it does not, an empty window list means
+/// "unknown", not "no windows".
+pub fn server_answering() -> bool {
+    GATE.server_answering()
+}
+
 /// Injection point for running tmux. Tests use a fake, real runs the real thing.
 pub struct Tmux {
     #[allow(clippy::type_complexity)]
@@ -166,37 +176,43 @@ pub struct Tmux {
 impl Tmux {
     /// The real tmux.
     pub fn real() -> Tmux {
-        Tmux {
-            run: Box::new(|args| {
-                let mut cmd = std::process::Command::new(tmux_bin());
-                // psmux puts these in its panes, and a psmux client that sees them acts on **the
-                // session it is in**, whatever `-t` says (measured 2026-11-14: a test run from
-                // inside a psmux pane typed into that pane's Claude). agentgw's own windows are
-                // reached by name only, so never let it inherit them
-                #[cfg(windows)]
-                {
-                    for var in ["TMUX", "TMUX_PANE", "PSMUX_CLAUDE_TEAMMATE_MODE"] {
-                        cmd.env_remove(var);
-                    }
-                    // agentgw's own psmux server and settings, apart from the ones the user works with
-                    cmd.args(["-L", WINDOWS_SERVER]);
-                    if let Some(conf) = psmux_conf() {
-                        cmd.args(["-f", &conf]);
-                    }
-                    if let Some(path) = agents_path() {
-                        cmd.env("PATH", path);
-                    }
+        let raw: gate::Raw = std::sync::Arc::new(|args: &[&str]| {
+            let mut cmd = std::process::Command::new(tmux_bin());
+            // psmux puts these in its panes, and a psmux client that sees them acts on **the
+            // session it is in**, whatever `-t` says (measured 2026-11-14: a test run from
+            // inside a psmux pane typed into that pane's Claude). agentgw's own windows are
+            // reached by name only, so never let it inherit them
+            #[cfg(windows)]
+            {
+                for var in ["TMUX", "TMUX_PANE", "PSMUX_CLAUDE_TEAMMATE_MODE"] {
+                    cmd.env_remove(var);
                 }
-                let out = output_within(cmd.args(args), TMUX_TIMEOUT).map_err(|e| format!("tmux {args:?}: {e}"))?;
-                if !out.status.success() {
-                    return Err(format!(
-                        "tmux {args:?} failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
+                // agentgw's own psmux server and settings, apart from the ones the user works with
+                cmd.args(["-L", WINDOWS_SERVER]);
+                if let Some(conf) = psmux_conf() {
+                    cmd.args(["-f", &conf]);
                 }
-                Ok(String::from_utf8_lossy(&out.stdout).to_string())
-            }),
-        }
+                if let Some(path) = agents_path() {
+                    cmd.env("PATH", path);
+                }
+            }
+            let out = output_within(cmd.args(args), TMUX_TIMEOUT).map_err(|e| format!("tmux {args:?}: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "tmux {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        });
+        // Every caller goes through the process's one gate: a server that stops answering holds a
+        // caller for the gate's hold at most, never the main loop for as long as it stays silent
+        Self::gated(GATE.clone(), raw)
+    }
+
+    /// Runs every command through `gate`.
+    pub fn gated(gate: std::sync::Arc<gate::Gate>, raw: gate::Raw) -> Tmux {
+        Tmux { run: Box::new(move |args| gate.call(&raw, args)) }
     }
 
     /// Push-in: a bracketed paste → a beat → Enter.
@@ -653,4 +669,64 @@ mod tests {
         assert!(!Pid(4_000_000).kill_graceful(100).await);
     }
 
+    /// With a real tmux server that stops answering (paused with SIGSTOP), a caller is let go at
+    /// the hold, later callers at once, and commands run again once it is resumed. Before the gate,
+    /// the same call sat until the kill limit. Uses a server of its own (its own socket folder, and
+    /// without the `TMUX` of a pane it may run in), never the one agentgw runs on.
+    /// Run with `cargo test -- --ignored a_paused_tmux_server`.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "starts and pauses a tmux server of its own"]
+    fn a_paused_tmux_server_holds_a_caller_once() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("agentgw-paused-tmux-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket_dir = dir.clone();
+        let raw: gate::Raw = std::sync::Arc::new(move |args: &[&str]| {
+            let mut cmd = std::process::Command::new("tmux");
+            cmd.env("TMUX_TMPDIR", &socket_dir).env_remove("TMUX").env_remove("TMUX_PANE").args(args);
+            let out = output_within(&mut cmd, Duration::from_secs(4)).map_err(|e| format!("tmux {args:?}: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        });
+        raw(&["new-session", "-d", "-s", TMUX_SESSION]).unwrap();
+        let pid = raw(&["display-message", "-p", "-t", TMUX_SESSION, "#{pid}"]).unwrap().trim().to_string();
+        let signal = |sig: &str| {
+            std::process::Command::new("kill").args([sig, &pid]).status().unwrap();
+        };
+        signal("-STOP");
+
+        // Before: the caller waits until the runner's kill limit
+        let started = Instant::now();
+        let e = raw(&["list-windows", "-t", TMUX_SESSION]).unwrap_err();
+        let ungated = started.elapsed();
+
+        // After
+        let g = gate::Gate::timed(TMUX_SESSION, Duration::from_secs(1), Duration::from_millis(200));
+        let started = Instant::now();
+        let first = g.call(&raw, &["list-windows", "-t", TMUX_SESSION]);
+        let held = started.elapsed();
+        let started = Instant::now();
+        let second = g.call(&raw, &["capture-pane", "-p", "-t", TMUX_SESSION]);
+        let refused = started.elapsed();
+        let answering_while_paused = g.server_answering();
+
+        signal("-CONT");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !g.server_answering() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let after = g.call(&raw, &["list-windows", "-t", TMUX_SESSION]);
+        let _ = raw(&["kill-server"]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        eprintln!("ungated: {ungated:?} ({e}); gated: first {held:?}, next {refused:?}");
+        assert!(e.contains("no answer within") && ungated >= Duration::from_secs(4), "{ungated:?} {e}");
+        assert!(first.is_err() && held < Duration::from_millis(1500), "{held:?} {first:?}");
+        assert!(second.unwrap_err().contains("not answering") && refused < Duration::from_millis(100), "{refused:?}");
+        assert!(!answering_while_paused);
+        assert!(after.is_ok(), "{after:?}");
+    }
 }

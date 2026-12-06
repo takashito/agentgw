@@ -2517,7 +2517,8 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
             let alive = || match (&agent, &sid) {
                 (Some(agent), Some(sid)) => {
                     let name = crate::agent::SessionId::from(sid.clone()).window_name();
-                    agent.pid_of(None, &name).is_some()
+                    // Not found while tmux is not answering is not gone
+                    agent.pid_of(None, &name).is_some() || !agent.windows_known()
                 }
                 _ => true,
             };
@@ -3328,6 +3329,32 @@ mod tests {
         b.notice_lost_agents(&b.live_windows());
         settle().await;
         assert_eq!(told(&slack), 1, "said once");
+    }
+
+    /// While tmux is not answering, its window list is empty though every window is still there.
+    /// The cleanup rounds then do nothing — no agent at work is reported lost, none is closed — and
+    /// once tmux answers again the agent is still there and still counted as at work.
+    #[tokio::test]
+    async fn a_silent_tmux_does_not_make_agents_look_lost() {
+        let (d, slack, agent, clock) = flow_deps("silent-tmux");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let _sid = running_thread(&mut b, &agent).await;
+        let key = ThreadKey::new("C1", ROOT);
+        b.on_progress(Some(&key), &serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "sleep 5"}}));
+        let windows = crate::agent::Agent::windows(&*agent).len();
+        assert!(windows > 0);
+
+        agent.silent_tmux.store(true, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..4 {
+            clock.advance(10 * 60_000);
+            b.cleanup_workers().await;
+        }
+        settle().await;
+        assert!(!slack.calls().iter().any(|c| c.contains("stopped unexpectedly")), "{:?}", slack.calls());
+
+        agent.silent_tmux.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(crate::agent::Agent::windows(&*agent).len(), windows, "a window was closed");
+        assert!(b.activity.lock().unwrap().busy(&key), "the turn is still under way");
     }
 
     /// An agent we end ourselves in the middle of its work (`end_ask`, `exit`) is not "lost" either,
