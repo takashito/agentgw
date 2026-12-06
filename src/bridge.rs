@@ -811,6 +811,15 @@ impl Bridge {
             "bridge",
             "maintenance restart: stepping down now (the supervisor brings the successor up)",
         );
+        // (h) Let the agents' tool calls under way finish: one cut off here may have done its work or
+        //     not, and the agent cannot tell (an ask was lost this way, 2026-12-07). New calls are told
+        //     plainly that nothing was done. A call waiting on this loop cannot finish, hence the cap
+        let left = crate::mcp::drain(std::time::Duration::from_secs(20)).await;
+        if left > 0 {
+            ctx.info("bridge", &format!("maintenance restart: {left} tool call(s) still running after 20s — going anyway"));
+        }
+        // The answer of the last call is written to its connection after the call returns
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         // Save changes since the last tick before going down — agents survive, so if the successor
         // can't pick up the unanswered messages, those threads fall outside the watch
         self.save_ledger();
