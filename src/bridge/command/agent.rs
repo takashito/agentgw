@@ -1654,7 +1654,7 @@ impl ContextReport {
         let r = self;
         let mut lines = vec![
             crate::t!("📊 *Context Usage*", "📊 *コンテキストの使用量*"),
-            r.model_label.clone(),
+            model_label_shown(&r.model_label),
         ];
 
         let free_pct = r
@@ -1673,7 +1673,7 @@ impl ContextReport {
             0
         };
         let (bar, used, total) = (UsageReport::bar(used_pct, 24), &r.used, &r.total);
-        lines.push(crate::t!("`{bar}`  {used} / {total} ( {used_int}% used )", "`{bar}`  {used} / {total} ( {used_int}% 使用 )"));
+        lines.push(crate::t!("`{bar}`  {used} / {total} ( {used_int}% used )", "`{bar}`  {used} / {total} ({used_int}% 使用)"));
 
         // Table: the consuming categories (raw Free space dropped) + a `Used space` total row
         let consumers: Vec<&ContextCategory> = r
@@ -1715,6 +1715,25 @@ impl ContextReport {
         lines.push(body.join("\n"));
         lines.join("\n")
     }
+}
+
+/// `/context`'s model line (`Opus 4.8（1M context）`) with its window size in the thread's language:
+/// `Opus 4.8 (コンテキスト 1M)`. The model's name stays as Claude Code wrote it.
+fn model_label_shown(label: &str) -> String {
+    if crate::i18n::lang() != crate::i18n::Lang::Ja {
+        return label.to_string();
+    }
+    // The last bracket pair, full-width or not: `<size> context` inside it
+    let Some(open) = label.rfind(['（', '(']) else { return label.to_string() };
+    let rest = &label[open..];
+    let first = rest.chars().next().map_or(0, char::len_utf8);
+    let Some(close) = rest.find(['）', ')']) else { return label.to_string() };
+    let inner = rest[first..close].trim();
+    let Some(size) = inner.strip_suffix("context").map(str::trim).filter(|s| !s.is_empty() && !s.contains(' ')) else {
+        return label.to_string();
+    };
+    let after = &rest[close + rest[close..].chars().next().map_or(0, char::len_utf8)..];
+    format!("{} (コンテキスト {size}){after}", label[..open].trim_end())
 }
 
 /// A `/context` category in the thread's language (Claude Code's own names; one it adds later stays as it is).
@@ -2046,7 +2065,8 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
         let ja = crate::i18n::with(crate::i18n::Lang::Ja, || r.render());
         println!("{ja}");
         assert!(ja.starts_with("📊 *コンテキストの使用量*\n"), "{ja}");
-        assert!(ja.contains("43.8k / 1m ( 4% 使用 )") && ja.contains("項目") && ja.contains("使用中の合計"), "{ja}");
+        assert!(ja.contains("43.8k / 1m (4% 使用)") && ja.contains("項目") && ja.contains("使用中の合計"), "{ja}");
+        assert!(ja.contains("\nOpus 4.8 (コンテキスト 1M)\n"), "{ja}");
         assert!(!ja.contains("Used space") && !ja.contains("Category") && !ja.contains("System prompt"), "{ja}");
     }
 
