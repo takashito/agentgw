@@ -1163,7 +1163,11 @@ impl Bridge {
                 None => return false,
             };
         let Some(hit) = hit else { return false };
-        self.limited_until_ms = hit.reset_ms;
+        let (account, channel) = (
+            self.threads.get(&key.split().1.unwrap_or_default()).and_then(|e| e.account.clone()).unwrap_or_else(|| crate::accounts::DEFAULT.to_string()),
+            key.split().0,
+        );
+        self.set_limit(&account, hit.reset_ms, Some(&channel));
         ctx.info(
             "bridge",
             &format!(
@@ -1371,9 +1375,11 @@ impl Bridge {
         }
         self.usage_polled_at_ms = now;
         let (agent, tx) = (self.deps.agent.clone(), self.probe_tx.clone());
+        // `default`'s folder once `login` signed it in, else agentgw's own
+        let dir = self.account_dir(crate::accounts::DEFAULT).ok().flatten();
         tokio::spawn(async move {
             let argv = agent.usage_argv();
-            let out = agent.probe(argv, Host::home()).await;
+            let out = agent.probe_as(argv, Host::home(), dir).await;
             let _ = tx.send(ProbeDone::Usage(out)).await;
         });
     }
@@ -1434,12 +1440,19 @@ impl Bridge {
 
     /// What the `/usage` probe came back with. **Reading only** — the probe already ran elsewhere.
     pub(super) async fn on_usage_probe(&mut self, out: Result<String, ProbeErr>) {
+        self.on_usage_probe_of(crate::accounts::DEFAULT, out).await
+    }
+
+    /// [`Self::on_usage_probe`] for account `name`: its gate, its warnings (to the conversations
+    /// on it), and its usage for `account`.
+    pub(super) async fn on_usage_probe_of(&mut self, name: &str, out: Result<String, ProbeErr>) {
+        let is_default = name == crate::accounts::DEFAULT;
         let ctx = LogCtx::default();
         let now = self.deps.clock.now_ms();
         let raw = match out {
             Ok(raw) => raw,
             Err(ProbeErr::Failed(m) | ProbeErr::Errored(m)) => {
-                ctx.error("bridge", &format!("usage-monitor: /usage probe failed: {m}"));
+                ctx.error("bridge", &format!("usage-monitor: /usage probe of {name} failed: {m}"));
                 return;
             }
         };
@@ -1462,11 +1475,15 @@ impl Bridge {
                 Some(UsageProjection::of(pct, &reset, &w, window))
             })
             .collect();
-        self.usage_at_risk = projections.iter().flatten().any(|p| p.enough_data && p.at_risk);
+        let at_risk = projections.iter().flatten().any(|p| p.enough_data && p.at_risk);
+        if is_default {
+            self.usage_at_risk = at_risk;
+        }
+        self.accounts.usage.insert(name.to_string(), (super::limits::usage_words(&rows), now));
         ctx.info(
             "bridge",
             &format!(
-                "usage-monitor: {}, atRisk={}",
+                "usage-monitor: {name}: {}, atRisk={}",
                 rows.iter()
                     .map(|r| format!(
                         "{} {}% used, reset={}",
@@ -1476,37 +1493,37 @@ impl Bridge {
                     ))
                     .collect::<Vec<_>>()
                     .join("; "),
-                self.usage_at_risk
+                at_risk
             ),
         );
 
         // The limit gate — if any window has hit it, block until the latest reset
         if let Some(reset) =
             crate::bridge::command::UsageWatch::binding_limit_reset(&rows, now, 100.0)
-            && reset != self.limited_until_ms
+            && reset != self.limit_of(name)
         {
             ctx.info(
                 "bridge",
                 &format!(
-                    "usage-monitor: hard limit — gating spawn/delivery/pre-warm until epoch={reset}"
+                    "usage-monitor: {name} at its hard limit — gating it until epoch={reset}"
                 ),
             );
-            self.limited_until_ms = reset;
+            self.set_limit(name, reset, None);
         }
         // And lift it when no window is at its limit any more — whatever reset time was recorded.
         // Waiting for the clock alone kept a reset read wrong (a year ahead) blocking for good
         let at_limit = rows
             .iter()
             .any(|r| r.pct.parse::<f64>().unwrap_or(0.0) >= 100.0);
-        if !at_limit && self.limited_until_ms > now {
+        if !at_limit && self.limit_of(name) > now {
             ctx.info(
                 "bridge",
                 &format!(
-                    "usage-monitor: no window at its limit — lifting the gate (was until epoch={})",
-                    self.limited_until_ms
+                    "usage-monitor: {name}: no window at its limit — lifting the gate (was until epoch={})",
+                    self.limit_of(name)
                 ),
             );
-            self.limited_until_ms = 0;
+            self.set_limit(name, 0, None);
         }
 
         // Warnings, **row by row**: only the session row used to be read, so the week ran into its
@@ -1518,7 +1535,8 @@ impl Bridge {
                 continue;
             }
             let pct = r.pct.parse::<f64>().unwrap_or(0.0) as u32;
-            let warned = self.usage_warned.entry(r.label.clone()).or_insert(0);
+            let warned_key = if is_default { r.label.clone() } else { format!("{name}|{}", r.label) };
+            let warned = self.usage_warned.entry(warned_key).or_insert(0);
             // Usage went down = this row's window rolled over. Re-arm its warnings (only its own)
             if pct < *warned {
                 ctx.info(
@@ -1553,7 +1571,16 @@ impl Bridge {
             return;
         }
         // Once each, only to threads holding a live agent — one post for every row crossed this time
-        let targets: Vec<ThreadKey> = self.live_thread_keys();
+        let targets: Vec<ThreadKey> = self
+            .live_thread_keys()
+            .into_iter()
+            .filter(|k| {
+                let root = k.split().1.unwrap_or_default();
+                self.threads.get(&root).and_then(|e| e.account.as_deref()).unwrap_or(crate::accounts::DEFAULT) == name
+            })
+            .collect();
+        // Which account, once there is more than one here (T15)
+        let named = !is_default || crate::accounts::names(self.deps.dir.path(), &self.access.owner).iter().any(|n| n != crate::accounts::DEFAULT);
         ctx.info(
             "bridge",
             &format!(
@@ -1566,7 +1593,10 @@ impl Bridge {
             let (channel, thread) = key.split();
             if let Some(t) = thread {
                 let lang = crate::bridge::thread_lang::of(&channel, &t, None).await;
-                let text = crate::i18n::with(lang, || usage_warning_notice(&crossed, now));
+                let mut text = crate::i18n::with(lang, || usage_warning_notice(&crossed, now));
+                if named {
+                    text = format!("`{name}`: {text}");
+                }
                 self.post(&channel, &t, text, &key);
             }
         }
@@ -4080,14 +4110,19 @@ pub(crate) fn load_owner_zone(dir: &crate::state_dir::StateDir) {
 /// The one reply to a request that arrives while the usage limit is hit, in the zone times are shown
 /// in (`TZ` — see [`crate::clock::zone_label`]).
 pub fn limited_notice(limited_until_ms: u64) -> String {
-    limited_notice_at(WallClock::here(limited_until_ms), &crate::clock::zone_label())
+    limited_notice_at(
+        WallClock::here(limited_until_ms),
+        &crate::clock::zone_label(),
+        &crate::clock::zone_abbrev_at(limited_until_ms),
+    )
 }
 
-fn limited_notice_at(reset: WallClock, zone: &str) -> String {
+/// `zone` names the zone in English (`Asia/Tokyo`), `abbr` in Japanese (`JST`).
+fn limited_notice_at(reset: WallClock, zone: &str, abbr: &str) -> String {
     let at = reset.format("%-m/%-d %H:%M");
     crate::t!(
         "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around {at} ({zone}) — send yours again after that.",
-        "⏸️ Claude Code の利用上限に達しました。{at}({zone})ごろのリセットまで新しい依頼は受け付けません。リセット後にもう一度送ってください。"
+        "⏸️ Claude Code の利用上限に達しました。{at}({abbr})ごろのリセットまで新しい依頼は受け付けません。リセット後にもう一度送ってください。"
     )
 }
 
@@ -4104,7 +4139,7 @@ pub(crate) struct UsageWarning {
 
 /// Which limit a `/usage` row is, in words: the 5-hour limit, the weekly limit (with what a weekly
 /// row other than "all models" is about), or the row's own name.
-fn limit_name(label: &str) -> String {
+pub(super) fn limit_name(label: &str) -> String {
     let l = label.to_ascii_lowercase();
     if l.contains("current session") {
         return crate::t!("5-hour limit", "5時間の上限");
@@ -5063,13 +5098,13 @@ mod tests {
     fn format_limit_reply_names_the_reset_time() {
         let tokyo = tokyo_wall;
         // Measured values (checked with Python zoneinfo): epoch ms → Asia/Tokyo wall clock
-        let out = limited_notice_at(tokyo(1_782_635_400_000), "Asia/Tokyo"); // 2026-06-28 17:30 JST
+        let out = limited_notice_at(tokyo(1_782_635_400_000), "Asia/Tokyo", "JST"); // 2026-06-28 17:30 JST
         assert_eq!(
             out,
             "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 6/28 17:30 (Asia/Tokyo) — send yours again after that."
         );
         // An example where minutes are zero-padded
-        let out = limited_notice_at(tokyo(1_785_283_500_000), "Asia/Tokyo"); // 2026-07-29 09:05 JST
+        let out = limited_notice_at(tokyo(1_785_283_500_000), "Asia/Tokyo", "JST"); // 2026-07-29 09:05 JST
         assert!(out.contains("7/29 09:05 (Asia/Tokyo)"), "{out}");
     }
 
@@ -5081,7 +5116,7 @@ mod tests {
         for text in ["You've hit your 5-hour limit · resets 6:09pm (UTC)", "resets Nov 28, 6:09pm (UTC)"] {
             let reset = WallClock::parse_reset_epoch_in(text, now, 0).unwrap();
             assert_eq!(
-                limited_notice_at(tokyo_wall(reset), "Asia/Tokyo"),
+                limited_notice_at(tokyo_wall(reset), "Asia/Tokyo", "JST"),
                 "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 11/29 03:09 (Asia/Tokyo) — send yours again after that.",
                 "{text}"
             );
@@ -5093,7 +5128,7 @@ mod tests {
     fn limit_notice_in_another_shown_zone() {
         let reset = WallClock::parse_reset_epoch_in("resets 6:09pm (UTC)", 1_795_881_900_000, 0).unwrap();
         assert_eq!(
-            limited_notice_at(WallClock::at_offset(reset, -5 * 3_600_000), "America/New_York"),
+            limited_notice_at(WallClock::at_offset(reset, -5 * 3_600_000), "America/New_York", "EST"),
             "⏸️ You've reached your Claude Code usage limit. New requests are paused until it resets around 11/28 13:09 (America/New_York) — send yours again after that."
         );
     }

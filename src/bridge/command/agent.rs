@@ -428,13 +428,18 @@ impl Bridge {
         );
         let thinking = self.presence_hold(&key, Reason::Command("usage"));
         let agent = self.deps.agent.clone();
+        // The account this channel's conversations run on, named once there is more than one (T15)
+        let account = self.message_account(&msg.channel, root_ts);
+        let dir = self.account_dir(&account).ok().flatten();
+        let named = account != crate::accounts::DEFAULT
+            || crate::accounts::names(self.deps.dir.path(), &self.access.owner).iter().any(|n| n != crate::accounts::DEFAULT);
         tokio::spawn(async move {
             let _thinking = thinking; // Drop = clear
             let ctx = LogCtx {
                 session_id: None,
                 thread_key: Some(key.clone()),
             };
-            let out = match agent.probe(argv, cwd).await {
+            let out = match agent.probe_as(argv, cwd, dir).await {
                 Ok(raw) => {
                     ctx.info("bridge", &format!("usage: probe ok bytes={}", raw.len()));
                     match agent.usage_rows(&raw) {
@@ -475,6 +480,7 @@ impl Bridge {
                     crate::t!("Something went wrong while getting your usage.", "使用状況を取得する途中でエラーが起きました。")
                 }
             };
+            let out = if named { format!("`{account}`: {out}") } else { out };
             api.post_now(&channel, &root, out, &key).await;
         });
     }
@@ -1347,7 +1353,13 @@ impl Bridge {
         let ctx = LogCtx::default();
         match fx {
             CmdFx::ThreadTitled { root_ts, title } => self.remember_thread_title(&root_ts, &title, &ctx),
-            CmdFx::AccountSignedIn { name, signed_in, email } => self.on_account_signed_in(&name, signed_in, email),
+            CmdFx::AccountSignedIn { name, signed_in, email } => {
+                // A new sign-in is a fresh start for its limit too (as the bare `login` below)
+                if signed_in && self.limit_of(&name) > 0 {
+                    self.set_limit(&name, 0, None);
+                }
+                self.on_account_signed_in(&name, signed_in, email)
+            }
             CmdFx::LoginFinished { channel, bound } => {
                 self.deps.agent.login_kill();
                 self.sign_in.pending.remove(&channel);

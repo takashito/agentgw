@@ -16,23 +16,24 @@ use async_trait::async_trait;
 ///
 /// DMs and channels **differ in wording and in defaults** (`pwd` is refused in a DM /
 /// channels differ in whether a mention is required), so the origin is carried as a type.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum ChannelKind {
     Dm,
+    #[default]
     Channel,
 }
 
 /// One attachment on an incoming message. The input to the prefetch download.
 ///
 /// `name` is the display name shown in the degradation note — the id itself when Slack gives no name.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct InboundFile {
     pub id: String,
     pub name: String,
 }
 
 /// The Bridge's vocabulary. Built by slack.rs, also read by worker/endpoints.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct InboundMsg {
     pub channel: String,
     pub channel_kind: ChannelKind,
@@ -80,7 +81,7 @@ impl InboundMsg {
 }
 
 /// The other end of an exchange between agents.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentOrigin {
     pub channel: Option<String>,
     pub thread_ts: Option<String>,
@@ -223,7 +224,7 @@ pub enum DeliveryKind {
 pub const END_CANCELED: &str = "canceled";
 
 /// One edit. `revision` is Slack's `edited.ts` (marks the same edit being redelivered).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Edited {
     pub ts: String,
     pub revision: String,
@@ -233,7 +234,7 @@ pub struct Edited {
 ///
 /// `item_ts` is the ts of **the message it was put on** — that is how we tell a progress message
 /// (a stop emoji on anything else is just a reaction).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Reaction {
     pub emoji: String,
     pub item_ts: String,

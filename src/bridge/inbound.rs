@@ -492,7 +492,7 @@ impl Bridge {
         }
         // dedup before the gate: one message arrives as several events
         let dedup_key = dedup_key(msg);
-        if self.dedup.seen(&msg.channel, &dedup_key) {
+        if self.accounts.releasing.as_deref() != Some(dedup_key.as_str()) && self.dedup.seen(&msg.channel, &dedup_key) {
             LogCtx::default().debug(
                 "bridge",
                 &format!("duplicate event {}:{} — dropped", msg.channel, msg.ts),
@@ -796,16 +796,10 @@ impl Bridge {
             return;
         }
 
-        // While at the usage limit, take no new requests and don't queue them either.
-        // This comes **after** commands so stop/restart/logout still work at the limit
-        if self.deps.clock.now_ms() < self.limited_until_ms {
-            let text = super::turn::limited_notice(self.limited_until_ms);
-            // A request from another channel's agent is turned away too: that agent hears why
-            if from_agent.as_ref().is_some_and(|o| matches!(o.kind, crate::chat::DeliveryKind::Ask | crate::chat::DeliveryKind::Task)) {
-                self.ledger.track_from_agent(&key, &msg.ts);
-                self.tell_asker(&key, "refused", "usage limit".into());
-            }
-            self.post(&msg.channel, &root_ts, text, &key);
+        // While its account is at the usage limit, a request is kept for the reset (or refused when
+        // that is more than a day away). This comes **after** commands so stop/restart/logout still
+        // work at the limit
+        if self.limit_gate(msg, &key, &root_ts) {
             return;
         }
 

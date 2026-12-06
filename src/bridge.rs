@@ -23,6 +23,7 @@ pub mod perm_class;
 pub mod thread_lang;
 pub mod owner_todos;
 pub mod accounts;
+pub mod limits;
 
 use crate::agent::claude::HookIntake;
 use crate::agent::claude::Claude;
@@ -414,6 +415,10 @@ pub enum ProbeDone {
     SignIn(Option<bool>),
     /// The gateway's account choices for every channel (`ReadAccounts`), or why they could not be read.
     Accounts(Result<serde_json::Value, String>),
+    /// `/usage` of an account other than `default`.
+    AccountUsage(String, Result<String, crate::agent::ProbeErr>),
+    /// `claude auth status` of an account.
+    AccountSignIn(String, Option<crate::agent::AuthStatus>),
 }
 
 /// Where a progress message's **first** post reports its ts. `None` = it did not land.
@@ -1760,6 +1765,8 @@ impl Bridge {
                     ProbeDone::Usage(out) => b.on_usage_probe(out).await,
                     ProbeDone::SignIn(v) => b.on_sign_in_probe(v).await,
                     ProbeDone::Accounts(v) => b.on_accounts_read(v),
+                    ProbeDone::AccountUsage(name, out) => b.on_usage_probe_of(&name, out).await,
+                    ProbeDone::AccountSignIn(name, a) => b.on_account_sign_in(name, a).await,
                 },
                 Some(c) = click_rx.recv() => {
                     let key = b.key_of_click(&c);
@@ -1790,6 +1797,9 @@ impl Bridge {
                     timed!(slow, "owner-zone", b.owner_zone_kick());
                     timed!(slow, "sign-in", b.sign_in_kick());
                     timed!(slow, "accounts", b.accounts_kick());
+                    timed!(slow, "account-usage", b.account_usage_kick());
+                    timed!(slow, "account-sign-in", b.account_sign_in_kick());
+                    timed!(slow, "held", b.release_held().await);
                     if !slow.is_empty() {
                         LogCtx::default().info(
                             "bridge",
@@ -5704,20 +5714,75 @@ mod tests {
         assert_eq!(shown, 1, "{:?}", slack.calls());
     }
 
+    /// A limit more than a day away: the request is refused as before (no agent, no ack).
     #[tokio::test]
     async fn the_usage_limit_gate_refuses_a_new_thread() {
-        // Observed: while limited_until_ms is ahead of the clock, a new request gets the
-        // Limited notice in its thread — no ack reaction, no agent.
         let (d, slack, agent, clock) = flow_deps("limit");
         let (mut b, _fx) = Bridge::for_test(d);
-        let until_ms = crate::clock::Clock::now_ms(clock.as_ref()) + 3_600_000;
+        let until_ms = crate::clock::Clock::now_ms(clock.as_ref()) + 25 * 3_600_000;
         b.limited_until_ms = until_ms;
         b.on_inbound(&channel_msg(ROOT, "U_OWNER", "<@U_BOT> fix the tests"))
             .await;
         settle().await;
         assert!(agent.spawned.lock().unwrap().is_empty());
         let notice = crate::bridge::turn::limited_notice(until_ms);
-        assert_eq!(slack.calls(), vec![format!("post C1 {ROOT} {notice}")]);
+        assert!(slack.calls().contains(&format!("post C1 {ROOT} {notice}")), "{:?}", slack.calls());
+    }
+
+    /// A limit within a day: the request is kept (and survives a restart), the Owner hears once,
+    /// and at the reset it goes to Claude with a line in its thread.
+    #[tokio::test]
+    async fn a_request_at_the_limit_is_kept_and_handed_over_at_the_reset() {
+        let (d, slack, agent, clock) = flow_deps("limit-hold");
+        let dir = d.dir.clone();
+        let (mut b, _fx) = Bridge::for_test(d);
+        let until_ms = crate::clock::Clock::now_ms(clock.as_ref()) + 3_600_000;
+        b.limited_until_ms = until_ms;
+        b.on_inbound(&channel_msg(ROOT, "U_OWNER", "<@U_BOT> fix the tests")).await;
+        settle().await;
+        assert!(agent.spawned.lock().unwrap().is_empty(), "nothing runs at the limit");
+        let kept = crate::bridge::limits::held_notice("default", until_ms);
+        assert!(slack.calls().contains(&format!("post C1 {ROOT} {kept}")), "{:?}", slack.calls());
+        assert_eq!(slack.calls().iter().filter(|c| c.starts_with("open_dm") || c.contains("usage limit")).count() >= 1, true, "{:?}", slack.calls());
+        let file = std::fs::read_to_string(dir.join("held-requests.json")).unwrap();
+        assert!(file.contains("fix the tests"), "{file}");
+
+        // Not yet
+        b.release_held().await;
+        assert!(agent.spawned.lock().unwrap().is_empty());
+        // At the reset
+        clock.advance(3_600_001);
+        b.release_held().await;
+        settle().await;
+        let released = crate::bridge::limits::released_notice();
+        assert!(slack.calls().contains(&format!("post C1 {ROOT} {released}")), "{:?}", slack.calls());
+        assert_eq!(agent.spawned.lock().unwrap().len(), 1, "handed to Claude (the duplicate check let it through)");
+        assert!(!std::fs::read_to_string(dir.join("held-requests.json")).unwrap().contains("fix the tests"));
+    }
+
+    /// Each account has its own limit: `default` at its limit does not stop a channel on `eu`,
+    /// and `eu` at its limit does not stop a `default` channel.
+    #[tokio::test]
+    async fn one_accounts_limit_does_not_stop_another() {
+        let (d, slack, agent, clock) = flow_deps("limit-per-account");
+        let eu = crate::accounts::folder(d.dir.path(), "U_OWNER", "eu");
+        std::fs::create_dir_all(&eu).unwrap();
+        crate::accounts::mark_signed_in(&eu);
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.accounts.map.insert("C1".into(), serde_json::json!({"name": "eu", "from": "", "from_name": "", "channel_name": "c1", "machine": b.machine_name}));
+        let now = crate::clock::Clock::now_ms(clock.as_ref());
+        b.limited_until_ms = now + 3_600_000;
+        assert_eq!(b.message_account("C1", ROOT), "eu");
+        b.on_inbound(&channel_msg(ROOT, "U_OWNER", "<@U_BOT> fix the tests")).await;
+        settle().await;
+        assert_eq!(agent.spawned.lock().unwrap().len(), 1, "eu runs while default is at its limit: {:?}", slack.calls());
+
+        b.limited_until_ms = 0;
+        b.set_limit("eu", now + 3_600_000, None);
+        assert!(b.limit_of("eu") > now);
+        assert_eq!(b.message_account("C2", "1782000009.000100"), "default");
+        let other = InboundMsg { channel: "C2".into(), ..channel_msg("1782000009.000100", "U_OWNER", "<@U_BOT> hello") };
+        assert!(!b.limit_gate(&other, &ThreadKey::new("C2", "1782000009.000100"), "1782000009.000100"), "a default channel is not stopped by eu's limit");
     }
 
     /// **`/usage` showing no window at its limit lifts the gate**, whatever reset time was recorded.
@@ -7140,7 +7205,8 @@ mod tests {
         };
         *agent.limit_hit.lock().unwrap() = Some(hit(reset));
         let notices = |slack: &crate::chat::fake::FakeChat| {
-            slack.calls().iter().filter(|c| c.contains("reached your Claude Code usage limit")).count()
+            // The turn's notice, or (for a message while the limit holds) the "kept" one
+            slack.calls().iter().filter(|c| c.contains("reached your Claude Code usage limit") || c.contains("reached its Claude Code usage limit")).count()
         };
         async fn fail(b: &mut Bridge, sid: &str) {
             b.on_hook(HookEvent {
@@ -7166,7 +7232,7 @@ mod tests {
         settle().await;
         assert_eq!(notices(&slack), 1, "{:?}", slack.calls());
 
-        // A person writes while the limit holds: that message is answered with the notice
+        // A person writes while the limit holds: that message is kept, and the thread is told
         let mut reply = channel_msg("1782000000.000500", "U_OWNER", "are you there?");
         reply.thread_ts = Some(ROOT.to_string());
         b.on_inbound(&reply).await;

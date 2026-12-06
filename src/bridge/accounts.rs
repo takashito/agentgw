@@ -39,6 +39,19 @@ pub struct AccountState {
     pub emails: HashMap<String, String>,
     /// Each account's usage as last measured: (the rows in words, when).
     pub usage: HashMap<String, (String, u64)>,
+    /// When each account other than `default` comes back from its usage limit (`default`'s is
+    /// `Bridge::limited_until_ms`).
+    pub limits: HashMap<String, u64>,
+    /// Requests kept while their account is at its limit (`limits.rs`).
+    pub held: Vec<crate::bridge::limits::Held>,
+    pub held_loaded: bool,
+    /// The kept request being handed to Claude now: let through the duplicate check once.
+    pub releasing: Option<String>,
+    /// (account, reset) pairs the Owner was told about.
+    pub dm_told: HashSet<(String, u64)>,
+    /// When each account's usage was last measured.
+    pub usage_polled: HashMap<String, u64>,
+    pub sign_in_checked_at: u64,
 }
 
 impl Bridge {
