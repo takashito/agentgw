@@ -81,6 +81,11 @@ elif mode == "rows":
                         out.append(x.get("text") or ("#" + x["channel_id"] if "channel_id" in x else ":" + x.get("name", "") + ":"))
                 return "".join(out)
             print("table:", len(rows), "rows (with the header),", len(rows[0]) if rows else 0, "columns")
+            # Every row, the padding spaces Slack kept shown as · (U+2007) and ° (U+00A0)
+            for row in rows:
+                print(" | ".join(cell(c).replace(" ", "·").replace(" ", "°") for c in row))
+            kept = sum(cell(c).count(" ") + cell(c).count(" ") for row in rows for c in row)
+            print("padding spaces kept:", kept)
             print("last row:", " | ".join(cell(c) for c in rows[-1]))
             print("longest cell:", max((len(cell(c)) for row in rows for c in row), default=0), "characters")
         elif b.get("type") == "rich_text":
