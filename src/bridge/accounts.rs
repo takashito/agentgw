@@ -511,8 +511,9 @@ impl Bridge {
             let body = account_block_text(name, holds, a.as_ref(), signed_in, usage.as_deref(), &mut seen, &users);
             text.push(body);
         }
-        // A blank line between accounts (the Owner, 2026-12-07); the first follows the top line
-        let answer = format!("{}\n{}", text[0], text[1..].join("\n\n"));
+        // A blank line between accounts, and after the top line (the Owner, 2026-12-07: "too
+        // cramped between accounts")
+        let answer = text.join("\n\n");
         let api = self.deps.slack.clone();
         let (ch, root) = (channel.to_string(), root_ts.to_string());
         crate::i18n::spawn(async move {
