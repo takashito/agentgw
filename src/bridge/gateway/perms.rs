@@ -30,6 +30,9 @@ pub const LEAD_WAIT_MS: u64 = 3 * 60 * 1000;
 /// How long a confirmation found on the screen is held before anyone hears of it: most go by on
 /// their own within seconds (2026-12-04: one closed itself after 10s, after reaching the Owner).
 pub const SCREEN_HOLD_MS: u64 = 30 * 1000;
+/// How soon after a confirmation is replaced the next one in its thread is taken for the same stop
+/// (the machine sends the two one after the other).
+const SUPERSEDED_WINDOW_MS: u64 = 15 * 1000;
 /// How long the machine has to say how an answer went.
 /// An answer sent to a machine that had not said in time whether it took it.
 #[derive(Debug, Clone)]
@@ -118,6 +121,9 @@ pub struct GwPerm {
     pub hold_until_ms: u64,
     /// How it ended, once it has.
     pub settled: Option<String>,
+    /// When it ended (epoch ms; 0 = not yet, or before this was kept).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub settled_ms: u64,
     /// The threads it waited on before the one in `asker`, lowest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passed_from: Vec<(String, String)>,
@@ -159,6 +165,15 @@ fn whole_command(input: &serde_json::Value) -> Option<String> {
 /// The line that closes a prompt, in the language in scope.
 fn closed_line(outcome: &str, by: &str, reason: &str, shown: &str) -> String {
     let reason_part = if reason.is_empty() { String::new() } else { crate::t!(" \u{2014} reason: {reason}", "(理由: {reason})") };
+    // A confirmation read off the screen has no command of its own here, only its heading ("Reads
+    // outside the working directories are blocked…"), which is not what runs: the line names none
+    if shown.is_empty() {
+        return match outcome {
+            "allow" => crate::t!(":white_check_mark: allowed by {by}{reason_part}. It runs this once.", ":white_check_mark: {by} が許可しました{reason_part}。この1回だけ実行されます。"),
+            "deny" => crate::t!(":no_entry_sign: denied by {by}{reason_part}. It does not run.", ":no_entry_sign: {by} が拒否しました{reason_part}。実行されません。"),
+            _ => closed_line(outcome, by, reason, "-"),
+        };
+    }
     match outcome {
         "allow" => crate::t!(
             ":white_check_mark: allowed by {by}{reason_part}. It runs this once: `{shown}`",
@@ -298,8 +313,27 @@ impl Fleet {
             .get(&thread_ts)
             .filter(|(ch, _)| *ch == channel)
             .map(|(_, r)| (r.channel.clone(), r.thread_ts.clone()));
+        // **The same stop, asked again in other words.** A confirmation just replaced in this thread
+        // (the hook's wait ran out and Claude Code's screen asks about the same call) hands over where
+        // it was in the chain and when its three minutes began: started again from the bottom, an
+        // unanswered one took 5 minutes to reach the next thread, not 3 (2026-12-06)
+        let before = (mode == LeadMode::On)
+            .then(|| {
+                let now = now_ms();
+                self.perms
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .filter(|o| o.channel == channel && o.thread_ts == thread_ts)
+                    .filter(|o| o.settled.as_deref().is_some_and(|s| s.starts_with("superseded")))
+                    .filter(|o| o.hold_until_ms == 0 && now.saturating_sub(o.settled_ms) < SUPERSEDED_WINDOW_MS)
+                    .max_by_key(|o| o.settled_ms)
+                    .cloned()
+            })
+            .flatten();
+        let class = before.as_ref().map_or(class, |o| stricter(class, o.class));
         // A screen confirmation the asking agent may decide waits a little first: most go by alone
-        let held = mode == LeadMode::On && tool.is_empty() && class == Class::Lead && asker.is_some();
+        let held = mode == LeadMode::On && tool.is_empty() && class == Class::Lead && asker.is_some() && before.is_none();
         let p = GwPerm {
             machine: machine.to_string(),
             channel: channel.clone(),
@@ -321,10 +355,24 @@ impl Fleet {
             notice_thread: String::new(),
             hold_until_ms: if held { now_ms() + SCREEN_HOLD_MS } else { 0 },
             settled: None,
+            settled_ms: 0,
             passed_from: Vec::new(),
             up_how: String::new(),
             up_reason: String::new(),
         };
+        let p = match &before {
+            Some(o) => GwPerm {
+                asker: o.asker.clone(),
+                opened_ms: o.opened_ms,
+                owner_asked: o.owner_asked,
+                passed_from: o.passed_from.clone(),
+                up_how: o.up_how.clone(),
+                up_reason: o.up_reason.clone(),
+                ..p
+            },
+            None => p,
+        };
+        let asker = if before.is_some() { p.asker.clone() } else { asker };
         let form = perm_class::unreadable_form(&p.tool, &p.input);
         self.perm_log(
             if mode == LeadMode::On { if held { "held" } else { "opened" } } else { "observed" },
@@ -354,6 +402,11 @@ impl Fleet {
         self.save_perms();
         if held {
             return; // the asking agent hears of it when the hold runs out (`escalate_lead_perms`)
+        }
+        // Already in front of the Owner: the new notice goes there, not down the chain again
+        if p.owner_asked {
+            self.ask_owner(&conf_id).await;
+            return;
         }
         // **The Owner's too goes to the asking agent first**: the Owner hears of it only if it comes
         // up past the top of the chain
@@ -897,6 +950,7 @@ impl Fleet {
                 return;
             }
             p.settled = Some(format!("{outcome}{}", if by.is_empty() { String::new() } else { format!(" by {by}") }));
+            p.settled_ms = now_ms();
             p.clone()
         };
         self.save_perms();
@@ -909,9 +963,16 @@ impl Fleet {
         if p.hold_until_ms != 0 {
             return; // held, and gone by before anyone was told: nobody hears of it
         }
+        // **Replaced, not ended**: the same call's next confirmation comes right after and takes
+        // over where this one was (see `on_perm_ask`); "closed" and then "waiting" again was two
+        // notices about one stop
+        if outcome == "superseded" && p.owner_notice.is_none() {
+            return;
+        }
         // The sentence that follows brings its own full stop
         let reason = reason.trim().trim_end_matches(['。', '.', '．']);
-        let line_in = |lang| crate::i18n::with(lang, || closed_line(outcome, by, reason, &p.shown));
+        let shown = if p.tool.is_empty() { "" } else { p.shown.as_str() };
+        let line_in = |lang| crate::i18n::with(lang, || closed_line(outcome, by, reason, shown));
         if let Some((ch, ts, text)) = &p.owner_notice {
             // In the language of the notice's thread, as the notice itself was
             let lang = crate::bridge::thread_lang::of(ch, if p.notice_thread.is_empty() { ts } else { &p.notice_thread }, None).await;
@@ -921,10 +982,9 @@ impl Fleet {
             }
         }
         let line = line_in(crate::i18n::Lang::En);
-        let for_agent = format!(
-            "The permission prompt {conf_id} ({}, thread {}) is settled: {line} Nothing to do about it.",
-            p.channel, p.thread_ts
-        );
+        // The lines for a prompt nobody answered already say there is nothing to do
+        let tail = if line.contains("Nothing to do") { "" } else { " Nothing to do about it." };
+        let for_agent = format!("The permission prompt {conf_id} ({}, thread {}) is settled: {line}{tail}", p.channel, p.thread_ts);
         // The agents that passed it up hear how it ended
         for (fc, ft) in &p.passed_from {
             self.tell_origin(fc, ft, None, &for_agent).await;
@@ -1025,13 +1085,25 @@ mod tests {
             asker: Some(("C1".into(), "1.1".into())), class: Class::Lead, why: "w".into(), tool: "Bash".into(),
             input: serde_json::Value::Null, place: Place::default(),
             shown: "ls".into(), what: String::new(), todo: String::new(), opened_ms: 1, owner_asked: false, answer_sent_ms: 0,
-            owner_notice: None, notice_thread: String::new(), hold_until_ms: 0, settled: None,
+            owner_notice: None, notice_thread: String::new(), hold_until_ms: 0, settled: None, settled_ms: 0,
             passed_from: Vec::new(), up_how: String::new(), up_reason: String::new(),
         };
         let all: HashMap<String, GwPerm> = [("c1".to_string(), p)].into();
         dir.write_atomic(OPEN_FILE, &serde_json::to_string(&all).unwrap()).unwrap();
         let back = load_open(&dir);
         assert_eq!(back["c1"].asker, Some(("C1".to_string(), "1.1".to_string())));
+    }
+
+    /// A screen confirmation's line names no command: its heading is not what runs (2026-12-06: "It
+    /// does not run: `Reads outside the working directories are blocked…`").
+    #[test]
+    fn a_screen_confirmations_line_names_no_command() {
+        use crate::i18n::{with, Lang};
+        let en = with(Lang::En, || closed_line("deny", "#lead", "test", ""));
+        assert_eq!(en, ":no_entry_sign: denied by #lead \u{2014} reason: test. It does not run.");
+        let ja = with(Lang::Ja, || closed_line("deny", "#lead", "", ""));
+        assert_eq!(ja, ":no_entry_sign: #lead が拒否しました。実行されません。");
+        assert!(with(Lang::En, || closed_line("deny", "#lead", "", "ls")).ends_with("It does not run: `ls`"));
     }
 
     #[test]

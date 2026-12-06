@@ -14870,6 +14870,37 @@ mod ask_tests {
         assert_eq!(events, ["opened", "late", "answered"]);
     }
 
+    /// 2026-12-06 18:30 JST: nobody answered the Owner's prompt; the hook's wait ran out at 2 minutes
+    /// and Claude Code's screen asked about the same call. That one started again from the bottom,
+    /// so it reached the next thread after 5 minutes, and the asking agent heard "closed" and then
+    /// "waiting" about one stop. Now the screen's takes over where the hook's was.
+    #[tokio::test]
+    async fn a_replaced_prompt_hands_over_its_place_and_its_clock() {
+        let (mut r, thread, _) = perm_rig("handover", "on", Ok("x".into())).await;
+        r.fleet.on_machine_frame("parent", perm_ask(&thread, "h1", "sed -i s/a/a/ /tmp/x", crate::bridge::perm_class::Class::Owner)).await;
+        let told = r.msgs.try_recv().expect("the asker is told").text;
+        assert!(told.contains("confirmation_id: h1"), "{told}");
+        let opened = r.fleet.perms.lock().unwrap()["h1"].opened_ms;
+        r.fleet
+            .on_machine_frame("parent", link::LinkFrame::PermClosed { conf_id: "h1".into(), channel: "C2".into(), thread_ts: thread.clone(), by: String::new(), outcome: "superseded".into() })
+            .await;
+        let mut screen = perm_ask(&thread, "s1", "Reads outside the working directories are blocked", crate::bridge::perm_class::Class::Lead);
+        if let link::LinkFrame::PermAsk { tool, input, closed_too, .. } = &mut screen {
+            *tool = String::new();
+            *input = serde_json::Value::Null;
+            *closed_too = true;
+        }
+        r.fleet.on_machine_frame("parent", screen).await;
+        let heard: Vec<String> = std::iter::from_fn(|| r.msgs.try_recv().ok()).map(|m| m.text).collect();
+        assert_eq!(heard.len(), 1, "one notice, about the new one: {heard:?}");
+        assert!(heard[0].contains("confirmation_id: s1") && heard[0].contains("Only the Owner can allow it"), "not held, and still the Owner's: {}", heard[0]);
+        let s1 = r.fleet.perms.lock().unwrap()["s1"].clone();
+        assert_eq!((s1.opened_ms, s1.class, s1.hold_until_ms), (opened, crate::bridge::perm_class::Class::Owner, 0));
+        // Its three minutes are the hook's: up at 3 minutes from the first
+        r.fleet.escalate_lead_perms(opened + perms::LEAD_WAIT_MS).await;
+        assert!(r.fleet.perms.lock().unwrap()["s1"].owner_asked, "passed up at 3 minutes from the first prompt");
+    }
+
     #[tokio::test]
     async fn a_prompt_settled_on_its_machine_closes_here() {
         let (r, thread, _) = perm_rig("closed", "on", Ok("x".into())).await;
