@@ -480,13 +480,11 @@ impl Bridge {
             .filter(|e| !e.is_empty())
             .map(|e| format!(" ({e})"))
             .unwrap_or_default();
-        let at = format!("{} {}", crate::clock::WallClock::here(now).format("%H:%M"), crate::clock::zone_abbrev_at(now));
         let top = crate::t!("👉 *This channel uses {mine}*{mine_email}{from}", "👉 *このチャンネルは {mine} を使っています*{mine_email}{from}");
-        let mut blocks = vec![
-            serde_json::json!({"type": "section", "text": {"type": "mrkdwn", "text": top}}),
-            serde_json::json!({"type": "context", "elements": [{"type": "mrkdwn", "text": crate::t!("Accounts on {machine}, as of {at}", "{machine} のアカウント・{at} 時点")}]}),
-        ];
-        let mut text = vec![top.replace('*', ""), crate::t!("Accounts on {machine}, as of {at}", "{machine} のアカウント・{at} 時点")];
+        // No "accounts on <machine>, as of <time>" line under it: the Owner had it taken out (2026-12-07)
+        // **Plain text, not one section block per account**: the blocks were folded behind "Show
+        // more" in the Owner's Slack (2026-12-07, 17 lines), while a 29-line plain post was not
+        let mut text = vec![top];
         // Email → the first account signed in with it: a later one says it is the same
         let mut seen: Vec<(String, String)> = Vec::new();
         // One block per account (the gap between blocks keeps them apart, like `usg`): a heading,
@@ -511,14 +509,15 @@ impl Bridge {
                     .collect()
             };
             let body = account_block_text(name, holds, a.as_ref(), signed_in, usage.as_deref(), &mut seen, &users);
-            text.push(body.replace('*', "").replace('`', "").replace('\u{2003}', " ").replace('\u{3000}', " ").replace('\u{2002}', ""));
-            blocks.push(serde_json::json!({"type": "section", "text": {"type": "mrkdwn", "text": body}}));
+            text.push(body);
         }
-        let fallback = text.join("\n");
+        // A blank line between accounts, and after the top line (the Owner, 2026-12-07: "too
+        // cramped between accounts")
+        let answer = text.join("\n\n");
         let api = self.deps.slack.clone();
         let (ch, root) = (channel.to_string(), root_ts.to_string());
         crate::i18n::spawn(async move {
-            if let Err(e) = api.post_blocks(&ch, &fallback, serde_json::Value::Array(blocks), Some(&root)).await {
+            if let Err(e) = api.post_message_no_unfurl(&ch, &answer, Some(&root)).await {
                 LogCtx { session_id: None, thread_key: Some(key) }.error("bridge", &format!("could not post the account list to {ch}: {e}"));
             }
         });
@@ -755,7 +754,7 @@ pub(crate) fn account_block_text(
         crate::bridge::command::agent::UsageReport { rows, projection: Some((crate::clock::WallClock::now_here(), 300)) }.limits()
     });
     let full = limits.as_ref().is_some_and(|l| l.iter().any(|l| l.full));
-    let mut head = if full { format!("⛔ *{name}*") } else { format!("*{name}*") };
+    let mut head = format!("*{name}*");
     // The same Claude account as one above: its usage is that one's, so it is not shown twice
     let mut same_as = None;
     if !email.is_empty() {
@@ -765,6 +764,10 @@ pub(crate) fn account_block_text(
             Some((_, first)) => same_as = Some(first.clone()),
             None => seen.push((email.clone(), name.to_string())),
         }
+    }
+    // A used-up account's mark goes after its name and email (the Owner, 2026-12-07)
+    if full {
+        head.push_str(" ⛔");
     }
     if let Some(first) = &same_as {
         head.push_str(&crate::t!(
@@ -787,17 +790,63 @@ pub(crate) fn account_block_text(
             // fixed width, and the names differ only in Latin letters (`5時間` / `1週間(Fable)`), so
             // padding to the same number of letters lines the bars up whatever a Japanese letter's width
             let widest = limits.iter().map(|l| l.label.chars().count()).max().unwrap_or(0);
+            let now = crate::clock::now_ms();
             for l in &limits {
                 let pad = " ".repeat(widest - l.label.chars().count() + 1);
-                let mut line = format!("\u{2003}`{}{pad}{}` {}", l.label, l.bar, l.used_line(true));
-                if let Some(when) = &l.hit {
-                    line.push_str(&crate::t!(" (expected to reach limit at {when})", " (このペースだと {when} ごろに上限に達します)"));
-                }
-                lines.push(line);
+                // The percentage inside the fixed-width span, right-aligned to 4 (`  9%` / `100%`),
+                // so the 🔄 after the span starts in one column (the Owner, 2026-12-07)
+                let pct = format!("{}%", l.pct);
+                let line = format!("\u{2003}`{}{pad}{} {pct:>4}`", l.label, account_bar(&l.pct));
+                let tail = limit_tail(l, now);
+                lines.push(if tail.is_empty() { line } else { format!("{line} {tail}") });
             }
         }
     }
     lines.join("\n")
+}
+
+/// The bar of a limit in `account`'s list: 19 wide, as in the Owner's sample (2026-12-07).
+fn account_bar(pct: &str) -> String {
+    crate::bridge::command::agent::UsageReport::bar(pct.parse().unwrap_or(0.0), 19)
+}
+
+/// What follows a limit's percentage in `account`'s list, in the form the Owner wrote (2026-12-07):
+/// `🔄 12/07 02:30 JST ( あと 1時間55分 )`, and with an expected hit
+/// `🔄 12/12 12:00 JST ( あと 4日11時間 ⚠️ 12/09 05:09 JST に上限に達します)`.
+/// Empty for a limit with no reset time.
+pub(crate) fn limit_tail(l: &crate::bridge::command::agent::Limit, now_ms: u64) -> String {
+    let Some(when) = &l.reset else { return String::new() };
+    let mut out = format!(":arrows_counterclockwise: {when} ");
+    let left = l.reset_ms.filter(|ms| *ms > now_ms).map(|ms| time_left(ms - now_ms));
+    match (left, &l.hit) {
+        (Some(left), Some(hit)) => out.push_str(&crate::t!(
+            "( {left} left :warning: expected to reach limit at {hit})",
+            "( あと {left} :warning: {hit} に上限に達します)"
+        )),
+        (Some(left), None) => out.push_str(&crate::t!("( {left} left )", "( あと {left} )")),
+        (None, Some(hit)) => out.push_str(&crate::t!(
+            "( :warning: expected to reach limit at {hit})",
+            "( :warning: {hit} に上限に達します)"
+        )),
+        (None, None) => {
+            out.pop();
+        }
+    }
+    out
+}
+
+/// How long until a moment, the two largest units: `4日11時間` / `1時間55分` / `12分`
+/// (English `4d 11h` / `1h 55m` / `12m`).
+fn time_left(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    let (d, h, m) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+    if d > 0 {
+        crate::t!("{d}d {h}h", "{d}日{h}時間")
+    } else if h > 0 {
+        crate::t!("{h}h {m}m", "{h}時間{m}分")
+    } else {
+        crate::t!("{m}m", "{m}分")
+    }
 }
 
 /// Short names of `/usage`'s rows: `5-hour` / `weekly` / `weekly (Fable)`.

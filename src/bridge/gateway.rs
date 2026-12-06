@@ -4388,7 +4388,8 @@ impl Fleet {
                 let uses = self.read_channel_uses().await;
                 let home = std::env::var("HOME").ok();
                 let text = accounts::channels_list(&uses, &self.self_id, home.as_deref());
-                if let Err(e) = self.api.post_markdown(&channel, &text, Some(&thread_ts)).await {
+                // mrkdwn: `<#C…>` becomes the channel's link, and the many links don't unfurl
+                if let Err(e) = self.api.post_message_no_unfurl(&channel, &text, Some(&thread_ts)).await {
                     rlog("error", &format!("could not post the channel list to {channel}: {e}"));
                 }
             }
