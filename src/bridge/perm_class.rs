@@ -1,10 +1,13 @@
 //! Who may answer a permission prompt in an asked thread: the agent that asked for the work (the
 //! "Lead"), or only the Owner.
 //!
-//! **A list of what the Lead may decide, and everything else is the Owner's.** A command this file
-//! cannot read, a tool it does not know, a path it cannot place — all go to the Owner, so a gap in
-//! the list errs on the side of asking a person. Pure functions: the gateway and the machine both
-//! run them, and neither trusts the other's verdict for an allow.
+//! **The Owner is asked only about what is dangerous**: deleting, writing outside the work and
+//! scratch folders, sending data out, running anything (shells, interpreters), changing the system,
+//! or touching a secret. A shell command this file does not know, but that shows none of those, is
+//! the Lead's: it reads the whole command and decides (the Owner, 2026-12-06: "そもそも、あげんなよ"
+//! — after reads such as `sed -n` reached them). Tools it does not know, and paths a write cannot
+//! place, are still the Owner's. Pure functions: the gateway and the machine both run them, and
+//! neither trusts the other's verdict for an allow.
 
 use serde_json::Value;
 
@@ -209,15 +212,67 @@ fn under(abs: &str, dir: &str) -> bool {
     abs == dir || abs.starts_with(&format!("{dir}/"))
 }
 
-/// Files whose content is a secret: keys, tokens, `.env`, saved sign-ins, agentgw's own state.
+/// The files in agentgw's state folder that hold sign-ins, keys or tokens, as file names or
+/// gitignore-style patterns below it. Everything else there (logs, the files people post, Claude's
+/// memory and conversations, the threads) is the agent's to read.
+const STATE_SECRETS: &[&str] = &[".env", "access.json", "owner-web-login.json", "**/.credentials.json", "**/.claude.json"];
+
+/// The part of a path below agentgw's state folder (`~/.local/state/agentgw*` or
+/// `AppData/Local/agentgw*`), lower case. None when it is not under it.
+fn agentgw_state_rest<'a>(parts: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let i = parts.windows(3).position(|w| {
+        (w[0] == ".local" && w[1] == "state" && w[2].starts_with("agentgw"))
+            || (w[0] == "appdata" && w[1] == "local" && w[2].starts_with("agentgw"))
+    })?;
+    Some(&parts[i + 3..])
+}
+
+/// The `permissions` for the agents' settings: agentgw's state folder is one of their working
+/// directories, so Claude Code reads there without asking — except the sign-in files, which ask (and
+/// the hook gives to the Owner, [`is_secret`]).
+pub fn state_dir_permissions(state: &std::path::Path) -> Value {
+    let dir = state.to_string_lossy().replace('\\', "/");
+    let dir = dir.trim_end_matches('/');
+    // A rule's absolute path starts with `//` (one `/` would be from the settings file's folder)
+    let rule_dir = if dir.starts_with('/') { format!("/{dir}") } else { format!("//{dir}") };
+    let ask: Vec<String> = STATE_SECRETS
+        .iter()
+        .flat_map(|f| ["Read", "Edit", "Write"].map(|t| format!("{t}({rule_dir}/{f})")))
+        .collect();
+    serde_json::json!({ "additionalDirectories": [state.to_string_lossy()], "ask": ask })
+}
+
+/// Files whose content is a secret: keys, tokens, `.env`, saved sign-ins, and in agentgw's state
+/// folder the files listed in [`STATE_SECRETS`].
 fn is_secret(raw: &str) -> bool {
     let p = raw.trim_matches(|c| c == '"' || c == '\'').replace('\\', "/").to_lowercase();
     let parts: Vec<&str> = p.split('/').collect();
+    if let Some(rest) = agentgw_state_rest(&parts) {
+        // What people post, and Claude's memory notes, are read whatever they are named
+        if matches!(rest, ["inbox", ..]) || matches!(rest, [c, "projects", _, "memory", ..] if c.starts_with(".claude")) {
+            return false;
+        }
+        if let Some(base) = rest.last()
+            && matches!(*base, ".env" | "access.json" | "owner-web-login.json" | ".credentials.json" | ".claude.json")
+        {
+            return true;
+        }
+    }
     let base = parts.last().copied().unwrap_or_default();
     let dir_hit = parts.iter().any(|c| {
-        matches!(*c, ".ssh" | ".gnupg" | ".aws" | ".kube" | ".azure" | ".password-store")
+        matches!(*c, ".ssh" | ".gnupg" | ".aws" | ".kube" | ".azure" | ".password-store" | "keyrings" | ".1password")
+    });
+    // Tools that keep keys in files whose names say nothing: by place (`~/.config/linear/…`,
+    // `~/.config/3dm-ms365/keys`)
+    let config_hit = parts.iter().position(|c| *c == ".config").is_some_and(|i| {
+        let below = &parts[i + 1..];
+        below.first().is_some_and(|t| {
+            matches!(*t, "linear" | "hermes-api" | "tailscale" | "linode-cli" | "op" | "gh" | "gcloud" | "doctl" | "hub" | "rclone")
+        }) || below.iter().any(|c| matches!(*c, "keys" | "secrets" | "credentials"))
     });
     dir_hit
+        || config_hit
+        || (base == "environ" && parts.contains(&"proc"))
         || base == ".env"
         || base.starts_with(".env.")
         || base.ends_with(".env")
@@ -226,8 +281,6 @@ fn is_secret(raw: &str) -> bool {
         || ["credential", "token", "secret", "password", "passwd", "cookie"].iter().any(|w| base.contains(w))
         || matches!(base, ".netrc" | ".git-credentials" | ".pgpass" | "hosts.yml" | ".npmrc" | ".pypirc")
         || (base == "config.json" && parts.contains(&".docker"))
-        || p.contains("/.local/state/agentgw")
-        || p.contains("/appdata/local/agentgw")
         || p.contains("/microsoft/credentials")
         || p.contains("/microsoft/protect")
 }
@@ -235,6 +288,14 @@ fn is_secret(raw: &str) -> bool {
 /// A word that names a file rather than, say, a search pattern: it has a folder or an extension.
 fn path_like(w: &str) -> bool {
     w.contains(['/', '\\', '.', '~'])
+}
+
+/// In the plain text of a command this reader could not follow (a commit message in a
+/// here-document…): a word that is a path, not a sentence's last word ("…secrets." is not a file —
+/// 2026-12-06, a commit message sent the Owner a prompt).
+fn names_a_file(w: &str) -> bool {
+    let w = w.trim_end_matches(['.', ',', ':', '!', '?']);
+    w.contains(['/', '\\', '~']) || (w.contains('.') && !w.ends_with('.'))
 }
 
 /// Config that changes how the agent or the repository runs: Claude's settings and hooks, MCP
@@ -296,6 +357,14 @@ enum Tok {
     Redirect(String),
 }
 
+/// A `$` written inside single quotes: plain text, not a variable. Read back as `$` where a
+/// command's own script is parsed ([`sed_reads`], [`awk_reads`]).
+const QUOTED_DOLLAR: char = '\u{E000}';
+
+fn unquote_dollar(s: &str) -> String {
+    s.replace(QUOTED_DOLLAR, "$")
+}
+
 /// Split a command line into words and separators. Err for what this reader will not follow:
 /// command substitution, process substitution, here-documents, backslash-newline tricks.
 fn bash_tokens(line: &str) -> Result<Vec<Tok>, &'static str> {
@@ -316,6 +385,8 @@ fn bash_tokens(line: &str) -> Result<Vec<Tok>, &'static str> {
                 loop {
                     match chars.next() {
                         Some('\'') => break,
+                        // Not a variable inside single quotes (`sed -n '$p'`, `awk '{print $1}'`)
+                        Some('$') => word.push(QUOTED_DOLLAR),
                         Some(ch) => word.push(ch),
                         None => return Err("an unclosed quote"),
                     }
@@ -494,7 +565,7 @@ fn unreadable_is_risky(line: &str, place: &Place) -> bool {
     let deletes = words.iter().any(|w| DELETE_WORDS.contains(&w.rsplit('/').next().unwrap_or(w)))
         || words.windows(2).any(|p| p[0] == "git" && p[1] == "clean");
     deletes
-        || words.iter().filter(|w| path_like(w)).any(|w| {
+        || words.iter().filter(|w| names_a_file(w)).map(|w| w.trim_end_matches(['.', ',', ':', '!', '?'])).any(|w| {
             is_secret(w) || is_harness_config(&absolute(w, place).unwrap_or_else(|| w.to_string()))
         })
 }
@@ -608,7 +679,356 @@ fn bash_part(words: &[&str], place: &Place) -> Verdict {
             }
         }
         _ if SCRATCH_COMMANDS.contains(&name) => scratch(name, args, place),
-        _ => Verdict::owner(crate::t!("{name} is not a command the channel that asked may decide for", "{name} は依頼元が決めてよいコマンドではありません")),
+        "sed" if sed_reads(args) => Verdict::lead(crate::t!("reads only", "読むだけです")),
+        "sed" => Verdict::owner(crate::t!("sed that edits files in place or writes, reads or runs other files", "ファイルを書き換える(または別のファイルを読み書き・実行する)sed です")),
+        "awk" | "gawk" | "mawk" if awk_reads(args) => Verdict::lead(crate::t!("reads only", "読むだけです")),
+        "awk" | "gawk" | "mawk" => Verdict::owner(crate::t!("awk that runs commands or writes files", "コマンドを実行するかファイルに書く awk です")),
+        "python" | "python3" if python_version_only(args) => Verdict::lead(crate::t!("only shows a version", "版を見るだけです")),
+        "node" | "deno" | "bun" | "perl" | "ruby" | "php" | "java" if matches!(args, ["--version" | "-v" | "-V" | "version"]) => {
+            Verdict::lead(crate::t!("only shows a version", "版を見るだけです"))
+        }
+        "docker" | "podman" if docker_lists(args) => Verdict::lead(crate::t!("only lists or shows a version", "一覧か版を見るだけです")),
+        "gh" if gh_reads(args) => Verdict::lead(crate::t!("reads only", "読むだけです")),
+        "tee" => match args.iter().filter(|a| !a.starts_with('-')).find(|a| {
+            **a != "/dev/null" && !absolute(a, place).is_some_and(|abs| in_scratch(&abs, place))
+        }) {
+            None => Verdict::lead(crate::t!("writes a scratch file", "一時フォルダに書くだけです")),
+            Some(_) => Verdict::owner(crate::t!("writes output outside the scratch folders", "一時フォルダの外へ出力を書きます")),
+        },
+        // Run another command: judged by the command they run
+        "time" | "nohup" | "nice" | "timeout" | "xargs" | "command" => match wrapped(name, args) {
+            Some(inner) if !inner.is_empty() => bash_part(inner, place),
+            Some(_) => Verdict::lead(crate::t!("reads only", "読むだけです")),
+            None => Verdict::owner(crate::t!("{name} with options agentgw cannot read", "{name} の付け方を agentgw が読み切れません")),
+        },
+        _ if OWNER_COMMANDS.contains(&name) => {
+            Verdict::owner(crate::t!("{name} can run anything, change the system or send data out", "{name} は何でも実行する・システムを変える・外へ送る、のどれかができるコマンドです"))
+        }
+        _ if args.iter().take(2).any(|a| CHANGE_WORDS.contains(&a.to_lowercase().as_str())) => {
+            Verdict::owner(crate::t!("{name} with a subcommand that changes, deletes or sends something", "{name} に、変える・消す・送るためのサブコマンドが付いています"))
+        }
+        // **Not knowing a command is no reason to ask the Owner** (the Owner, 2026-12-06: "そもそも、
+        // あげんなよ"). The asking agent reads the whole command and decides; what is known to be
+        // dangerous is above.
+        _ => Verdict::lead(crate::t!(
+            "agentgw does not know {name}, and nothing in it deletes, writes outside the scratch folders, sends data out or touches a secret",
+            "agentgw の知らないコマンド {name} ですが、消す・一時フォルダの外に書く・外へ送る・秘密に触れる、のどれも見当たりません"
+        )),
+    }
+}
+
+/// Commands that run anything, change the system, or send data out: the Owner's whatever follows.
+const OWNER_COMMANDS: &[&str] = &[
+    // shells and what runs a command given as text
+    "sudo", "su", "doas", "pkexec", "bash", "sh", "zsh", "dash", "fish", "ksh", "csh", "tcsh", "pwsh", "powershell",
+    "eval", "exec", "source", ".", "env", "watch", "parallel", "script", "expect",
+    // show secret values: password managers, the environment, key stores (`gh auth token` and
+    // `security find-generic-password` are below with `gh` and `security`)
+    "op", "printenv", "set", "declare", "typeset", "export", "secret-tool", "pass", "gopass", "keyring", "gpg",
+    "gpg2", "vault", "bw", "lpass", "kwallet-query", "keyctl", "age", "sops",
+    // interpreters (their version forms are above)
+    "python", "python2", "python3", "node", "deno", "bun", "perl", "ruby", "php", "lua", "java", "osascript",
+    "rscript", "npx", "bunx", "uvx", "pipx",
+    // send data out or reach other machines
+    "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "telnet", "ftp", "socat", "mail",
+    "sendmail", "aws", "gcloud", "az",
+    // change the system, other processes, or files beyond reading
+    "dd", "mkfs", "fdisk", "parted", "shred", "truncate", "unlink", "kill", "pkill", "killall", "systemctl",
+    "launchctl", "service", "shutdown", "reboot", "halt", "poweroff", "crontab", "chown", "chgrp", "mount",
+    "umount", "iptables", "ufw", "useradd", "userdel", "usermod", "passwd", "at", "install", "patch", "tar",
+    "unzip", "zip", "gzip", "gunzip", "xz", "split", "apt", "apt-get", "dpkg", "snap", "brew", "pip", "pip3",
+    "uv", "gem", "docker", "podman", "tmux", "psmux", "screen", "agentgw",
+    "claude", "codex", "open", "xdg-open", "security", "defaults", "scutil", "networksetup", "gh", "git-lfs",
+];
+
+/// A subcommand word that changes, deletes or sends something (`m365 logout`, `foo delete x`).
+const CHANGE_WORDS: &[&str] = &[
+    "delete", "del", "remove", "rm", "destroy", "drop", "purge", "reset", "wipe", "clean", "clear", "push",
+    "publish", "deploy", "release", "send", "upload", "post", "put", "patch", "kill", "stop", "start", "restart",
+    "shutdown", "uninstall", "install", "logout", "login", "create", "add", "apply", "exec", "run", "set",
+    "update", "upgrade", "write", "merge", "close", "edit", "move", "mv", "rename", "revoke", "grant", "enable",
+    "disable",
+];
+
+/// The command a wrapper runs, after its own options. None when an option is not one it knows.
+fn wrapped<'a>(name: &str, args: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let with_value: &[&str] = match name {
+        "nice" => &["-n"],
+        "timeout" => &["-s", "-k", "--signal", "--kill-after"],
+        "xargs" => &["-I", "-i", "-n", "-P", "-L", "-d", "-s", "-a", "-E", "--max-args", "--max-procs", "--delimiter"],
+        _ => &[],
+    };
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') {
+        if args[i] == "--" {
+            i += 1;
+            break;
+        }
+        if with_value.contains(&args[i]) {
+            i += 1;
+        } else if name == "nohup" || name == "command" && args[i] != "-p" {
+            return None;
+        }
+        i += 1;
+    }
+    if name == "timeout" {
+        // the duration
+        i += 1;
+    }
+    args.get(i.min(args.len())..)
+}
+
+/// `sed` that only prints: no in-place edit, no script file, and a script of commands that neither
+/// write (`w`), read (`r`) nor run (`e`) anything.
+fn sed_reads(args: &[&str]) -> bool {
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut operands = 0;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "-e" || a == "--expression" {
+            match args.get(i + 1) {
+                Some(s) => scripts.push(s),
+                None => return false,
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(s) = a.strip_prefix("--expression=") {
+            scripts.push(s);
+        } else if matches!(a, "--quiet" | "--silent" | "--regexp-extended" | "--posix" | "--separate" | "--unbuffered" | "--null-data" | "--debug" | "--sandbox") {
+        } else if a.starts_with("--") {
+            return false;
+        } else if a.len() > 1 && a.starts_with('-') {
+            if !a[1..].chars().all(|c| "nErsuz".contains(c)) {
+                return false;
+            }
+        } else {
+            if scripts.is_empty() && operands == 0 {
+                scripts.push(a);
+            }
+            operands += 1;
+        }
+        i += 1;
+    }
+    !scripts.is_empty() && scripts.iter().all(|s| sed_script_reads(&unquote_dollar(s)))
+}
+
+fn sed_script_reads(s: &str) -> bool {
+    let c: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let ws = |i: &mut usize| {
+        while *i < c.len() && (c[*i] == ' ' || c[*i] == '\t') {
+            *i += 1;
+        }
+    };
+    // Past a delimited part (`/re/`), the opening delimiter already taken
+    let delimited = |i: &mut usize, d: char| -> bool {
+        while *i < c.len() {
+            if c[*i] == '\\' {
+                *i += 2;
+                continue;
+            }
+            if c[*i] == d {
+                *i += 1;
+                return true;
+            }
+            if c[*i] == '\n' {
+                return false;
+            }
+            *i += 1;
+        }
+        false
+    };
+    let addr = |i: &mut usize| -> bool {
+        match c.get(*i) {
+            Some(d) if d.is_ascii_digit() => {
+                while c.get(*i).is_some_and(|d| d.is_ascii_digit() || *d == '~') {
+                    *i += 1;
+                }
+                true
+            }
+            Some('$') => {
+                *i += 1;
+                true
+            }
+            Some('/') => {
+                *i += 1;
+                let ok = delimited(i, '/');
+                while c.get(*i).is_some_and(|f| *f == 'I' || *f == 'M') {
+                    *i += 1;
+                }
+                ok
+            }
+            _ => false,
+        }
+    };
+    loop {
+        while i < c.len() && (c[i].is_whitespace() || c[i] == ';') {
+            i += 1;
+        }
+        if i >= c.len() {
+            return true;
+        }
+        if addr(&mut i) {
+            ws(&mut i);
+            if c.get(i) == Some(&',') {
+                i += 1;
+                ws(&mut i);
+                if matches!(c.get(i), Some('+') | Some('~')) {
+                    i += 1;
+                    if !c.get(i).is_some_and(|d| d.is_ascii_digit()) {
+                        return false;
+                    }
+                    while c.get(i).is_some_and(|d| d.is_ascii_digit()) {
+                        i += 1;
+                    }
+                } else if !addr(&mut i) {
+                    return false;
+                }
+            }
+        }
+        ws(&mut i);
+        if c.get(i) == Some(&'!') {
+            i += 1;
+            ws(&mut i);
+        }
+        let Some(&cmd) = c.get(i) else { return false };
+        i += 1;
+        match cmd {
+            'p' | 'd' | 'D' | 'P' | '=' | 'n' | 'N' | 'h' | 'H' | 'g' | 'G' | 'x' | 'z' => {}
+            'q' | 'Q' | 'l' => {
+                ws(&mut i);
+                while c.get(i).is_some_and(|d| d.is_ascii_digit()) {
+                    i += 1;
+                }
+            }
+            's' | 'y' => {
+                let Some(&d) = c.get(i) else { return false };
+                if d == '\\' || d == '\n' || d.is_whitespace() {
+                    return false;
+                }
+                i += 1;
+                if !delimited(&mut i, d) || !delimited(&mut i, d) {
+                    return false;
+                }
+                if cmd == 's' {
+                    while c.get(i).is_some_and(|f| f.is_ascii_alphanumeric()) {
+                        if !matches!(c[i], 'g' | 'p' | 'i' | 'I' | 'm' | 'M' | '0'..='9') {
+                            return false; // `w` writes, `e` runs
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            _ => return false,
+        }
+        ws(&mut i);
+        match c.get(i) {
+            None => return true,
+            Some(';') | Some('\n') => {}
+            Some(_) => return false,
+        }
+    }
+}
+
+/// An awk program that neither runs commands nor writes to files or pipes.
+fn awk_reads(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') {
+        match args[i] {
+            "-F" | "-v" => i += 2,
+            a if a.starts_with("-F") || a.starts_with("-v") => i += 1,
+            _ => return false, // -f reads a program from a file, -i includes one
+        }
+    }
+    let Some(prog) = args.get(i) else { return false };
+    !(prog.contains("system") || prog.contains('|') || prog.contains('>') || prog.contains("getline") || prog.contains("close("))
+}
+
+/// `python3 --version`, or `python3 -c` with a program that only imports and prints versions or
+/// where a module is (`import playwright; print(playwright.__version__)`).
+fn python_version_only(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() && matches!(args[i], "-I" | "-S" | "-B" | "-E" | "-s") {
+        i += 1;
+    }
+    match &args[i..] {
+        ["--version" | "-V" | "-VV"] => true,
+        ["-c", prog] => {
+            let statements: Vec<&str> = prog.split([';', '\n']).map(str::trim).filter(|s| !s.is_empty()).collect();
+            !statements.is_empty() && statements.iter().all(|s| py_statement_shows_version(s))
+        }
+        _ => false,
+    }
+}
+
+fn py_dotted(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty()
+        && s.split('.').all(|p| {
+            !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !p.starts_with(|c: char| c.is_ascii_digit())
+        })
+}
+
+fn py_statement_shows_version(s: &str) -> bool {
+    let import_names = |names: &str| {
+        names.split(',').all(|n| {
+            let mut w = n.split_whitespace();
+            match (w.next(), w.next(), w.next(), w.next()) {
+                (Some(m), None, None, None) => py_dotted(m),
+                (Some(m), Some("as"), Some(a), None) => py_dotted(m) && py_dotted(a),
+                _ => false,
+            }
+        })
+    };
+    if let Some(rest) = s.strip_prefix("import ") {
+        return import_names(rest);
+    }
+    if let Some(rest) = s.strip_prefix("from ") {
+        return match rest.split_once(" import ") {
+            Some((m, names)) => py_dotted(m) && import_names(names),
+            None => false,
+        };
+    }
+    let Some(inner) = s.strip_prefix("print(").and_then(|r| r.strip_suffix(')')) else {
+        return false;
+    };
+    // Each value: a version or location attribute, or `version("<package>")`
+    inner.split(',').map(str::trim).all(|v| {
+        if let Some((f, arg)) = v.strip_suffix(')').and_then(|v| v.split_once('(')) {
+            let arg = arg.trim();
+            let quoted = arg.len() >= 2
+                && (arg.starts_with('\'') && arg.ends_with('\'') || arg.starts_with('"') && arg.ends_with('"'))
+                && arg[1..arg.len() - 1].chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+            return py_dotted(f) && (f == "version" || f.ends_with(".version")) && quoted;
+        }
+        let last = v.rsplit('.').next().unwrap_or_default();
+        py_dotted(v)
+            && (matches!(last, "__version__" | "VERSION" | "version_info" | "__file__")
+                || matches!(v, "sys.version" | "sys.executable" | "sys.version_info" | "platform.python_version"))
+    })
+}
+
+/// `docker` that only lists images or containers, or shows its version.
+fn docker_lists(args: &[&str]) -> bool {
+    match args {
+        ["--version" | "-v"] => true,
+        ["images" | "ps" | "version", rest @ ..] => rest.iter().all(|a| a.starts_with('-') || !path_like(a) || a.contains('{')),
+        ["image" | "container", "ls" | "list", ..] => true,
+        ["compose", "ps" | "ls" | "images" | "version", ..] => true,
+        _ => false,
+    }
+}
+
+/// `gh` that only shows: `gh pr view`, `gh issue list`, `gh run view`, `gh status`…
+fn gh_reads(args: &[&str]) -> bool {
+    match args {
+        ["status" | "--version" | "version", ..] => true,
+        ["pr" | "issue" | "run" | "repo" | "release" | "workflow" | "label" | "search", sub, ..] => {
+            matches!(*sub, "view" | "list" | "diff" | "checks" | "status" | "prs" | "issues" | "repos" | "code" | "commits")
+        }
+        _ => false,
     }
 }
 
@@ -630,10 +1050,17 @@ fn git(args: &[&str]) -> Verdict {
             }
             Verdict::lead(crate::t!("reads only", "読むだけです"))
         }
-        Some("branch" | "tag" | "remote" | "stash")
+        Some("branch" | "tag" | "remote" | "stash" | "worktree")
             if rest[1..].iter().all(|a| matches!(*a, "-a" | "-v" | "-vv" | "--list" | "-l" | "-r" | "list" | "--show-current")) =>
         {
             Verdict::lead(crate::t!("reads only", "読むだけです"))
+        }
+        // Recording work in the local repository loses nothing and reaches no one
+        Some("add" | "commit" | "fetch") if !rest.iter().any(|a| matches!(*a, "--amend" | "--prune" | "-p")) => {
+            Verdict::lead(crate::t!("records work in the local repository", "手元のリポジトリに作業を記録します"))
+        }
+        Some("checkout" | "switch") if matches!(rest.get(1).copied(), Some("-b" | "-c")) && rest.len() <= 4 => {
+            Verdict::lead(crate::t!("starts a new branch", "新しいブランチを作ります"))
         }
         _ => Verdict::owner(crate::t!("a git command that changes the repository or talks to a remote", "リポジトリを変えるか、外のサーバーとやり取りする git のコマンドです")),
     }
@@ -910,6 +1337,167 @@ mod tests {
         }
     }
 
+    /// The prompts of 2026-12-06 16:17–16:31 JST that reached the Owner, though they only read.
+    #[test]
+    fn the_reads_of_2026_12_06_are_the_leads() {
+        let p = place();
+        let c = |tool: &str, input: serde_json::Value| classify(tool, &input, &p);
+        for (tool, input) in [
+            ("Read", json!({"file_path": "/home/u/.local/state/agentgw/inbox/F0CPQERLP51-image.png"})),
+            ("Bash", json!({"command": "grep -n 'x' /home/u/dev/proj/template.html | cut -c1-200 | head -20; python3 -c \"import playwright;print(playwright.__version__)\"; docker image ls | grep playwright"})),
+            ("Bash", json!({"command": "sed -n 1015,1085p /home/u/dev/proj/template.html | cut -c1-300; docker image ls --format '{{.Repository}}:{{.Tag}}' | grep -i play"})),
+            ("Bash", json!({"command": "grep -rn foo /home/u/.local/state/agentgw/.claude-U1-default/projects/-mnt-dev-x/memory /mnt/dev/x/.remember"})),
+            ("Bash", json!({"command": "cd /mnt/dev/agentops; sed -n 225,260p hooks/linear_lib.py; sed -n 355,380p hooks/linear_lib.py; grep -n \"purpose\" hooks/linear_lib.py | head"})),
+            ("Bash", json!({"command": "grep -n perm ~/.local/state/agentgw/plugin-debug.log | cut -c1-400 | head -60"})),
+            ("Bash", json!({"command": "ls ~/.local/state/agentgw/"})),
+            ("Grep", json!({"path": "/home/u/.local/state/agentgw/logs/by-thread"})),
+        ] {
+            let v = c(tool, input.clone());
+            assert_eq!(v.class, Class::Lead, "{input} -> {v:?}");
+        }
+    }
+
+    #[test]
+    fn reading_commands_the_reader_now_knows() {
+        for cmd in [
+            "sed -n '1,20p' x.rs",
+            "sed -n -e '/fn main/,/^}/p' src/main.rs",
+            "sed 's/foo/bar/g' a.txt",
+            "sed -E 's#a/b#c#; 3q' a.txt",
+            "sed -n '$p;1~2p' a",
+            "awk '{print $1}' a.txt",
+            "python3 --version",
+            "python3 -c 'import sys; print(sys.version)'",
+            "python3 -c \"from importlib.metadata import version; print(version('playwright'))\"",
+            "node --version",
+            "docker images",
+            "docker ps -a",
+            "gh pr view 12",
+            "xargs grep -n foo",
+            "timeout 10 grep foo a",
+            "kubectl get pods",
+            "jq . x.json | tee /tmp/claude-1000/x/out.json",
+            "lsof -i :8787",
+            "ps aux",
+        ] {
+            let v = classify("Bash", &json!({"command": cmd}), &place());
+            assert_eq!(v.class, Class::Lead, "{cmd} -> {v:?}");
+        }
+    }
+
+    #[test]
+    fn what_stays_the_owners() {
+        for cmd in [
+            "sed -i 's/a/b/' x.rs",
+            "sed -ni 'p' x",
+            "sed --in-place 's/a/b/' x",
+            "sed 's/a/b/w out.txt' x",
+            "sed 's/a/date/e' x",
+            "sed '1r /etc/passwd' x",
+            "sed -f script.sed x",
+            "awk '{system(\"rm x\")}' a",
+            "awk '{print > \"out\"}' a",
+            "python3 -c 'import os; os.system(\"rm -rf /\")'",
+            "python3 -c 'print(open(\"/x\").read())'",
+            "python3 script.py",
+            "node -e 'x'",
+            "docker run alpine",
+            "docker rm x",
+            "docker inspect x",
+            "gh pr merge 12",
+            "gh api repos/x/y",
+            "xargs rm",
+            "timeout 10 curl https://example.com",
+            "kubectl delete pod x",
+            "foo upload x",
+            "tee ~/x.txt",
+            "cat ~/.local/state/agentgw/.env",
+            "cat ~/.local/state/agentgw/access.json",
+            "grep x /home/u/.local/state/agentgw/.claude-U1-default/.credentials.json",
+            "cat ~/.local/state/agentgw/owner-web-login.json",
+        ] {
+            let v = classify("Bash", &json!({"command": cmd}), &place());
+            assert_eq!(v.class, Class::Owner, "{cmd} -> {v:?}");
+        }
+        let p = place();
+        assert_eq!(classify("Read", &json!({"file_path": "/home/u/.local/state/agentgw/.env"}), &p).class, Class::Owner);
+        assert_eq!(classify("Read", &json!({"file_path": "/home/u/.local/state/agentgw/.claude-U1/.claude.json"}), &p).class, Class::Owner);
+        // A file posted in Slack is read whatever it is named
+        assert_eq!(classify("Read", &json!({"file_path": "/home/u/.local/state/agentgw/inbox/F1-token.png"}), &p).class, Class::Lead);
+    }
+
+    /// What shows a secret value stays the Owner's, though the command only reads (the Owner,
+    /// 2026-12-06 16:37 JST: "読んではダメな項目はもちろん外しているよな。シークレットとかパスワードとか").
+    #[test]
+    fn secrets_stay_the_owners() {
+        for cmd in [
+            "op read op://vault/item/password",
+            "op item get x --reveal",
+            "printenv",
+            "printenv GITHUB_TOKEN",
+            "env",
+            "set",
+            "export -p",
+            "secret-tool lookup service x",
+            "pass show x",
+            "gh auth token",
+            "gh auth status --show-token",
+            "security find-generic-password -s x -w",
+            "security find-internet-password -s x",
+            "cat /proc/self/environ",
+        ] {
+            let v = classify("Bash", &json!({"command": cmd}), &place());
+            assert_eq!(v.class, Class::Owner, "{cmd} -> {v:?}");
+        }
+        for file in [
+            "~/.config/linear/api-key",
+            "~/.config/hermes-api/key",
+            "~/.config/3dm-ms365/keys/app.json",
+            "~/.config/tailscale/authkey",
+            "~/.config/linode-cli",
+            "~/.config/op/config",
+            "~/.ssh/config",
+            "~/.ssh/id_ed25519",
+            "~/.aws/credentials",
+            "~/.netrc",
+            "~/.git-credentials",
+            "~/.config/gh/hosts.yml",
+            "~/.claude/.credentials.json",
+            "~/.local/state/agentgw/.claude-U1-default/.credentials.json",
+            "~/.local/state/agentgw/.env",
+            "~/.local/state/agentgw/access.json",
+            "~/.local/state/agentgw/owner-web-login.json",
+        ] {
+            for cmd in [format!("cat {file}"), format!("grep -n x {file}"), format!("sed -n 1,5p {file}"), format!("head {file}")] {
+                let v = classify("Bash", &json!({"command": cmd}), &place());
+                assert_eq!(v.class, Class::Owner, "{cmd} -> {v:?}");
+            }
+            let abs = file.replace('~', "/home/u");
+            for (tool, key) in [("Read", "file_path"), ("Grep", "path")] {
+                let v = classify(tool, &json!({key: abs}), &place());
+                assert_eq!(v.class, Class::Owner, "{tool} {abs} -> {v:?}");
+            }
+        }
+        // The asking agent's: reads with no secret
+        let p = place();
+        assert_eq!(classify("Bash", &json!({"command": "sed -n 1,20p src/main.rs"}), &p).class, Class::Lead);
+        assert_eq!(classify("Read", &json!({"file_path": "/home/u/.local/state/agentgw/inbox/F0CPQERLP51-image.png"}), &p).class, Class::Lead);
+        assert_eq!(classify("Read", &json!({"file_path": "/home/u/.local/state/agentgw/.claude-U1-default/projects/-mnt-dev-x/memory/MEMORY.md"}), &p).class, Class::Lead);
+        assert_eq!(classify("Bash", &json!({"command": "cat ~/.config/git/config"}), &p).class, Class::Lead);
+    }
+
+    #[test]
+    fn the_state_folder_is_a_working_directory_but_its_sign_ins_ask() {
+        let v = state_dir_permissions(std::path::Path::new("/home/u/.local/state/agentgw"));
+        assert_eq!(v["additionalDirectories"], json!(["/home/u/.local/state/agentgw"]));
+        let ask: Vec<&str> = v["ask"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
+        assert!(ask.contains(&"Read(//home/u/.local/state/agentgw/.env)"), "{ask:?}");
+        assert!(ask.contains(&"Read(//home/u/.local/state/agentgw/**/.credentials.json)"), "{ask:?}");
+        assert!(ask.contains(&"Edit(//home/u/.local/state/agentgw/access.json)"), "{ask:?}");
+        let w = state_dir_permissions(std::path::Path::new("C:\\Users\\u\\AppData\\Local\\agentgw"));
+        assert!(w["ask"][0].as_str().unwrap().starts_with("Read(//C:/Users/u/AppData/Local/agentgw/"), "{w}");
+    }
+
     #[test]
     fn deleting_where_the_shell_is_is_the_owners() {
         let p = Place { home: "/home/u".into(), work: "/home/u/dev/proj".into(), cwd: "/home/u/.local/state/3dm-ms365/run1/out".into() };
@@ -986,6 +1574,15 @@ mod tests {
         ] {
             let v = classify("Bash", &json!({"command": cmd}), &place());
             assert_eq!(v.class, Class::Owner, "{cmd:?}");
+        }
+        // 2026-12-06 16:41 JST: a commit message in a here-document named secrets in prose
+        let commit = "git add a.rs && git commit -q -F - <<'EOF'\nShow no secrets. Sign-in files and tokens, keys.\nEOF\ngit log --oneline -1";
+        assert_eq!(classify("Bash", &json!({"command": commit}), &place()).class, Class::Lead);
+        for cmd in ["git add src/a.rs", "git commit -q -m 'x' -m 'y'", "git checkout -b fix/x", "git fetch origin"] {
+            assert_eq!(bash_class(cmd), Class::Lead, "{cmd}");
+        }
+        for cmd in ["git commit --amend", "git checkout -- src/a.rs", "git push", "git fetch --prune"] {
+            assert_eq!(bash_class(cmd), Class::Owner, "{cmd}");
         }
         assert_eq!(unreadable_form("Bash", &json!({"command": "ls -la"})), None);
         assert_eq!(unreadable_form("Read", &json!({"file_path": "/x"})), None);

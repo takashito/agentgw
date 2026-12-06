@@ -14444,7 +14444,7 @@ mod ask_tests {
         let notice = calls(&r.api).into_iter().find(|c| c.starts_with("post_blocks C1 8.1 ")).expect("the Owner is asked");
         for part in ["の Claude が、Owner の許可を待っています", "何のための作業か: 試験用のサーバーに送る",
                      "許可すると実行されるもの: `curl -X POST http://127.0.0.1:9/` (Bash)",
-                     "Owner に聞く理由: curl は依頼元が決めてよいコマンドではありません", "「許可」か「拒否」を押してください", "30分たつと",
+                     "Owner に聞く理由: curl は何でも実行する・システムを変える・外へ送る、のどれかができるコマンドです", "「許可」か「拒否」を押してください", "30分たつと",
                      "この Claude のスレッドを開く", "\"許可\"", "\"拒否\""] {
             assert!(notice.contains(part), "missing {part}: {notice}");
         }

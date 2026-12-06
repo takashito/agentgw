@@ -1649,6 +1649,12 @@ impl Bridge {
         };
         #[cfg(not(windows))]
         let shells: Option<crate::agent::shells::Shells> = None;
+        let mut hooks_settings = HookIntake::settings_json(hook_port, &hook_token, shells.as_ref());
+        // agentgw's state folder is part of the agent's work — the files people post (`inbox/`), the
+        // logs, Claude's memory — so it is one of the agent's working directories. Reading there
+        // opened Claude Code's "read outside the working directories" confirmation (2026-12-06, a
+        // screenshot). The sign-in files in it still ask, and the hook gives those to the Owner.
+        hooks_settings["permissions"] = crate::bridge::perm_class::state_dir_permissions(dir.path());
         let mut b = Bridge::new(
             Deps {
                 slack: api.clone(),
@@ -1657,7 +1663,7 @@ impl Bridge {
                 dir,
             },
             Config {
-                hooks_settings: HookIntake::settings_json(hook_port, &hook_token, shells.as_ref()),
+                hooks_settings,
                 shells_problem: shells.as_ref().and_then(|s| s.problem()),
                 mcp_port,
                 mcp_token,
