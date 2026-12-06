@@ -126,6 +126,16 @@ fn purpose(input: &serde_json::Value) -> Option<String> {
     (!one_line.is_empty()).then(|| crate::bridge::activity::detail(&one_line).replace('`', "'"))
 }
 
+/// What a confirmation found on the screen shows besides its first line (what the call is for,
+/// the command or the path), as the machine read it: masked and on one line each.
+fn screen_lines(input: &serde_json::Value) -> Vec<String> {
+    input
+        .get("screen")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|l| l.as_str()).map(|l| l.replace('`', "'")).filter(|l| !l.is_empty()).collect())
+        .unwrap_or_default()
+}
+
 /// The command whole, secrets masked, for the asking agent to read before it decides.
 fn whole_command(input: &serde_json::Value) -> Option<String> {
     let c = input.get("command").and_then(|v| v.as_str())?;
@@ -463,6 +473,13 @@ impl Fleet {
         }
         if p.tool.is_empty() {
             about.push_str(&format!("It was found on the agent's screen; its first line: {}\n", p.shown));
+            let lines = screen_lines(&p.input);
+            if !lines.is_empty() {
+                about.push_str("The screen also shows (what the call is for, the command or the path it reads):\n");
+                for l in lines {
+                    about.push_str(&format!("  {l}\n"));
+                }
+            }
         } else {
             about.push_str(&format!("Tool: {}\nWhat it runs: {}\n", p.tool, p.shown));
         }
@@ -525,10 +542,23 @@ impl Fleet {
                 .map(|d| crate::t!("\u{2022} What it is for: {d}\n", "\u{2022} 何のための作業か: {d}\n"))
                 .unwrap_or_default();
             let doing = if tool.is_empty() {
-                crate::t!(
+                // **Which call, and what for**: the first line alone ("Reads outside the working
+                // directories are blocked") names no folder (2026-12-06)
+                let lines = screen_lines(&p.input);
+                let what = if lines.is_empty() {
+                    String::new()
+                } else {
+                    let list: String = lines.iter().map(|l| format!("\n    \u{25e6} `{l}` ")).collect();
+                    crate::t!(
+                        "\u{2022} What it wants to do (as Claude Code's screen shows it):{list}\n",
+                        "\u{2022} しようとしていること(Claude Code の画面のまま):{list}\n"
+                    )
+                };
+                let answer = crate::t!(
                     "\u{2022} If you allow: it answers \u{201c}Yes\u{201d} to the confirmation on Claude Code's screen: \u{201c}{shown}\u{201d}",
                     "\u{2022} 許可すると: Claude Code の画面の確認「{shown}」に「はい」と答えます"
-                )
+                );
+                format!("{what}{answer}")
             } else {
                 // **A space after the closing backtick**: a full-width bracket right after it let
                 // Slack stretch a URL in the command past the backtick and break the code span
