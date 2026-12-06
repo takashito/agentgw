@@ -116,13 +116,8 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str) -> String {
     }
     machines.sort_by_key(|(m, _)| (*m != self_id, m.to_string()));
     let n = uses.len();
-    // Standard Markdown (posted as Slack's `markdown` block): a table, one row per channel
-    let mut out = vec![
-        crate::t!("**Channels** — {n}", "**チャンネル** — {n}"),
-        String::new(),
-        "| Channel | Machine | Path | Account | Active Session |".to_string(),
-        "|---|---|---|---|---|".to_string(),
-    ];
+    // Standard Markdown (posted as Slack's `markdown` block): tables, one row per channel
+    let mut rows = Vec::new();
     for (machine, online) in machines {
         let dot = if online { ":large_green_circle:" } else { ":red_circle:" };
         let mut here: Vec<&ChannelUse> = uses.iter().filter(|u| u.machine == machine).collect();
@@ -134,11 +129,24 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str) -> String {
                 Some(f) => crate::t!(" (from #{f})", "(#{f} から)"),
                 None => String::new(),
             };
-            out.push(format!("| <#{}> | {dot} `{machine}` | `{path}` | `{}`{from} | {active} |", u.channel, u.account));
+            rows.push(format!("| <#{}> | {dot} `{machine}` | `{path}` | `{}`{from} | {active} |", u.channel, u.account));
         }
+    }
+    // **At most [`TABLE_ROWS`] rows a table**: Slack shows a longer table folded, its rows past
+    // the eighth faded under an "Open full table" button
+    let mut out = vec![crate::t!("**Channels** — {n}", "**チャンネル** — {n}")];
+    for chunk in rows.chunks(TABLE_ROWS) {
+        out.push(String::new());
+        out.push("| Channel | Machine | Path | Account | Active Session |".to_string());
+        out.push("|---|---|---|---|---|".to_string());
+        out.extend(chunk.iter().cloned());
     }
     out.join("\n")
 }
+
+/// The rows in one table of the channel list (the header not counted). Slack showed eight in
+/// full before it folded the rest; seven leaves room.
+const TABLE_ROWS: usize = 7;
 
 /// A folder with its owner's home shortened to `~` (`/home/<user>`, `/Users/<user>`, `/root`,
 /// `C:\Users\<user>`), so the table stays narrow.
@@ -516,6 +524,14 @@ mod tests {
         );
         let ja = crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock"));
         assert!(ja.starts_with("**チャンネル** — 4\n\n| Channel | Machine |") && ja.contains("`3dm-jp`(#home-lab から)"), "{ja}");
+        // Longer than seven: one table for each seven rows, an empty line between, same order
+        let many: Vec<ChannelUse> = (0..16).map(|i| u(&format!("C{i:02}"), &format!("c{i:02}"), "dock", true, Some(0), None)).collect();
+        let out = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&many, "dock"));
+        let tables: Vec<&str> = out.split("\n\n").skip(1).collect();
+        let rows = |t: &str| t.lines().count() - 2;
+        assert_eq!(tables.iter().map(|t| rows(t)).collect::<Vec<_>>(), vec![7, 7, 2], "{out}");
+        assert!(tables.iter().all(|t| t.starts_with("| Channel | Machine | Path | Account | Active Session |\n|---|")), "{out}");
+        assert!(tables[1].contains("<#C07>") && tables[2].ends_with("| <#C15> | :large_green_circle: `dock` | `/w/c15` | `default` | 0 |"), "{out}");
     }
 
     /// The owner's home is shortened to `~` on every kind of machine; other folders stay.
