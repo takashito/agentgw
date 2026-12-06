@@ -14300,9 +14300,9 @@ mod ask_tests {
         let r = rig("accounts-purpose", FakeChat::in_channels(&[("C1", "lead"), ("C2", "app")]));
         r.fleet.set_channel_info("C1", Some("machine: dock"), Some("The team's lead. role=lead team=ops")).await.unwrap();
         r.fleet.set_channel_info("C2", Some("machine: dock"), Some("role=repo team=ops")).await.unwrap();
-        r.fleet.set_account("C1", "3dm-jp").await.unwrap();
+        r.fleet.set_account("C1", "acc-jp").await.unwrap();
         let got = r.fleet.read_accounts().await.unwrap();
-        assert_eq!(got["channels"]["C2"]["name"], "3dm-jp", "{got}");
+        assert_eq!(got["channels"]["C2"]["name"], "acc-jp", "{got}");
         assert_eq!(got["channels"]["C2"]["from"], "C1", "{got}");
     }
 
@@ -14386,9 +14386,9 @@ mod ask_tests {
         // The tags in front of the line are still read: the lead's choice reaches its team's repo
         r.api.set_info.lock().unwrap().insert("C2".into(), (Some(String::new()), Some("An app. role=repo team=ops".into())));
         *r.fleet.channel_rows.lock().await = (0, Vec::new());
-        r.fleet.set_account("C1", "3dm-jp").await.unwrap();
+        r.fleet.set_account("C1", "acc-jp").await.unwrap();
         let got = r.fleet.read_accounts().await.unwrap();
-        assert_eq!((got["channels"]["C2"]["name"].as_str(), got["channels"]["C2"]["from"].as_str()), (Some("3dm-jp"), Some("C1")), "{got}");
+        assert_eq!((got["channels"]["C2"]["name"].as_str(), got["channels"]["C2"]["from"].as_str()), (Some("acc-jp"), Some("C1")), "{got}");
     }
 
     /// The list of which account each channel uses asks every connected machine what runs there.
@@ -14732,22 +14732,22 @@ mod ask_tests {
 
     /// The Owner's notice names the place and the purpose, for a tool's prompt (Read of a file
     /// outside the work folder) and for a confirmation found on the screen, in Japanese and in
-    /// English. Printed whole (`--nocapture`) as the copy of what the Owner would read (OPS-147).
+    /// English. Printed whole (`--nocapture`) as the copy of what the Owner would read.
     #[tokio::test]
     async fn the_owners_notice_names_the_place_for_a_read_and_a_screen() {
         for (lang, ts) in [(crate::i18n::Lang::Ja, "8.21"), (crate::i18n::Lang::En, "8.22")] {
             let (mut r, thread, _) = perm_rig_from(&format!("place-{ts}"), "on", Ok("x".into()), ts).await;
             crate::bridge::thread_lang::set("C1", ts, lang);
             // A tool's prompt: Read of a file outside the work folder
-            let mut f = perm_ask(&thread, "p1", "/mnt/dev/3dm-ms365/out/before.png");
+            let mut f = perm_ask(&thread, "p1", "/mnt/dev/webapp/out/before.png");
             if let link::LinkFrame::PermAsk { tool, input, .. } = &mut f {
                 *tool = "Read".into();
-                *input = serde_json::json!({"file_path": "/mnt/dev/3dm-ms365/out/before.png", "description": "Compare the before and after screenshots"});
+                *input = serde_json::json!({"file_path": "/mnt/dev/webapp/out/before.png", "description": "Compare the before and after screenshots"});
             }
             r.fleet.on_machine_frame("parent", f).await;
             // The asking agent hears the place and the purpose too, said for what the call does
             let told = r.msgs.try_recv().expect("the asker is told").text;
-            for part in ["What it is for (the agent's own words): Compare the before and after screenshots", "The file it reads: /mnt/dev/3dm-ms365/out/before.png"] {
+            for part in ["What it is for (the agent's own words): Compare the before and after screenshots", "The file it reads: /mnt/dev/webapp/out/before.png"] {
                 assert!(told.contains(part), "missing {part}: {told}");
             }
             r.fleet.answer_permission("parent", "C1", ts, "p1", false, true, "outside my work folder").await.unwrap();
@@ -14773,7 +14773,7 @@ mod ask_tests {
             let screen = &book["p2"].owner_notice.as_ref().unwrap().2;
             match lang {
                 crate::i18n::Lang::Ja => {
-                    assert!(read.contains("許可すると読むファイル: `/mnt/dev/3dm-ms365/out/before.png`"), "{read}");
+                    assert!(read.contains("許可すると読むファイル: `/mnt/dev/webapp/out/before.png`"), "{read}");
                     assert!(read.contains("何のための作業か: Compare the before and after screenshots"), "{read}");
                     for part in ["何のための作業か: agentgw が起動時に渡す設定の作り方を読む",
                                  "流すコマンド: `sed -n 1640,1675p /mnt/dev/agentgw/src/bridge.rs` ",
@@ -14782,7 +14782,7 @@ mod ask_tests {
                     }
                 }
                 _ => {
-                    assert!(read.contains("If you allow, it reads the file: `/mnt/dev/3dm-ms365/out/before.png`"), "{read}");
+                    assert!(read.contains("If you allow, it reads the file: `/mnt/dev/webapp/out/before.png`"), "{read}");
                     for part in ["What it is for: Read how agentgw builds the settings it passes at start",
                                  "The command it runs: `sed -n 1640,1675p /mnt/dev/agentgw/src/bridge.rs` ",
                                  "If you allow: it runs this command once, and reads `/mnt/dev/agentgw/src/bridge.rs` outside its work folder"] {
@@ -14797,7 +14797,7 @@ mod ask_tests {
         }
     }
 
-    /// OPS-146: a read-only `python3`, `sed` and a command with a variable, outside the work folder,
+    /// A read-only `python3`, `sed` and a command with a variable, outside the work folder,
     /// go to the asking agent, who may allow them; nothing is posted in the Owner's thread. Printed
     /// whole (`--nocapture`) as the copy of what the asker reads.
     #[tokio::test]
@@ -14898,7 +14898,7 @@ mod ask_tests {
         assert!(told.contains("it is yours to decide") && told.contains("confirmation_id: s3"), "{told}");
     }
 
-    /// OPS-146: the Owner's prompt goes up the chain of asks one step at a time. Each agent may deny
+    /// The Owner's prompt goes up the chain of asks one step at a time. Each agent may deny
     /// it (nobody above hears of it) or escalate it; only past the top does the Owner get buttons.
     /// One that does not answer in 3 minutes passes it up too.
     #[tokio::test]

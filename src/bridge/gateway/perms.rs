@@ -146,7 +146,7 @@ fn screen_lines(input: &serde_json::Value) -> Vec<String> {
 
 /// What a confirmation read off the screen does, sorted out of its lines for the Owner's notice.
 /// The screen's own words ("Bash command", "Reads outside the working directories are blocked
-/// (permissions.…)") are English setting names the Owner cannot judge by (2026-12-06, OPS-147):
+/// (permissions.…)") are English setting names the Owner cannot judge by (2026-12-06):
 /// the notice says what it is for, what runs or what it reads, and what allowing does, in words.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct ScreenAsk {
@@ -694,7 +694,7 @@ impl Fleet {
             let doing = if tool.is_empty() {
                 // **What it does, in words**: the screen's own lines ("Bash command", "Reads outside
                 // the working directories are blocked (permissions.…)") are English setting names
-                // the Owner cannot judge by (2026-12-06, OPS-147)
+                // the Owner cannot judge by (2026-12-06)
                 screen_notice_lines(&screen_ask(&p.input, shown), !purpose.is_empty())
             } else {
                 // **A space after the closing backtick**: a full-width bracket right after it let

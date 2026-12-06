@@ -8642,7 +8642,7 @@ mod tests {
     async fn every_account_text_is_in_the_threads_language() {
         let (d, slack, agent, _clock) = flow_deps("account-texts-lang");
         *agent.signed_in.lock().unwrap() = Some(Some(false));
-        let eu = crate::accounts::folder(d.dir.path(), "U_OWNER", "3dm-eu");
+        let eu = crate::accounts::folder(d.dir.path(), "U_OWNER", "acc-eu");
         std::fs::create_dir_all(&eu).unwrap();
         crate::accounts::mark_signed_in(&eu);
         let (mut b, mut fx) = Bridge::for_test(d);
@@ -8661,7 +8661,7 @@ mod tests {
         };
         let mut msgs = vec![said("<@U_BOT> login")];
         msgs.push(said("abc-123#xyz")); // the code pasted after the link
-        for t in ["account", "account 3dm-eu", "account default", "account nope", "logout 3dm-eu"] {
+        for t in ["account", "account acc-eu", "account default", "account nope", "logout acc-eu"] {
             msgs.push(said(t));
         }
         let posts = |slack: &FakeChat| slack.calls().into_iter().filter(|c| c.starts_with("post ")).collect::<Vec<_>>();
@@ -8686,7 +8686,7 @@ mod tests {
             settle().await;
         }
         let posts = posts(&slack);
-        for want in ["サインインします", "サインインしました", "のアカウント", "3dm-eu", "`nope` というアカウントはありません", "サインアウトしました"] {
+        for want in ["サインインします", "サインインしました", "のアカウント", "acc-eu", "`nope` というアカウントはありません", "サインアウトしました"] {
             assert!(posts.iter().any(|p| p.contains(want)), "{want}: {posts:#?}");
         }
         let japanese = |p: &str| p.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c));
@@ -9009,7 +9009,7 @@ mod tests {
     #[tokio::test]
     async fn the_account_list_is_one_heading_per_account_in_the_owners_language() {
         let (d, slack, agent, _clock) = flow_deps("account-list");
-        let eu = crate::accounts::folder(d.dir.path(), "U_OWNER", "3dm-eu");
+        let eu = crate::accounts::folder(d.dir.path(), "U_OWNER", "acc-eu");
         std::fs::create_dir_all(&eu).unwrap();
         crate::accounts::mark_signed_in(&eu);
         *agent.usage.lock().unwrap() = Some(vec![
@@ -9029,7 +9029,7 @@ mod tests {
         assert!(texts[1].starts_with("test-machine のアカウント・"), "{texts:?}");
         assert_eq!(texts[2], "*default* サインイン: まだです");
         // One block per account: a heading and one indented line per limit, the bars lined up
-        assert_eq!(texts[3], "*3dm-eu*\n\u{2003}`5時間 ███░░░░░░░░░░░░░░░░░░░░░` 14% 使用\n\u{2003}`1週間 ████░░░░░░░░░░░░░░░░░░░░` 15% 使用");
+        assert_eq!(texts[3], "*acc-eu*\n\u{2003}`5時間 ███░░░░░░░░░░░░░░░░░░░░░` 14% 使用\n\u{2003}`1週間 ████░░░░░░░░░░░░░░░░░░░░` 15% 使用");
         assert!(!post.contains("login") && !post.contains("なし"), "{post}");
         assert!(!marks_touch_japanese(&post), "{post}");
         assert!(!post.contains("切り替えるには"), "{post}");
@@ -9133,7 +9133,7 @@ mod tests {
             let root = "1796520108.790619";
             crate::i18n::scoped(lang, async {
                 b.account_list(ch, root).await;
-                b.account_set(ch, root, "3dm-eu").await;
+                b.account_set(ch, root, "acc-eu").await;
                 b.account_set(ch, root, "default").await;
                 b.account_set(ch, root, "nope").await;
                 b.account_set(ch, root, "Bad_Name").await;

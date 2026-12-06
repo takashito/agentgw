@@ -1909,7 +1909,7 @@ Enter to select \u{b7} \u{2191}/\u{2193} to navigate \u{b7} ctrl+g to edit in VS
             "\n",
             "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n",
             " Bash command\n",
-            " \u{2502} OPS-147 test: read the first 3 lines of the README via a path in a variable\n",
+            " \u{2502} Test: read the first 3 lines of the README via a path in a variable\n",
             "\n",
             "\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\n",
             " d=/mnt/dev/agentgw; head -3 $d/README.md\n",

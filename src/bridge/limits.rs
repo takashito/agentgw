@@ -422,11 +422,11 @@ mod tests {
     fn the_japanese_notices_say_jst() {
         crate::clock::set_owner_zone("Asia/Tokyo");
         let reset = 1_796_709_600_000u64; // 2026-12-08T06:00:00Z = 15:00 JST
-        let ja = crate::i18n::with(crate::i18n::Lang::Ja, || held_notice("3dm-jp", reset));
+        let ja = crate::i18n::with(crate::i18n::Lang::Ja, || held_notice("acc-jp", reset));
         assert!(ja.contains("12/8 15:00 JST ごろに Claude に渡します"), "{ja}");
-        let en = crate::i18n::with(crate::i18n::Lang::En, || held_notice("3dm-jp", reset));
+        let en = crate::i18n::with(crate::i18n::Lang::En, || held_notice("acc-jp", reset));
         assert!(en.contains("around 12/8 15:00 JST."), "{en}");
-        let dm = crate::i18n::with(crate::i18n::Lang::Ja, || limit_dm_text("dock", "3dm-jp", "a@b.c", &["<#C1>".into(), "<#C2>".into()], reset));
-        assert!(dm.contains("dock の `3dm-jp`(a@b.c)が利用上限に達し、<#C1>・<#C2> の Claude が止まっています。戻るのは 12/8 15:00 JST ごろです。"), "{dm}");
+        let dm = crate::i18n::with(crate::i18n::Lang::Ja, || limit_dm_text("dock", "acc-jp", "a@b.c", &["<#C1>".into(), "<#C2>".into()], reset));
+        assert!(dm.contains("dock の `acc-jp`(a@b.c)が利用上限に達し、<#C1>・<#C2> の Claude が止まっています。戻るのは 12/8 15:00 JST ごろです。"), "{dm}");
     }
 }

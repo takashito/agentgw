@@ -724,7 +724,7 @@ fn one_account_text(machine: &str) -> String {
 }
 
 /// One account in `account`'s list, as one block's text:
-/// `*default* tito@…` and under it one indented line per limit,
+/// `*default* alice@…` and under it one indented line per limit,
 /// `` `5時間        <bar>` 13% 使用 - 12/06 16:30 JST にリセット (このペースだと … ごろに上限に達します)``.
 /// `seen` holds the emails of the accounts above it: a later account on the same Claude account is
 /// its heading only, saying its usage is that one's. A `default` never signed in, a signed-out account and one whose sign-in could not be read
@@ -877,22 +877,22 @@ pub(crate) fn sample_texts() -> Vec<(&'static str, String)> {
     use crate::bridge::limits as l;
     let reset = 1_796_709_600_000u64; // 12/8 15:00 JST
     vec![
-        ("T1 login 3dm-jp (thread)", login_url_text("dock", Some("3dm-jp"), "https://claude.ai/oauth/authorize?…")),
+        ("T1 login acc-jp (thread)", login_url_text("dock", Some("acc-jp"), "https://claude.ai/oauth/authorize?…")),
         ("T1 login (thread)", login_url_text("dock", Some("default"), "https://claude.ai/oauth/authorize?…")),
-        ("T2 signed in, default (thread)", signed_in_text("dock", "default", "tito@puramatrix.com")),
-        ("T2 signed in, 3dm-jp (thread)", signed_in_text("dock", "3dm-jp", "tito@3d-matrix.co.jp")),
-        ("T4 account <name>, conversations running (thread)", switched_text("3dm-eu", "tito@puramatrix.com", 2)),
-        ("T3 already signed in (thread)", already_signed_in_text("dock", "3dm-jp", "tito@3d-matrix.co.jp")),
-        ("T7 no such account (thread)", no_such_account_text("dock", "3dm-us")),
-        ("T8 not signed in (thread)", not_signed_in_text("dock", "3dm-jp")),
-        ("T9 logout 3dm-jp (thread)", signed_out_text("dock", "3dm-jp")),
-        ("T10 account missing here (thread, once)", missing_notice("3dm-jp", "nucbox")),
-        ("T10b account signed out, request not run (thread)", signed_out_notice("3dm-jp")),
-        ("T11 limit (Owner's DM)", l::limit_dm_text("dock", "3dm-jp", "tito@3d-matrix.co.jp", &["<#C0CG6UJ578U>".into(), "<#C0CK0HLSKN1>".into()], reset)),
-        ("T12 request kept (thread)", l::held_notice("3dm-jp", reset)),
+        ("T2 signed in, default (thread)", signed_in_text("dock", "default", "alice@example.com")),
+        ("T2 signed in, acc-jp (thread)", signed_in_text("dock", "acc-jp", "alice@example.org")),
+        ("T4 account <name>, conversations running (thread)", switched_text("acc-eu", "alice@example.com", 2)),
+        ("T3 already signed in (thread)", already_signed_in_text("dock", "acc-jp", "alice@example.org")),
+        ("T7 no such account (thread)", no_such_account_text("dock", "acc-us")),
+        ("T8 not signed in (thread)", not_signed_in_text("dock", "acc-jp")),
+        ("T9 logout acc-jp (thread)", signed_out_text("dock", "acc-jp")),
+        ("T10 account missing here (thread, once)", missing_notice("acc-jp", "winpc")),
+        ("T10b account signed out, request not run (thread)", signed_out_notice("acc-jp")),
+        ("T11 limit (Owner's DM)", l::limit_dm_text("dock", "acc-jp", "alice@example.org", &["<#C1>".into(), "<#C2>".into()], reset)),
+        ("T12 request kept (thread)", l::held_notice("acc-jp", reset)),
         ("T13 kept request passed on (thread)", l::released_notice()),
         ("limit more than a day away (thread)", crate::bridge::turn::limited_notice(reset)),
-        ("T14 sign-in expired (Owner's DM)", l::signed_out_dm_text("dock", "3dm-jp", "tito@3d-matrix.co.jp")),
-        ("T16 laptop Mac, login <name> (thread)", one_account_text("3dm-mbpti")),
+        ("T14 sign-in expired (Owner's DM)", l::signed_out_dm_text("dock", "acc-jp", "alice@example.org")),
+        ("T16 laptop Mac, login <name> (thread)", one_account_text("laptop")),
     ]
 }

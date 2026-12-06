@@ -436,13 +436,13 @@ mod tests {
             row("X", ""),
         ];
         let mut chosen = BTreeMap::new();
-        chosen.insert("L".to_string(), "3dm-jp".to_string());
+        chosen.insert("L".to_string(), "acc-jp".to_string());
         chosen.insert("R2".to_string(), "default".to_string());
         chosen.insert("X".to_string(), "eu".to_string());
         let m = effective(&rows, &chosen, &|id| format!("m-{id}"));
-        assert_eq!(m["L"]["name"], "3dm-jp");
+        assert_eq!(m["L"]["name"], "acc-jp");
         assert_eq!(m["L"]["from"], "");
-        assert_eq!(m["R1"]["name"], "3dm-jp");
+        assert_eq!(m["R1"]["name"], "acc-jp");
         assert_eq!(m["R1"]["from"], "L");
         assert_eq!(m["R1"]["from_name"], "nL");
         assert_eq!(m["R1"]["machine"], "m-R1");
@@ -518,7 +518,7 @@ mod tests {
             machine: machine.into(),
             online,
             folder: Some(if machine == "dock" { format!("/home/alice/{name}") } else { format!("/w/{name}") }),
-            account: if from.is_some() { "3dm-jp".into() } else { "default".into() },
+            account: if from.is_some() { "acc-jp".into() } else { "default".into() },
             account_from: from.map(str::to_string),
             active,
             running_on: Default::default(),
@@ -539,7 +539,7 @@ mod tests {
              Channel  Machine  Account                  Active Session  Path\n\
              #app     dock     default                  0               ~/app\n\
              #zeta    dock     default                  2               ~/zeta\n\
-             #alpha   pve      3dm-jp (from #home-lab)  0               /w/alpha\n\
+             #alpha   pve      acc-jp (from #home-lab)  0               /w/alpha\n\
              #beta    win      default                  offline         /w/beta\n\
              ```"
         );
@@ -570,14 +570,14 @@ mod tests {
     fn live_counts_count_running_conversations_per_channel_and_account() {
         let mut t = crate::bridge::state::Threads::default();
         t.entries.insert("1.0".into(), entry("C1", "s1", None));
-        t.entries.insert("2.0".into(), entry("C1", "s2", Some("3dm-jp")));
+        t.entries.insert("2.0".into(), entry("C1", "s2", Some("acc-jp")));
         t.entries.insert("3.0".into(), entry("C1", "s3", None));
         t.entries.insert("4.0".into(), entry("C2", "dead", None));
         t.entries.insert("5.0".into(), crate::bridge::state::ThreadEntry { channel_id: Some("C3".into()), ..Default::default() });
         let v = live_counts(&t, &|sid| sid != "dead");
         assert_eq!(
             v,
-            serde_json::json!({"channels": {"C1": {"active": 3, "accounts": {"default": 2, "3dm-jp": 1}}}})
+            serde_json::json!({"channels": {"C1": {"active": 3, "accounts": {"default": 2, "acc-jp": 1}}}})
         );
     }
 
@@ -595,10 +595,10 @@ mod tests {
         let homes: std::collections::HashMap<String, String> =
             [("pve".to_string(), "/root".to_string()), ("dock".to_string(), "/home/t".to_string())].into();
         let mut effective = serde_json::Map::new();
-        effective.insert("C1".into(), serde_json::json!({"name": "3dm-jp", "from_name": ""}));
-        effective.insert("C2".into(), serde_json::json!({"name": "3dm-eu", "from_name": "cos-hq"}));
+        effective.insert("C1".into(), serde_json::json!({"name": "acc-jp", "from_name": ""}));
+        effective.insert("C2".into(), serde_json::json!({"name": "acc-eu", "from_name": "cos-hq"}));
         let live: std::collections::HashMap<String, serde_json::Value> = [
-            ("dock".to_string(), serde_json::json!({"channels": {"C1": {"active": 2, "accounts": {"3dm-jp": 1, "default": 1}}}})),
+            ("dock".to_string(), serde_json::json!({"channels": {"C1": {"active": 2, "accounts": {"acc-jp": 1, "default": 1}}}})),
             ("pve".to_string(), serde_json::json!({"channels": {}})),
         ]
         .into();
@@ -607,10 +607,10 @@ mod tests {
         assert_eq!(ids, ["C1", "C2", "C3", "C4"]);
         let c1 = &uses[0];
         assert_eq!((c1.machine.as_str(), c1.online, c1.folder.as_deref()), ("dock", true, Some("/srv/a")));
-        assert_eq!((c1.account.as_str(), c1.account_from.as_deref(), c1.active), ("3dm-jp", None, Some(2)));
-        assert_eq!(c1.running_on, [("3dm-jp".to_string(), 1), ("default".to_string(), 1)].into());
+        assert_eq!((c1.account.as_str(), c1.account_from.as_deref(), c1.active), ("acc-jp", None, Some(2)));
+        assert_eq!(c1.running_on, [("acc-jp".to_string(), 1), ("default".to_string(), 1)].into());
         let c2 = &uses[1];
-        assert_eq!((c2.folder.as_deref(), c2.account.as_str(), c2.account_from.as_deref()), (Some("/root"), "3dm-eu", Some("cos-hq")));
+        assert_eq!((c2.folder.as_deref(), c2.account.as_str(), c2.account_from.as_deref()), (Some("/root"), "acc-eu", Some("cos-hq")));
         assert_eq!(c2.active, Some(0), "pve answered: nothing runs there");
         let c3 = &uses[2];
         assert_eq!((c3.online, c3.account.as_str(), c3.active), (false, "default", None), "win is offline: not known");

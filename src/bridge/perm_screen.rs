@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn screens() {
-        assert!(dialog_defers_to_tool("Rule Bash(rm -rf ~/.local/state/3dm-ms365/* *) from shared project settings overrides auto mode."));
+        assert!(dialog_defers_to_tool("Rule Bash(rm -rf ~/.local/state/webapp/* *) from shared project settings overrides auto mode."));
         assert!(!dialog_defers_to_tool("Dangerous rm operation on working directory or its ancestor: /x"));
         assert!(!dialog_defers_to_tool("Teach auto mode about your environment?"));
         let rows: Vec<String> = ["Yes", "Yes, and don't ask again for rm commands", "No, and tell Claude what to do differently"]
