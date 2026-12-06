@@ -182,8 +182,17 @@ const SLOW_STEP_MS: u64 = 500;
 fn restart_notice() -> String {
     crate::t!(
         "🙏 agentgw is restarting for a few seconds. Running agents aren't stopped, so their work continues.",
-        "🙏 agentgw を数秒だけ再起動します。動いているエージェントは止めないので、作業はそのまま続きます。"
+        "🙏 agentgw を数秒だけ再起動します。動いている Claude は止まらず、作業は続きます。"
     )
+}
+
+/// [`restart_notice`] in the language of the thread it goes to (the Owner's usual one when it is not
+/// in a thread).
+async fn restart_notice_for(channel: &str, thread: Option<&str>) -> String {
+    match thread {
+        Some(ts) => crate::bridge::thread_lang::scoped(channel, ts, async { restart_notice() }).await,
+        None => crate::i18n::with(crate::bridge::thread_lang::usual(), restart_notice),
+    }
 }
 
 /// All the mutable state the main loop holds. Each select arm just calls a method here.
@@ -738,10 +747,12 @@ impl Bridge {
         // (b) Tell threads still owed a reply
         for key in self.ledger.pending_keys() {
             let (channel, thread) = key.split();
+            // In the thread's language (it was always English, in Japanese threads too)
+            let notice = restart_notice_for(&channel, thread.as_deref()).await;
             slack::Api::brief_call(
                 &format!("restart notice failed key={key}"),
                 self.deps.slack
-                    .post_message_no_unfurl(&channel, &restart_notice(), thread.as_deref()),
+                    .post_message_no_unfurl(&channel, &notice, thread.as_deref()),
                 ctx,
             )
             .await;
@@ -8598,6 +8609,16 @@ mod tests {
         assert!(!marks_touch_japanese(&post), "{post}");
         assert!(!post.contains("切り替えるには"), "{post}");
         assert!(!post.contains("used by") && !post.contains("Asia/Tokyo"), "{post}");
+    }
+
+    /// The restart notice is in the language of the thread it goes to (seen 2026-12-06: English in a
+    /// Japanese thread).
+    #[tokio::test]
+    async fn the_restart_notice_is_in_the_threads_language() {
+        crate::bridge::thread_lang::set("C_RJA", "1782000000.000100", crate::i18n::Lang::Ja);
+        crate::bridge::thread_lang::set("C_REN", "1782000000.000200", crate::i18n::Lang::En);
+        assert_eq!(restart_notice_for("C_RJA", Some("1782000000.000100")).await, "🙏 agentgw を数秒だけ再起動します。動いている Claude は止まらず、作業は続きます。");
+        assert!(restart_notice_for("C_REN", Some("1782000000.000200")).await.starts_with("🙏 agentgw is restarting"));
     }
 
     /// The account list's other headings: the same Claude account as one above, a used-up limit
