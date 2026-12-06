@@ -25,6 +25,13 @@
     ]
   },
   "permissions": {
+    "additionalDirectories": [
+      "/mnt/dev/agentgw",
+      "/opt/MacOSX11.3.sdk",
+      "/home/takashi/.cargo",
+      "/home/takashi/.rustup",
+      "/home/takashi/.cache/agentgw-rustc-gate"
+    ],
     "allow": [
       "Bash(scripts/deploy.sh:*)",
       "Bash(./scripts/deploy.sh:*)",
