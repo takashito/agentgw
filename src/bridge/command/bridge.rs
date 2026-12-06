@@ -832,7 +832,7 @@ impl StatusReport {
         let me = &r.machine;
         // **The version sits beside the machine it runs on.** On a line of its own it read as a heading
         // for everything below it, when it says something about this one machine
-        let who = crate::t!("*machine id*: `{me}` `{version}`", "*マシン*: `{me}` `{version}`");
+        let who = crate::t!("*Machine*: `{me}` `{version}`", "*マシン*: `{me}` `{version}`");
         match &r.role {
             StatusRole::Gateway { machines } => {
                 lines.push(crate::t!("{who} (gateway)", "{who}(ゲートウェイ)"));
@@ -847,7 +847,7 @@ impl StatusReport {
                     list
                 };
                 lines.push(crate::t!(
-                    "*connected machines*: {list}",
+                    "*Connected machines*: {list}",
                     "*つながっているマシン*: {list}"
                 ));
             }
@@ -869,7 +869,7 @@ impl StatusReport {
                     String::new()
                 };
                 lines.push(crate::t!(
-                    "*gateway*: `{name}` (`{address}`{via}) {dot}",
+                    "*Gateway*: `{name}` (`{address}`{via}) {dot}",
                     "*ゲートウェイ*: `{name}`(`{address}`{via}) {dot}"
                 ));
             }
@@ -1231,14 +1231,14 @@ mod tests {
         assert!(out.starts_with("*マシン*: `hub` `0.1.0-rs`(ゲートウェイ)　`██████████░░░░░░░░░░░░░░` 41% 使用\n　メモリ 24.0 GB のうち: Claude 5.3 GB · Claude 以外 4.2 GB · カーネル 0.3 GB\n*つながっているマシン*"), "{out}");
         let _en = crate::i18n::pin(crate::i18n::Lang::En);
         let out = r.render();
-        assert!(out.starts_with("*machine id*: `hub` `0.1.0-rs` (gateway)  `██████████░░░░░░░░░░░░░░` 41% used\n\u{3000}Memory, 24.0 GB in all: Claude 5.3 GB · everything else 4.2 GB · kernel 0.3 GB\n"), "{out}");
+        assert!(out.starts_with("*Machine*: `hub` `0.1.0-rs` (gateway)  `██████████░░░░░░░░░░░░░░` 41% used\n\u{3000}Memory, 24.0 GB in all: Claude 5.3 GB · everything else 4.2 GB · kernel 0.3 GB\n"), "{out}");
         // Inside a container the kernel is not known
         let r = StatusReport { memory: Some(MemUse { kernel: None, ..r.memory.clone().unwrap() }), ..sample_report() };
         assert!(r.render().contains("Memory, 24.0 GB in all: Claude 5.3 GB · everything else 4.5 GB\n"), "{}", r.render());
         // Without Claude's share, only the bar
         let r = StatusReport { memory: Some(MemUse { total: gib(24.0), used: gib(12.0), claude: None, kernel: None }), ..sample_report() };
         let out = r.render();
-        assert!(out.contains("50% used\n*connected machines*"), "{out}");
+        assert!(out.contains("50% used\n*Connected machines*"), "{out}");
         assert!(!out.contains("Memory"), "{out}");
     }
 
@@ -1406,9 +1406,9 @@ mod tests {
             online: true,
         });
         // **The version rides on this line**, not one of its own
-        assert!(direct.contains("*machine id*: `build-box` `1.2.3`\n"), "{direct}");
+        assert!(direct.contains("*Machine*: `build-box` `1.2.3`\n"), "{direct}");
         assert!(!direct.contains("*version*"), "{direct}");
-        assert!(direct.contains("*gateway*: `hub` (`wss://hub.example`) 🟢"), "{direct}");
+        assert!(direct.contains("*Gateway*: `hub` (`wss://hub.example`) 🟢"), "{direct}");
 
         let tunnel = head(StatusRole::Machine {
             gateway: Some("hub".into()),
@@ -1418,7 +1418,7 @@ mod tests {
         assert!(tunnel.contains("(`ws://127.0.0.1:8799` · via ssh) 🔴"), "{tunnel}");
 
         let alone = head(StatusRole::Alone);
-        assert!(alone.contains("*machine id*: `build-box` `1.2.3`"), "{alone}");
+        assert!(alone.contains("*Machine*: `build-box` `1.2.3`"), "{alone}");
         assert!(!alone.contains("gateway"), "{alone}");
     }
 
