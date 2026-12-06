@@ -1431,6 +1431,10 @@ impl Bridge {
                 ),
                 remember: remember_tx.clone(),
                 to_self: down_tx.clone(),
+                live_here: Some({
+                    let (dir, agent) = (dir.clone(), agent.clone());
+                    std::sync::Arc::new(move || live_here(&dir, Some(&agent)))
+                }),
                 tunnels: Default::default(),
                 renaming: Default::default(),
                 asks: tokio::sync::Mutex::new(crate::bridge::state::Threads::load(&dir).asked()),
@@ -2205,6 +2209,17 @@ fn drop_gateway_records(dir: &crate::state_dir::StateDir) {
     }
 }
 
+/// How many conversations run in each channel on this machine, for the gateway's list
+/// (`accounts::live_counts`). **One window listing for all of them**: asking per conversation ran
+/// `tmux list-windows` once for each of the 1000+ the book holds.
+fn live_here(dir: &crate::state_dir::StateDir, agent: Option<&crate::agent::AgentRef>) -> serde_json::Value {
+    let threads = bridge::Threads::load(dir);
+    let names: std::collections::HashSet<String> =
+        agent.map(|a| a.windows().into_iter().map(|w| w.name).collect()).unwrap_or_default();
+    let alive = |sid: &str| names.contains(&crate::agent::SessionId::from(sid.to_string()).window_name());
+    crate::bridge::gateway::accounts::live_counts(&threads, &alive)
+}
+
 async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
     let RelaySinks {
         msg_tx,
@@ -2410,17 +2425,7 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
         }
         // The list of which account each channel uses: the gateway asks what runs here
         machine::FromRelay::ReadLive { req_id } => {
-            let threads = bridge::Threads::load(dir);
-            // **One window listing for all of them**: asking per conversation ran `tmux list-windows`
-            // once for each of the 1000+ the book holds, and the answer missed the gateway's wait
-            let names: std::collections::HashSet<String> =
-                agent.as_ref().map(|a| a.windows().into_iter().map(|w| w.name).collect()).unwrap_or_default();
-            let alive = |sid: &str| names.contains(&crate::agent::SessionId::from(sid.to_string()).window_name());
-            let activity = crate::bridge::gateway::accounts::live_counts(&threads, &alive);
-            LogCtx::default().info(
-                "bridge",
-                &format!("live: {} windows, {} channels with a conversation running", names.len(), activity["channels"].as_object().map_or(0, |m| m.len())),
-            );
+            let activity = live_here(dir, agent.as_ref());
             let _ = up.send(crate::bridge::gateway::link::LinkFrame::ActivityRead { req_id, activity });
         }
         // `thread_activity`: the gateway asks what one of this machine's threads is doing

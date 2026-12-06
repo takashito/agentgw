@@ -2895,6 +2895,10 @@ pub struct Fleet {
     /// channels — and without this a frame addressed to itself would be sent down a link that does
     /// not exist and silently vanish.
     pub to_self: Sender<crate::bridge::machine::FromRelay>,
+    /// How many conversations run in each of **this machine's** channels (`accounts::live_counts`),
+    /// counted here and not through [`Self::to_self`]: that way the question and its answer queue
+    /// behind every other frame, and the count kept missing the 5-second wait. `None` in tests.
+    pub live_here: Option<std::sync::Arc<dyn Fn() -> serde_json::Value + Send + Sync>>,
     /// The ssh tunnels we keep open (to show the route in `status`).
     pub tunnels: std::sync::Mutex<Tunnels>,
     /// A `rename-machine` under way. **Memory only**: the gateway is not the one restarting, so
@@ -8691,6 +8695,15 @@ impl Cli {
         loop {
             let now = Access::load(dir).update.filter(|r| r.goal() == label);
             match now {
+                // Another rollout to the same build (one machine caught up alone) took its place:
+                // ours has ended
+                Some(r)
+                    if seen.as_ref().is_some_and(|old| {
+                        old.iter().map(|s| &s.id).ne(r.machines.iter().map(|s| &s.id))
+                    }) =>
+                {
+                    break
+                }
                 Some(r) => {
                     for s in &r.machines {
                         if said.get(&s.id) != Some(&s.state) {
@@ -9770,6 +9783,7 @@ mod tests {
             thread_routes: Default::default(),
             remember: tokio::sync::mpsc::channel(4).0,
             to_self: tokio::sync::mpsc::channel(4).0,
+            live_here: None,
             tunnels: Default::default(),
             renaming: Default::default(),
             asks: Default::default(),
@@ -12333,6 +12347,7 @@ mod ask_tests {
             thread_routes: Default::default(),
             remember,
             to_self,
+            live_here: None,
             tunnels: Default::default(),
             renaming: Default::default(),
             reads: Default::default(),
