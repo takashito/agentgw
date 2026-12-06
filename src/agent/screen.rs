@@ -995,8 +995,8 @@ fn dialog_head(head: &[&str], footer: &str) -> (String, Vec<String>) {
             !t.is_empty() && t.chars().all(|c| c == '\u{2500}' || c == '\u{2501}')
         })
         .map_or(head, |i| &head[i + 1..]);
-    // The title is looked for in the modal only: above its rule is the conversation, and a `?`
-    // there (a link's query in a delivered message) was taken for the modal's question
+    // **The title is looked for under the rule too.** A read block's screen asks no question,
+    // and a `?` in the conversation above (a link's query) was taken for its title (2026-12-06)
     let paragraphs: Vec<Vec<String>> = modal
         // A rule is a separator like a blank line, not a line of text: the model screen draws
         // one above its title, and joining it in wrote box-drawing characters into the thread
@@ -1842,10 +1842,35 @@ Enter to select \u{b7} \u{2191}/\u{2193} to navigate \u{b7} ctrl+g to edit in VS
         );
     }
 
-    /// A `?` in the conversation above the modal (a link's query in a delivered message) is not
-    /// the modal's question: the title once came out as the message (a real screen, 2026-12-06).
+    /// A read block's screen that asks no question: a `?` in the conversation above its rule (a
+    /// link's query in a message) is not its title (seen on a real screen, 2026-12-06).
     #[test]
-    fn a_question_mark_above_the_modal_is_not_its_title() {
+    fn a_question_above_the_modal_rule_is_not_its_title() {
+        let pane = concat!(
+            "\u{276f} see https://example.slack.com/archives/C1/p1?thread_ts=1 and run it again\n",
+            "\n",
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n",
+            " Bash command\n",
+            "\n",
+            "   d=/mnt/dev/agentgw; head -3 $d/README.md\n",
+            "   Read the first 3 lines of the README\n",
+            "\n",
+            " Reads outside the working directories are blocked (permissions.blockReadsOutsideWorkingDirectories).\n",
+            "\n",
+            " \u{276f} 1. Yes\n",
+            "   2. No\n",
+            "\n",
+            " Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+x r to report unwanted prompt\n",
+        );
+        let d = Pane::new(pane).dialog().expect("a modal is up");
+        assert!(d.title.starts_with("Reads outside the working directories are blocked"), "{}", d.title);
+        assert!(d.context.iter().all(|c| !c.contains("thread_ts")), "{:?}", d.context);
+        assert!(d.context.iter().any(|c| c.contains("head -3 $d/README.md")), "{:?}", d.context);
+    }
+
+    /// The same, on the screen as it was captured (boxed lines, the question under the warning).
+    #[test]
+    fn a_question_mark_above_the_modal_is_not_its_title_on_the_captured_screen() {
         let pane = concat!(
             "  <https://example.slack.com/archives/C1/p1?thread_ts=1.2&cid=C1> about the buttons\n",
             "  One more time, please: run this one line.\n",

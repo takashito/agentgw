@@ -235,11 +235,16 @@ impl Api {
         tool_input: &serde_json::Value,
     ) -> Result<String, String> {
         let body = perm_prompt_body(tool_name, tool_input);
+        // The buttons speak the thread's language too: they are what the person reads last
         let channel_grant_label = if channel.starts_with('D') {
-            "Allow for User"
+            crate::t!("Allow in this DM", "この DM で許可")
         } else {
-            "Allow for Channel"
+            crate::t!("Allow in this channel", "このチャンネルで許可")
         };
+        let allow_label = crate::t!("Allow", "許可");
+        let thread_label = crate::t!("Allow in this thread", "このスレッドで許可");
+        let deny_label = crate::t!("Deny", "拒否");
+        let fallback = crate::t!("Permission requested: {tool_name}", "許可の確認: {tool_name}");
         let button = |label: &str, action: &str| {
             SlackBlockButtonElement::new(
                 format!("perm:{action}:{req_id}").into(),
@@ -253,12 +258,12 @@ impl Api {
                 text: body.clone(),
             }),
             SlackActionsBlock::new(vec![
-                button("Allow", "allow")
+                button(&allow_label, "allow")
                     .with_style(SlackBlockButtonStyle::Primary)
                     .into(),
-                button("Allow for thread", "allow-thread").into(),
-                button(channel_grant_label, "allow-channel").into(),
-                button("Deny", "deny")
+                button(&thread_label, "allow-thread").into(),
+                button(&channel_grant_label, "allow-channel").into(),
+                button(&deny_label, "deny")
                     .with_style(SlackBlockButtonStyle::Danger)
                     .into(),
             ])
@@ -267,7 +272,7 @@ impl Api {
         let req = SlackApiChatPostMessageRequest::new(
             channel.into(),
             SlackMessageContent::new()
-                .with_text(format!("Permission: {tool_name}"))
+                .with_text(fallback)
                 .with_blocks(blocks),
         )
         .with_thread_ts(thread_ts.into())
@@ -2284,14 +2289,10 @@ pub fn inbound_from_relay(name: &str, event: &serde_json::Value) -> Option<Inbou
     }
 }
 
-/// The question and its rows, as the thread sees them. `chosen` marks the row that was taken.
-///
-/// **The rows stay after the answer.** Replacing the whole post with "\u{2705} <label>" left the
-/// thread unable to say later what the question had been, or what else had been on offer.
 /// The text of a tool's permission prompt: what the call is for (the agent's own words), and what
 /// it acts on — the command, or the file, folder or URL — said for what it does to it. A person
 /// judges by the place; the raw input used to be all there was, as JSON.
-fn perm_prompt_body(tool: &str, input: &serde_json::Value) -> String {
+pub(crate) fn perm_prompt_body(tool: &str, input: &serde_json::Value) -> String {
     let field = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
     let cut = |s: &str| {
         let one: String = s.chars().take(600).collect();
@@ -2341,6 +2342,10 @@ fn perm_prompt_body(tool: &str, input: &serde_json::Value) -> String {
     lines.join("\n")
 }
 
+/// The question and its rows, as the thread sees them. `chosen` marks the row that was taken.
+///
+/// **The rows stay after the answer.** Replacing the whole post with "\u{2705} <label>" left the
+/// thread unable to say later what the question had been, or what else had been on offer.
 fn dialog_body(d: &crate::agent::Dialog, open: bool) -> String {
     let rows: Vec<String> = d
         .options
