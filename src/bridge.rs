@@ -812,6 +812,15 @@ impl Bridge {
             "bridge",
             "maintenance restart: stepping down now (the supervisor brings the successor up)",
         );
+        // (h) Let the agents' tool calls under way finish: one cut off here may have done its work or
+        //     not, and the agent cannot tell (an ask was lost this way, 2026-12-07). New calls are told
+        //     plainly that nothing was done. A call waiting on this loop cannot finish, hence the cap
+        let left = crate::mcp::drain(std::time::Duration::from_secs(20)).await;
+        if left > 0 {
+            ctx.info("bridge", &format!("maintenance restart: {left} tool call(s) still running after 20s — going anyway"));
+        }
+        // The answer of the last call is written to its connection after the call returns
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         // Save changes since the last tick before going down — agents survive, so if the successor
         // can't pick up the unanswered messages, those threads fall outside the watch
         self.save_ledger();
@@ -1468,6 +1477,7 @@ impl Bridge {
                 perms: std::sync::Mutex::new(crate::bridge::gateway::perms::load_open(&dir)),
                 stalls: Default::default(),
                 nudges: Default::default(),
+                watched: Default::default(),
                 schedules: Default::default(),
                 boards: std::sync::Mutex::new(crate::bridge::gateway::board::load(&dir)),
             });
@@ -2000,7 +2010,9 @@ fn split_on_lines(text: &str, max: usize) -> Vec<&str> {
     while rest.len() > max {
         // Back off to the last line break inside the budget; a single line longer than the budget
         // has to go whole, since cutting it would corrupt it
-        let cut = match rest[..max].rfind('\n') {
+        // On a character boundary: the budget is in bytes, and slicing inside a multi-byte
+        // character (any Japanese conversation) panics and ends the process
+        let cut = match rest[..rest.floor_char_boundary(max)].rfind('\n') {
             Some(at) => at + 1,
             None => rest.find('\n').map(|at| at + 1).unwrap_or(rest.len()),
         };
@@ -3519,6 +3531,7 @@ mod tests {
             needs_human: false,
             quotes: Default::default(),
             auto_title: None,
+            files: Vec::new(),
         }
         .into()
     }
@@ -3540,6 +3553,7 @@ mod tests {
                 needs_human: false,
                 quotes: Default::default(),
                 auto_title: None,
+                files: Vec::new(),
             },
         };
         pump_relay(machine::FromRelay::AgentMessage(d), &sinks).await;
@@ -6682,6 +6696,13 @@ mod tests {
         let parts = split_on_lines(long, 4);
         assert_eq!(parts, vec!["xxxxxxxxxxxxxxxxxxxx\n", "yy\n"]);
         assert_eq!(parts.concat(), long);
+
+        // **A budget that ends inside a character** (3 bytes each here) is not a place to cut:
+        // it used to panic, which took the process down while moving a Japanese conversation
+        let ja = "書書\n書書\n";
+        for max in 1..ja.len() {
+            assert_eq!(split_on_lines(ja, max).concat(), ja, "budget {max}");
+        }
     }
 
     /// The conversation lands under **the new folder's** name. `--resume` looks only where it is

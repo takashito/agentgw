@@ -426,6 +426,7 @@ impl Fleet {
     ) {
         let mode = self.lead_mode();
         if mode == LeadMode::Off {
+            self.note_moved(&channel, &thread_ts, format!("stopped at a permission prompt: {what}"), true, now_ms()).await;
             self.on_needs_human(&channel, &thread_ts, &ts, closed_too, &what, &todo).await;
             return;
         }
@@ -456,6 +457,12 @@ impl Fleet {
             .flatten();
         // A screen confirmation waits a little first: most go by alone
         let held = mode == LeadMode::On && tool.is_empty() && asker.is_some() && before.is_none();
+        // A followed top two or more levels up hears of the stop too (`watched.rs`); one that most
+        // likely goes by alone (held) is left out
+        if !held {
+            self.note_moved(&channel, &thread_ts, format!("stopped at a permission prompt: {}", if what.is_empty() { &shown } else { &what }), true, now_ms())
+                .await;
+        }
         let p = GwPerm {
             machine: machine.to_string(),
             channel: channel.clone(),

@@ -2253,6 +2253,9 @@ pub struct DispoBody {
     pub kind: String,
     /// The agent marked the post `owner_todo`: it asks the Owner to do something ([`crate::bridge::owner_todos`]).
     pub owner_todo: bool,
+    /// The files posted with it (`reply`'s `files`, as uploaded): passed on with the answer to the
+    /// thread that asked, which downloads them as it does a person's attachments.
+    pub files: Vec<crate::chat::InboundFile>,
 }
 
 /// Whether the agent may end its turn. true means block Stop and push for a disposition.

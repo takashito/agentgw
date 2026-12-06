@@ -26,6 +26,7 @@ pub mod perms;
 pub mod reply_kinds;
 pub mod stalls;
 pub mod nudges;
+pub mod watched;
 pub mod plan_reports;
 pub mod sweep;
 pub mod held;
@@ -449,6 +450,10 @@ pub mod link {
             /// these). Empty from an older machine, or when the reply names none.
             #[serde(default, skip_serializing_if = "Vec::is_empty")]
             covers: Vec<String>,
+            /// The files posted with the reply, passed on to the thread that asked. Empty from an older
+            /// machine.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            files: Vec<crate::chat::InboundFile>,
         },
         /// machine → gateway: a person is needed in this asked thread (`ts` is the message to link to).
         NeedsHuman {
@@ -2945,6 +2950,8 @@ pub struct Fleet {
     /// Stops in asked threads already told to the threads that asked (see [`stalls`]). Memory only.
     pub stalls: std::sync::Mutex<stalls::StallBook>,
     pub nudges: std::sync::Mutex<nudges::NudgeBook>,
+    /// What moved below the threads the Owner is following, not sent yet (see [`watched`]). Memory only.
+    pub watched: std::sync::Mutex<watched::WatchedBook>,
     /// Scheduled tasks and their runs in progress (see [`schedules`]).
     pub schedules: std::sync::Mutex<schedules::ScheduleBook>,
     /// The ask boards in the threads that asked (see [`board`]).
@@ -3682,7 +3689,7 @@ impl Fleet {
             && let Some(c) = ev.channel()
             && let Some(t) = ev.thread().or_else(|| ev.str_at("ts"))
         {
-            crate::bridge::thread_lang::note(c, t, ev.text().unwrap_or(""));
+            crate::bridge::thread_lang::note_person(c, t, ev.str_at("user"), ev.text().unwrap_or(""));
         }
     }
 
@@ -4678,10 +4685,11 @@ impl Fleet {
                 posted_in_asker,
                 kind,
                 covers,
+                files,
             } => {
                 // A scheduled task's run hears how it ended here too (the thread may also be an asked one)
                 self.schedule_reply(&channel, &thread_ts, &text, &outcome, &kind, &covers).await;
-                self.on_agent_reply(&channel, &thread_ts, &ts, text, needs_human, &outcome, posted_in_asker, &kind).await
+                self.on_agent_reply_with(&channel, &thread_ts, &ts, text, needs_human, &outcome, posted_in_asker, &kind, files).await
             }
             link::LinkFrame::AskEnded { channel, thread_ts, how, done } => self.on_ask_ended(&channel, &thread_ts, &how, done).await,
             link::LinkFrame::Farewell { channel, thread_ts, line, done } => self.on_farewell(&channel, &thread_ts, &line, done).await,
@@ -5830,7 +5838,10 @@ impl Fleet {
             } else {
                 match self.api.replies(&link.channel, &link.thread_ts, 200).await {
                     Ok(thread) => pick_owner_post(&thread, &link, &owner),
-                    Err(_) => Err("Slack did not return it"),
+                    Err(e) => {
+                        rlog("info", &format!("ask: reading {}:{} for an Owner post failed: {e}", link.channel, link.thread_ts));
+                        Err("Slack did not return it")
+                    }
                 }
             };
             if let Some(kind) = kind {
@@ -6044,6 +6055,7 @@ impl Fleet {
                     needs_human: false,
                     quotes: quotes.clone(),
                     auto_title: auto.clone(),
+                    files: Vec::new(),
                 }, None)
                 .await?;
             if let Some((machine, until)) = held {
@@ -6122,6 +6134,7 @@ impl Fleet {
                 needs_human: false,
                 quotes: quotes.clone(),
                 auto_title: auto.clone(),
+                files: Vec::new(),
             }, None)
             .await;
         if let Ok(Some((machine, until))) = &delivered {
@@ -6225,6 +6238,7 @@ impl Fleet {
                 needs_human: false,
                 quotes,
                 auto_title: auto.clone(),
+                files: Vec::new(),
             })
             .await;
         rlog("info", &format!("ask: {from_channel}:{from_thread} handed {channel}:{thread} a task of its own (not linked)"));
@@ -6628,6 +6642,7 @@ impl Fleet {
                 needs_human: false,
                 quotes: Default::default(),
                 auto_title: None,
+                files: Vec::new(),
             })
             .await;
         if delivered.is_ok() {
@@ -6874,6 +6889,7 @@ impl Fleet {
             needs_human: false,
             quotes: Default::default(),
             auto_title: None,
+            files: Vec::new(),
         };
         match self.deliver_agent(d).await {
             Ok(()) => true,
@@ -7218,13 +7234,34 @@ impl Fleet {
     ///
     /// `kind`: what the agent said the reply is. A progress report is posted but not delivered when the
     /// reply-kinds setting is on ([`reply_kinds`]), and leaves the request owed.
+    #[cfg(test)]
     async fn on_agent_reply(&self, channel: &str, thread: &str, ts: &str, text: String, needs_human: bool, outcome: &str, posted_in_asker: bool, kind: &str) {
+        self.on_agent_reply_with(channel, thread, ts, text, needs_human, outcome, posted_in_asker, kind, Vec::new()).await
+    }
+
+    /// [`Self::on_agent_reply`] with the files posted with the reply: **they go to the asker with the
+    /// answer**. Before, only the text did, and the asking agent never had the files (2026-12-07: a
+    /// machine's logs sent as attachments had to be pasted as text instead).
+    #[allow(clippy::too_many_arguments)]
+    async fn on_agent_reply_with(
+        &self,
+        channel: &str,
+        thread: &str,
+        ts: &str,
+        text: String,
+        needs_human: bool,
+        outcome: &str,
+        posted_in_asker: bool,
+        kind: &str,
+        files: Vec<crate::chat::InboundFile>,
+    ) {
         use crate::bridge::state::AskState;
         let found = self.asks.lock().await.get(thread).filter(|(ch, _)| ch == channel).map(|(_, r)| r.clone());
         let Some(row) = found else {
             rlog("info", &format!("ask: an answer from {channel}:{thread}, which nobody asked"));
             return;
         };
+        self.note_moved_reply(channel, thread, &row, outcome, kind, needs_human, &text).await;
         // A turn that ended without an answer ends nothing either: whether the asker hears of it is
         // the stall notices' to decide
         if outcome == "quiet_end" {
@@ -7238,8 +7275,11 @@ impl Fleet {
             return;
         }
         // The asked Bridge redraws the progress copy in the asking thread for a progress report, a
-        // step of the plan and the answer: progress the Owner sees there, which the list nudge counts
-        if matches!(outcome, "plan" | "reply") {
+        // step of the plan and the answer: progress the Owner sees there, which the list nudge counts.
+        // **Not a progress report**: one that says nothing new ("waiting for the report from below")
+        // restarted the ten minutes and kept the list from the Owner (2026-12-07). The work below
+        // reaches a followed thread through the watched relay instead (`watched.rs`)
+        if outcome == "plan" || (outcome == "reply" && (kind != "progress" || needs_human)) {
             self.note_copy_progress(&row.channel, &row.thread_ts, now_ms());
         }
         // A step of the asked agent's plan ends nothing either: the setting decides whether the asker hears
@@ -7300,7 +7340,7 @@ impl Fleet {
             if held {
                 return;
             }
-            self.hand_back(channel, thread, &row, ts.to_string(), text, crate::chat::DeliveryKind::Reply, needs_human).await;
+            self.hand_back(channel, thread, &row, ts.to_string(), text, crate::chat::DeliveryKind::Reply, needs_human, files).await;
             return;
         }
         // A held progress report is not announced here: the Bridge running the asked agent keeps a
@@ -7337,7 +7377,8 @@ impl Fleet {
             rlog("error", &format!("ask: could not post to {}:{}", row.channel, row.thread_ts));
             return;
         };
-        self.hand_back(channel, thread, &row, posted, for_agent, kind, needs_human).await;
+        let files = if kind == crate::chat::DeliveryKind::Reply { files } else { Vec::new() };
+        self.hand_back(channel, thread, &row, posted, for_agent, kind, needs_human, files).await;
     }
 
     /// Unlink every ask a quiet run (`channel`, a scheduled task's run with no Slack thread) made: each
@@ -7366,6 +7407,7 @@ impl Fleet {
         for_agent: String,
         kind: crate::chat::DeliveryKind,
         needs_human: bool,
+        files: Vec<crate::chat::InboundFile>,
     ) {
         // A scheduled run that is over has nobody to hand it to: kept in the log only
         if crate::chat::is_quiet(&row.channel) && !self.run_live(&row.channel) {
@@ -7384,6 +7426,7 @@ impl Fleet {
             needs_human,
             quotes: Default::default(),
             auto_title: None,
+            files,
         };
         if let Err(e) = self.deliver_agent(d).await {
             rlog("info", &format!("ask: the asker {}:{} is away ({e}); counted for later", row.channel, row.thread_ts));
@@ -7863,6 +7906,7 @@ impl Fleet {
                 needs_human: false,
                 quotes: Default::default(),
                 auto_title: None,
+                files: Vec::new(),
             })
             .await;
         if let Err(why) = &delivered {
@@ -10081,6 +10125,7 @@ mod tests {
             perms: Default::default(),
             stalls: Default::default(),
             nudges: Default::default(),
+            watched: Default::default(),
             schedules: Default::default(),
             boards: Default::default(),
         });
@@ -12859,6 +12904,7 @@ mod ask_tests {
             perms: Default::default(),
             stalls: Default::default(),
             nudges: Default::default(),
+            watched: Default::default(),
             schedules: Default::default(),
             boards: Default::default(),
         });
@@ -13625,6 +13671,7 @@ mod ask_tests {
             posted_in_asker: false,
             kind: String::new(),
             covers: Vec::new(),
+            files: Vec::new(),
         }
     }
 
@@ -13646,6 +13693,24 @@ mod ask_tests {
         assert_eq!((o.kind, o.channel.as_deref(), o.thread_ts.as_deref()), (DeliveryKind::Reply, Some("C2"), Some(thread.as_str())));
         assert!(calls(&r.api).iter().any(|c| c.contains(" C1 1.1 ") && c.contains("https://slack/C2/2.9")), "a line in the asking thread");
         assert!(!r.fleet.asks.lock().await[&thread].1.outstanding);
+    }
+
+    /// 2026-12-07: the files posted with an answer reached the asked thread only; the asking agent got
+    /// the text, and logs sent as attachments had to be pasted as text. They go with the answer now.
+    #[tokio::test]
+    async fn the_files_of_a_reply_go_back_with_it() {
+        let (mut r, thread) = approved("back-files").await;
+        let mut f = reply_frame(&thread, "reply", "logs attached");
+        if let link::LinkFrame::AgentReply { files, .. } = &mut f {
+            *files = vec![crate::chat::InboundFile { id: "F9".into(), name: "stall.log".into() }];
+        }
+        r.fleet.on_machine_frame("parent", f).await;
+        let m = r.msgs.try_recv().expect("delivered to the asker");
+        assert_eq!(m.files, vec![crate::chat::InboundFile { id: "F9".into(), name: "stall.log".into() }]);
+        // A dead end carries none
+        let (mut r, thread) = approved("back-files-none").await;
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "failed", "x")).await;
+        assert!(r.msgs.try_recv().expect("told").files.is_empty());
     }
 
     /// The line in the asking thread names the request it answers, not just the channel: a thread with
@@ -14700,6 +14765,7 @@ mod ask_tests {
             needs_human: false,
             quotes: Default::default(),
             auto_title: None,
+            files: Vec::new(),
         };
         r.fleet.thread_routes.lock().await.insert("2.1".into(), "pve".into());
         assert!(r.fleet.deliver_agent(d("2.1")).await.unwrap_err().contains("update"));
@@ -15681,7 +15747,7 @@ mod ask_tests {
     #[tokio::test]
     async fn a_thread_the_owner_follows_is_nudged_for_the_list_while_its_asks_are_open() {
         let (r, thread) = approved("nudge").await;
-        stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=2\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=10\nAGENTGW_REPLY_KINDS=on\n");
+        stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=2\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=15\nAGENTGW_REPLY_KINDS=on\n");
         let book: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>> = Default::default();
         let got = stall_machine(&r, book.clone());
         r.fleet.thread_routes.lock().await.insert("1.1".into(), "pve".into());
@@ -15695,32 +15761,37 @@ mod ask_tests {
         book.lock().unwrap().insert("1.1".into(), posted(60));
         r.fleet.nudge_round(now).await;
         assert!(next_delivery(&got).await.is_none(), "posted a minute ago");
-        // The progress copy of the ask changing is progress too: a progress report of the asked thread
+        // A progress report of the asked thread does not hold the list off: one that says nothing new
+        // ("waiting for the report from below") restarted the time and kept the Owner waiting
         book.lock().unwrap().insert("1.1".into(), posted(180));
         r.fleet.on_machine_frame("parent", kind_frame(&thread, "progress")).await;
-        r.fleet.nudge_round(now).await;
-        assert!(next_delivery(&got).await.is_none(), "the copy changed just now");
-        r.fleet.nudge_round(now + 2 * 60_000).await;
-        let m = next_delivery(&got).await.expect("two minutes since the copy changed");
+        let kept = std::fs::read_to_string(r.fleet.dir.path().join("list-nudges-state.json")).unwrap();
+        assert!(!kept.contains("\"copy_ms\""), "a progress report is not noted: {kept}");
+        // Two and a half minutes after the agent's post, a minute and a half after the progress report
+        r.fleet.nudge_round(now + 90_000).await;
+        let m = next_delivery(&got).await.expect("a progress report is not progress for the list");
+        assert!(m.text.contains("time for the list"), "{}", m.text);
+        r.fleet.nudge_round(now + 4 * 60_000).await;
+        let m = next_delivery(&got).await.expect("two minutes since the last nudge");
         assert_eq!((m.channel.as_str(), m.thread_ts.as_str()), ("C1", "1.1"));
         assert!(m.text.contains("time for the list") && m.text.contains("1 ask(s)"), "{}", m.text);
         // Nothing changed: point at the last list instead of posting it again; changed: the whole list
         assert!(m.text.contains("do not post the list again") && m.text.contains("never a shorter repeat"), "{}", m.text);
         assert!(m.text.contains("owner_todo: true"), "{}", m.text);
         assert!(!m.text.contains("do not stop at one line"), "{}", m.text);
-        r.fleet.nudge_round(now + 3 * 60_000).await;
+        r.fleet.nudge_round(now + 5 * 60_000).await;
         assert!(next_delivery(&got).await.is_none(), "not again within the time");
         // Working without posting is not progress: mid-turn, or a turn that just ended, it is told all the same
         book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "thinking", "summary": "x", "last_activity_seconds_ago": 5, "last_report": {"seconds_ago": 180}, "turn_started_seconds_ago": 900}));
-        r.fleet.nudge_round(now + 4 * 60_000).await;
+        r.fleet.nudge_round(now + 6 * 60_000).await;
         assert!(next_delivery(&got).await.is_some(), "mid-turn, no progress shown");
         book.lock().unwrap().insert("1.1".into(), serde_json::json!({"state": "turn_ended", "summary": "x", "last_activity_seconds_ago": 1, "last_report": {"seconds_ago": 300}, "turn_ended_seconds_ago": 1}));
-        r.fleet.nudge_round(now + 6 * 60_000).await;
+        r.fleet.nudge_round(now + 8 * 60_000).await;
         assert!(next_delivery(&got).await.is_some(), "a turn ended without a post");
         // Nor is the ask board drawn again
-        stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=2\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=10\nAGENTGW_REPLY_KINDS=on\nAGENTGW_ASK_BOARD=on\n");
-        r.fleet.board_round(now + 7 * 60_000).await;
-        r.fleet.nudge_round(now + 8 * 60_000).await;
+        stall_env(&r, "AGENTGW_LIST_NUDGES=on\nAGENTGW_LIST_NUDGE_MINUTES=2\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=15\nAGENTGW_REPLY_KINDS=on\nAGENTGW_ASK_BOARD=on\n");
+        r.fleet.board_round(now + 9 * 60_000).await;
+        r.fleet.nudge_round(now + 10 * 60_000).await;
         assert!(next_delivery(&got).await.is_some(), "the board is not progress");
         // A step of the plan is noted the same way
         r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", r#"{"plan":"x","done":1,"total":2,"finished":[],"changed":true}"#)).await;
@@ -15729,8 +15800,92 @@ mod ask_tests {
         // The ask is closed: nothing to report on
         r.fleet.end_ask("C1", "1.1", "C2", &thread, false).await.unwrap();
         while next_delivery(&got).await.is_some() {}
-        r.fleet.nudge_round(now + 9 * 60_000).await;
+        r.fleet.nudge_round(now + 11 * 60_000).await;
         assert!(next_delivery(&got).await.is_none(), "no open asks");
+    }
+
+    /// A reply frame from the asked thread `channel`/`thread` with its kind and text.
+    fn said_frame(channel: &str, thread: &str, outcome: &str, kind: &str, text: &str) -> link::LinkFrame {
+        let mut f = reply_frame(thread, outcome, text);
+        if let link::LinkFrame::AgentReply { channel: c, kind: k, .. } = &mut f {
+            *c = channel.into();
+            *k = kind.into();
+        }
+        f
+    }
+
+    fn drain(r: &mut Rig) -> Vec<InboundMsg> {
+        std::iter::from_fn(|| r.msgs.try_recv().ok()).collect()
+    }
+
+    /// The chain of the night it went wrong: the top (C0, the Owner's thread) asks a lead (C1), the
+    /// lead asks a repo (C2), and the repo reports its work done as progress. Before, nothing of it
+    /// reached the top; with the watched relay on and the Owner following the top, one notice does
+    /// within the batch time. Not following: nothing, as before.
+    #[tokio::test]
+    async fn work_two_levels_down_reaches_the_followed_top_within_minutes() {
+        let mut r = rig("watched", FakeChat::in_channels(&[("C1", "lead"), ("C2", "agentgw")]));
+        let lead = r.fleet.ask("C0", "0.1", "C1", None, "fix nucbox", None, &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        let repo = r.fleet.ask("C1", &lead, "C2", None, "fix nucbox", None, &[]).await.unwrap()["thread_ts"].as_str().unwrap().to_string();
+        drain(&mut r);
+        let to_top = |got: &[InboundMsg]| got.iter().filter(|m| m.channel == "C0").map(|m| m.text.clone()).collect::<Vec<_>>();
+        let base = "AGENTGW_REPLY_KINDS=on\nAGENTGW_PLAN_REPORTS=on\nAGENTGW_STALL_NOTICES=on\nAGENTGW_LIST_NUDGE_OWNER_MINUTES=30\n";
+        let deployed = "Deployed the fixed build to nucbox at 02:14; it kept running through the 02:20 checks.";
+        let t0 = now_ms();
+        r.fleet.note_owner_post("C0", "0.1", t0 - 60_000);
+
+        // Before (the relay off): the repo's progress and the lead's "waiting for the repo" reach nobody at the top
+        stall_env(&r, base);
+        r.fleet.on_machine_frame("parent", said_frame("C2", &repo, "reply", "progress", deployed)).await;
+        r.fleet.on_machine_frame("parent", said_frame("C1", &lead, "reply", "progress", "Waiting for the report from #agentgw.")).await;
+        for m in [1, 5, 10, 15] {
+            r.fleet.watched_round(t0 + m * 60_000).await;
+        }
+        assert!(to_top(&drain(&mut r)).is_empty(), "before: nothing reaches the top");
+
+        // The Owner not following (wrote 40 minutes ago): nothing either, with the relay on
+        stall_env(&r, &format!("{base}AGENTGW_WATCHED_RELAY=on\n"));
+        *r.fleet.nudges.lock().unwrap() = Default::default();
+        std::fs::remove_file(r.fleet.dir.path().join("list-nudges-state.json")).ok();
+        r.fleet.note_owner_post("C0", "0.1", t0 - 40 * 60_000);
+        r.fleet.on_machine_frame("parent", said_frame("C2", &repo, "reply", "progress", deployed)).await;
+        r.fleet.watched_round(t0 + 60_000).await;
+        assert!(to_top(&drain(&mut r)).is_empty(), "not followed: the top is not woken");
+        assert!(r.fleet.watched.lock().unwrap().pending.is_empty(), "nothing queued");
+
+        // Followed: the repo's progress is queued for the top and sent once the batch time is up
+        r.fleet.note_owner_post("C0", "0.1", t0 - 60_000);
+        let at = now_ms();
+        r.fleet.on_machine_frame("parent", said_frame("C2", &repo, "reply", "progress", deployed)).await;
+        r.fleet.watched_round(at + 10_000).await;
+        assert!(to_top(&drain(&mut r)).is_empty(), "the burst may still be coming");
+        r.fleet.watched_round(at + watched::BATCH_MS + 1_000).await;
+        let got = to_top(&drain(&mut r));
+        assert_eq!(got.len(), 1, "one notice to the top: {got:?}");
+        let text = &got[0];
+        println!("--- notice to the top ---\n{text}\n---");
+        assert!(text.contains("progress report: Deployed the fixed build to nucbox") && text.contains(&repo), "{text}");
+        assert!(text.contains("asked by #C1") && text.contains("https://slack/C2/"), "who asked it, and where: {text}");
+
+        // The lead's own progress is news for the top too (it does not wake it); the repo then stops
+        r.fleet.on_machine_frame("parent", said_frame("C1", &lead, "reply", "progress", "Waiting for the report from #agentgw.")).await;
+        r.fleet.on_machine_frame("parent", said_frame("C2", &repo, "quiet_end", "", "Bash: agentgw status")).await;
+        let at2 = now_ms();
+        r.fleet.watched_round(at2 + watched::BATCH_MS + 1_000).await;
+        assert!(to_top(&drain(&mut r)).is_empty(), "at most one notice per two minutes");
+        r.fleet.watched_round(at + watched::BATCH_MS + 1_000 + watched::GAP_MS).await;
+        let got = to_top(&drain(&mut r));
+        assert_eq!(got.len(), 1, "{got:?}");
+        println!("--- second notice ---\n{}\n---", got[0]);
+        assert!(got[0].contains("progress report: Waiting for the report") && got[0].contains("ended its turn without replying (last it ran: Bash: agentgw status)"), "{}", got[0]);
+
+        // What reaches the top on its own is not sent again: the lead's result wakes it directly
+        r.fleet.on_machine_frame("parent", said_frame("C1", &lead, "reply", "done", "nucbox is fixed.")).await;
+        let got = to_top(&drain(&mut r));
+        assert_eq!(got, vec!["nucbox is fixed.".to_string()], "delivered as an answer");
+        assert!(r.fleet.watched.lock().unwrap().pending.is_empty(), "not queued as well");
+        let log = std::fs::read_to_string(r.fleet.dir.path().join("watched-relay.jsonl")).unwrap();
+        assert_eq!(log.lines().filter(|l| l.contains("\"told\"")).count(), 2, "{log}");
     }
 
     #[tokio::test]

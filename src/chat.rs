@@ -26,7 +26,7 @@ pub enum ChannelKind {
 /// One attachment on an incoming message. The input to the prefetch download.
 ///
 /// `name` is the display name shown in the degradation note — the id itself when Slack gives no name.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InboundFile {
     pub id: String,
     pub name: String,
@@ -560,12 +560,13 @@ pub trait Chat: Send + Sync + 'static {
     /// file_id → the local path it was saved to under `state_dir/inbox`.
     async fn download_attachment(&self, file_id: &str, state_dir: &Path)
     -> Result<String, String>;
+    /// Returns the uploaded file's id.
     async fn upload_file(
         &self,
         channel: &str,
         thread_ts: Option<&str>,
         path: &Path,
-    ) -> Result<(), String>;
+    ) -> Result<String, String>;
     /// What the thread's session shows: working, waiting on a person, or idle. Slack draws it —
     /// a working line and a stop button, an attention mark in the sidebar, or nothing.
     async fn set_presence(
@@ -925,9 +926,10 @@ pub mod fake {
             Err("no files in fake".into())
         }
         /// Fails like the real one when the file can't be read.
-        async fn upload_file(&self, c: &str, th: Option<&str>, p: &Path) -> Result<(), String> {
+        async fn upload_file(&self, c: &str, th: Option<&str>, p: &Path) -> Result<String, String> {
             std::fs::metadata(p).map_err(|e| format!("read {}: {e}", p.display()))?;
-            self.record(format!("upload {c} {} {}", th.unwrap_or("-"), p.display()))
+            self.record(format!("upload {c} {} {}", th.unwrap_or("-"), p.display()))?;
+            Ok(format!("F_{}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()))
         }
         async fn set_presence(&self, c: &str, th: &str, p: Presence) -> Result<(), String> {
             self.sessionless.store(false, Ordering::SeqCst);

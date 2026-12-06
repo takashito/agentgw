@@ -93,7 +93,7 @@ fn one_up(rows: &HashMap<String, (String, AskedFrom)>, channel: &str, thread: &s
 /// Whether the thread `channel`/`thread` has an ask of its own still open below it. **Open until
 /// `end_ask`**: an answer along the way (a progress reply) does not close it, so the asker is still
 /// waiting on it and its own rest is the right way to wait.
-fn asks_below(rows: &HashMap<String, (String, AskedFrom)>, channel: &str, thread: &str) -> bool {
+pub(super) fn asks_below(rows: &HashMap<String, (String, AskedFrom)>, channel: &str, thread: &str) -> bool {
     rows.values()
         .any(|(_, r)| r.channel == channel && r.thread_ts == thread && r.state == AskState::Approved)
 }
@@ -115,7 +115,7 @@ fn when(ms: u64) -> String {
 use crate::bridge::state::{AskState, AskedFrom};
 
 impl Fleet {
-    fn stall_mode(&self) -> StallMode {
+    pub(super) fn stall_mode(&self) -> StallMode {
         StallMode::of(self.setting(&MODE_KEY).as_deref())
     }
 
@@ -171,6 +171,7 @@ impl Fleet {
             tick.tick().await;
             self.stall_round(now_ms()).await;
             self.nudge_round(now_ms()).await;
+            self.watched_round(now_ms()).await;
         }
     }
 
@@ -225,6 +226,8 @@ impl Fleet {
                 );
                 self.tell_stall(mode, "no_movement", &ch, &th, &for_agent, now, serde_json::json!({"quiet_minutes": m, "summary": summary}))
                     .await;
+                // Up to a followed top as well, when the thread told is not that top (`watched.rs`)
+                self.note_moved(&ch, &th, format!("no activity for {m} minutes (since {t}): {}", still.summary), mode == StallMode::On, now).await;
             }
         }
         if mode == StallMode::On {

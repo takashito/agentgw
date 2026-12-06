@@ -1443,6 +1443,7 @@ mod tests {
             posted_in_asker: false,
             kind: String::new(),
             covers: Vec::new(),
+            files: Vec::new(),
         };
         up_tx.send(report).unwrap();
         let l = Arc::new(RelayLink::new(

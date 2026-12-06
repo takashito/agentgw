@@ -3,6 +3,7 @@
 //! **A thread's language is the language of the last post a person wrote in it.** A post with any
 //! Japanese letter (hiragana, katakana, kanji) makes it Japanese; one with none and at least three
 //! English words makes it English; anything shorter ("ok", an emoji, a bare link) leaves it as it was.
+//! A long post in a language other than the one its writer uses (a report they pasted) leaves it too.
 //! Code, links and mentions are not counted. A thread started by a request from another channel's agent
 //! (no person in it) goes by the request's text, the same way.
 //!
@@ -198,12 +199,52 @@ fn put(channel: &str, thread_ts: &str, lang: Lang, read: bool) {
     save(&b);
 }
 
-/// A post was written in the thread: a person's, or a request from another channel's agent. Changes
-/// the thread's language when the post says which.
+/// A request from another channel's agent was posted in the thread. Changes the thread's language when
+/// the request says which.
 pub fn note(channel: &str, thread_ts: &str, text: &str) {
     if let Some(l) = detect(text) {
         set(channel, thread_ts, l);
     }
+}
+
+/// A person (`user`, when known) wrote in the thread. Changes the thread's language, and the person's
+/// own, when the post says which and [`own_words`] takes it as theirs.
+pub fn note_person(channel: &str, thread_ts: &str, user: Option<&str>, text: &str) {
+    let Some(l) = detect(text) else { return };
+    if !own_words(user, text, l) {
+        return;
+    }
+    set(channel, thread_ts, l);
+    if let Some(u) = user.filter(|u| !u.is_empty()) {
+        put(USER, u, l, false);
+    }
+}
+
+/// Key prefix of a person's own language in the book (`user:<id>`), kept beside the threads'.
+const USER: &str = "user";
+/// A post longer than this, or with more lines, is not taken as a switch of language by itself.
+const OWN_CHARS: usize = 280;
+const OWN_LINES: usize = 3;
+
+/// The language `user` writes in: their last post taken as their own words, else the language people
+/// last wrote in anywhere. `None` when nobody wrote anything yet.
+fn persons(user: Option<&str>) -> Option<Lang> {
+    let b = book();
+    if let Some(r) = user.filter(|u| !u.is_empty()).and_then(|u| b.rows.get(&key(USER, u))) {
+        return Some(r.lang);
+    }
+    b.rows.values().filter(|r| !r.read).max_by_key(|r| r.at).map(|r| r.lang)
+}
+
+/// Whether a person's post in `lang` speaks for the language they write in. **A long post in a language
+/// other than theirs is something they pasted**, not their own words: on 2026-12-07 the Owner pasted
+/// another Claude's English report (30 lines) into a Japanese thread, the thread turned English, and the
+/// agent wrote English until the Owner said 日本語で. A short post always counts, so a person who
+/// switches language is followed from their next short line.
+fn own_words(user: Option<&str>, text: &str, lang: Lang) -> bool {
+    let plain = strip(text);
+    let short = plain.chars().count() <= OWN_CHARS && text.trim().lines().count() <= OWN_LINES;
+    short || persons(user).is_none_or(|usual| usual == lang)
 }
 
 /// The thread's language, reading Slack once when nothing is on record. `parent` = the thread that
@@ -263,12 +304,12 @@ pub async fn scoped_inbound<F: std::future::Future>(msg: &crate::chat::InboundMs
     // thread's people do not write them
     use crate::chat::DeliveryKind;
     let request = |o: &crate::chat::AgentOrigin| matches!(o.kind, DeliveryKind::Ask | DeliveryKind::Task);
-    let says = match &msg.from_agent {
-        Some(o) => request(o),
-        None => !msg.is_bot,
-    };
-    if said && says && !msg.is_unreadable() {
-        note(&msg.channel, thread, &msg.text);
+    if said && !msg.is_unreadable() {
+        match &msg.from_agent {
+            Some(o) if request(o) => note(&msg.channel, thread, &msg.text),
+            None if !msg.is_bot => note_person(&msg.channel, thread, msg.user.as_deref(), &msg.text),
+            _ => {}
+        }
     }
     let parent = msg.from_agent.as_ref().and_then(|o| Some((o.channel.as_deref()?, o.thread_ts.as_deref()?)));
     let l = of(&msg.channel, thread, parent).await;
@@ -303,7 +344,10 @@ pub fn from_posts(posts: &[FetchedMsg], bot_user_id: Option<&str>) -> Option<Lan
     let mut rows: Vec<&FetchedMsg> = posts.iter().collect();
     rows.sort_by(|a, b| a.ts.cmp(&b.ts));
     let ours = |m: &FetchedMsg| m.user == "bot" || bot_user_id.is_some_and(|b| m.user == b);
-    rows.iter().rev().filter(|m| !ours(m)).find_map(|m| detect(&m.text)).or_else(|| {
+    let persons_post = |m: &&&FetchedMsg| {
+        detect(&m.text).filter(|l| own_words(Some(m.user.as_str()), &m.text, *l))
+    };
+    rows.iter().rev().filter(|m| !ours(m)).find_map(|m| persons_post(&m)).or_else(|| {
         rows.iter()
             .rev()
             .filter(|m| ours(m) && m.text.trim_start().starts_with(crate::bridge::asks::REQUEST_MARK))
@@ -476,6 +520,47 @@ mod tests {
         assert_eq!(from_posts(&[post("1.0", "U_BOT", "Working on it, will report back")], Some("U_BOT")), None);
     }
 
+    /// 2026-12-07: the Owner pasted another Claude's English report into a Japanese thread, and the
+    /// thread turned English. A long post in another language than its writer's does not switch it; a
+    /// short one does, and so does a long one in the writer's own language.
+    #[test]
+    fn a_long_post_pasted_in_another_language_does_not_switch_the_thread() {
+        let report = "Before restarting, I saved the read-only records, then stopped and restarted the task.\n\
+                      The main finding: the old agentgw process was still running but frozen\n\
+                      • It wrote its last line at 01:37:42 JST.\n\
+                      • Its connection to dock had been closed from the dock end, and it never noticed.";
+        note_person("C_TL_PASTE", "1.1", Some("U_OWNER"), "nucbox の結果を見て");
+        note_person("C_TL_PASTE", "1.1", Some("U_OWNER"), report);
+        assert_eq!(recorded("C_TL_PASTE", "1.1"), Some(Lang::Ja), "a pasted report");
+        assert_eq!(recorded(USER, "U_OWNER"), Some(Lang::Ja));
+        // In another thread too: the Owner's own language goes by their own words
+        note_person("C_TL_PASTE2", "2.1", Some("U_OWNER"), report);
+        assert_eq!(recorded("C_TL_PASTE2", "2.1"), None, "nothing said: the thread is read or goes by the usual");
+        // Their own short line in English does switch
+        note_person("C_TL_PASTE", "1.1", Some("U_OWNER"), "let's continue in English please");
+        assert_eq!(recorded("C_TL_PASTE", "1.1"), Some(Lang::En));
+        note_person("C_TL_PASTE", "1.1", Some("U_OWNER"), report);
+        assert_eq!(recorded("C_TL_PASTE", "1.1"), Some(Lang::En), "a long post in their language now counts");
+    }
+
+    #[test]
+    fn a_read_thread_skips_a_long_post_pasted_in_another_language() {
+        let report = "Before restarting, I saved the read-only records.\nThe main finding: it was frozen.\n\
+                      • It wrote its last line at 01:37:42 JST.\n• Its connection had been closed from the far end.";
+        set("C_TL_ELSEWHERE", "9.9", Lang::Ja);
+        put(USER, "U_OWNER", Lang::Ja, false);
+        let posts = vec![post("1.1", "U_OWNER", "これを調べて"), post("1.2", "U_OWNER", report)];
+        assert_eq!(from_posts(&posts, Some("U_BOT")), Some(Lang::Ja));
+    }
+
+    #[test]
+    fn with_nobody_on_record_a_long_first_post_decides() {
+        let long = "Please look into why the machine stopped answering last night.\nCheck the logs first.\n\
+                    Then the service settings.\nThen tell me what you found.";
+        note_person("C_TL_FIRST", "1.1", Some("U_NEW"), long);
+        assert_eq!(recorded("C_TL_FIRST", "1.1"), Some(Lang::En));
+    }
+
     fn delivered(channel: &str, kind: crate::chat::DeliveryKind, text: &str) -> crate::chat::InboundMsg {
         crate::bridge::asks::AgentDelivery { scheduled: None,
             channel: channel.into(),
@@ -488,6 +573,7 @@ mod tests {
             needs_human: false,
             quotes: Default::default(),
             auto_title: None,
+            files: Vec::new(),
         }
         .into()
     }

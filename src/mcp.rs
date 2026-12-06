@@ -599,6 +599,10 @@ impl ServerHandler for McpServer {
                 respond: None,
             })
             .await;
+        let Some(_running) = GATE.enter() else {
+            ctx.info("mcp", &format!("tool {tool} refused: restarting"));
+            return Ok(CallToolResult::error(vec![Content::text(RESTARTING)]));
+        };
         match self.exec.execute(session_id, tool.clone(), args).await {
             Ok(out) => Ok(CallToolResult::success(vec![Content::text(out)])),
             Err(e) => {
@@ -607,6 +611,68 @@ impl ServerHandler for McpServer {
             }
         }
     }
+}
+
+/// What a tool call gets while agentgw steps down for a restart: it was not run, so it is safe to call
+/// again. Said plainly, because the agent cannot tell otherwise (a call cut off by the restart reads as
+/// "never answered, the outcome is unknown").
+pub const RESTARTING: &str = "agentgw is restarting (an update or a restart). This call was not run, and nothing was done. Call it again in about 15 seconds.";
+
+/// Tool calls running now, and whether agentgw is stepping down. **A restart waits for the calls under
+/// way before it goes** ([`drain`]): on 2026-12-07 an update restarted the gateway 0.4 s into an agent's
+/// `ask_channel`, the request was never posted, and the agent was told "never answered tool
+/// ask_channel. The outcome is unknown" — it had to read the thread to find out, then send it again.
+struct Gate {
+    running: std::sync::atomic::AtomicUsize,
+    stepping_down: std::sync::atomic::AtomicBool,
+}
+
+static GATE: Gate = Gate::new();
+
+/// One tool call counted in its [`Gate`] while it lives.
+struct InFlight(&'static Gate);
+
+impl Gate {
+    const fn new() -> Self {
+        Gate { running: std::sync::atomic::AtomicUsize::new(0), stepping_down: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// Counts the call in, unless agentgw is stepping down. Counted **before** the check, so a call that
+    /// gets past it is always waited for.
+    fn enter(&'static self) -> Option<InFlight> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.running.fetch_add(1, SeqCst);
+        if self.stepping_down.load(SeqCst) {
+            self.running.fetch_sub(1, SeqCst);
+            return None;
+        }
+        Some(InFlight(self))
+    }
+
+    async fn drain(&'static self, budget: std::time::Duration) -> usize {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.stepping_down.store(true, SeqCst);
+        let until = tokio::time::Instant::now() + budget;
+        loop {
+            let n = self.running.load(SeqCst);
+            if n == 0 || tokio::time::Instant::now() >= until {
+                return n;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Stop taking tool calls (each new one is told [`RESTARTING`]) and wait for the ones under way, at most
+/// `budget`. Returns how many were still running when the wait ended (0 = all finished).
+pub async fn drain(budget: std::time::Duration) -> usize {
+    GATE.drain(budget).await
 }
 
 /// The message timestamps a tool is given (`thread_ts`, `message_ts`), set right before any tool
@@ -625,6 +691,32 @@ fn fix_timestamps(args: &mut serde_json::Value) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A restart waits for the tool calls under way, and refuses new ones saying nothing was done.
+    #[tokio::test]
+    async fn a_restart_waits_for_the_calls_under_way_and_refuses_new_ones() {
+        static G: Gate = Gate::new();
+        let call = G.enter().expect("taken before the restart");
+        let finish = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            drop(call);
+        });
+        let started = std::time::Instant::now();
+        let draining = tokio::spawn(G.drain(std::time::Duration::from_secs(5)));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(G.enter().is_none(), "a new call during the restart is refused");
+        assert_eq!(draining.await.unwrap(), 0, "the call under way finished");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(150), "it waited for it");
+        finish.await.unwrap();
+        assert!(RESTARTING.contains("was not run"));
+    }
+
+    #[tokio::test]
+    async fn a_call_that_never_ends_does_not_hold_the_restart_past_its_budget() {
+        static G: Gate = Gate::new();
+        let _stuck = G.enter().unwrap();
+        assert_eq!(G.drain(std::time::Duration::from_millis(100)).await, 1);
+    }
     use super::*;
     use axum::http::header::CONTENT_TYPE;
 

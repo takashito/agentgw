@@ -33,6 +33,10 @@ pub struct AgentDelivery {
     /// The scheduled task that sent it. Unknown to an older machine, which takes it as a plain task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled: Option<crate::chat::ScheduledMark>,
+    /// The files that came with it (an answer's attachments): downloaded on arrival like a person's.
+    /// Unknown to an older machine, which delivers the text alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<crate::chat::InboundFile>,
 }
 
 impl From<AgentDelivery> for crate::chat::InboundMsg {
@@ -46,7 +50,7 @@ impl From<AgentDelivery> for crate::chat::InboundMsg {
             is_bot: false,
             bot_id: None,
             text: d.text,
-            files: Vec::new(),
+            files: d.files,
             file_paths: Vec::new(),
             file_errors: Vec::new(),
             reaction: None,
@@ -976,12 +980,15 @@ fn parse_message_link(url: &str) -> Option<MessageLink> {
         return None;
     }
     let ts = format!("{}.{}", &p[..10], &p[10..]);
-    // `&amp;` when the link was copied out of Slack's own escaped text
+    // `&amp;` when the link was copied out of Slack's own escaped text. **A `thread_ts` without its dot
+    // is put back in shape**: agents write links by hand that way (`thread_ts=1796574856772659`), Slack
+    // answered that thread as nothing, and every Owner post linked so was refused as "Slack did not
+    // return it" (2026-12-07, 12 times in one evening)
     let thread_ts = query
         .replace("&amp;", "&")
         .split('&')
         .find_map(|kv| kv.strip_prefix("thread_ts=").map(str::to_string))
-        .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        .and_then(|t| crate::chat::slack::SlackId::message_ts(&t, true).ok())
         .unwrap_or_else(|| ts.clone());
     Some(MessageLink { url: url.to_string(), channel: channel.to_string(), ts, thread_ts })
 }
@@ -1164,6 +1171,7 @@ mod frame_tests {
                 posted_in_asker: true,
                 kind: "progress".into(),
                 covers: vec!["2.1".into()],
+                files: vec![crate::chat::InboundFile { id: "F1".into(), name: "log.txt".into() }],
             },
         ] {
             assert_eq!(decode(&encode(&f)), Some(f));
@@ -1199,6 +1207,7 @@ mod frame_tests {
             needs_human: false,
             quotes: Default::default(),
             auto_title: None,
+            files: Vec::new(),
         };
         let f = LinkFrame::AgentMessage { msg: serde_json::to_value(&d).unwrap() };
         match crate::bridge::machine::FromRelay::of(f) {
@@ -1628,6 +1637,17 @@ mod owner_link_tests {
         assert_eq!(got[1].url, "https://ws.slack.com/archives/C0BBBBBBBBB/p1700000000000900");
     }
 
+    /// 2026-12-07: an agent wrote the link by hand with the thread's ts without its dot, and the Owner's
+    /// post was refused as "Slack did not return it".
+    #[test]
+    fn a_thread_ts_written_without_its_dot_is_put_back_in_shape() {
+        let link = owner_links("https://ws.slack.com/archives/C0COS/p1796576562957539?thread_ts=1796574856772659&cid=C0COS").remove(0);
+        assert_eq!(link.ts, "1796576562.957539");
+        assert_eq!(link.thread_ts, "1796574856.772659");
+        let odd = owner_links("https://ws.slack.com/archives/C0COS/p1796576562957539?thread_ts=17965&cid=C0COS").remove(0);
+        assert_eq!(odd.thread_ts, "1796576562.957539", "no timestamp at all: the post itself");
+    }
+
     #[test]
     fn only_the_owners_own_post_is_taken() {
         let link = owner_links("https://ws.slack.com/archives/C9/p1700000005000500?thread_ts=1700000001.000100").remove(0);
@@ -1827,6 +1847,7 @@ mod owner_link_tests {
             needs_human: false,
             quotes: crate::chat::OwnerQuotes { verified: Vec::new(), unverified: vec!["https://x".into()] },
             auto_title: None,
+            files: Vec::new(),
         };
         let back: AgentDelivery = serde_json::from_value(serde_json::to_value(&d).unwrap()).unwrap();
         assert_eq!(back, d);
