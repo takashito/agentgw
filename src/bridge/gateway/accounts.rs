@@ -105,11 +105,13 @@ pub struct ChannelUse {
     pub name: String,
 }
 
-/// The answer to `channel`: one table of every channel, in a code block so its columns line up —
-/// the gateway's machine first, then the others by name, and by channel name within each.
-/// Every word in the table is plain ASCII (the column names are English, as the Owner chose), so
-/// the columns line up in any language. `home` is the gateway's own home folder, shown as `~`.
-/// A table block (Slack's own) was tried first: it folds every row past the eighth.
+/// The answer to `channel` (Slack mrkdwn, one post): every channel on a line of its own, under a
+/// bold line for its machine — the gateway's machine first, then the others by name, and by
+/// channel name within each. A line is the channel's link and its folder, then, as the Owner wrote
+/// it, `account: *personal* / *2* sessions` — the account only when it is not `default`, the
+/// sessions only when some run. An offline machine says so on its own line. `home` is the
+/// gateway's own home folder, shown as `~`.
+/// No table: Slack's table block folds every row past the eighth, and a code block loses the links.
 pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>) -> String {
     let mut machines: Vec<&str> = Vec::new();
     for u in uses {
@@ -118,63 +120,53 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>) -> 
         }
     }
     machines.sort_by_key(|m| (*m != self_id, m.to_string()));
-    // One group of rows a machine: [channel, machine, account, active] and the channel's folder
-    let mut groups: Vec<Vec<([String; 4], String)>> = Vec::new();
+    let n = uses.len();
+    let mut out = vec![crate::t!(
+        "*Channels* — {n}　No account shown means default",
+        "*チャンネル* — {n}　アカウントを書いていない物は default"
+    )];
     for machine in machines {
         let mut here: Vec<&ChannelUse> = uses.iter().filter(|u| u.machine == machine).collect();
         here.sort_by_key(|u| if u.name.is_empty() { u.channel.clone() } else { u.name.clone() });
-        let group = here
-            .into_iter()
-            .map(|u| {
-                let channel = if u.name.is_empty() { u.channel.clone() } else { format!("#{}", u.name) };
-                let machine = machine.to_string();
-                let path = match u.folder.as_deref().filter(|p| !p.is_empty()) {
-                    Some(p) if u.machine == self_id => home_as_tilde(p, home),
-                    Some(p) => p.to_string(),
-                    None => "unknown".to_string(),
-                };
-                let account = match &u.account_from {
-                    Some(f) => format!("{} (from #{f})", u.account),
-                    None => u.account.clone(),
-                };
-                // An offline machine can't count its conversations: say it is offline instead
-                let active = match u.active {
-                    _ if !u.online => "offline".to_string(),
-                    Some(n) => n.to_string(),
-                    None => "unknown".to_string(),
-                };
-                ([channel, machine, account, active], path)
-            })
-            .collect();
-        groups.push(group);
+        let count = here.len();
+        let online = here.iter().all(|u| u.online);
+        out.push(String::new());
+        out.push(if online {
+            format!("*{machine}*　{count}")
+        } else {
+            let offline = crate::t!("offline", "オフライン");
+            format!("*{machine}*　{count}　:red_circle: {offline}")
+        });
+        for u in here {
+            let folder = match u.folder.as_deref().filter(|p| !p.is_empty()) {
+                Some(p) if u.machine == self_id => format!("`{}`", home_as_tilde(p, home)),
+                Some(p) => format!("`{p}`"),
+                None => crate::t!("folder unknown", "フォルダ不明"),
+            };
+            let mut tail: Vec<String> = Vec::new();
+            if u.account != crate::accounts::DEFAULT {
+                tail.push(match &u.account_from {
+                    Some(f) => format!("account: *{}* (from #{f})", u.account),
+                    None => format!("account: *{}*", u.account),
+                });
+            }
+            // An offline machine can't count its conversations: its machine line says offline
+            match u.active {
+                _ if !u.online => {}
+                Some(0) => {}
+                Some(1) => tail.push("*1* session".to_string()),
+                Some(k) => tail.push(format!("*{k}* sessions")),
+                None => tail.push("sessions: *unknown*".to_string()),
+            }
+            let mut line = format!("• <#{}>　{folder}", u.channel);
+            if !tail.is_empty() {
+                line.push_str("    ");
+                line.push_str(&tail.join(" / "));
+            }
+            out.push(line);
+        }
     }
-    // **The folder, the widest column, goes last**: when a narrow thread pane wraps a line, only
-    // the folder wraps and the four columns on its left stay aligned. One line a channel, no
-    // blank lines: the Machine column shows where a machine's channels start
-    let rows: Vec<&([String; 4], String)> = groups.iter().flatten().collect();
-    let header = ["Channel", "Machine", "Account", "Active Session"].map(String::from);
-    let widths: Vec<usize> =
-        (0..4).map(|i| rows.iter().map(|(r, _)| shown_width(&r[i])).chain([shown_width(&header[i])]).max().unwrap_or(0)).collect();
-    let line = |cells: &[String], path: &str| {
-        let padded: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| format!("{c}{}", " ".repeat(w - shown_width(c)))).collect();
-        format!("{}  {path}", padded.join("  ")).trim_end().to_string()
-    };
-    let mut lines = vec![line(&header, "Path")];
-    lines.extend(rows.iter().map(|(r, path)| line(r, path)));
-    let n = uses.len();
-    let head = crate::t!("**Channels** — {n}", "**チャンネル** — {n}");
-    format!("{head}\n```\n{}\n```", lines.join("\n"))
-}
-
-/// How many columns a text takes in a fixed-width font: CJK and full-width characters take two
-/// (a channel's name may be Japanese).
-fn shown_width(s: &str) -> usize {
-    s.chars()
-        .map(|c| match c as u32 {
-            0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 => 2,
-            _ => 1,
-        })
-        .sum()
+    out.join("\n")
 }
 
 /// A folder inside `home` with `home` written as `~`; any other folder as it is.
@@ -525,33 +517,44 @@ mod tests {
             purpose: String::new(),
             topic: String::new(),
         };
+        let mut own = u("C5", "agentgw", "dock", true, Some(2), None);
+        own.account = "personal".into();
+        let mut quiet = u("C6", "lead", "dock", true, Some(0), None);
+        quiet.account = "personal".into();
         let uses = vec![
-            u("C3", "zeta", "dock", true, Some(2), None),
+            u("C3", "zeta", "dock", true, Some(1), None),
             u("C1", "alpha", "pve", true, Some(0), Some("home-lab")),
             u("C2", "beta", "win", false, None, None),
             u("C4", "app", "dock", true, Some(0), None),
+            own,
+            quiet,
         ];
-        let out = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&uses, "dock", Some("/home/alice")));
-        assert_eq!(
-            out,
-            "**Channels** — 4\n\
-             ```\n\
-             Channel  Machine  Account                  Active Session  Path\n\
-             #app     dock     default                  0               ~/app\n\
-             #zeta    dock     default                  2               ~/zeta\n\
-             #alpha   pve      3dm-jp (from #home-lab)  0               /w/alpha\n\
-             #beta    win      default                  offline         /w/beta\n\
-             ```"
-        );
-        // The same table in a Japanese thread: only the line above it changes
         let ja = crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock", Some("/home/alice")));
-        assert_eq!(ja.replacen("**チャンネル** — 4", "**Channels** — 4", 1), out);
-        // A Japanese channel name takes two columns a character: the next column still lines up
-        let named = vec![u("C5", "開発", "dock", true, Some(1), None), u("C6", "ops", "dock", true, Some(0), None)];
-        let out = channels_list(&named, "dock", None);
-        let at = |line: &str| line.find("dock").unwrap();
-        let lines: Vec<&str> = out.lines().filter(|l| l.contains("dock")).collect();
-        assert_eq!(shown_width(&lines[0][..at(lines[0])]), shown_width(&lines[1][..at(lines[1])]), "{out}");
+        assert_eq!(
+            ja,
+            "*チャンネル* — 6　アカウントを書いていない物は default\n\
+             \n\
+             *dock*　4\n\
+             • <#C5>　`~/agentgw`    account: *personal* / *2* sessions\n\
+             • <#C4>　`~/app`\n\
+             • <#C6>　`~/lead`    account: *personal*\n\
+             • <#C3>　`~/zeta`    *1* session\n\
+             \n\
+             *pve*　1\n\
+             • <#C1>　`/w/alpha`    account: *3dm-jp* (from #home-lab)\n\
+             \n\
+             *win*　1　:red_circle: オフライン\n\
+             • <#C2>　`/w/beta`"
+        );
+        // The Owner's own line (23:53 JST), character for character
+        assert!(ja.contains("• <#C5>　`~/agentgw`    account: *personal* / *2* sessions\n"), "{ja}");
+        // An English thread: only the two lines with Japanese words change
+        let en = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&uses, "dock", Some("/home/alice")));
+        assert_eq!(
+            en.replacen("*Channels* — 6　No account shown means default", "*チャンネル* — 6　アカウントを書いていない物は default", 1)
+                .replacen(":red_circle: offline", ":red_circle: オフライン", 1),
+            ja
+        );
     }
 
     /// Only the gateway's own home is written as `~`; any other folder stays as it is.
