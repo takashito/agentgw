@@ -260,7 +260,14 @@ impl Fleet {
             let fleet = self.clone();
             asking.spawn(async move {
                 let start = std::time::Instant::now();
-                let got = fleet.read_on(&m, |req_id| link::LinkFrame::ReadLive { req_id }).await;
+                // This machine's own: counted right here, not asked through its own queues
+                let got = match (&fleet.live_here, m == fleet.self_id) {
+                    (Some(count), true) => {
+                        let count = count.clone();
+                        tokio::task::spawn_blocking(move || count()).await.ok()
+                    }
+                    _ => fleet.read_on(&m, |req_id| link::LinkFrame::ReadLive { req_id }).await,
+                };
                 (m, got, start.elapsed().as_millis())
             });
         }
