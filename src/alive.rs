@@ -245,12 +245,12 @@ pub fn status_text(h: &Health, pid: u32, now: u64) -> StatusText {
         Health::Silent { for_ms } => StatusText {
             instead: Some(crate::t!(
                 "▲ Not responding: the process (pid {pid}) is there, but has shown no sign of work for {}.",
-                "▲ 応答がありません。プロセス(pid {pid})は残っていますが、{}、動いた形跡がありません。",
+                "▲ 応答がありません。プロセス(pid {pid})は残っていますが、{}のあいだ動いた形跡がありません。",
                 how_long(*for_ms)
             )),
             lines: vec![crate::t!(
-                "  agentgw restarts it by itself within 3 minutes. If this stays, run: agentgw restart",
-                "  3 分以内に agentgw が自分で起動し直します。このままなら次を実行してください: agentgw restart"
+                "  agentgw starts a new one by itself within 3 minutes of the stop. If it does not, run: agentgw restart",
+                "  止まってから 3 分以内に、agentgw が自分で起動し直します。直らなければ次を実行してください: agentgw restart"
             )],
         },
         Health::Fine { link: Some((false, since)), starting } => {
@@ -272,8 +272,8 @@ pub fn status_text(h: &Health, pid: u32, now: u64) -> StatusText {
                 lines: vec![
                     first,
                     crate::t!(
-                        "    It keeps trying to reconnect. Check that the gateway is running and reachable from here.",
-                        "    つなぎ直しを続けています。ゲートウェイが動いているか、ここから届くかを確かめてください。"
+                        "    It keeps trying to reconnect. Check that the gateway is running and that this machine can reach it.",
+                        "    つなぎ直しを続けています。ゲートウェイが動いているか、このマシンから届くかを確かめてください。"
                     ),
                 ],
             }

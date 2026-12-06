@@ -397,7 +397,7 @@ pub fn restart(task: &str, dir: &StateDir) -> i32 {
     if !wait_for(60_000, || !alive(pid)) {
         clear(dir, Request::Restart);
         println!("{}", crate::t!(
-            "  agentgw did not stop on request, so it is being ended.",
+            "  agentgw did not stop when asked, so it is being ended.",
             "  agentgw が頼んでも止まらないので、強制的に終わらせます。"
         ));
         let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).output();
@@ -423,8 +423,8 @@ pub fn restart(task: &str, dir: &StateDir) -> i32 {
     let log = dir.join("logs").join("supervise.log");
     let log = log.display();
     eprintln!("{}", crate::t!(
-        "  agentgw still did not come back. Next:\n    1. See why in the last lines of {log}\n    2. If the old process (pid {pid}) is still listed by: tasklist /FI \"PID eq {pid}\"\n       it cannot be ended from here — restart the PC.",
-        "  それでも agentgw が戻ってきません。次の順に見てください:\n    1. 理由は {log} の最後の行にあります\n    2. 古いプロセス(pid {pid})がまだ次に出るなら: tasklist /FI \"PID eq {pid}\"\n       ここからは終わらせられないので、PC を再起動してください。"
+        "  agentgw still did not come back. Next:\n    1. See why in the last few lines of {log}\n    2. If the old process (pid {pid}) is still listed by: tasklist /FI \"PID eq {pid}\"\n       it cannot be ended from here — restart the PC.",
+        "  それでも agentgw が戻ってきません。次の順に見てください:\n    1. 理由は {log} の最後の数行にあります\n    2. 古いプロセス(pid {pid})がまだ次に出るなら: tasklist /FI \"PID eq {pid}\"\n       ここからは終わらせられないので、PC を再起動してください。"
     ));
     1
 }

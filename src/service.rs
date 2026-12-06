@@ -615,8 +615,8 @@ impl Service {
         let log = dir.join("plugin-debug.log");
         let log = log.display();
         eprintln!("{}", crate::t!(
-            "  agentgw did not come back within 45 seconds. Next:\n    1. See why in the last lines of {log}\n    2. Ask {manager} directly: {how}",
-            "  45 秒待っても agentgw が戻ってきません。次の順に見てください:\n    1. 理由は {log} の最後の行にあります\n    2. {manager} に直接頼む: {how}"
+            "  agentgw did not come back within 45 seconds. Next:\n    1. See why in the last few lines of {log}\n    2. Ask {manager} directly: {how}",
+            "  45 秒待っても agentgw が戻ってきません。次の順に見てください:\n    1. 理由は {log} の最後の数行にあります\n    2. {manager} に直接頼む: {how}"
         ));
         1
     }
