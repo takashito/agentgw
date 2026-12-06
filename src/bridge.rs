@@ -7873,7 +7873,7 @@ mod tests {
         b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> status")).await;
         settle().await;
         let out = slack.calls().join("\n");
-        assert!(out.contains("*My channels* — nothing running"), "{out}");
+        assert!(out.contains("*Sessions on this machine* — nothing running"), "{out}");
         assert!(!out.contains("<#C_LAN"), "an idle channel is left out: {out}");
         assert!(!out.contains("C_THEIRS"), "a channel handed to another machine is not ours: {out}");
     }

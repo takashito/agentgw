@@ -1933,7 +1933,7 @@ impl UsageReport<'_> {
     }
 
     /// A 0–100 percentage as a fixed-width unicode bar (a copy of the /usage TUI screen).
-    fn bar(pct: f64, width: usize) -> String {
+    pub(crate) fn bar(pct: f64, width: usize) -> String {
         let p = if pct.is_finite() {
             pct.clamp(0.0, 100.0)
         } else {
