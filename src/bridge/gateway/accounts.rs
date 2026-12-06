@@ -105,66 +105,68 @@ pub struct ChannelUse {
     pub name: String,
 }
 
-/// The answer to `channel`: every channel, under its machine (the gateway first, then by name),
-/// by channel name — the same things its topic's line says.
-pub fn channels_list(uses: &[ChannelUse], self_id: &str) -> String {
-    let mut machines: Vec<(&str, bool)> = Vec::new();
+/// The answer to `channel`: one table of every channel, in a code block so its columns line up —
+/// the gateway's machine first, then the others by name, and by channel name within each.
+/// Every word in the table is plain ASCII (the column names are English, as the Owner chose), so
+/// the columns line up in any language. `home` is the gateway's own home folder, shown as `~`.
+/// A table block (Slack's own) was tried first: it folds every row past the eighth.
+pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>) -> String {
+    let mut machines: Vec<&str> = Vec::new();
     for u in uses {
-        if !machines.iter().any(|(m, _)| *m == u.machine) {
-            machines.push((&u.machine, u.online));
+        if !machines.contains(&u.machine.as_str()) {
+            machines.push(&u.machine);
         }
     }
-    machines.sort_by_key(|(m, _)| (*m != self_id, m.to_string()));
-    let n = uses.len();
-    // Standard Markdown (posted as Slack's `markdown` block): tables, one row per channel
-    let mut rows = Vec::new();
-    for (machine, online) in machines {
-        let dot = if online { ":large_green_circle:" } else { ":red_circle:" };
+    machines.sort_by_key(|m| (*m != self_id, m.to_string()));
+    let mut rows: Vec<[String; 5]> = vec![["Channel", "Machine", "Path", "Account", "Active Session"].map(String::from)];
+    for machine in machines {
         let mut here: Vec<&ChannelUse> = uses.iter().filter(|u| u.machine == machine).collect();
         here.sort_by_key(|u| if u.name.is_empty() { u.channel.clone() } else { u.name.clone() });
         for u in here {
-            let path = u.folder.as_deref().filter(|p| !p.is_empty()).map(short_path).unwrap_or_else(|| "unknown".to_string());
-            let active = u.active.map(|n| n.to_string()).unwrap_or_else(|| "unknown".to_string());
-            let from = match &u.account_from {
-                Some(f) => crate::t!(" (from #{f})", "(#{f} から)"),
-                None => String::new(),
+            let channel = if u.name.is_empty() { u.channel.clone() } else { format!("#{}", u.name) };
+            let machine = if u.online { machine.to_string() } else { format!("{machine} (offline)") };
+            let path = match u.folder.as_deref().filter(|p| !p.is_empty()) {
+                Some(p) if u.machine == self_id => home_as_tilde(p, home),
+                Some(p) => p.to_string(),
+                None => "unknown".to_string(),
             };
-            rows.push(format!("| <#{}> | {dot} `{machine}` | `{path}` | `{}`{from} | {active} |", u.channel, u.account));
+            let account = match &u.account_from {
+                Some(f) => format!("{} (from #{f})", u.account),
+                None => u.account.clone(),
+            };
+            let active = u.active.map(|n| n.to_string()).unwrap_or_else(|| "unknown".to_string());
+            rows.push([channel, machine, path, account, active]);
         }
     }
-    // **At most [`TABLE_ROWS`] rows a table**: Slack shows a longer table folded, its rows past
-    // the eighth faded under an "Open full table" button
-    let mut out = vec![crate::t!("**Channels** — {n}", "**チャンネル** — {n}")];
-    for chunk in rows.chunks(TABLE_ROWS) {
-        out.push(String::new());
-        out.push("| Channel | Machine | Path | Account | Active Session |".to_string());
-        out.push("|---|---|---|---|---|".to_string());
-        out.extend(chunk.iter().cloned());
-    }
-    out.join("\n")
+    let widths: Vec<usize> = (0..5).map(|i| rows.iter().map(|r| shown_width(&r[i])).max().unwrap_or(0)).collect();
+    let lines = rows.iter().map(|r| {
+        let cells: Vec<String> = r.iter().zip(&widths).map(|(c, w)| format!("{c}{}", " ".repeat(w - shown_width(c)))).collect();
+        cells.join("  ").trim_end().to_string()
+    });
+    let n = uses.len();
+    let head = crate::t!("**Channels** — {n}", "**チャンネル** — {n}");
+    format!("{head}\n```\n{}\n```", lines.collect::<Vec<_>>().join("\n"))
 }
 
-/// The rows in one table of the channel list (the header not counted). Slack showed eight in
-/// full before it folded the rest; seven leaves room.
-const TABLE_ROWS: usize = 7;
+/// How many columns a text takes in a fixed-width font: CJK and full-width characters take two
+/// (a channel's name may be Japanese).
+fn shown_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| match c as u32 {
+            0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 => 2,
+            _ => 1,
+        })
+        .sum()
+}
 
-/// A folder with its owner's home shortened to `~` (`/home/<user>`, `/Users/<user>`, `/root`,
-/// `C:\Users\<user>`), so the table stays narrow.
-pub fn short_path(p: &str) -> String {
-    let after_user = |start: usize, sep: char| start + p[start..].find(sep).unwrap_or(p.len() - start);
-    let home = if p.starts_with("/home/") {
-        Some(after_user(6, '/'))
-    } else if p.starts_with("/Users/") {
-        Some(after_user(7, '/'))
-    } else if p == "/root" || p.starts_with("/root/") {
-        Some(5)
-    } else if p.get(..9).is_some_and(|s| s.eq_ignore_ascii_case("C:\\Users\\")) {
-        Some(after_user(9, '\\'))
-    } else {
-        None
-    };
-    match home {
-        Some(n) => format!("~{}", &p[n..]),
+/// A folder inside `home` with `home` written as `~`; any other folder as it is.
+pub fn home_as_tilde(p: &str, home: Option<&str>) -> String {
+    match home.map(|h| h.trim_end_matches('/')).filter(|h| !h.is_empty()) {
+        Some(h) if p == h => "~".to_string(),
+        Some(h) => match p.strip_prefix(h).filter(|rest| rest.starts_with('/')) {
+            Some(rest) => format!("~{rest}"),
+            None => p.to_string(),
+        },
         None => p.to_string(),
     }
 }
@@ -483,7 +485,7 @@ mod tests {
             })
             .collect();
         for (lang, file) in [(crate::i18n::Lang::Ja, "channels-ja.txt"), (crate::i18n::Lang::En, "channels-en.txt")] {
-            let text = crate::i18n::with(lang, || channels_list(&uses, "dock"));
+            let text = crate::i18n::with(lang, || channels_list(&uses, "dock", Some(&home)));
             std::fs::write(root.join(file), &text).unwrap();
             println!("{text}\n");
         }
@@ -497,7 +499,7 @@ mod tests {
             name: name.into(),
             machine: machine.into(),
             online,
-            folder: Some(format!("/w/{name}")),
+            folder: Some(if machine == "dock" { format!("/home/alice/{name}") } else { format!("/w/{name}") }),
             account: if from.is_some() { "3dm-jp".into() } else { "default".into() },
             account_from: from.map(str::to_string),
             active,
@@ -511,40 +513,37 @@ mod tests {
             u("C2", "beta", "win", false, None, None),
             u("C4", "app", "dock", true, Some(0), None),
         ];
-        let out = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&uses, "dock"));
+        let out = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&uses, "dock", Some("/home/alice")));
         assert_eq!(
             out,
-            "**Channels** — 4\n\n\
-             | Channel | Machine | Path | Account | Active Session |\n\
-             |---|---|---|---|---|\n\
-             | <#C4> | :large_green_circle: `dock` | `/w/app` | `default` | 0 |\n\
-             | <#C3> | :large_green_circle: `dock` | `/w/zeta` | `default` | 2 |\n\
-             | <#C1> | :large_green_circle: `pve` | `/w/alpha` | `3dm-jp` (from #home-lab) | 0 |\n\
-             | <#C2> | :red_circle: `win` | `/w/beta` | `default` | unknown |"
+            "**Channels** — 4\n\
+             ```\n\
+             Channel  Machine        Path      Account                  Active Session\n\
+             #app     dock           ~/app     default                  0\n\
+             #zeta    dock           ~/zeta    default                  2\n\
+             #alpha   pve            /w/alpha  3dm-jp (from #home-lab)  0\n\
+             #beta    win (offline)  /w/beta   default                  unknown\n\
+             ```"
         );
-        let ja = crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock"));
-        assert!(ja.starts_with("**チャンネル** — 4\n\n| Channel | Machine |") && ja.contains("`3dm-jp`(#home-lab から)"), "{ja}");
-        // Longer than seven: one table for each seven rows, an empty line between, same order
-        let many: Vec<ChannelUse> = (0..16).map(|i| u(&format!("C{i:02}"), &format!("c{i:02}"), "dock", true, Some(0), None)).collect();
-        let out = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&many, "dock"));
-        let tables: Vec<&str> = out.split("\n\n").skip(1).collect();
-        let rows = |t: &str| t.lines().count() - 2;
-        assert_eq!(tables.iter().map(|t| rows(t)).collect::<Vec<_>>(), vec![7, 7, 2], "{out}");
-        assert!(tables.iter().all(|t| t.starts_with("| Channel | Machine | Path | Account | Active Session |\n|---|")), "{out}");
-        assert!(tables[1].contains("<#C07>") && tables[2].ends_with("| <#C15> | :large_green_circle: `dock` | `/w/c15` | `default` | 0 |"), "{out}");
+        // The same table in a Japanese thread: only the line above it changes
+        let ja = crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock", Some("/home/alice")));
+        assert_eq!(ja.replacen("**チャンネル** — 4", "**Channels** — 4", 1), out);
+        // A Japanese channel name takes two columns a character: the next column still lines up
+        let named = vec![u("C5", "開発", "dock", true, Some(1), None), u("C6", "ops", "dock", true, Some(0), None)];
+        let out = channels_list(&named, "dock", None);
+        let at = |line: &str| line.find("dock").unwrap();
+        let lines: Vec<&str> = out.lines().filter(|l| l.contains("dock")).collect();
+        assert_eq!(shown_width(&lines[0][..at(lines[0])]), shown_width(&lines[1][..at(lines[1])]), "{out}");
     }
 
-    /// The owner's home is shortened to `~` on every kind of machine; other folders stay.
+    /// Only the gateway's own home is written as `~`; any other folder stays as it is.
     #[test]
-    fn a_home_folder_is_shortened() {
-        assert_eq!(short_path("/home/takashi/dev/app"), "~/dev/app");
-        assert_eq!(short_path("/home/takashi"), "~");
-        assert_eq!(short_path("/Users/alice/dev"), "~/dev");
-        assert_eq!(short_path("/root/pve-lan"), "~/pve-lan");
-        assert_eq!(short_path("C:\\Users\\alice\\dev\\x"), "~\\dev\\x");
-        assert_eq!(short_path("c:\\users\\alice"), "~");
-        assert_eq!(short_path("/mnt/dev/agentgw"), "/mnt/dev/agentgw");
-        assert_eq!(short_path("/rootless"), "/rootless");
+    fn the_gateways_home_is_written_as_a_tilde() {
+        assert_eq!(home_as_tilde("/home/alice/dev/app", Some("/home/alice")), "~/dev/app");
+        assert_eq!(home_as_tilde("/home/alice", Some("/home/alice/")), "~");
+        assert_eq!(home_as_tilde("/home/alicex/app", Some("/home/alice")), "/home/alicex/app");
+        assert_eq!(home_as_tilde("/mnt/dev/agentgw", Some("/home/alice")), "/mnt/dev/agentgw");
+        assert_eq!(home_as_tilde("/home/alice/app", None), "/home/alice/app");
     }
 
     /// Only conversations whose process runs are counted, per channel and per account; a thread

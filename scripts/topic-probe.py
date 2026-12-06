@@ -83,6 +83,11 @@ elif mode == "rows":
             print("table:", len(rows), "rows (with the header),", len(rows[0]) if rows else 0, "columns")
             print("last row:", " | ".join(cell(c) for c in rows[-1]))
             print("longest cell:", max((len(cell(c)) for row in rows for c in row), default=0), "characters")
+        elif b.get("type") == "rich_text":
+            # The text as Slack keeps it, a code block between ``` lines
+            for e in b.get("elements", []):
+                text = "".join(x.get("text", "") for x in e.get("elements", []))
+                print("```\n" + text + "\n```" if e.get("type") == "rich_text_preformatted" else text)
         else:
             print(b.get("type"))
 elif mode == "post-md":
