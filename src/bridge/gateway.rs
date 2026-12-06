@@ -14654,6 +14654,57 @@ mod ask_tests {
         assert!(!rewritten.contains("。。"), "one full stop: {rewritten}");
     }
 
+    /// The Owner's notice names the place and the purpose, for a tool's prompt (Read of a file
+    /// outside the work folder) and for a confirmation found on the screen, in Japanese and in
+    /// English. Printed whole (`--nocapture`) as the copy of what the Owner would read (OPS-147).
+    #[tokio::test]
+    async fn the_owners_notice_names_the_place_for_a_read_and_a_screen() {
+        use crate::bridge::perm_class::Class;
+        for (lang, ts) in [(crate::i18n::Lang::Ja, "8.21"), (crate::i18n::Lang::En, "8.22")] {
+            let (r, thread, _) = perm_rig_from(&format!("place-{ts}"), "on", Ok("x".into()), ts).await;
+            crate::bridge::thread_lang::set("C1", ts, lang);
+            // A tool's prompt: Read of a file outside the work folder
+            let mut f = perm_ask(&thread, "p1", "/mnt/dev/3dm-ms365/out/before.png", Class::Owner);
+            if let link::LinkFrame::PermAsk { tool, input, .. } = &mut f {
+                *tool = "Read".into();
+                *input = serde_json::json!({"file_path": "/mnt/dev/3dm-ms365/out/before.png", "description": "Compare the before and after screenshots"});
+            }
+            r.fleet.on_machine_frame("parent", f).await;
+            r.fleet.answer_permission("parent", "C1", ts, "p1", false, true, "outside my work folder").await.unwrap();
+            // A confirmation found on the screen, with the lines its modal shows
+            let first = "Reads outside the working directories are blocked (permissions.blockReadsOutsideWorkingDirectories). Add the directory with /add-dir, or remove that setting.";
+            let mut s = perm_ask(&thread, "p2", first, Class::Owner);
+            if let link::LinkFrame::PermAsk { tool, input, .. } = &mut s {
+                *tool = String::new();
+                *input = serde_json::json!({"screen": ["Bash command", "Check the LSB name", "g=/etc/lsb-release; head -1 $g"]});
+            }
+            r.fleet.on_machine_frame("parent", s).await;
+            r.fleet.answer_permission("parent", "C1", ts, "p2", false, true, "a screen confirmation").await.unwrap();
+            let notices: Vec<String> = calls(&r.api).into_iter().filter(|c| c.starts_with(&format!("post_blocks C1 {ts} "))).collect();
+            assert_eq!(notices.len(), 2, "{:?}", calls(&r.api));
+            let book = r.fleet.perms.lock().unwrap();
+            for conf in ["p1", "p2"] {
+                let text = &book[conf].owner_notice.as_ref().expect("the Owner was asked").2;
+                eprintln!("===== OWNER NOTICE {lang:?} {conf} =====\n{text}\n===== END =====");
+            }
+            let read = &book["p1"].owner_notice.as_ref().unwrap().2;
+            let screen = &book["p2"].owner_notice.as_ref().unwrap().2;
+            match lang {
+                crate::i18n::Lang::Ja => {
+                    assert!(read.contains("許可すると読むファイル: `/mnt/dev/3dm-ms365/out/before.png`"), "{read}");
+                    assert!(read.contains("何のための作業か: Compare the before and after screenshots"), "{read}");
+                    assert!(screen.contains("しようとしていること(Claude Code の画面のまま):"), "{screen}");
+                    assert!(screen.contains("`g=/etc/lsb-release; head -1 $g`"), "{screen}");
+                }
+                _ => {
+                    assert!(read.contains("If you allow, it reads the file: `/mnt/dev/3dm-ms365/out/before.png`"), "{read}");
+                    assert!(screen.contains("What it wants to do (as Claude Code's screen shows it):"), "{screen}");
+                    assert!(screen.contains("`g=/etc/lsb-release; head -1 $g`"), "{screen}");
+                }
+            }
+        }
+    }
+
     /// The stop of 2026-12-04 22:34 JST: scratch work with a here-document. It goes to the asking
     /// agent, with what it is for and the whole command; the Owner hears nothing unless it waits 3 minutes.
     #[tokio::test]
