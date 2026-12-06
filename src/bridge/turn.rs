@@ -2305,9 +2305,24 @@ impl Bridge {
                  awaiting click"
             ),
         );
+        // **One prompt, one question.** Claude Code shows its modal while this hook waits, so a
+        // delivery refused by it a moment earlier posted the screen's rows as a second question for
+        // the same call, and the asking thread was told twice (2026-12-06). This prompt is the one
+        // to answer: the screen's goes, here and at the gateway. **Never weaker than it**: the
+        // screen may have been Claude Code's own safety check, which is the Owner's
+        let screen_floor = self.lead_confs.get(&thread_ts).filter(|c| c.tool.is_empty()).map(|c| c.class);
+        let screen_ones: Vec<String> = self
+            .dialog_pending
+            .iter()
+            .filter(|(_, p)| p.thread_ts == thread_ts && p.questions.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in screen_ones {
+            self.retire_dialog_prompt(&id, &ctx).await;
+        }
         let tool_use_id = ev.payload["tool_use_id"].as_str().unwrap_or_default().to_string();
         let cwd = ev.payload["cwd"].as_str().unwrap_or_default().to_string();
-        self.perm_to_gateway(&req_id, &channel, &thread_ts, &prompt_ts, &tool, &input, &tool_use_id, &cwd);
+        self.perm_to_gateway(&req_id, &channel, &thread_ts, &prompt_ts, &tool, &input, &tool_use_id, &cwd, screen_floor);
         // From here the agent is silent waiting for a person. Stop the watch
         self.suspend_stall_for_perm(&ThreadKey::new(&channel, &thread_ts));
         self.remember_perm_prompt(&thread_ts, &prompt_ts);
@@ -2750,12 +2765,20 @@ impl Bridge {
         input: &serde_json::Value,
         tool_use_id: &str,
         cwd: &str,
+        floor: Option<crate::bridge::perm_class::Class>,
     ) {
+        use crate::bridge::perm_class::{Class, Verdict};
         if !self.is_asked(thread_ts) {
             return;
         }
         let place = self.perm_place(channel, thread_ts, cwd);
-        let v = crate::bridge::perm_class::classify(tool, input, &place);
+        let mut v = crate::bridge::perm_class::classify(tool, input, &place);
+        if floor == Some(Class::Owner) && v.class == Class::Lead {
+            v = crate::i18n::with(crate::i18n::Lang::En, || Verdict {
+                class: Class::Owner,
+                why: "Claude Code's own check of this call was on the screen".into(),
+            });
+        }
         // Marked told, so the same stop seen again on the screen is not news
         let key = ThreadKey::new(channel, thread_ts);
         if let Ok(mut b) = self.activity.lock() {
@@ -2856,6 +2879,11 @@ impl Bridge {
         let shown_now = if tool.is_empty() { n_what_for_activity.clone() } else { perm_shown(input) };
         let record = serde_json::json!({"confirmation_id": conf_id, "command": shown_now, "class": v.class, "why": v_why_for_activity});
         self.note_activity(|b, now| b.permission(&key, Some(record), now));
+        // One prompt per thread at the gateway too: one it held for this thread is over (left
+        // open, it was passed up later and answered in vain)
+        if let Some(old) = self.lead_confs.get(thread_ts).filter(|c| c.id != conf_id).cloned() {
+            self.send_perm_closed(&old, thread_ts, "", "superseded");
+        }
         self.lead_confs.insert(
             thread_ts.to_string(),
             LeadConf {
