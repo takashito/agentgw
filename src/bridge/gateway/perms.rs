@@ -555,7 +555,16 @@ impl Fleet {
                 }
             }
         } else {
-            about.push_str(&format!("Tool: {}\nWhat it runs: {}\n", p.tool, p.shown));
+            // Said for what the call does to it, as the Owner's notice says it: a file it reads or
+            // writes is not "what runs"
+            let what = match p.tool.as_str() {
+                "Read" => "The file it reads",
+                "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "The file it writes to",
+                "Grep" | "Glob" | "LS" => "Where it looks",
+                "WebFetch" => "The URL it opens",
+                _ => "What it runs",
+            };
+            about.push_str(&format!("Tool: {}\n{what}: {}\n", p.tool, p.shown));
         }
         if let Some(form) = perm_class::unreadable_form(&p.tool, &p.input) {
             let whole = whole_command(&p.input).unwrap_or_default();
