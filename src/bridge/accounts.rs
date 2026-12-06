@@ -450,18 +450,7 @@ impl Bridge {
             self.accounts.map.insert(channel.to_string(), serde_json::json!({"name": name, "from": "", "from_name": "", "channel_name": channel, "machine": self.machine_name}));
         }
         let running = self.switch_channel_threads(channel, name);
-        let who = if email.is_empty() { format!("`{name}`") } else { format!("`{name}` ({email})") };
-        let mut text = if running == 0 {
-            crate::t!(
-                "This channel now uses {who}. New conversations start on it.",
-                "このチャンネルは、これから {who} で動きます。新しい会話から、このアカウントになります。"
-            )
-        } else {
-            crate::t!(
-                "This channel now uses {who}. Its running conversations restart on it, keeping what was said: each one stops once it has finished what it is doing, and carries on on {who} with the next message.",
-                "このチャンネルの会話を、{who} で起動し直します。動いている会話は、今の返事が終わったところで止め、次に書いた時に、続きから {who} で動きます。"
-            )
-        };
+        let mut text = switched_text(name, &email, running);
         if answer["role"].as_str() == Some("lead")
             && let Some(team) = answer["team"].as_str().filter(|t| !t.is_empty())
         {
@@ -687,6 +676,22 @@ pub(super) fn usage_summary(rows: &[crate::agent::UsageRow], now: u64) -> (Strin
     (text, square.repeat(filled) + &"⬜".repeat(10 - filled), !full.is_empty())
 }
 
+/// The answer to `account <name>`: `running` = how many conversations of the channel restart on it.
+pub(crate) fn switched_text(name: &str, email: &str, running: usize) -> String {
+    let who = if email.is_empty() { format!("`{name}`") } else { format!("`{name}` ({email})") };
+    if running == 0 {
+        crate::t!(
+            "This channel now uses {who}. New conversations start on it.",
+            "このチャンネルは、これから {who} で動きます。新しい会話から、このアカウントになります。"
+        )
+    } else {
+        crate::t!(
+            "This channel now uses {who}. Its running conversations restart on it, keeping what was said: each one stops once it has finished what it is doing, and carries on on {who} with the next message.",
+            "このチャンネルの会話を、{who} で起動し直します。動いている会話は、今の返事が終わったところで止め、次に書いた時に、続きから {who} で動きます。"
+        )
+    }
+}
+
 /// Every text these accounts post that cannot be made on the spot, with where it appears: printed
 /// by `show_the_account_texts` for review.
 #[cfg(test)]
@@ -699,6 +704,7 @@ pub(crate) fn sample_texts() -> Vec<(&'static str, String)> {
         ("T1 login (thread)", login_url_text("dock", Some("default"), "https://claude.ai/oauth/authorize?…")),
         ("T2 signed in, default (thread)", signed_in_text("dock", "default", "tito@puramatrix.com")),
         ("T2 signed in, 3dm-jp (thread)", signed_in_text("dock", "3dm-jp", "tito@3d-matrix.co.jp")),
+        ("T4 account <name>, conversations running (thread)", switched_text("3dm-eu", "tito@puramatrix.com", 2)),
         ("T3 already signed in (thread)", already_signed_in_text("dock", "3dm-jp", "tito@3d-matrix.co.jp")),
         ("T7 no such account (thread)", no_such_account_text("dock", "3dm-us")),
         ("T8 not signed in (thread)", not_signed_in_text("dock", "3dm-jp")),

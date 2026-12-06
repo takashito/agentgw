@@ -1072,6 +1072,30 @@ impl Bridge {
             Cmd::Schedules | Cmd::SchedulesOf(_) => {
                 ctx.info("bridge", &format!("slack-events: schedules command msg={}", msg.ts));
                 let label = if let Cmd::SchedulesOf(l) = &cmd { l.clone() } else { String::new() };
+                // A word no scheduled task carries as a label is a sentence for the agent
+                // ("schedules を見せて"), not a label to answer "none" about
+                if !label.is_empty()
+                    && let Some(ask) = self.accounts.ask.clone()
+                {
+                    let got = ask
+                        .ask_within(
+                            |req_id| crate::bridge::gateway::link::LinkFrame::Schedule {
+                                req_id,
+                                from_channel: msg.channel.clone(),
+                                from_thread: root_ts.to_string(),
+                                action: "list".into(),
+                                args: serde_json::json!({ "label": label }),
+                            },
+                            std::time::Duration::from_secs(5),
+                        )
+                        .await;
+                    if let Ok(v) = &got
+                        && v["tasks"].as_array().is_some_and(|t| t.is_empty())
+                    {
+                        ctx.info("bridge", &format!("schedules: no task has the label {label:?}; to the agent"));
+                        return false;
+                    }
+                }
                 if !self.ask_the_gateway(
                     crate::bridge::gateway::link::LinkFrame::Schedules {
                         channel: msg.channel.clone(),

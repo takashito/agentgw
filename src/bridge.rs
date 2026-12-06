@@ -7941,6 +7941,62 @@ mod tests {
         }
     }
 
+    /// A gateway that answers `schedule_list` with the given tasks for any label, and posts nothing.
+    fn gateway_with_tasks(b: &mut Bridge, tasks: serde_json::Value) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ask = crate::bridge::machine::GatewayAsk::new(tx.clone());
+        b.accounts.ask = Some(ask.clone());
+        b.ask_gateway = Some(tx);
+        tokio::spawn(async move {
+            while let Some(f) = rx.recv().await {
+                if let crate::bridge::gateway::link::LinkFrame::Schedule { req_id, .. } = f {
+                    ask.answer(&req_id, Ok(serde_json::json!({ "tasks": tasks.clone() })));
+                }
+            }
+        });
+    }
+
+    /// `schedules を見せて` is a sentence for the agent: no scheduled task has that word as a label,
+    /// so it is not answered with "no tasks have this label" (Lead, 2026-12-06).
+    #[tokio::test]
+    async fn schedules_with_a_word_no_task_carries_goes_to_the_agent() {
+        let (d, slack, agent, _clock) = flow_deps("schedules-sentence");
+        let (mut b, _fx) = Bridge::for_test(d);
+        gateway_with_tasks(&mut b, serde_json::json!([]));
+        b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> schedules を見せて")).await;
+        settle().await;
+        assert_eq!(agent.spawned.lock().unwrap().len(), 1, "handed to an agent");
+        assert!(!slack.calls().iter().any(|c| c.contains("定期タスク")), "{:?}", slack.calls());
+    }
+
+    /// A label some task carries is still the command: the gateway posts that label's list.
+    #[tokio::test]
+    async fn schedules_with_a_known_label_asks_the_gateway() {
+        let (d, _slack, agent, _clock) = flow_deps("schedules-label");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ask = crate::bridge::machine::GatewayAsk::new(tx.clone());
+        b.accounts.ask = Some(ask.clone());
+        b.ask_gateway = Some(tx);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        tokio::spawn(async move {
+            while let Some(f) = rx.recv().await {
+                match f {
+                    crate::bridge::gateway::link::LinkFrame::Schedule { req_id, .. } => {
+                        ask.answer(&req_id, Ok(serde_json::json!({ "tasks": [{"task_id": "S1", "labels": ["followup"]}] })))
+                    }
+                    crate::bridge::gateway::link::LinkFrame::Schedules { label, .. } => s.lock().unwrap().push(label),
+                    _ => {}
+                }
+            }
+        });
+        b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> schedules followup")).await;
+        settle().await;
+        assert_eq!(agent.spawned.lock().unwrap().len(), 0, "not handed to an agent");
+        assert_eq!(*seen.lock().unwrap(), vec!["followup".to_string()]);
+    }
+
     /// `pwd ~/…` is stored as the absolute path on this machine (no shell ever expands `~` later).
     #[tokio::test]
     async fn pwd_expands_the_home_directory() {
