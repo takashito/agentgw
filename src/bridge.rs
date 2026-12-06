@@ -1273,6 +1273,9 @@ impl Bridge {
         }
         // Whether the link to the gateway is up right now; the link itself keeps it current
         let link_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Proof of work for the supervisor and `status`, and the watchdog on the main loop (`alive`)
+        crate::alive::spawn_writer(dir.clone(), up_is_linked.then(|| link_up.clone()));
+        crate::alive::spawn_watchdog();
         let uplink: machine::Uplink = Arc::new(tokio::sync::Mutex::new(up_rx));
         // Tool calls that need the gateway's answer. Only where there is a gateway to ask: this Bridge
         // is one (it accepts machines) or is linked to one
@@ -1801,6 +1804,7 @@ impl Bridge {
                     thread_lang::scoped_key(key.as_ref(), b.on_perm_click(c)).await
                 }
                 _ = flush.tick() => {
+                    crate::alive::loop_turned();
                     // **Every branch of this loop is one task.** While a step here runs, inbound
                     // messages, hooks and dispositions all wait — and most steps log nothing when
                     // they succeed, so a slow one is invisible. Any step over the budget names

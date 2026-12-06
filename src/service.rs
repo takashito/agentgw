@@ -370,7 +370,17 @@ impl Service {
             return -1;
         };
         match Self::status_line(mac, &String::from_utf8_lossy(&o.stdout)) {
-            Some(line) => println!("{line}"),
+            // A process that is there is not one that works: say so instead of "running"
+            Some(line) => match Self::service_pid() {
+                Some(pid) => {
+                    let text = crate::alive::status_for(&crate::state_dir::StateDir::resolve(), pid);
+                    println!("{}", text.instead.unwrap_or(line));
+                    for l in text.lines {
+                        println!("{l}");
+                    }
+                }
+                None => println!("{line}"),
+            },
             // Whether the definition file exists can be checked, so check instead of guessing
             None if job.exists() => println!("{}", crate::t!("Service: stopped", "サービス: 止まっています")),
             None => println!("{}", crate::t!("Service: not installed", "サービス: install していません")),
@@ -589,6 +599,28 @@ impl Service {
         }
     }
 
+    /// After a restart: **done when a new `serve` reports itself working** (`alive.json`), not when
+    /// the old one is gone. When none does, say what to look at next.
+    fn came_back(old: Option<u32>) -> i32 {
+        let dir = crate::state_dir::StateDir::resolve();
+        if crate::alive::wait_for_new(&dir, old, 45_000).is_some() {
+            Self::say(&crate::t!("  Restarted.", "  再起動しました。"));
+            return 0;
+        }
+        let (manager, how) = if cfg!(target_os = "macos") {
+            ("launchd", format!("launchctl kickstart -k gui/{}/{}", Self::uid(), Self::label()))
+        } else {
+            ("systemd", format!("systemctl --user restart {}", Self::unit()))
+        };
+        let log = dir.join("plugin-debug.log");
+        let log = log.display();
+        eprintln!("{}", crate::t!(
+            "  agentgw did not come back within 45 seconds. Next:\n    1. See why in the last lines of {log}\n    2. Ask {manager} directly: {how}",
+            "  45 秒待っても agentgw が戻ってきません。次の順に見てください:\n    1. 理由は {log} の最後の行にあります\n    2. {manager} に直接頼む: {how}"
+        ));
+        1
+    }
+
     /// Send SIGUSR1 and wait for it to exit. If it takes too long, fall back to the service manager's forced restart
     fn graceful_restart(mac: bool, job: &Path) -> i32 {
         let force = |why: &str| -> i32 {
@@ -614,7 +646,8 @@ impl Service {
             }
         };
         let Some(pid) = Self::service_pid() else {
-            return force(&crate::t!("agentgw isn't running", "agentgw が動いていません"));
+            let rc = force(&crate::t!("agentgw isn't running", "agentgw が動いていません"));
+            return if rc == 0 { Self::came_back(None) } else { rc };
         };
         // **Agents are not shut down.** Only shutdown and logout do that; a maintenance restart
         // keeps the pool as is (the successor picks it back up by name from pools.json). This
@@ -637,11 +670,11 @@ impl Service {
                 waited,
                 GRACEFUL_RESTART_TIMEOUT_MS,
             ) {
-                RestartStep::Gone => {
-                    Self::say(&crate::t!("  Restarted.", "  再起動しました。"));
-                    return 0;
+                RestartStep::Gone => return Self::came_back(Some(pid)),
+                RestartStep::Force(why) => {
+                    let rc = force(&why);
+                    return if rc == 0 { Self::came_back(Some(pid)) } else { rc };
                 }
-                RestartStep::Force(why) => return force(&why),
                 RestartStep::KeepWaiting => {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                     waited += 250;

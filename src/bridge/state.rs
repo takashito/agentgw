@@ -981,6 +981,11 @@ pub struct LocalBuilds {
     /// not here (one put on that machine alone, to try it) is left as it is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub past: Vec<String>,
+    /// **A build tried on some machines only** (`update local --only`), when the gateway is one of
+    /// them. The build above stays the fleet's: machines that come back are brought to it, not to
+    /// the one being tried (see `Fleet::fleet_build`). Cleared by the next full rollout.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trial: String,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -1015,6 +1020,9 @@ pub struct Rollout {
     /// Only changes the words people see.
     #[serde(rename = "catchUp", default, skip_serializing_if = "std::ops::Not::not")]
     pub catch_up: bool,
+    /// `update local --only`: the machines it goes to, besides the gateway. Empty = every machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }

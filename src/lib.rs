@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod agent;
+pub mod alive;
 pub mod bridge;
 pub mod build_label;
 pub mod cli;

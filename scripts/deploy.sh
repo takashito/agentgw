@@ -6,6 +6,8 @@
 #   scripts/deploy.sh --build    # build for every platform (`cargo dist`) first
 #   scripts/deploy.sh --check    # check only
 #   scripts/deploy.sh --force    # deploy even if commits would be dropped (says which)
+#   scripts/deploy.sh --only 3dwin,pve   # the gateway and these machines only, to try a build
+#                                        # (machines that reconnect later still get the fleet's build)
 #
 # Run it as it is, from the checkout: no `timeout`, `env`, `export` or `cd` in front, and nothing
 # joined with `&&` or `|`. The build and the time limits are in here, so the command stays one an
@@ -15,14 +17,17 @@
 # everything on main and in the running build, and it doesn't start agents with --strict-mcp-config.
 set -euo pipefail
 
-check_only=0 force=0 build=0
-for arg in "$@"; do
-  case "$arg" in
+check_only=0 force=0 build=0 only=""
+while [ $# -gt 0 ]; do
+  case "$1" in
     --build) build=1 ;;
     --check) check_only=1 ;;
     --force) force=1 ;;
-    *) echo "unknown argument: $arg" >&2; exit 2 ;;
+    --only) shift; only="${1:-}"; [ -n "$only" ] || { echo "--only needs machine names" >&2; exit 2; } ;;
+    --only=*) only="${1#--only=}" ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
+  shift
 done
 
 cd "$(git rev-parse --show-toplevel)"
@@ -44,4 +49,7 @@ if ! scripts/preflight.sh $pre; then
   echo "not deploying"; exit 1
 fi
 [ $check_only -eq 0 ] || exit 0
+if [ -n "$only" ]; then
+  exec timeout 600 "$bin" update local --only "$only"
+fi
 exec timeout 600 "$bin" update local

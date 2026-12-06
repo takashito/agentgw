@@ -26,7 +26,9 @@ struct Spec {
 
 fn spec(cmd: &str) -> Option<Spec> {
     let (flags, valued): (&[&str], &[&str]) = match cmd {
-        "serve" | "start" | "restart" | "shutdown" | "uninstall" | "update" => (&[], &[]),
+        "serve" | "start" | "restart" | "shutdown" | "uninstall" => (&[], &[]),
+        // `update local --only <machines>`: try a build on some machines only
+        "update" => (&[], &["--only"]),
         "install" => (&["--no-restart-hint"], &[]),
         "status" => (&["--raw"], &[]),
         "supervise" => (&[], &["--state-dir"]),
@@ -77,14 +79,18 @@ fn usage(cmd: &str) -> String {
              --raw   サービス管理の出力をそのまま出す"
         ),
         "update" => crate::t!(
-            "Usage: agentgw update [<version> | local]\n  \
+            "Usage: agentgw update [<version> | local [--only <machines>]]\n  \
              Update the gateway, then every machine one at a time.\n  \
              <version>   a named release such as v0.75.0 (the only way to go down)\n  \
-             local       this folder's `cargo dist` build instead of a release",
-            "使い方: agentgw update [<版> | local]\n  \
+             local       this folder's `cargo dist` build instead of a release\n  \
+             --only      with local: the gateway and these machines only (comma-separated), to try a build.\n              \
+             Machines that reconnect later still get the fleet's build, not this one",
+            "使い方: agentgw update [<版> | local [--only <マシン>]]\n  \
              ゲートウェイ、次に各マシンを1台ずつ上げます。\n  \
              <版>    v0.75.0 のように名指しした release(下げられるのはこのときだけ)\n  \
-             local   release の代わりに、このフォルダで cargo dist した物"
+             local   release の代わりに、このフォルダで cargo dist した物\n  \
+             --only  local と一緒に: ゲートウェイと、ここに並べたマシン(カンマ区切り)だけに入れる(試すため)。\n          \
+             後でつながったマシンには、この版ではなく、全体の版が入ります"
         ),
         "link" => crate::t!(
             "Usage: agentgw link [--name <name>] [<connection string> | -]\n  \

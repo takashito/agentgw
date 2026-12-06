@@ -3010,6 +3010,33 @@ impl CatchUp {
     }
 }
 
+/// The machines of `update local --only a,b` (or `--only=a,b`, or `--only a --only b`). Empty = all.
+pub fn only_of(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let list = match a.strip_prefix("--only=") {
+            Some(v) => v.to_string(),
+            None if a == "--only" => it.next().cloned().unwrap_or_default(),
+            None => continue,
+        };
+        for m in list.split(',').map(str::trim).filter(|m| !m.is_empty()) {
+            if !out.iter().any(|x| x == m) {
+                out.push(m.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// See [`Fleet::fleet_build`]: `my_build` unless the last `update local` is a trial of `my_build`.
+pub fn fleet_build_of(last: Option<&crate::bridge::state::LocalBuilds>, my_build: &str) -> String {
+    match last {
+        Some(l) if !l.trial.is_empty() && l.trial == my_build && !l.build.is_empty() => l.build.clone(),
+        _ => my_build.to_string(),
+    }
+}
+
 /// Whether a machine on `version` / `build` is behind a gateway on `mine` / `my_build`: an older
 /// version, or the same version on a build the fleet ran before (`past`). **A build of the same
 /// version the fleet never ran is left alone** — someone put it on that machine to try it, and it
@@ -3206,6 +3233,12 @@ impl Fleet {
         let past = past_builds(last.as_ref().map_or(&[][..], |l| &l.past[..]), r);
         let keep: Option<LocalBuilds> = match (r.catch_up, r.source == Rollout::LOCAL) {
             (true, _) => last.clone(),
+            // Tried on some machines only: the fleet's build, its files and its past stay as they
+            // were — machines that come back still go to that one (see `fleet_build`)
+            (false, true) if !r.only.is_empty() => Some(LocalBuilds {
+                trial: r.build.clone(),
+                ..last.clone().unwrap_or_default()
+            }),
             (false, true) => Some(LocalBuilds { build: r.build.clone(), files: r.files.clone(), past, ..Default::default() }),
             (false, false) => Some(LocalBuilds { past, ..Default::default() }),
         };
@@ -4696,6 +4729,8 @@ impl Fleet {
             .cloned()
             .chain(self.links.connected())
             .filter(|id| id != &self.self_id)
+            // `update local --only`: the machines named, no other
+            .filter(|id| r.only.is_empty() || r.only.contains(id))
             .collect();
         ids.sort();
         ids.dedup();
@@ -4737,6 +4772,19 @@ impl Fleet {
         .await;
     }
 
+    /// The build machines that come back are brought to: the gateway's own, **unless the gateway is
+    /// trying a build on some machines only** (`update local --only`) — then the fleet's build from
+    /// before the trial, so a trial never spreads to a machine nobody named.
+    fn fleet_build(&self) -> String {
+        let access = self.access();
+        // While the trial itself is going, it is not written down as one yet
+        let trying = access.update.as_ref().is_some_and(|r| !r.only.is_empty() && r.build == crate::build_label::LABEL);
+        match (trying, access.last_local.as_ref()) {
+            (true, Some(l)) if !l.build.is_empty() => l.build.clone(),
+            _ => fleet_build_of(access.last_local.as_ref(), crate::build_label::LABEL),
+        }
+    }
+
     /// Bring one machine that came back behind the gateway up to the gateway's version (see
     /// [`CatchUp`]). A rollout of that machine alone: the gateway is not in it, so a gateway on a
     /// local build is never sent to the release, and the machines already there are not restarted.
@@ -4744,7 +4792,9 @@ impl Fleet {
         let Some(home) = self.home() else {
             return;
         };
-        let (mine, my_build) = (env!("CARGO_PKG_VERSION"), crate::build_label::LABEL);
+        let mine = env!("CARGO_PKG_VERSION");
+        let fleet = self.fleet_build();
+        let my_build = fleet.as_str();
         let past = self.access().last_local.map(|l| l.past).unwrap_or_default();
         let Some((id, from)) = self.catch_up.next(mine, my_build, &past, &self.links.connected()) else {
             return;
@@ -4775,7 +4825,9 @@ impl Fleet {
     /// version and the release says no build). `None` = nothing to hand out.
     async fn catch_up_rollout(&self, id: &str, from: &str) -> Option<crate::bridge::state::Rollout> {
         use crate::bridge::state::{Rollout, RolloutStep};
-        let (mine, my_build) = (env!("CARGO_PKG_VERSION"), crate::build_label::LABEL);
+        let mine = env!("CARGO_PKG_VERSION");
+        let fleet = self.fleet_build();
+        let my_build = fleet.as_str();
         let machines = vec![RolloutStep::new(id, from)];
         if let Some(l) = self.access().last_local.filter(|l| l.build == my_build) {
             return Some(Rollout {
@@ -7959,12 +8011,25 @@ async fn on_start_update_local(
     struct Ask {
         build: String,
         files: BTreeMap<String, String>,
+        #[serde(default)]
+        only: Vec<String>,
     }
     let Ok(ask) = serde_json::from_str::<Ask>(&body) else {
         return (StatusCode::BAD_REQUEST, "bad request").into_response();
     };
     if let Err(lines) = fleet.check_local(&ask.build, &ask.files) {
         return (StatusCode::BAD_REQUEST, lines.join("\n")).into_response();
+    }
+    // A name that is no machine would leave a trial going to nobody without a word
+    let known: Vec<String> = fleet.access().machines.keys().cloned().chain(fleet.links.connected()).collect();
+    let unknown: Vec<&String> = ask.only.iter().filter(|m| !known.contains(m)).collect();
+    if !unknown.is_empty() {
+        let names = unknown.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(", ");
+        return (
+            StatusCode::BAD_REQUEST,
+            crate::t!("No such machine: {names}", "そのマシンはありません: {names}"),
+        )
+            .into_response();
     }
     // Another rollout is still going: say so to the caller, not only in the notice channel
     if let Some(on) = fleet.access().update {
@@ -7980,6 +8045,7 @@ async fn on_start_update_local(
         target: crate::build_label::version_of_label(&ask.build).to_string(),
         build: ask.build,
         files: ask.files,
+        only: ask.only,
         ..Default::default()
     };
     tokio::spawn(async move { fleet.begin_rollout(&home, "", r).await });
@@ -8126,6 +8192,9 @@ async fn serve_children_on(fleet: Arc<Fleet>, listener: tokio::net::TcpListener)
         .route("/status", get(on_status))
         .route("/update", axum::routing::post(on_start_update))
         .route("/update/local", axum::routing::post(on_start_update_local))
+        // Lets `update local --only` tell a gateway that reads `only` from one that would ignore it
+        // and hand the build to every machine
+        .route("/update/local/only", axum::routing::get(|| async { "yes" }))
         .route("/admin", axum::routing::post(admin::on_admin))
         .route("/notify", axum::routing::post(notify::on_notify))
         // **No size limit**: the body streams to disk, so axum's 2MB guard for bodies read into memory
@@ -8509,7 +8578,8 @@ impl Cli {
     /// `agentgw update [version]`: ask the running gateway to start one.
     pub async fn update(dir: &StateDir, args: &[String]) -> i32 {
         if args.first().map(String::as_str) == Some("local") {
-            return Self::update_local(dir).await;
+            let only = only_of(&args[1..]);
+            return Self::update_local(dir, &only).await;
         }
         let version = args.first().cloned().unwrap_or_default();
         let named = (!version.is_empty()).then_some(version.as_str());
@@ -8588,7 +8658,7 @@ impl Cli {
     /// machines, and for a machine that can't reach its gateway.
     /// `agentgw update local`: hand the `cargo dist` output in this folder to the gateway and every
     /// machine, without a release. Typed on a machine, the builds go up to the gateway first.
-    async fn update_local(dir: &StateDir) -> i32 {
+    async fn update_local(dir: &StateDir, only: &[String]) -> i32 {
         let here = std::env::current_dir().unwrap_or_default();
         let (label, builds) = match local_builds(&here) {
             Ok(b) => b,
@@ -8615,6 +8685,18 @@ impl Cli {
             );
             return 1;
         };
+        // `--only` must reach a gateway that reads it: an older one ignores it and hands the build
+        // to every machine. Ask before sending anything
+        if !only.is_empty() && !Self::reads_only(&base, &token).await {
+            eprintln!(
+                "{}",
+                crate::t!(
+                    "The running gateway does not know --only (it would hand the build to every machine). Nothing was sent. Put this build on the gateway first.",
+                    "動いているゲートウェイは --only を知りません(全部のマシンに配ってしまいます)。何も送っていません。先にゲートウェイにこのビルドを入れてください。"
+                )
+            );
+            return 1;
+        }
         let from = env.get("AGENTGW_BRIDGE_ID").cloned().unwrap_or_default();
         let mut files = BTreeMap::new();
         for (triple, bin) in &builds {
@@ -8641,7 +8723,11 @@ impl Cli {
                 }
             }
         }
-        let body = serde_json::json!({"build": label, "files": files}).to_string();
+        let body = match only.is_empty() {
+            true => serde_json::json!({"build": label, "files": files}),
+            false => serde_json::json!({"build": label, "files": files, "only": only}),
+        }
+        .to_string();
         let out = tokio::process::Command::new("curl")
             .args([
                 "-s",
@@ -8684,6 +8770,15 @@ impl Cli {
             );
             1
         }
+    }
+
+    /// Whether the gateway at `base` takes `update local --only` (see the `/update/local/only` route).
+    async fn reads_only(base: &str, token: &str) -> bool {
+        let out = tokio::process::Command::new("curl")
+            .args(["-s", "--max-time", "10", "-H", &format!("x-api-token: {token}"), &format!("{base}/update/local/only")])
+            .output()
+            .await;
+        out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes")
     }
 
     /// Watch the rollout of `label` in access.json until it is written off, printing each machine as
@@ -11849,6 +11944,94 @@ mod tests {
         let (status, body) = http(addr, "POST", "/update/local", &[("x-api-token", "s3cret")], ask(files).as_bytes()).await;
         assert!(status.contains("409"), "{status}");
         assert!(String::from_utf8_lossy(&body).contains("already under way"), "{}", String::from_utf8_lossy(&body));
+        let _ = std::fs::remove_dir_all(dir.path());
+    }
+
+    #[test]
+    fn only_reads_every_way_of_naming_machines() {
+        let v = |a: &[&str]| only_of(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(v(&[]), Vec::<String>::new());
+        assert_eq!(v(&["--only", "3dwin"]), ["3dwin"]);
+        assert_eq!(v(&["--only=3dwin,pve"]), ["3dwin", "pve"]);
+        assert_eq!(v(&["--only", "3dwin", "--only", "pve,3dwin"]), ["3dwin", "pve"]);
+    }
+
+    #[test]
+    fn a_trial_does_not_move_where_machines_that_come_back_go() {
+        use crate::bridge::state::LocalBuilds;
+        let fleet = LocalBuilds { build: "0.81.0+aaa".into(), ..Default::default() };
+        // No trial: the gateway's own build, as before
+        assert_eq!(fleet_build_of(Some(&fleet), "0.81.0+bbb"), "0.81.0+bbb");
+        assert_eq!(fleet_build_of(None, "0.81.0+bbb"), "0.81.0+bbb");
+        // The gateway runs the build being tried: machines that come back go to the fleet's
+        let trial = LocalBuilds { trial: "0.81.0+bbb".into(), ..fleet.clone() };
+        assert_eq!(fleet_build_of(Some(&trial), "0.81.0+bbb"), "0.81.0+aaa");
+        // The gateway has since moved on from the trial (a full deploy or a release): its own again
+        assert_eq!(fleet_build_of(Some(&trial), "0.81.0+ccc"), "0.81.0+ccc");
+    }
+
+    /// `update local --only`: the gateway and the machines named, no other; and when it is over the
+    /// fleet's build, its files and its past stay as they were, with the trial noted beside them.
+    #[tokio::test]
+    async fn update_local_only_goes_to_the_machines_named() {
+        use crate::bridge::state::{LocalBuilds, Rollout, RolloutStep};
+        let (fleet, dir, addr) = a_fleet_serving("update-only").await;
+        fleet.edit_access(|a| a.home_channel = Some("C_HOME".into())).await;
+        let me = crate::setup::update::this_triple().unwrap().to_string();
+        let kept = LocalBuilds { build: "0.65.0+old".into(), past: vec!["0.65.0+older".into()], files: [(me.clone(), "f-old".to_string())].into(), ..Default::default() };
+        fleet
+            .edit_access(|a| {
+                for m in ["pve", "win"] {
+                    a.machines.insert(m.into(), crate::bridge::state::Link { triple: me.clone(), ..Default::default() });
+                }
+                a.last_local = Some(kept.clone());
+            })
+            .await;
+        let (_c1, _r1) = fleet.attach("pve").await;
+        let (_c2, _r2) = fleet.attach("win").await;
+        let head = crate::files::Head {
+            kind: crate::files::BUILD.into(),
+            meta: serde_json::json!({"triple": me, "build": "0.65.0+new"}),
+            sha256: crate::setup::update::sha256_hex(b"b"),
+            ..Default::default()
+        };
+        let body = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"b"))]);
+        let id = crate::files::Store::at(&dir).put(head, body).await.unwrap().id;
+        let ask = |only: serde_json::Value| serde_json::json!({"build": "0.65.0+new", "files": { me.clone(): id.clone() }, "only": only}).to_string();
+        // The gateway says it reads `only`
+        let (status, said) = http(addr, "GET", "/update/local/only", &[("x-api-token", "s3cret")], b"").await;
+        assert!(status.contains("200") && String::from_utf8_lossy(&said) == "yes", "{status}");
+        // A name that is no machine: refused, nothing started
+        let (status, said) = http(addr, "POST", "/update/local", &[("x-api-token", "s3cret")], ask(serde_json::json!(["nope"])).as_bytes()).await;
+        assert!(status.contains("400"), "{status}");
+        assert!(String::from_utf8_lossy(&said).contains("nope"));
+        assert!(Access::load(&dir).update.is_none());
+        let (status, _) = http(addr, "POST", "/update/local", &[("x-api-token", "s3cret")], ask(serde_json::json!(["win"])).as_bytes()).await;
+        assert!(status.contains("202"), "{status}");
+        let mut started: Option<Rollout> = None;
+        for _ in 0..50 {
+            started = Access::load(&dir).update;
+            if started.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let r = started.expect("a rollout was written down");
+        let ids: Vec<&str> = r.machines.iter().map(|m: &RolloutStep| m.id.as_str()).collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert!(ids.contains(&"win") && !ids.contains(&"pve"), "{ids:?}");
+        assert_eq!(r.only, ["win"]);
+        // Over: the fleet's build stays, the trial is noted
+        fleet.end_update(&r).await;
+        let after = Access::load(&dir).last_local.expect("kept");
+        assert_eq!((after.build.as_str(), after.trial.as_str()), ("0.65.0+old", "0.65.0+new"));
+        assert_eq!(after.files, kept.files);
+        assert_eq!(after.past, kept.past);
+        // The next full deploy clears the trial
+        let full = Rollout { source: Rollout::LOCAL.into(), build: "0.65.0+next".into(), target: "0.65.0".into(), ..Default::default() };
+        fleet.end_update(&full).await;
+        let after = Access::load(&dir).last_local.expect("kept");
+        assert_eq!((after.build.as_str(), after.trial.as_str()), ("0.65.0+next", ""));
         let _ = std::fs::remove_dir_all(dir.path());
     }
 

@@ -113,6 +113,50 @@ const SETTLE_BEFORE_ENTER: std::time::Duration = std::time::Duration::from_milli
 /// Tells one delivery's paste buffer from another's. Only uniqueness matters, so it never resets.
 static DELIVERY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The longest one tmux command may take. Every one of them answers in well under a second; one
+/// that does not is stuck, and **a caller waiting on it holds a thread of the async runtime** — the
+/// commands are run in place, not off it. Enough of them stuck at once and no task of the process
+/// runs at all: not the gateway link, not the MCP endpoint, not the request files.
+pub const TMUX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `Command::output`, but a child that has not finished within `limit` is killed (its whole tree
+/// on Windows) and the call returns an error instead of waiting for ever.
+pub fn output_within(cmd: &mut std::process::Command, limit: std::time::Duration) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // The pipes are read to the end by `wait_with_output` on its own thread, so a child that writes
+    // a lot cannot block on a full pipe while this one waits
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(out) => out,
+        Err(_) => {
+            kill_tree(pid);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("no answer within {}s — killed it (pid {pid})", limit.as_secs()),
+            ))
+        }
+    }
+}
+
+/// Kills a process and, on Windows, the processes it started.
+fn kill_tree(pid: u32) {
+    let mut kill = if cfg!(windows) {
+        let mut c = std::process::Command::new("taskkill");
+        c.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        c
+    } else {
+        let mut c = std::process::Command::new("kill");
+        c.args(["-9", &pid.to_string()]);
+        c
+    };
+    let _ = kill.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+}
+
 /// Injection point for running tmux. Tests use a fake, real runs the real thing.
 pub struct Tmux {
     #[allow(clippy::type_complexity)]
@@ -143,10 +187,7 @@ impl Tmux {
                         cmd.env("PATH", path);
                     }
                 }
-                let out = cmd
-                    .args(args)
-                    .output()
-                    .map_err(|e| format!("tmux {args:?}: {e}"))?;
+                let out = output_within(cmd.args(args), TMUX_TIMEOUT).map_err(|e| format!("tmux {args:?}: {e}"))?;
                 if !out.status.success() {
                     return Err(format!(
                         "tmux {args:?} failed: {}",
@@ -372,6 +413,24 @@ impl Tmux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_hangs_is_killed_at_the_limit() {
+        let started = std::time::Instant::now();
+        let err = output_within(std::process::Command::new("sleep").arg("30"), std::time::Duration::from_millis(300))
+            .expect_err("a 30-second sleep must not finish within 300ms");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_answers_gives_its_output() {
+        let out = output_within(std::process::Command::new("echo").arg("hi"), std::time::Duration::from_secs(10)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\n");
+    }
 
     fn recording() -> (std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>, Tmux) {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
