@@ -3262,7 +3262,17 @@ impl Fleet {
             rlog("error", &format!("could not save access.json: {e}"));
             return;
         }
-        let _ = self.reload.send(()).await;
+        self.nudge_reload();
+    }
+
+    /// Tell the Bridge access.json was written. **Never waits.** The Bridge only reads these once it
+    /// has finished starting, and a gateway that has just restarted takes up to half a minute to. A
+    /// waiting send held every link that arrived in that time before it was even registered — the
+    /// machine sat connected but missing, and the rollout that had restarted the gateway skipped it
+    /// as offline. A full queue already holds a reload, and a reload reads the file as it is then,
+    /// so this write is in it.
+    fn nudge_reload(&self) {
+        let _ = self.reload.try_send(());
     }
 
     /// Rewrite access.json and make the Bridge itself reread it.
@@ -3283,7 +3293,7 @@ impl Fleet {
             rlog("error", &format!("could not save access.json: {e}"));
             return;
         }
-        let _ = self.reload.send(()).await;
+        self.nudge_reload();
     }
 
     /// The `machines` list: the gateway first, then every machine it knows, with where it can be reached
@@ -12518,6 +12528,16 @@ mod ask_tests {
     }
 
     fn rig_as(dir: StateDir, api: Arc<FakeChat>, to_self: Sender<crate::bridge::machine::FromRelay>, self_id: &str) -> Rig {
+        rig_reloading(dir, api, to_self, self_id, tokio::sync::mpsc::channel(4).0)
+    }
+
+    fn rig_reloading(
+        dir: StateDir,
+        api: Arc<FakeChat>,
+        to_self: Sender<crate::bridge::machine::FromRelay>,
+        self_id: &str,
+        reload: Sender<()>,
+    ) -> Rig {
         let (msg_tx, msgs) = tokio::sync::mpsc::channel(8);
         let (remember, notes) = tokio::sync::mpsc::channel(32);
         let fleet = Arc::new(Fleet {
@@ -12536,7 +12556,7 @@ mod ask_tests {
             bot_user_id: Default::default(),
             msg_tx,
             click_tx: tokio::sync::mpsc::channel(4).0,
-            reload: tokio::sync::mpsc::channel(4).0,
+            reload,
             thread_routes: Default::default(),
             remember,
             to_self,
@@ -12567,6 +12587,33 @@ mod ask_tests {
 
     fn calls(api: &FakeChat) -> Vec<String> {
         api.calls.lock().unwrap().clone()
+    }
+
+    /// A gateway that has just restarted reads no reloads until it has finished starting (half a
+    /// minute on a real one). A link arriving then must still be registered at once — a waiting
+    /// send kept it out of the connection book, and the rollout that had restarted the gateway
+    /// skipped that machine as offline.
+    #[tokio::test]
+    async fn a_link_is_registered_while_the_bridge_is_still_starting() {
+        let dir = StateDir::at(std::env::temp_dir().join(format!("agentgw-asks-reload-full-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        Access::load(&dir).save(&dir).unwrap();
+        // Nobody reads the reloads yet, and the queue is already full
+        let (reload, mut reloads) = tokio::sync::mpsc::channel(4);
+        for _ in 0..4 {
+            reload.try_send(()).unwrap();
+        }
+        let r = rig_reloading(dir, Arc::new(FakeChat::default()), tokio::sync::mpsc::channel(4).0, "parent", reload);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            r.fleet.seen_now("pve").await;
+            r.fleet.attach("pve").await
+        })
+        .await
+        .expect("the link waited for the Bridge to read a reload");
+        assert!(r.fleet.links.is_connected("pve"));
+        assert!(r.fleet.access().machines.contains_key("pve"), "the sighting is written down all the same");
+        // The reload already queued reads the file as it is now, so nothing is lost
+        assert!(reloads.try_recv().is_ok());
     }
 
     #[tokio::test]

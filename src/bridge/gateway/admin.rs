@@ -462,7 +462,7 @@ impl Fleet {
             rlog("error", &format!("could not save access.json: {e}"));
             return;
         }
-        let _ = self.reload.send(()).await;
+        self.nudge_reload();
     }
 
     /// A channel was assigned again (by the Slack `route` or a join): it is nobody's released channel.
