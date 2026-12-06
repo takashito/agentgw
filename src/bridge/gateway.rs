@@ -14893,6 +14893,7 @@ mod ask_tests {
         r.fleet.on_machine_frame("parent", screen).await;
         let heard: Vec<String> = std::iter::from_fn(|| r.msgs.try_recv().ok()).map(|m| m.text).collect();
         assert_eq!(heard.len(), 1, "one notice, about the new one: {heard:?}");
+        assert!(heard[0].contains("within 3 minutes"), "the time it has left (all of it, here): {}", heard[0]);
         assert!(heard[0].contains("confirmation_id: s1") && heard[0].contains("Only the Owner can allow it"), "not held, and still the Owner's: {}", heard[0]);
         let s1 = r.fleet.perms.lock().unwrap()["s1"].clone();
         assert_eq!((s1.opened_ms, s1.class, s1.hold_until_ms), (opened, crate::bridge::perm_class::Class::Owner, 0));
