@@ -564,9 +564,12 @@ fn unreadable_is_risky(line: &str, place: &Place) -> bool {
         .collect();
     let deletes = words.iter().any(|w| DELETE_WORDS.contains(&w.rsplit('/').next().unwrap_or(w)))
         || words.windows(2).any(|p| p[0] == "git" && p[1] == "clean");
+    // Claude's settings are a risk only to write: a search that names them reads (2026-12-06, a
+    // look for who added a setting reached the Owner)
+    let writes = line.contains('>') || words.iter().any(|w| matches!(*w, "tee" | "-i" | "--in-place" | "cp" | "mv" | "install" | "ln"));
     deletes
-        || words.iter().filter(|w| names_a_file(w)).map(|w| w.trim_end_matches(['.', ',', ':', '!', '?'])).any(|w| {
-            is_secret(w) || is_harness_config(&absolute(w, place).unwrap_or_else(|| w.to_string()))
+        || words.iter().filter(|w| names_a_file(w) && !w.contains("://")).map(|w| w.trim_end_matches(['.', ',', ':', '!', '?'])).any(|w| {
+            is_secret(w) || (writes && is_harness_config(&absolute(w, place).unwrap_or_else(|| w.to_string())))
         })
 }
 
@@ -651,10 +654,15 @@ fn bash_part(words: &[&str], place: &Place) -> Verdict {
         }
         return bash_part(&words[n..], place);
     }
-    if let Some(w) = words.iter().find(|w| has_unknown_var(w)) {
+    // A variable whose value is not known (`for d in …; do ls $d; done`) matters only where the
+    // path decides — deleting, moving, writing — and there a path that cannot be placed is the
+    // Owner's anyway ([`scratch`], [`redirect`]). A read is the asking agent's, which sees the loop.
+    if let Some(w) = words.iter().find(|w| has_unknown_var(w))
+        && (OWNER_COMMANDS.contains(&cmd.rsplit('/').next().unwrap_or(cmd)) || cmd.contains('$'))
+    {
         return Verdict::owner(crate::t!("uses a variable whose value is not known: {w}", "中身の分からない変数を使っています: {w}"));
     }
-    if let Some(w) = args.iter().find(|w| path_like(w) && is_secret(w)) {
+    if let Some(w) = args.iter().find(|w| path_like(w) && !w.contains("://") && is_secret(w)) {
         return Verdict::owner(crate::t!("touches a file that holds secrets: {w}", "秘密の入ったファイルに触れます: {w}"));
     }
     let name = cmd.rsplit('/').next().unwrap_or(cmd);
@@ -1531,6 +1539,31 @@ mod tests {
                 let v = classify(tool, &json!({key: abs}), &place());
                 assert_eq!(v.class, Class::Owner, "{tool} {abs} -> {v:?}");
             }
+        }
+        // 2026-12-06 16:49 JST, after the first deploy: a loop that lists folders, and a heredoc
+        // script that searches Claude's settings for a name
+        assert_eq!(bash_class("for d in a b; do ls $d; done"), Class::Lead);
+        assert_eq!(bash_class("rm -rf $d/x"), Class::Owner);
+        assert_eq!(bash_class("$CMD x"), Class::Owner);
+        // A command this reader cannot follow is the asking agent's to read whole (as since 2026-12-04)
+        assert_eq!(bash_class("python3 - <<'P'\nprint(open('/home/u/dev/proj/.claude/settings.json').read())\nP"), Class::Lead);
+        assert_eq!(bash_class("cat <<'E' | grep -c x\n/home/u/dev/proj/.claude/settings.json\nE"), Class::Lead);
+        assert_eq!(bash_class("cat <<'E' > /home/u/dev/proj/.claude/settings.json\n{}\nE"), Class::Owner);
+        // A signed URL is not a file, though it says Credential; the upload is the Owner's as an upload
+        let v = classify("Bash", &json!({"command": "curl -X PUT -T a.png 'https://storage.example.com/x?X-Goog-Credential=y'"}), &place());
+        assert_eq!(v.class, Class::Owner);
+        assert!(v.why.contains("curl"), "{}", v.why);
+        // Sending out stays the Owner's, URL or not, and so does a GET carrying a secret header
+        for cmd in [
+            "curl -d 'x=1' https://example.com",
+            "curl -X POST https://api.linear.app/graphql",
+            "curl --data @a.json https://slack.com/api/chat.postMessage",
+            "curl -H 'Authorization: Bearer xoxb-1' https://slack.com/api/auth.test",
+            "curl https://example.com/a.png -o /tmp/claude-1000/x/a.png",
+            "wget --post-data 'a=1' https://example.com",
+            "wget https://example.com/x",
+        ] {
+            assert_eq!(bash_class(cmd), Class::Owner, "{cmd}");
         }
         // The asking agent's: reads with no secret
         let p = place();
