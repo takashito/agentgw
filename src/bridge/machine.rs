@@ -193,6 +193,8 @@ pub enum FromRelay {
     ReadActivity { req_id: String, channel: String, thread_ts: String },
     /// An excerpt of a Claude Code session's record, for the gateway (`schedule_runs`).
     ReadTranscript { req_id: String, session_id: String },
+    /// How many conversations run in each channel here, for the gateway (`accounts::live_counts`).
+    ReadLive { req_id: String },
     /// Answer a permission prompt the gateway holds for this thread (the Lead's answer, or the
     /// Owner's press on the gateway's notice).
     PermDecision {
@@ -464,6 +466,7 @@ impl FromRelay {
             F::ReadProject { req_id, channel } => FromRelay::ReadProject { req_id, channel },
             F::ReadActivity { req_id, channel, thread_ts } => FromRelay::ReadActivity { req_id, channel, thread_ts },
             F::ReadTranscript { req_id, session_id } => FromRelay::ReadTranscript { req_id, session_id },
+            F::ReadLive { req_id } => FromRelay::ReadLive { req_id },
             F::PermDecision { req_id, conf_id, channel, thread_ts, allow, lead, by, reason } => {
                 FromRelay::PermDecision { req_id, conf_id, channel, thread_ts, allow, lead, by, reason }
             }

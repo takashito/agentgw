@@ -356,6 +356,11 @@ pub mod link {
         /// gateway → machine: an excerpt of one Claude Code session's conversation record (a scheduled
         /// run's, for `schedule_runs`). Answered with [`LinkFrame::ActivityRead`].
         ReadTranscript { req_id: String, session_id: String },
+        /// gateway → machine: how many conversations run in each channel here, and on which accounts
+        /// (the list of which account each channel uses). Answered with [`LinkFrame::ActivityRead`]
+        /// (see `accounts::live_counts`). A machine too old to know it drops it, and the gateway
+        /// counts it as not saying.
+        ReadLive { req_id: String },
         /// machine → gateway: one scheduled run reached its agent (`started`, with the Claude Code
         /// session it is in) or was replaced by a newer run of its task waiting in the same thread.
         ScheduleEvent { run_id: String, event: String, #[serde(default, skip_serializing_if = "String::is_empty")] session_id: String },
@@ -14154,6 +14159,29 @@ mod ask_tests {
         assert_eq!(out["state"], "running_tool");
         assert_eq!((out["machine"].as_str(), out["exchange_ended"].as_bool()), (Some("pve"), Some(false)));
         assert_eq!(calls(&r.api).len(), before, "reading posts nothing");
+    }
+
+    /// The list of which account each channel uses asks every connected machine what runs there.
+    #[tokio::test]
+    async fn channel_uses_ask_each_machine_what_runs_there() {
+        let (r, _) = approved("channeluses").await;
+        let (tx, mut wire) = tokio::sync::mpsc::unbounded_channel::<String>();
+        r.fleet.links.register("pve", Conn::new(tx));
+        r.fleet.edit_access(|a| a.routes.entry("C7".into()).or_default().bridge = Some("pve".into())).await;
+        let fleet = r.fleet.clone();
+        let read = tokio::spawn(async move { fleet.read_channel_uses().await });
+        let req = loop {
+            let raw = wire.recv().await.unwrap();
+            if let Some(link::LinkFrame::ReadLive { req_id }) = link::decode(&raw) {
+                break req_id;
+            }
+        };
+        let activity = serde_json::json!({"channels": {"C7": {"active": 2, "accounts": {"default": 2}}}});
+        r.fleet.on_machine_frame("pve", link::LinkFrame::ActivityRead { req_id: req, activity }).await;
+        let uses = tokio::time::timeout(std::time::Duration::from_secs(10), read).await.unwrap().unwrap();
+        let c7 = uses.iter().find(|u| u.channel == "C7").expect("the assigned channel is listed");
+        assert_eq!((c7.machine.as_str(), c7.online, c7.active), ("pve", true, Some(2)));
+        assert_eq!(c7.account, "default");
     }
 
     #[tokio::test]
