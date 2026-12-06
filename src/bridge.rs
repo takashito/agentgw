@@ -8612,7 +8612,7 @@ mod tests {
             let a = crate::bridge::accounts::account_block_text("default", true, Some(&auth("a@example.com")), true, Some(&rows("18")), &mut seen, &[]);
             assert!(a.starts_with("*default* a@example.com\n"), "{a}");
             let b = crate::bridge::accounts::account_block_text("work", true, Some(&auth("a@example.com")), true, Some(&rows("18")), &mut seen, &["<#C1>".into()]);
-            assert!(b.starts_with("*work* a@example.com(default と同じ) ・ 使用中: <#C1>\n"), "{b}");
+            assert_eq!(b, "*work* a@example.com — default と同じアカウントなので、利用量も同じです ・ 使用中: <#C1>");
             let full = crate::bridge::accounts::account_block_text("jp", true, Some(&auth("b@example.com")), true, Some(&rows("100")), &mut seen, &[]);
             assert!(full.starts_with("⛔ *jp* b@example.com\n"), "{full}");
             // 2:59pm is shown as the next 5 minutes, and a used-up limit says when it comes back

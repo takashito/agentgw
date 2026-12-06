@@ -562,8 +562,8 @@ fn one_account_text(machine: &str) -> String {
 /// One account in `account`'s list, as one block's text:
 /// `*default* tito@…` and under it one indented line per limit,
 /// `*5時間*  <bar> 13% 使用 - 12/06 16:30 JST にリセット (このペースだと … ごろに上限に達します)`.
-/// `seen` holds the emails of the accounts above it, so a later account on the same Claude account
-/// says so. A `default` never signed in, a signed-out account and one whose sign-in could not be read
+/// `seen` holds the emails of the accounts above it: a later account on the same Claude account is
+/// its heading only, saying its usage is that one's. A `default` never signed in, a signed-out account and one whose sign-in could not be read
 /// are a single line.
 pub(crate) fn account_block_text(
     name: &str,
@@ -592,17 +592,28 @@ pub(crate) fn account_block_text(
     });
     let full = limits.as_ref().is_some_and(|l| l.iter().any(|l| l.full));
     let mut head = if full { format!("⛔ *{name}*") } else { format!("*{name}*") };
+    // The same Claude account as one above: its usage is that one's, so it is not shown twice
+    let mut same_as = None;
     if !email.is_empty() {
         head.push(' ');
         head.push_str(&email);
         match seen.iter().find(|(e, _)| *e == email) {
-            Some((_, first)) => head.push_str(&crate::t!(" (same as {first})", "({first} と同じ)")),
+            Some((_, first)) => same_as = Some(first.clone()),
             None => seen.push((email.clone(), name.to_string())),
         }
+    }
+    if let Some(first) = &same_as {
+        head.push_str(&crate::t!(
+            " — same account as {first}, so the usage is the same",
+            " — {first} と同じアカウントなので、利用量も同じです"
+        ));
     }
     if !users.is_empty() {
         let channels = users.join(" ");
         head.push_str(&crate::t!(" · used by {channels}", " ・ 使用中: {channels}"));
+    }
+    if same_as.is_some() {
+        return head;
     }
     let mut lines = vec![head];
     match limits {
@@ -612,7 +623,7 @@ pub(crate) fn account_block_text(
             for l in &limits {
                 let mut line = format!("\u{2003}*{}*{} `{}` {}", l.label, pad_to(widest - label_width(&l.label)), l.bar, l.used_line(true));
                 if let Some(when) = &l.hit {
-                    line.push_str(&crate::t!(" (at this pace, used up around {when})", " (このペースだと {when} ごろに上限に達します)"));
+                    line.push_str(&crate::t!(" (expected to reach limit at {when})", " (このペースだと {when} ごろに上限に達します)"));
                 }
                 lines.push(line);
             }
