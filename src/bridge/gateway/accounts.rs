@@ -20,6 +20,8 @@ const TOPICS_TTL_MS: u64 = 10 * 60_000;
 pub struct ChannelRow {
     pub id: String,
     pub name: String,
+    /// Its topic and purpose (Slack's description) as one text: the tags may sit in either, since
+    /// agentgw writes the topic itself and they move to the purpose.
     pub topic: String,
 }
 
@@ -207,7 +209,7 @@ impl Fleet {
         }
         let mut topics: Vec<Option<String>> = vec![None; channels.len()];
         while let Some(Ok((i, info))) = reading.join_next().await {
-            topics[i] = info.map(|(_, topic, _)| topic);
+            topics[i] = info.map(|(_, topic, purpose)| format!("{topic} {purpose}"));
         }
         let rows: Vec<ChannelRow> = channels
             .into_iter()

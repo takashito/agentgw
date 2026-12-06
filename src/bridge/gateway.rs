@@ -14161,6 +14161,19 @@ mod ask_tests {
         assert_eq!(calls(&r.api).len(), before, "reading posts nothing");
     }
 
+    /// A Lead's account choice reaches its repo channels when their tags sit in the purpose (Slack's
+    /// description) rather than the topic — the topic becomes agentgw's own line.
+    #[tokio::test]
+    async fn account_choices_read_the_tags_in_the_purpose() {
+        let r = rig("accounts-purpose", FakeChat::in_channels(&[("C1", "lead"), ("C2", "app")]));
+        r.fleet.set_channel_info("C1", Some("machine: dock"), Some("The team's lead. role=lead team=ops")).await.unwrap();
+        r.fleet.set_channel_info("C2", Some("machine: dock"), Some("role=repo team=ops")).await.unwrap();
+        r.fleet.set_account("C1", "3dm-jp").await.unwrap();
+        let got = r.fleet.read_accounts().await.unwrap();
+        assert_eq!(got["channels"]["C2"]["name"], "3dm-jp", "{got}");
+        assert_eq!(got["channels"]["C2"]["from"], "C1", "{got}");
+    }
+
     /// The list of which account each channel uses asks every connected machine what runs there.
     #[tokio::test]
     async fn channel_uses_ask_each_machine_what_runs_there() {
@@ -14845,6 +14858,10 @@ mod ask_tests {
         r.fleet.set_channel_info("C2", Some("role=lead team=ops"), None).await.unwrap();
         r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", report)).await;
         assert!(r.msgs.try_recv().is_err(), "not a repo channel");
+        // The tags in the purpose (the topic is agentgw's own line now): a repo channel again
+        r.fleet.set_channel_info("C2", Some("machine: dock"), Some("Builds the app. role=repo team=ops")).await.unwrap();
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "plan", report)).await;
+        assert!(r.msgs.try_recv().is_ok(), "role=repo read from the purpose");
     }
 
     // ── Notices in the asking thread's language ─────────────────────────────────────
