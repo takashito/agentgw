@@ -1041,12 +1041,26 @@ fn str_of<'a>(m: &'a serde_json::Value, key: &str) -> Option<&'a str> {
 /// buttons their labels in brackets.
 fn shown_text(m: &serde_json::Value) -> String {
     let plain = str_of(m, "text").unwrap_or_default().to_string();
-    let Some(blocks) = m.get("blocks").and_then(|b| b.as_array()) else { return plain };
+    // A person's post keeps its text: that is what they typed
+    let is_bot = m.get("bot_id").is_some_and(|b| !b.is_null());
+    let Some(blocks) = m.get("blocks").and_then(|b| b.as_array()).filter(|_| is_bot) else { return plain };
     let mut parts: Vec<String> = Vec::new();
     for b in blocks {
         match b.get("type").and_then(|t| t.as_str()) {
             Some("markdown") => {
                 if let Some(t) = str_of(b, "text") {
+                    parts.push(t.to_string());
+                }
+            }
+            // Slack keeps a markdown block as rich text: read it back as text
+            Some("rich_text") => {
+                let t = rich_text_of(b);
+                if !t.trim().is_empty() {
+                    parts.push(t.trim_end().to_string());
+                }
+            }
+            Some("section") => {
+                if let Some(t) = b.pointer("/text/text").and_then(|t| t.as_str()) {
                     parts.push(t.to_string());
                 }
             }
@@ -1067,6 +1081,69 @@ fn shown_text(m: &serde_json::Value) -> String {
         }
     }
     if parts.is_empty() { plain } else { parts.join("\n") }
+}
+
+/// A rich text block as plain text: its sections, lists, quotes and code blocks in order, with
+/// code in backticks and bold in `**`, so the reader sees what the post shows.
+fn rich_text_of(b: &serde_json::Value) -> String {
+    fn inline(els: &serde_json::Value) -> String {
+        let mut s = String::new();
+        for e in els.as_array().into_iter().flatten() {
+            let style = |k: &str| e.pointer(&format!("/style/{k}")).and_then(|v| v.as_bool()).unwrap_or(false);
+            let t = match e.get("type").and_then(|t| t.as_str()) {
+                Some("text") => e.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string(),
+                Some("link") => e
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .or_else(|| e.get("url").and_then(|t| t.as_str()))
+                    .unwrap_or_default()
+                    .to_string(),
+                Some("emoji") => format!(":{}:", e.get("name").and_then(|t| t.as_str()).unwrap_or_default()),
+                Some("channel") => format!("<#{}>", e.get("channel_id").and_then(|t| t.as_str()).unwrap_or_default()),
+                Some("user") => format!("<@{}>", e.get("user_id").and_then(|t| t.as_str()).unwrap_or_default()),
+                _ => String::new(),
+            };
+            let t = if style("code") { format!("`{t}`") } else { t };
+            let t = if style("bold") && !t.trim().is_empty() { format!("**{t}**") } else { t };
+            s.push_str(&t);
+        }
+        s
+    }
+    fn walk(e: &serde_json::Value, out: &mut String, depth: usize) {
+        match e.get("type").and_then(|t| t.as_str()) {
+            Some("rich_text_section") | Some("rich_text_header") => {
+                out.push_str(&inline(&e["elements"]));
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            Some("rich_text_preformatted") => {
+                out.push_str(&format!("```{}```\n", inline(&e["elements"])));
+            }
+            Some("rich_text_quote") => {
+                out.push_str(&format!("> {}\n", inline(&e["elements"])));
+            }
+            Some("rich_text_list") => {
+                let bullet = if e.get("style").and_then(|s| s.as_str()) == Some("ordered") { "1." } else { "•" };
+                let indent = "    ".repeat(e.get("indent").and_then(|i| i.as_u64()).unwrap_or(0) as usize);
+                for item in e["elements"].as_array().into_iter().flatten() {
+                    out.push_str(&format!("{indent}{bullet} {}\n", inline(&item["elements"]).trim_end()));
+                }
+            }
+            _ => {
+                for c in e.get("elements").and_then(|x| x.as_array()).into_iter().flatten() {
+                    if depth < 4 {
+                        walk(c, out, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    for e in b.get("elements").and_then(|x| x.as_array()).into_iter().flatten() {
+        walk(e, &mut out, 0);
+    }
+    out
 }
 
 fn fetched_msg(m: &serde_json::Value) -> FetchedMsg {
@@ -2847,7 +2924,7 @@ mod tests {
     #[test]
     fn a_post_of_blocks_is_read_from_its_blocks() {
         let m = serde_json::json!({
-            "ts": "1.2", "text": "許可の確認: Bash",
+            "ts": "1.2", "text": "許可の確認: Bash", "bot_id": "B1",
             "blocks": [
                 {"type": "markdown", "text": ":lock: **許可の確認** — `Bash`\n• 実行するコマンド:\n```ls```"},
                 {"type": "actions", "elements": [
@@ -2863,6 +2940,28 @@ mod tests {
         // A person's post (rich text blocks) keeps its text
         let p = serde_json::json!({"ts": "1.3", "text": "hello", "blocks": [{"type": "rich_text", "elements": []}]});
         assert_eq!(super::fetched_msg(&p).text, "hello");
+        // Slack keeps the markdown block as rich text: it reads back as the same lines
+        let stored = serde_json::json!({
+            "ts": "1.4", "text": "許可の確認: Bash", "bot_id": "B1",
+            "blocks": [
+                {"type": "rich_text", "elements": [
+                    {"type": "rich_text_section", "elements": [
+                        {"type": "emoji", "name": "lock"}, {"type": "text", "text": " "},
+                        {"type": "text", "text": "許可の確認", "style": {"bold": true}},
+                        {"type": "text", "text": " — "}, {"type": "text", "text": "Bash", "style": {"code": true}}
+                    ]},
+                    {"type": "rich_text_list", "style": "bullet", "elements": [
+                        {"type": "rich_text_section", "elements": [{"type": "text", "text": "実行するコマンド:"}]}
+                    ]},
+                    {"type": "rich_text_preformatted", "elements": [{"type": "text", "text": "ls"}]}
+                ]},
+                {"type": "actions", "elements": [{"type": "button", "text": {"type": "plain_text", "text": "拒否"}}]}
+            ]
+        });
+        assert_eq!(
+            super::fetched_msg(&stored).text,
+            ":lock: **許可の確認** — `Bash`\n• 実行するコマンド:\n```ls```\n[拒否]"
+        );
     }
 
     /// A permission prompt says what the call acts on and what for, in the thread's language
