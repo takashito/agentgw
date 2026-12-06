@@ -60,6 +60,18 @@ pub(super) struct HumanNotice {
     pub always: bool,
 }
 
+
+/// What a failed turn that hit the usage limit came to (`turn_hit_usage_limit`).
+#[derive(Debug, PartialEq)]
+enum LimitHit {
+    /// Not the limit.
+    No,
+    /// The limit: the gate is up and the thread was told.
+    Told,
+    /// The limit of an account the channel switched away from: its requests are kept for the
+    /// new account.
+    Requeued,
+}
 impl HumanNotice {
     /// A tool's permission prompt: the command (or the file, or the input) it wants to run.
     pub fn permission(tool: &str, input: &serde_json::Value) -> Self {
@@ -750,10 +762,19 @@ impl Bridge {
         // Before anything else: "is this the limit?". `error_type` can't answer (it arrived empty on a real machine,
         // and `rate_limit` is also used for congestion), so ask the agent's own history. Re-sending into the limit
         // is **the one answer that never works**, and it replaces the one sentence the person needs with silence
-        if !ev.session_id.is_empty() && self.turn_hit_usage_limit(&ev.session_id, key, ctx) {
-            self.tell_asker(key, "failed", "usage limit".into());
-            self.settle_told(key);
-            return;
+        match if ev.session_id.is_empty() { LimitHit::No } else { self.turn_hit_usage_limit(&ev.session_id, key, ctx) } {
+            LimitHit::Told => {
+                self.tell_asker(key, "failed", "usage limit".into());
+                self.settle_told(key);
+                return;
+            }
+            // Its requests are kept for the channel's new account: nothing failed for the asker
+            LimitHit::Requeued => {
+                self.stall.remove(key);
+                self.presence_remove(key, &Reason::Turn);
+                return;
+            }
+            LimitHit::No => {}
         }
         // A scheduled run with no Slack thread: nobody to tell here and nothing to send again. It
         // fails with the reason (the caller closes its agent)
@@ -1154,7 +1175,7 @@ impl Bridge {
     ///
     /// true = raised the gate and told the thread (the caller must not re-send). The gate matters as
     /// much as the wording: while it's up, the **next** message gets the reset time at the door.
-    fn turn_hit_usage_limit(&mut self, session_id: &str, key: &ThreadKey, ctx: &LogCtx) -> bool {
+    fn turn_hit_usage_limit(&mut self, session_id: &str, key: &ThreadKey, ctx: &LogCtx) -> LimitHit {
         let remembered = self
             .workers
             .warm(session_id)
@@ -1172,15 +1193,17 @@ impl Bridge {
                         "bridge",
                         &format!("could not read the transcript tail of session={session_id}: {e}"),
                     );
-                    return false;
+                    return LimitHit::No;
                 }
-                None => return false,
+                None => return LimitHit::No,
             };
-        let Some(hit) = hit else { return false };
-        let (account, channel) = (
-            self.threads.get(&key.split().1.unwrap_or_default()).and_then(|e| e.account.clone()).unwrap_or_else(|| crate::accounts::DEFAULT.to_string()),
-            key.split().0,
-        );
+        let Some(hit) = hit else { return LimitHit::No };
+        // The account the conversation **ran** on, not the thread's record: switching the channel
+        // rewrites the record while the conversation is still on the old account (seen: the old
+        // account's limit recorded, and told to the Owner, as the new one's)
+        let (root, channel) = (key.split().1.unwrap_or_default(), key.split().0);
+        let account = self.running_account(&root);
+        let recorded = self.threads.get(&root).and_then(|e| e.account.clone()).unwrap_or_else(|| crate::accounts::DEFAULT.to_string());
         self.set_limit(&account, hit.reset_ms, Some(&channel));
         ctx.info(
             "bridge",
@@ -1191,13 +1214,23 @@ impl Bridge {
                 hit.detail, hit.reset_ms
             ),
         );
+        // The channel switched away from that account: what this turn could not answer goes to the
+        // new account (once this conversation is stopped, next tick) instead of being given up
+        let now = self.deps.clock.now_ms();
+        if account != recorded && self.accounts.switching.contains(key) && self.limit_of(&recorded) <= now {
+            self.requeue_switched(key);
+            if self.ledger.pending(key).is_empty() {
+                ctx.info("bridge", &format!("usage limit: {key} switched to {recorded} — its requests go there, not given up"));
+                return LimitHit::Requeued;
+            }
+        }
         // Once per thread and reset time: Claude Code retries a turn at the limit about once a
         // minute and every retry fails here again (seen: 45 notices in one thread in 45 minutes)
         let now = self.deps.clock.now_ms();
         self.limit_told.retain(|_, reset| *reset > now);
         if self.limit_told.get(key).is_some_and(|told| same_reset(*told, hit.reset_ms)) {
             ctx.info("bridge", &format!("usage-limit notice for {key} already given for this reset — not posting it again"));
-            return true;
+            return LimitHit::Told;
         }
         self.limit_told.insert(key.clone(), hit.reset_ms);
         let (channel, thread_ts) = key.split();
@@ -1205,7 +1238,7 @@ impl Bridge {
             let text = limited_notice(hit.reset_ms);
             self.post(&channel, &ts, text, key);
         }
-        true
+        LimitHit::Told
     }
 
     /// A turn failed and the message it couldn't answer is still unanswered — before telling the person
