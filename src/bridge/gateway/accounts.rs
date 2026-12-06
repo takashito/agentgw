@@ -259,17 +259,18 @@ impl Fleet {
         for m in machines {
             let fleet = self.clone();
             asking.spawn(async move {
+                let start = std::time::Instant::now();
                 let got = fleet.read_on(&m, |req_id| link::LinkFrame::ReadLive { req_id }).await;
-                (m, got)
+                (m, got, start.elapsed().as_millis())
             });
         }
         let mut live = std::collections::HashMap::new();
-        while let Some(Ok((m, got))) = asking.join_next().await {
+        while let Some(Ok((m, got, ms))) = asking.join_next().await {
             match got {
                 Some(v) if v["channels"].is_object() => {
                     live.insert(m, v);
                 }
-                _ => rlog("info", &format!("accounts: {m} did not say which conversations run")),
+                _ => rlog("info", &format!("accounts: {m} did not say which conversations run (waited {ms} ms)")),
             }
         }
         let mut uses = channel_uses(&access, &connected, &self.self_id, &self.homes().await, &in_slack, &effective, &live);
