@@ -14813,6 +14813,38 @@ mod ask_tests {
         }
     }
 
+    /// OPS-146, the Owner's decision of 2026-12-06 21:31 JST: a read-only `python3`, `sed` and a
+    /// command with a variable, outside the work folder, as a new machine sends them (its own
+    /// verdict, which is the asker's now), go to the asking agent, who may allow them; nothing is
+    /// posted in the Owner's thread. Printed whole (`--nocapture`) as the copy of what the asker reads.
+    #[tokio::test]
+    async fn read_only_python_sed_and_variables_go_to_the_asker_not_the_owner() {
+        let (mut r, thread, seen) = perm_rig("readonly", "on", Ok("allowed".into())).await;
+        let place = crate::bridge::perm_class::Place { home: "/home/u".into(), work: "/home/u/dev/repo".into(), cwd: String::new() };
+        let commands = [
+            ("r1", "python3 -c \"print(open('/mnt/dev/agentgw/README.md').readline())\""),
+            ("r2", "sed -n 1,3p /mnt/dev/agentgw/README.md"),
+            ("r3", "d=/mnt/dev/agentgw; head -3 $d/README.md"),
+        ];
+        let before = calls(&r.api).len();
+        for (conf, command) in commands {
+            let v = crate::bridge::perm_class::classify("Bash", &serde_json::json!({"command": command}), &place);
+            let mut f = perm_ask(&thread, conf, command, v.class);
+            if let link::LinkFrame::PermAsk { why, .. } = &mut f {
+                *why = v.why.clone();
+            }
+            r.fleet.on_machine_frame("parent", f).await;
+            assert_eq!(r.fleet.perms.lock().unwrap()[conf].class, crate::bridge::perm_class::Class::Lead, "{command}");
+            let told = r.msgs.try_recv().expect("the asker is told").text;
+            eprintln!("===== TO THE ASKING AGENT {conf} =====\n{told}\n===== END =====");
+            assert!(told.contains("it is yours to decide") && told.contains(&format!("confirmation_id: {conf}")), "{told}");
+            r.fleet.answer_permission("parent", "C1", "1.1", conf, true, false, "it only reads").await.unwrap();
+        }
+        assert_eq!(seen.lock().unwrap().len(), 3, "all three answered by the asker");
+        let said = calls(&r.api)[before..].to_vec();
+        assert!(!said.iter().any(|c| c.starts_with("post_blocks") || c.starts_with("post_md C1 1.1 ")), "nothing in the Owner's thread: {said:?}");
+    }
+
     /// The stop of 2026-12-04 22:34 JST: scratch work with a here-document. It goes to the asking
     /// agent, with what it is for and the whole command; the Owner hears nothing unless it waits 3 minutes.
     #[tokio::test]
