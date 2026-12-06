@@ -1,6 +1,6 @@
-//! Each channel's topic says where its work runs, which account it uses and how many conversations
-//! run in it, as one line:
-//! ``machine: 🟢 `build-box` / path: `/srv/app` / Account: `default` / Active Session: 2``.
+//! Each channel's topic says what the channel is for (its purpose without the tags), then where its
+//! work runs, which account it uses and how many conversations run in it, as one line:
+//! ``The app's backend | machine: 🟢 `build-box` / path: `/srv/app` / Account: `default` / Active Session: 2``.
 //!
 //! **The gateway writes it**, since only it knows every channel's machine and account; the counts
 //! come from each machine (`accounts::Fleet::read_channel_uses`). A line is written only once it has
@@ -74,9 +74,42 @@ fn without_count(line: &str) -> &str {
     line.rsplit_once(" / Active Session:").map(|(head, _)| head).unwrap_or(line)
 }
 
-/// Whether a topic is a line agentgw wrote.
+/// Whether a topic is a line agentgw wrote (alone, or after the channel's description).
 pub fn is_ours(topic: &str) -> bool {
-    topic.trim_start().starts_with(MARK)
+    let t = topic.trim_start();
+    t.starts_with(MARK) || t.contains(&format!("{SEP}{MARK}"))
+}
+
+/// Slack's limit on a topic, in characters.
+const TOPIC_MAX: usize = 250;
+/// Between the description and the line: the topic shows as one line.
+const SEP: &str = " | ";
+
+/// What a channel is for, as its topic starts: its purpose without the tags. When it does not fit
+/// in `room` characters, up to the first `。`; when even that does not fit, cut with `…`.
+pub fn description(purpose: &str, room: usize) -> String {
+    let text = purpose.split_whitespace().filter(|w| !is_tag(w)).collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= room {
+        return text;
+    }
+    if let Some((first, _)) = text.split_once('。')
+        && first.chars().count() <= room
+    {
+        return first.to_string();
+    }
+    if room == 0 {
+        return String::new();
+    }
+    format!("{}…", text.chars().take(room - 1).collect::<String>())
+}
+
+/// The whole topic: the channel's description, then the line.
+pub fn topic_text(purpose: &str, line: &str) -> String {
+    let room = TOPIC_MAX.saturating_sub(line.chars().count() + SEP.chars().count());
+    match description(purpose, room) {
+        d if d.is_empty() => line.to_string(),
+        d => format!("{d}{SEP}{line}"),
+    }
 }
 
 /// A channel tag: `key=value`, the key a plain word.
@@ -198,7 +231,6 @@ impl Fleet {
         }
         let mut changed = false;
         for u in self.read_channel_uses().await.iter().filter(|u| which.wants(&u.channel)) {
-            let line = line(u);
             let channel = u.channel.as_str();
             let e = book.channels.entry(channel.to_string()).or_default();
             // First sight: what is there now. Our own line from before a restart counts as written
@@ -216,12 +248,20 @@ impl Fleet {
                 }
                 changed = true;
             }
+            // The purpose the description comes from: the one it will have once the old topic has
+            // moved into it, so the first write already carries it
+            let moving = (e.moved_ms == 0)
+                .then(|| {
+                    let (topic, purpose) = (e.before_topic.clone().unwrap_or_default(), e.before_purpose.clone().unwrap_or_default());
+                    moved_purpose(&topic, &purpose).filter(|to| to != purpose.trim())
+                })
+                .flatten();
+            let line = topic_text(moving.as_deref().unwrap_or(&u.purpose), &line(u));
             if !e.due(&line, now) {
                 continue;
             }
             if e.moved_ms == 0 {
-                let (topic, purpose) = (e.before_topic.clone().unwrap_or_default(), e.before_purpose.clone().unwrap_or_default());
-                if let Some(to) = moved_purpose(&topic, &purpose).filter(|to| to != purpose.trim()) {
+                if let Some(to) = moving {
                     if let Err(err) = self.api.set_channel_purpose(channel, &to).await {
                         rlog("error", &format!("topics: could not move {channel}'s topic to its purpose: {err}"));
                         continue;
@@ -341,6 +381,25 @@ mod tests {
         let got = moved_purpose(&topic, &"う".repeat(249)).unwrap();
         assert_eq!(got.chars().count(), 250);
         assert!(got.starts_with('う') && got.ends_with("う… role=repo team=work"), "{got}");
+    }
+
+    /// The topic starts with what the channel is for — its purpose without the tags — then the line.
+    #[test]
+    fn the_topic_starts_with_the_channels_description() {
+        let l = line(&use_of(true, Some(2)));
+        assert_eq!(topic_text("agentgw の開発 role=repo team=ops", &l), format!("agentgw の開発 | {l}"));
+        assert_eq!(topic_text("role=cos", &l), l, "no words but tags: the line alone");
+        assert_eq!(topic_text("", &l), l);
+        assert!(is_ours(&topic_text("agentgw の開発", &l)));
+        assert!(!is_ours("machines: are fun | not ours"));
+        // Too long for Slack's 250: up to the first 。, else cut
+        let room = 250 - l.chars().count() - 3;
+        let long = format!("{}。{} role=repo", "あ".repeat(10), "い".repeat(room));
+        assert_eq!(topic_text(&long, &l), format!("{} | {l}", "あ".repeat(10)));
+        let longer = format!("{} role=repo", "う".repeat(room + 5));
+        let t = topic_text(&longer, &l);
+        assert_eq!(t.chars().count(), 250);
+        assert!(t.starts_with('う') && t.contains("う… | machine: "), "{t}");
     }
 
     /// A purpose that already says what the channel is (`role=`) was written in its final form:

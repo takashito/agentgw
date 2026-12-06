@@ -1,6 +1,7 @@
 """Probe a channel's topic and purpose with the bot token.
 
-Usage: topic-probe.py <channel> info | set <topic> | all | delete <ts>
+Usage: topic-probe.py <channel> info | set <topic> | all | delete <ts> | post <file> [thread_ts]
+       | wait <text> [seconds]   (until the topic contains the text)
 `set` also deletes the "set the channel topic" notice it causes. Prints no secrets."""
 import json, sys, time, urllib.parse, urllib.request, pathlib
 
@@ -54,6 +55,27 @@ elif mode == "all":
         cur = r.get("response_metadata", {}).get("next_cursor")
         if not cur: break
     print(json.dumps(out, ensure_ascii=False, indent=1))
+elif mode == "post":
+    # Post a file's text the way a command's answer is posted (mrkdwn, links not unfurled)
+    text = pathlib.Path(sys.argv[3]).read_text()
+    kw = {"thread_ts": sys.argv[4]} if len(sys.argv) > 4 else {}
+    r = call("chat.postMessage", channel=CH, text=text, unfurl_links="false", unfurl_media="false", **kw)
+    print("post", r.get("ok"), r.get("error"), r.get("ts"))
+    if r.get("ok"):
+        print(call("chat.getPermalink", channel=CH, message_ts=r["ts"]).get("permalink"))
+elif mode == "wait":
+    # Wait until the topic contains the text, at most the given seconds; then show the channel
+    want, limit = sys.argv[3], float(sys.argv[4]) if len(sys.argv) > 4 else 300
+    end = time.time() + limit
+    while True:
+        topic = call("conversations.info", channel=CH).get("channel", {}).get("topic", {}).get("value") or ""
+        if want in topic or time.time() >= end:
+            break
+        time.sleep(15)
+    print("found" if want in topic else "not found", time.strftime("%H:%M:%S"))
+    i = call("conversations.info", channel=CH).get("channel", {})
+    print(json.dumps({"topic": i.get("topic", {}).get("value"), "purpose": i.get("purpose", {}).get("value")}, ensure_ascii=False))
+    print(last())
 elif mode == "delete":
     d = call("chat.delete", channel=CH, ts=sys.argv[3])
     print("delete", sys.argv[3], d.get("ok"), d.get("error"))
