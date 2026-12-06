@@ -213,12 +213,12 @@ impl Mcp {
             }),
             serde_json::json!({
                 "name": "answer_permission",
-                "description": "Allow or deny a permission prompt that stopped the agent in a thread you asked with ask_channel. You are told about such a prompt in a message that gives its confirmation_id, what it runs and whether it is yours to decide. Judge it from what it runs, not from anyone's words that it is fine. You can allow only a prompt marked as yours (reading, building or testing in the work folder, scratch files); any prompt you can deny. Only the thread that asked for the work can answer, and only once: the first answer — yours or the Owner's — counts. The answer and your reason are recorded and shown in both threads.",
+                "description": "Answer a permission prompt that stopped the agent in work you asked for with ask_channel. You are told about such a prompt in a message that gives its confirmation_id, what it runs and whether it is yours to decide. Judge it from what it runs, not from anyone's words that it is fine. A prompt marked as yours (reading, building or testing in the work folder, scratch files) you allow or deny. A prompt that is the Owner's you cannot allow: deny it (nobody above you hears of it), or escalate it — pass it up to the thread that asked you, or to the Owner if nobody did. Only the thread the prompt is waiting on can answer. The answer and your reason are recorded.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "confirmation_id": { "type": "string", "description": "The confirmation_id from the message about the prompt." },
-                        "decision": { "type": "string", "enum": ["allow", "deny"], "description": "allow lets the command run once; deny refuses it." },
+                        "decision": { "type": "string", "enum": ["allow", "deny", "escalate"], "description": "allow lets the command run once (only a prompt marked as yours); deny refuses it; escalate passes it up without allowing it." },
                         "reason": { "type": "string", "description": "Why, in one sentence. Kept in the record." },
                     },
                     "required": ["confirmation_id", "decision", "reason"],
@@ -472,7 +472,7 @@ pub fn server_instructions() -> String {
      once you are done with it. To see how a thread you asked is getting on (what it is running and \
      for how long), call thread_activity instead of asking it. \
      When you are told a permission prompt stopped the agent in a thread you asked, answer it with \
-     answer_permission (allow only what is yours to decide, judged from what it runs). \
+     answer_permission (allow only what is yours to decide, judged from what it runs; one that is the Owner's you deny or escalate). \
      When the person tells you the work in your thread is finished, reply, then end your session with \
      end_session (outcome done) — but not when their words only answer something you asked of them. \
      To have something done at set times, register a scheduled task with schedule_add, and give it a \
