@@ -4512,20 +4512,17 @@ mod tests {
         assert!(b.lead_confs.is_empty());
     }
 
+    /// A delete was the Owner's until 2026-12-06 21:31 JST; now agentgw decides nothing for the
+    /// Owner on its own, and the asking agent may allow it.
     #[tokio::test]
-    async fn the_lead_cannot_allow_the_owners_prompt_but_can_deny_it() {
+    async fn the_lead_may_allow_a_delete() {
         let (mut b, mut up, sid) = asked_thread("lead-refused").await;
-        let (ev, mut rx) = perm_with(&sid, "rm -r build");
+        let (ev, rx) = perm_with(&sid, "rm -r build");
         b.on_hook(ev).await;
         let (asks, _) = perm_frames(&mut up);
-        assert_eq!(asks[0].1, crate::bridge::perm_class::Class::Owner);
+        assert_eq!(asks[0].1, crate::bridge::perm_class::Class::Lead);
         b.on_perm_click(gateway_says(&asks[0].0, true, true)).await;
-        let (_, rest) = perm_frames(&mut up);
-        assert!(rest.iter().any(|f| f.contains("PermApplied") && f.contains("only the Owner")), "{rest:?}");
-        assert!(rx.try_recv().is_err(), "the hook is still waiting");
-        // The Owner's press on the gateway's notice is not the Lead's: it may allow
-        b.on_perm_click(gateway_says(&asks[0].0, false, true)).await;
-        assert!(rx.await.unwrap().to_string().contains("\"deny\""));
+        assert!(rx.await.unwrap().to_string().contains("\"allow\""));
     }
 
     #[tokio::test]
@@ -4567,7 +4564,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_safety_check_on_the_screen_replaces_the_leads_prompt_with_the_owners() {
+    async fn a_safety_check_on_the_screen_replaces_the_leads_prompt() {
         let (d, _slack, agent, clock) = flow_deps("lead-superseded");
         let (mut b, _fx) = Bridge::for_test(d);
         let (tx, mut up) = mpsc::unbounded_channel();
@@ -4596,10 +4593,10 @@ mod tests {
         let (asks, rest) = perm_frames(&mut up);
         assert!(rest.iter().any(|f| f.contains("PermClosed") && f.contains(&first[0].0) && f.contains("superseded")), "{rest:?}");
         assert_eq!(asks.len(), 1, "{asks:?}");
-        assert_eq!((asks[0].1, asks[0].2), (crate::bridge::perm_class::Class::Owner, true));
-        // The Lead's allow is refused there; nothing is pressed
+        // The asking agent's too since 2026-12-06 21:31 JST: its allow answers the screen
+        assert_eq!((asks[0].1, asks[0].2), (crate::bridge::perm_class::Class::Lead, true));
         b.on_perm_click(gateway_says(&asks[0].0, true, true)).await;
-        assert!(agent.answered.lock().unwrap().is_empty());
+        assert!(!agent.answered.lock().unwrap().is_empty(), "the screen is answered");
     }
 
     /// 2026-12-06 18:13 JST: Claude Code showed its modal while the hook waited, a delivery refused
@@ -4637,24 +4634,25 @@ mod tests {
         assert_eq!(asks.len(), 1, "{asks:?}");
         assert!(b.dialog_pending.is_empty(), "the screen's rows are taken down");
         assert_eq!(b.lead_confs.get(ROOT).map(|c| c.id.clone()), Some(asks[0].0.clone()));
-        // A safety check on the screen first: the hook's prompt for the same call stays the Owner's
+        // A safety check on the screen first: the asking agent's too (2026-12-06 21:31 JST), and so
+        // is the hook's prompt that takes its place
         b.on_perm_click(gateway_says(&asks[0].0, false, true)).await;
         let _ = perm_frames(&mut up);
         *agent.dialog.lock().unwrap() = Some(screen("Dangerous rm operation on working directory or its ancestor: /x"));
         assert!(b.offer_dialog(&window, "C_ADMIN", ROOT, &LogCtx::default()).await);
         let (safety, _) = perm_frames(&mut up);
-        assert_eq!(safety[0].1, crate::bridge::perm_class::Class::Owner);
+        assert_eq!(safety[0].1, crate::bridge::perm_class::Class::Lead);
         let (ev, _rx3) = perm_with(&sid, "ls /tmp/claude-1000/wk195");
         b.on_hook(ev).await;
         let (asks, _) = perm_frames(&mut up);
-        assert_eq!(asks[0].1, crate::bridge::perm_class::Class::Owner, "not weaker than the screen it replaced");
+        assert_eq!(asks[0].1, crate::bridge::perm_class::Class::Lead);
     }
 
     /// 2026-12-04 23:50 JST: the Owner's prompt for a command copying a sign-in file ran out, and
     /// Claude Code asked about the same call in its own words ("Compound command contains cd with
     /// write operation…"). The screen stays the Owner's: the asking agent cannot allow it.
     #[tokio::test]
-    async fn a_screen_replacing_the_owners_prompt_stays_the_owners() {
+    async fn a_screen_replacing_a_prompt_is_the_askers_too() {
         let (d, _slack, agent, _clock) = flow_deps("lead-owner-screen");
         let (mut b, _fx) = Bridge::for_test(d);
         let (tx, mut up) = mpsc::unbounded_channel();
@@ -4666,7 +4664,7 @@ mod tests {
         let (ev, _rx) = perm_with(&sid, "P=/tmp/claude-1000/x; mkdir -p $P/cfg && cd $P\ncp ~/.claude/.credentials.json cfg/.credentials.json\npython3 - <<'EOF'\nprint(1)\nEOF");
         b.on_hook(ev).await;
         let (first, _) = perm_frames(&mut up);
-        assert_eq!(first[0].1, crate::bridge::perm_class::Class::Owner, "{first:?}");
+        assert_eq!(first[0].1, crate::bridge::perm_class::Class::Lead, "{first:?}");
         *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
             title: "Compound command contains cd with write operation - manual approval required to prevent path resolution bypass".into(),
             footer: "Esc to cancel".into(),
@@ -4680,9 +4678,10 @@ mod tests {
         b.offer_dialog(&window, "C_ADMIN", ROOT, &LogCtx::default()).await;
         let (asks, _) = perm_frames(&mut up);
         assert_eq!(asks.len(), 1, "{asks:?}");
-        assert_eq!(asks[0].1, crate::bridge::perm_class::Class::Owner);
+        // The asking agent decides it since 2026-12-06 21:31 JST (it may still pass it up)
+        assert_eq!(asks[0].1, crate::bridge::perm_class::Class::Lead);
         b.on_perm_click(gateway_says(&asks[0].0, true, true)).await;
-        assert!(agent.answered.lock().unwrap().is_empty(), "the asker's allow is refused");
+        assert!(!agent.answered.lock().unwrap().is_empty(), "the asker's allow answers the screen");
     }
 
     /// 2026-12-04 22:36 JST: the hook's wait for a long command ran out, Claude Code asked the same

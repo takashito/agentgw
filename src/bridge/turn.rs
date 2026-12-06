@@ -2805,7 +2805,8 @@ impl Bridge {
         // Said in English: it goes over the link and into the logs; the gateway words its own notices
         let mut v = crate::i18n::with(crate::i18n::Lang::En, || {
             if restates {
-                Verdict { class: Class::Owner, why: "a rule's confirmation on the screen, with no command to judge it by".into() }
+                // The asking agent first, as every prompt (perm_class::classify)
+                Verdict { class: Class::Lead, why: "a rule's confirmation on the screen, with no command to judge it by".into() }
             } else {
                 crate::bridge::perm_class::screen_verdict(&d.title)
             }
