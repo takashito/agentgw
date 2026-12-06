@@ -195,6 +195,7 @@ mod tests {
             needs_human: false,
             quotes: Default::default(),
             auto_title: None,
+            files: Vec::new(),
         }
     }
 

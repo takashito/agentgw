@@ -886,6 +886,7 @@ impl Bridge {
                     ("no_reply", b) => ("no_reply", b.as_ref().map(|b| b.text.clone()).unwrap_or_default(), String::new(), false, String::new()),
                     _ => return,
                 };
+                let files = d.body.as_ref().map(|b| b.files.clone()).unwrap_or_default();
                 // The asking thread's copy of this thread's progress follows the reply: a progress
                 // report goes into it, an answer marks it done (a question leaves it as it is)
                 if outcome == "reply" {
@@ -898,7 +899,7 @@ impl Bridge {
                         }
                     }
                 }
-                self.send_agent_reply_as(key, root, outcome, text, ts, needs_human, posted_in_asker, &kind, d.message_ids.clone());
+                self.send_agent_reply_as(key, root, outcome, text, ts, needs_human, posted_in_asker, &kind, d.message_ids.clone(), files);
                 // A progress report goes back but answers nothing: what was asked stays owed (as after
                 // an acknowledgement), so a reboot still wakes the thread for it and the gateway still
                 // counts the request as owed (a stop after it is a stop)
@@ -1116,7 +1117,7 @@ impl Bridge {
 
     #[allow(clippy::too_many_arguments)]
     fn send_agent_reply(&self, key: &ThreadKey, root: &str, outcome: &str, text: String, ts: String, needs_human: bool, posted_in_asker: bool) {
-        self.send_agent_reply_as(key, root, outcome, text, ts, needs_human, posted_in_asker, "", Vec::new());
+        self.send_agent_reply_as(key, root, outcome, text, ts, needs_human, posted_in_asker, "", Vec::new(), Vec::new());
     }
 
     /// [`Self::send_agent_reply`] for a reply the agent gave a `kind` (`progress` / `question` / `done`),
@@ -1133,6 +1134,7 @@ impl Bridge {
         posted_in_asker: bool,
         kind: &str,
         covers: Vec<String>,
+        files: Vec<crate::chat::InboundFile>,
     ) {
         let Some(up) = &self.ask_gateway else { return };
         let (channel, _) = key.split();
@@ -1146,6 +1148,7 @@ impl Bridge {
             posted_in_asker,
             kind: kind.to_string(),
             covers,
+            files,
         };
         if up.send(frame).is_err() {
             LogCtx::default().error("bridge", &format!("could not send the answer for {key} to the gateway"));
@@ -4715,14 +4718,17 @@ pub async fn execute_tool(
                 let ts = posted?;
                 // One file per call, in order.
                 // If this fails, only the text remains — known, and there is no fallback
+                let mut uploaded = Vec::new();
                 for f in &files {
-                    slack.upload_file(
-                        &s("channel_id"),
-                        thread.as_deref(),
-                        std::path::Path::new(f),
-                    )
-                    .await
-                    .map_err(|e| format!("text posted but attachment upload failed: {e}"))?;
+                    let path = std::path::Path::new(f);
+                    let id = slack
+                        .upload_file(&s("channel_id"), thread.as_deref(), path)
+                        .await
+                        .map_err(|e| format!("text posted but attachment upload failed: {e}"))?;
+                    if !id.is_empty() {
+                        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| id.clone());
+                        uploaded.push(crate::chat::InboundFile { id, name });
+                    }
                 }
                 // Cover only when the post succeeded — never clear the ledger with a reply Slack did not accept
                 let c = dctx(thread.as_deref());
@@ -4748,6 +4754,7 @@ pub async fn execute_tool(
                         needs_human: args["needs_human"].as_bool().unwrap_or(false),
                         kind: reply_kind(&args),
                         owner_todo: flag_arg(&args, "owner_todo", &c),
+                        files: uploaded,
                     }),
                 };
                 notify(dispo, d, &c).await;
@@ -4849,6 +4856,7 @@ pub async fn execute_tool(
                                 needs_human: args["needs_human"].as_bool().unwrap_or(false),
                                 kind: reply_kind(&args),
                                 owner_todo: false,
+                                files: Vec::new(),
                             }),
                         };
                         notify(dispo, d, &c).await;
@@ -5486,7 +5494,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn reply_with_files_uploads_after_posting_text() {
-        let (api, dir, tx, _rx) = harness();
+        let (api, dir, tx, mut rx) = harness();
         let path = std::env::temp_dir().join(format!("sc-reply-{}.txt", std::process::id()));
         std::fs::write(&path, b"x").unwrap();
         let args = serde_json::json!({
@@ -5517,6 +5525,10 @@ pub(crate) mod tests {
                 .any(|c| c.starts_with("upload C1 1.0 ")),
             "{calls:?}"
         );
+        // The uploaded file goes with the answer, for the thread that asked
+        let d = rx.try_recv().expect("a disposition");
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(d.body.unwrap().files, vec![crate::chat::InboundFile { id: format!("F_{name}"), name }]);
     }
 
     /// Validation comes before posting the text — if even one is unreadable, **nothing** is posted.

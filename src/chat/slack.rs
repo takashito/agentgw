@@ -628,7 +628,7 @@ impl Api {
         channel: &str,
         thread_ts: Option<&str>,
         path: &std::path::Path,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let bytes = tokio::fs::read(path)
             .await
             .map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -659,6 +659,7 @@ impl Api {
             ))
             .await
             .map_err(|e| e.to_string())?;
+        let file_id = got.file_id.to_string();
         let mut complete =
             SlackApiFilesCompleteUploadExternalRequest::new(vec![SlackApiFilesComplete::new(
                 got.file_id,
@@ -670,7 +671,7 @@ impl Api {
         session
             .files_complete_upload_external(&complete)
             .await
-            .map(|_| ())
+            .map(|_| file_id)
             .map_err(|e| e.to_string())
     }
 
@@ -1555,7 +1556,7 @@ impl crate::chat::Chat for Api {
         channel: &str,
         thread_ts: Option<&str>,
         path: &std::path::Path,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         Api::upload_file(self, channel, thread_ts, path).await
     }
     async fn set_presence(

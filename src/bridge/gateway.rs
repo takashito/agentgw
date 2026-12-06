@@ -448,6 +448,10 @@ pub mod link {
             /// these). Empty from an older machine, or when the reply names none.
             #[serde(default, skip_serializing_if = "Vec::is_empty")]
             covers: Vec<String>,
+            /// The files posted with the reply, passed on to the thread that asked. Empty from an older
+            /// machine.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            files: Vec<crate::chat::InboundFile>,
         },
         /// machine → gateway: a person is needed in this asked thread (`ts` is the message to link to).
         NeedsHuman {
@@ -4499,10 +4503,11 @@ impl Fleet {
                 posted_in_asker,
                 kind,
                 covers,
+                files,
             } => {
                 // A scheduled task's run hears how it ended here too (the thread may also be an asked one)
                 self.schedule_reply(&channel, &thread_ts, &text, &outcome, &kind, &covers).await;
-                self.on_agent_reply(&channel, &thread_ts, &ts, text, needs_human, &outcome, posted_in_asker, &kind).await
+                self.on_agent_reply_with(&channel, &thread_ts, &ts, text, needs_human, &outcome, posted_in_asker, &kind, files).await
             }
             link::LinkFrame::AskEnded { channel, thread_ts, how, done } => self.on_ask_ended(&channel, &thread_ts, &how, done).await,
             link::LinkFrame::Farewell { channel, thread_ts, line, done } => self.on_farewell(&channel, &thread_ts, &line, done).await,
@@ -5868,6 +5873,7 @@ impl Fleet {
                     needs_human: false,
                     quotes: quotes.clone(),
                     auto_title: auto.clone(),
+                    files: Vec::new(),
                 }, None)
                 .await?;
             if let Some((machine, until)) = held {
@@ -5946,6 +5952,7 @@ impl Fleet {
                 needs_human: false,
                 quotes: quotes.clone(),
                 auto_title: auto.clone(),
+                files: Vec::new(),
             }, None)
             .await;
         if let Ok(Some((machine, until))) = &delivered {
@@ -6049,6 +6056,7 @@ impl Fleet {
                 needs_human: false,
                 quotes,
                 auto_title: auto.clone(),
+                files: Vec::new(),
             })
             .await;
         rlog("info", &format!("ask: {from_channel}:{from_thread} handed {channel}:{thread} a task of its own (not linked)"));
@@ -6452,6 +6460,7 @@ impl Fleet {
                 needs_human: false,
                 quotes: Default::default(),
                 auto_title: None,
+                files: Vec::new(),
             })
             .await;
         if delivered.is_ok() {
@@ -6698,6 +6707,7 @@ impl Fleet {
             needs_human: false,
             quotes: Default::default(),
             auto_title: None,
+            files: Vec::new(),
         };
         match self.deliver_agent(d).await {
             Ok(()) => true,
@@ -7042,7 +7052,27 @@ impl Fleet {
     ///
     /// `kind`: what the agent said the reply is. A progress report is posted but not delivered when the
     /// reply-kinds setting is on ([`reply_kinds`]), and leaves the request owed.
+    #[cfg(test)]
     async fn on_agent_reply(&self, channel: &str, thread: &str, ts: &str, text: String, needs_human: bool, outcome: &str, posted_in_asker: bool, kind: &str) {
+        self.on_agent_reply_with(channel, thread, ts, text, needs_human, outcome, posted_in_asker, kind, Vec::new()).await
+    }
+
+    /// [`Self::on_agent_reply`] with the files posted with the reply: **they go to the asker with the
+    /// answer**. Before, only the text did, and the asking agent never had the files (2026-12-07: a
+    /// machine's logs sent as attachments had to be pasted as text instead).
+    #[allow(clippy::too_many_arguments)]
+    async fn on_agent_reply_with(
+        &self,
+        channel: &str,
+        thread: &str,
+        ts: &str,
+        text: String,
+        needs_human: bool,
+        outcome: &str,
+        posted_in_asker: bool,
+        kind: &str,
+        files: Vec<crate::chat::InboundFile>,
+    ) {
         use crate::bridge::state::AskState;
         let found = self.asks.lock().await.get(thread).filter(|(ch, _)| ch == channel).map(|(_, r)| r.clone());
         let Some(row) = found else {
@@ -7124,7 +7154,7 @@ impl Fleet {
             if held {
                 return;
             }
-            self.hand_back(channel, thread, &row, ts.to_string(), text, crate::chat::DeliveryKind::Reply, needs_human).await;
+            self.hand_back(channel, thread, &row, ts.to_string(), text, crate::chat::DeliveryKind::Reply, needs_human, files).await;
             return;
         }
         // A held progress report is not announced here: the Bridge running the asked agent keeps a
@@ -7161,7 +7191,8 @@ impl Fleet {
             rlog("error", &format!("ask: could not post to {}:{}", row.channel, row.thread_ts));
             return;
         };
-        self.hand_back(channel, thread, &row, posted, for_agent, kind, needs_human).await;
+        let files = if kind == crate::chat::DeliveryKind::Reply { files } else { Vec::new() };
+        self.hand_back(channel, thread, &row, posted, for_agent, kind, needs_human, files).await;
     }
 
     /// Unlink every ask a quiet run (`channel`, a scheduled task's run with no Slack thread) made: each
@@ -7190,6 +7221,7 @@ impl Fleet {
         for_agent: String,
         kind: crate::chat::DeliveryKind,
         needs_human: bool,
+        files: Vec<crate::chat::InboundFile>,
     ) {
         // A scheduled run that is over has nobody to hand it to: kept in the log only
         if crate::chat::is_quiet(&row.channel) && !self.run_live(&row.channel) {
@@ -7208,6 +7240,7 @@ impl Fleet {
             needs_human,
             quotes: Default::default(),
             auto_title: None,
+            files,
         };
         if let Err(e) = self.deliver_agent(d).await {
             rlog("info", &format!("ask: the asker {}:{} is away ({e}); counted for later", row.channel, row.thread_ts));
@@ -7687,6 +7720,7 @@ impl Fleet {
                 needs_human: false,
                 quotes: Default::default(),
                 auto_title: None,
+                files: Vec::new(),
             })
             .await;
         if let Err(why) = &delivered {
@@ -13292,6 +13326,7 @@ mod ask_tests {
             posted_in_asker: false,
             kind: String::new(),
             covers: Vec::new(),
+            files: Vec::new(),
         }
     }
 
@@ -13313,6 +13348,24 @@ mod ask_tests {
         assert_eq!((o.kind, o.channel.as_deref(), o.thread_ts.as_deref()), (DeliveryKind::Reply, Some("C2"), Some(thread.as_str())));
         assert!(calls(&r.api).iter().any(|c| c.contains(" C1 1.1 ") && c.contains("https://slack/C2/2.9")), "a line in the asking thread");
         assert!(!r.fleet.asks.lock().await[&thread].1.outstanding);
+    }
+
+    /// 2026-12-07: the files posted with an answer reached the asked thread only; the asking agent got
+    /// the text, and logs sent as attachments had to be pasted as text. They go with the answer now.
+    #[tokio::test]
+    async fn the_files_of_a_reply_go_back_with_it() {
+        let (mut r, thread) = approved("back-files").await;
+        let mut f = reply_frame(&thread, "reply", "logs attached");
+        if let link::LinkFrame::AgentReply { files, .. } = &mut f {
+            *files = vec![crate::chat::InboundFile { id: "F9".into(), name: "stall.log".into() }];
+        }
+        r.fleet.on_machine_frame("parent", f).await;
+        let m = r.msgs.try_recv().expect("delivered to the asker");
+        assert_eq!(m.files, vec![crate::chat::InboundFile { id: "F9".into(), name: "stall.log".into() }]);
+        // A dead end carries none
+        let (mut r, thread) = approved("back-files-none").await;
+        r.fleet.on_machine_frame("parent", reply_frame(&thread, "failed", "x")).await;
+        assert!(r.msgs.try_recv().expect("told").files.is_empty());
     }
 
     /// The line in the asking thread names the request it answers, not just the channel: a thread with
@@ -14367,6 +14420,7 @@ mod ask_tests {
             needs_human: false,
             quotes: Default::default(),
             auto_title: None,
+            files: Vec::new(),
         };
         r.fleet.thread_routes.lock().await.insert("2.1".into(), "pve".into());
         assert!(r.fleet.deliver_agent(d("2.1")).await.unwrap_err().contains("update"));

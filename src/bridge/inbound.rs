@@ -2431,6 +2431,7 @@ mod tests {
             needs_human: false,
             quotes: Default::default(),
             auto_title: None,
+            files: Vec::new(),
         }
         .into();
         let e = envelope_guarded(&m, "2.2", None, None, 0);

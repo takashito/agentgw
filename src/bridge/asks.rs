@@ -33,6 +33,10 @@ pub struct AgentDelivery {
     /// The scheduled task that sent it. Unknown to an older machine, which takes it as a plain task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled: Option<crate::chat::ScheduledMark>,
+    /// The files that came with it (an answer's attachments): downloaded on arrival like a person's.
+    /// Unknown to an older machine, which delivers the text alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<crate::chat::InboundFile>,
 }
 
 impl From<AgentDelivery> for crate::chat::InboundMsg {
@@ -46,7 +50,7 @@ impl From<AgentDelivery> for crate::chat::InboundMsg {
             is_bot: false,
             bot_id: None,
             text: d.text,
-            files: Vec::new(),
+            files: d.files,
             file_paths: Vec::new(),
             file_errors: Vec::new(),
             reaction: None,
@@ -1167,6 +1171,7 @@ mod frame_tests {
                 posted_in_asker: true,
                 kind: "progress".into(),
                 covers: vec!["2.1".into()],
+                files: vec![crate::chat::InboundFile { id: "F1".into(), name: "log.txt".into() }],
             },
         ] {
             assert_eq!(decode(&encode(&f)), Some(f));
@@ -1202,6 +1207,7 @@ mod frame_tests {
             needs_human: false,
             quotes: Default::default(),
             auto_title: None,
+            files: Vec::new(),
         };
         let f = LinkFrame::AgentMessage { msg: serde_json::to_value(&d).unwrap() };
         match crate::bridge::machine::FromRelay::of(f) {
@@ -1841,6 +1847,7 @@ mod owner_link_tests {
             needs_human: false,
             quotes: crate::chat::OwnerQuotes { verified: Vec::new(), unverified: vec!["https://x".into()] },
             auto_title: None,
+            files: Vec::new(),
         };
         let back: AgentDelivery = serde_json::from_value(serde_json::to_value(&d).unwrap()).unwrap();
         assert_eq!(back, d);

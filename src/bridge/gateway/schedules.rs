@@ -1016,6 +1016,7 @@ impl Fleet {
             quotes: Default::default(),
             auto_title: None,
             scheduled: Some(mark),
+            files: Vec::new(),
         };
         // A machine offline: kept until the next run (or the hold time)
         let next = task.when.timing().ok().and_then(|t| t.next_after(now));

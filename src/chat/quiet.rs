@@ -227,9 +227,9 @@ impl Chat for Quiet {
     async fn download_attachment(&self, file_id: &str, state_dir: &Path) -> Result<String, String> {
         self.inner.download_attachment(file_id, state_dir).await
     }
-    async fn upload_file(&self, channel: &str, thread_ts: Option<&str>, path: &Path) -> Result<(), String> {
+    async fn upload_file(&self, channel: &str, thread_ts: Option<&str>, path: &Path) -> Result<String, String> {
         if is_quiet(channel) {
-            return Ok(());
+            return Ok(String::new());
         }
         self.inner.upload_file(channel, thread_ts, path).await
     }
