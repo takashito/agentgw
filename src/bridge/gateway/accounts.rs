@@ -118,34 +118,59 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>) -> 
         }
     }
     machines.sort_by_key(|m| (*m != self_id, m.to_string()));
-    let mut rows: Vec<[String; 5]> = vec![["Channel", "Machine", "Path", "Account", "Active Session"].map(String::from)];
+    // One group of rows a machine: [channel, machine, account, active] and the channel's folder
+    let mut groups: Vec<Vec<([String; 4], String)>> = Vec::new();
     for machine in machines {
         let mut here: Vec<&ChannelUse> = uses.iter().filter(|u| u.machine == machine).collect();
         here.sort_by_key(|u| if u.name.is_empty() { u.channel.clone() } else { u.name.clone() });
-        for u in here {
-            let channel = if u.name.is_empty() { u.channel.clone() } else { format!("#{}", u.name) };
-            let machine = if u.online { machine.to_string() } else { format!("{machine} (offline)") };
-            let path = match u.folder.as_deref().filter(|p| !p.is_empty()) {
-                Some(p) if u.machine == self_id => home_as_tilde(p, home),
-                Some(p) => p.to_string(),
-                None => "unknown".to_string(),
-            };
-            let account = match &u.account_from {
-                Some(f) => format!("{} (from #{f})", u.account),
-                None => u.account.clone(),
-            };
-            let active = u.active.map(|n| n.to_string()).unwrap_or_else(|| "unknown".to_string());
-            rows.push([channel, machine, path, account, active]);
-        }
+        let group = here
+            .into_iter()
+            .map(|u| {
+                let channel = if u.name.is_empty() { u.channel.clone() } else { format!("#{}", u.name) };
+                let machine = if u.online { machine.to_string() } else { format!("{machine} (offline)") };
+                let path = match u.folder.as_deref().filter(|p| !p.is_empty()) {
+                    Some(p) if u.machine == self_id => home_as_tilde(p, home),
+                    Some(p) => p.to_string(),
+                    None => "unknown".to_string(),
+                };
+                let account = match &u.account_from {
+                    Some(f) => format!("{} (from #{f})", u.account),
+                    None => u.account.clone(),
+                };
+                let active = u.active.map(|n| n.to_string()).unwrap_or_else(|| "unknown".to_string());
+                ([channel, machine, account, active], path)
+            })
+            .collect();
+        groups.push(group);
     }
-    let widths: Vec<usize> = (0..5).map(|i| rows.iter().map(|r| shown_width(&r[i])).max().unwrap_or(0)).collect();
-    let lines = rows.iter().map(|r| {
-        let cells: Vec<String> = r.iter().zip(&widths).map(|(c, w)| format!("{c}{}", " ".repeat(w - shown_width(c)))).collect();
-        cells.join("  ").trim_end().to_string()
-    });
+    // **Narrow enough for the thread pane**: the folders, the widest column, go under the table,
+    // one line a channel, in the same order
+    let header = ["Channel", "Machine", "Account", "Active Session"].map(String::from);
+    let widths: Vec<usize> = (0..4)
+        .map(|i| groups.iter().flatten().map(|(r, _)| shown_width(&r[i])).chain([shown_width(&header[i])]).max().unwrap_or(0))
+        .collect();
+    let line = |cells: &[String]| {
+        let padded: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| format!("{c}{}", " ".repeat(w - shown_width(c)))).collect();
+        padded.join("  ").trim_end().to_string()
+    };
+    let mut lines = vec![line(&header)];
+    for (i, group) in groups.iter().enumerate() {
+        if i > 0 {
+            lines.push(String::new());
+        }
+        lines.extend(group.iter().map(|(r, _)| line(r)));
+    }
+    lines.push(String::new());
+    lines.push(format!("{}{}  Path", header[0], " ".repeat(widths[0] - shown_width(&header[0]))));
+    for (i, group) in groups.iter().enumerate() {
+        if i > 0 {
+            lines.push(String::new());
+        }
+        lines.extend(group.iter().map(|(r, path)| format!("{}{}  {path}", r[0], " ".repeat(widths[0] - shown_width(&r[0])))));
+    }
     let n = uses.len();
     let head = crate::t!("**Channels** — {n}", "**チャンネル** — {n}");
-    format!("{head}\n```\n{}\n```", lines.collect::<Vec<_>>().join("\n"))
+    format!("{head}\n```\n{}\n```", lines.join("\n"))
 }
 
 /// How many columns a text takes in a fixed-width font: CJK and full-width characters take two
@@ -518,11 +543,21 @@ mod tests {
             out,
             "**Channels** — 4\n\
              ```\n\
-             Channel  Machine        Path      Account                  Active Session\n\
-             #app     dock           ~/app     default                  0\n\
-             #zeta    dock           ~/zeta    default                  2\n\
-             #alpha   pve            /w/alpha  3dm-jp (from #home-lab)  0\n\
-             #beta    win (offline)  /w/beta   default                  unknown\n\
+             Channel  Machine        Account                  Active Session\n\
+             #app     dock           default                  0\n\
+             #zeta    dock           default                  2\n\
+             \n\
+             #alpha   pve            3dm-jp (from #home-lab)  0\n\
+             \n\
+             #beta    win (offline)  default                  unknown\n\
+             \n\
+             Channel  Path\n\
+             #app     ~/app\n\
+             #zeta    ~/zeta\n\
+             \n\
+             #alpha   /w/alpha\n\
+             \n\
+             #beta    /w/beta\n\
              ```"
         );
         // The same table in a Japanese thread: only the line above it changes
