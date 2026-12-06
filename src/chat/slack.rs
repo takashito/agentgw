@@ -234,12 +234,7 @@ impl Api {
         tool_name: &str,
         tool_input: &serde_json::Value,
     ) -> Result<String, String> {
-        let preview: String = serde_json::to_string(tool_input)
-            .unwrap_or_default()
-            .chars()
-            .take(600)
-            .collect();
-        let body = format!(":lock: **Permission requested** — `{tool_name}`\n```{preview}```");
+        let body = perm_prompt_body(tool_name, tool_input);
         let channel_grant_label = if channel.starts_with('D') {
             "Allow for User"
         } else {
@@ -2293,6 +2288,59 @@ pub fn inbound_from_relay(name: &str, event: &serde_json::Value) -> Option<Inbou
 ///
 /// **The rows stay after the answer.** Replacing the whole post with "\u{2705} <label>" left the
 /// thread unable to say later what the question had been, or what else had been on offer.
+/// The text of a tool's permission prompt: what the call is for (the agent's own words), and what
+/// it acts on — the command, or the file, folder or URL — said for what it does to it. A person
+/// judges by the place; the raw input used to be all there was, as JSON.
+fn perm_prompt_body(tool: &str, input: &serde_json::Value) -> String {
+    let field = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let cut = |s: &str| {
+        let one: String = s.chars().take(600).collect();
+        if one.chars().count() < s.chars().count() { format!("{one}\u{2026}") } else { one }
+    };
+    let code = |s: &str| format!("`{}` ", cut(s).replace('`', "'"));
+    let mut lines = vec![crate::t!(
+        ":lock: **Permission requested** \u{2014} `{tool}`",
+        ":lock: **許可の確認** \u{2014} `{tool}`"
+    )];
+    if let Some(d) = field("description") {
+        let d = d.split_whitespace().collect::<Vec<_>>().join(" ");
+        lines.push(crate::t!("\u{2022} What it is for: {d}", "\u{2022} 何のための作業か: {d}"));
+    }
+    let target = if let Some(c) = field("command") {
+        // A command keeps its lines: a fence, which Slack folds when it is long
+        let c = cut(c);
+        Some(crate::t!("\u{2022} Runs:\n```{c}```", "\u{2022} 実行するコマンド:\n```{c}```"))
+    } else if let Some(p) = field("file_path").or_else(|| field("notebook_path")) {
+        let p = code(p);
+        Some(match tool {
+            "Read" => crate::t!("\u{2022} Reads the file: {p}", "\u{2022} 読むファイル: {p}"),
+            _ => crate::t!("\u{2022} Writes to the file: {p}", "\u{2022} 書き込むファイル: {p}"),
+        })
+    } else if let Some(p) = field("path") {
+        let p = code(p);
+        Some(crate::t!("\u{2022} Looks in: {p}", "\u{2022} 探す場所: {p}"))
+    } else if let Some(u) = field("url") {
+        let u = code(u);
+        Some(crate::t!("\u{2022} Opens: {u}", "\u{2022} 開く URL: {u}"))
+    } else {
+        None
+    };
+    if let Some(pat) = field("pattern") {
+        let pat = code(pat);
+        lines.push(crate::t!("\u{2022} Looks for: {pat}", "\u{2022} 探す物: {pat}"));
+    }
+    match target {
+        Some(t) => lines.push(t),
+        // A tool this does not know: its input as it came
+        None if field("pattern").is_none() => {
+            let raw = cut(&serde_json::to_string(input).unwrap_or_default());
+            lines.push(format!("```{raw}```"));
+        }
+        None => {}
+    }
+    lines.join("\n")
+}
+
 fn dialog_body(d: &crate::agent::Dialog, open: bool) -> String {
     let rows: Vec<String> = d
         .options
@@ -2754,6 +2802,54 @@ impl SlackId {
 #[cfg(test)]
 mod tests {
     use super::NameCache;
+
+    /// A permission prompt says what the call acts on and what for, in the thread's language
+    /// (it used to be the raw input as JSON, in English).
+    #[test]
+    fn a_permission_prompt_names_the_place_and_the_purpose() {
+        use crate::i18n::{with, Lang};
+        let read = serde_json::json!({"file_path": "/mnt/dev/app/reports/after/01.png", "description": "Check the screenshot"});
+        let ja = with(Lang::Ja, || super::perm_prompt_body("Read", &read));
+        assert_eq!(
+            ja,
+            ":lock: **許可の確認** \u{2014} `Read`\n\u{2022} 何のための作業か: Check the screenshot\n\u{2022} 読むファイル: `/mnt/dev/app/reports/after/01.png` "
+        );
+        let en = with(Lang::En, || super::perm_prompt_body("Read", &read));
+        assert!(en.contains("\u{2022} Reads the file: `/mnt/dev/app/reports/after/01.png` "), "{en}");
+        let write = serde_json::json!({"file_path": "/etc/hosts", "content": "x"});
+        assert!(with(Lang::Ja, || super::perm_prompt_body("Write", &write)).contains("書き込むファイル: `/etc/hosts` "));
+        let bash = serde_json::json!({"command": "rm -r build", "description": "Clean up"});
+        let b = with(Lang::En, || super::perm_prompt_body("Bash", &bash));
+        assert!(b.contains("\u{2022} What it is for: Clean up\n\u{2022} Runs:\n```rm -r build```"), "{b}");
+        let grep = serde_json::json!({"pattern": "TODO", "path": "/mnt/dev/other"});
+        let g = with(Lang::Ja, || super::perm_prompt_body("Grep", &grep));
+        assert!(g.contains("探す物: `TODO` ") && g.contains("探す場所: `/mnt/dev/other` "), "{g}");
+        // A tool this does not know: its input as it came
+        let odd = serde_json::json!({"x": 1});
+        assert!(with(Lang::En, || super::perm_prompt_body("Odd", &odd)).ends_with("```{\"x\":1}```"));
+    }
+
+    /// A confirmation found on the screen carries what the screen shows above its title.
+    #[test]
+    fn a_screen_confirmation_post_shows_the_command_it_is_about() {
+        use crate::i18n::{with, Lang};
+        let d = crate::agent::Dialog {
+            title: "Reads outside the working directories are blocked".into(),
+            footer: "Esc to cancel".into(),
+            options: vec!["Yes".into(), "No".into()],
+            details: vec![String::new(), String::new()],
+            selected: 0,
+            asked: false,
+            context: vec!["Read file".into(), "Read(/mnt/dev/app/reports/after/01.png)".into()],
+        };
+        let ja = with(Lang::Ja, || super::dialog_body(&d, true));
+        assert!(
+            ja.contains("**Reads outside the working directories are blocked**\nしようとしていること(Claude Code の画面のまま):\n\u{25e6} `Read file` \n\u{25e6} `Read(/mnt/dev/app/reports/after/01.png)` \n**1.** Yes"),
+            "{ja}"
+        );
+        let en = with(Lang::En, || super::dialog_body(&d, false));
+        assert!(en.contains("What it wants to do (as Claude Code's screen shows it):"), "{en}");
+    }
 
     #[test]
     fn a_known_name_is_not_asked_again() {

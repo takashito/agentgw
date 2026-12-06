@@ -562,7 +562,16 @@ impl Fleet {
             } else {
                 // **A space after the closing backtick**: a full-width bracket right after it let
                 // Slack stretch a URL in the command past the backtick and break the code span
-                crate::t!("\u{2022} What runs if you allow: `{shown}` ({tool})", "\u{2022} 許可すると実行されるもの: `{shown}` ({tool})")
+                // **Said for what the call does to it**: a file to write was "what runs" before
+                match tool.as_str() {
+                    "Read" => crate::t!("\u{2022} If you allow, it reads the file: `{shown}` ({tool})", "\u{2022} 許可すると読むファイル: `{shown}` ({tool})"),
+                    "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => crate::t!(
+                        "\u{2022} If you allow, it writes to the file: `{shown}` ({tool})",
+                        "\u{2022} 許可すると書き込むファイル: `{shown}` ({tool})"
+                    ),
+                    "Grep" | "Glob" | "LS" => crate::t!("\u{2022} If you allow, it looks in: `{shown}` ({tool})", "\u{2022} 許可すると探す場所: `{shown}` ({tool})"),
+                    _ => crate::t!("\u{2022} What runs if you allow: `{shown}` ({tool})", "\u{2022} 許可すると実行されるもの: `{shown}` ({tool})"),
+                }
             };
             let asker = p.asker.as_ref().map(|(c, _)| super::asker_label(c, self.run_task_name(c).as_deref())).unwrap_or_default();
             // No space after a closing bracket in Japanese: `…(実行 ID S1-R1)の`
