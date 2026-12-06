@@ -4400,6 +4400,7 @@ mod tests {
             options: vec!["Yes".into(), "No".into()],
             details: vec![String::new(), String::new()],
             asked: false,
+            context: Vec::new(),
             selected: 0,
         });
         b.stall.clear();
@@ -4537,6 +4538,7 @@ mod tests {
             options: vec!["Yes".into(), "No".into()],
             details: vec![String::new(), String::new()],
             asked: false,
+            context: Vec::new(),
             selected: 0,
         });
         // The watch finds the screen the expired prompt left: the same stop, still the Lead's
@@ -4572,6 +4574,7 @@ mod tests {
             options: vec!["Yes".into(), "No".into()],
             details: vec![String::new(), String::new()],
             asked: false,
+            context: Vec::new(),
             selected: 0,
         });
         // Found the way it was on a real machine: a delivery refused by the screen (the watch
@@ -4611,6 +4614,7 @@ mod tests {
             options: vec!["Yes".into(), "No".into()],
             details: vec![String::new(), String::new()],
             asked: false,
+            context: Vec::new(),
             selected: 0,
         });
         let window = b.workers.window_for(&sid);
@@ -4647,6 +4651,7 @@ mod tests {
             options: vec!["Yes".into(), "No".into()],
             details: vec![String::new(), String::new()],
             asked: false,
+            context: Vec::new(),
             selected: 0,
         });
         let window = b.workers.window_for(&sid);
@@ -4786,6 +4791,7 @@ mod tests {
             options: vec!["No, disable external imports".into(), "Yes, allow external imports".into()],
             details: vec![String::new(), String::new()],
             asked: false,
+            context: Vec::new(),
             selected: 0,
         });
         b.stall.clear();
@@ -5055,6 +5061,7 @@ mod tests {
             details: vec![String::new(), String::new()],
             selected: 0,
             asked: false,
+            context: Vec::new(),
         });
         b.on_inbound(&in_thread("1782000000.000200", "how is it going")).await;
         settle_deliveries(&mut b, &mut deliv).await;
@@ -5132,6 +5139,7 @@ mod tests {
             options: vec!["Yes, I trust it".into(), "No, exit".into()],
             details: vec![String::new(), String::new()],
             asked: false,
+            context: Vec::new(),
             selected: 1,
         });
         // Not a word from anyone, and nothing pending either: the thread has settled, so the
@@ -5167,6 +5175,7 @@ mod tests {
             details: vec![String::new(), String::new()],
             selected: 0,
             asked: false,
+            context: Vec::new(),
         });
         clock.advance(30_000);
         b.dialog_tick().await;
@@ -5201,6 +5210,7 @@ mod tests {
             options: vec!["No, exit".into(), "Yes, I trust this folder".into()],
             details: vec![String::new(), String::new()],
             asked: false,
+            context: Vec::new(),
             selected: 0,
         });
         b.stall.clear();
@@ -5239,6 +5249,7 @@ mod tests {
             details: vec![String::new(), String::new()],
             selected: 0,
             asked: true,
+            context: Vec::new(),
         });
         b.offer_dialog("@0", "C1", ROOT, &LogCtx::default()).await;
         let req_id = b.dialog_pending.keys().next().expect("a prompt is waiting").clone();
@@ -5256,6 +5267,7 @@ mod tests {
             details: vec![String::new(), String::new()],
             selected: 0,
             asked: true,
+            context: Vec::new(),
         });
         // **Not asked twice.** Before the restart the prompt names the window `@0`; after it, the
         // new Bridge only knows the worker by name, so a match on the window string missed it
@@ -5359,6 +5371,7 @@ mod tests {
             details: vec![String::new(); 3],
             selected: 0,
             asked: false,
+            context: Vec::new(),
         });
         b.on_inbound(&in_thread("1782000000.000200", "while you wait")).await;
         settle_deliveries(&mut b, &mut deliv).await;
@@ -5389,6 +5402,7 @@ mod tests {
             details: vec![String::new(), String::new()],
             selected: 0,
             asked: true,
+            context: Vec::new(),
         });
         let (tx, _rx) = tokio::sync::oneshot::channel();
         b.on_hook(HookEvent {
@@ -5479,6 +5493,7 @@ mod tests {
             details: vec![String::new(); 4],
             selected: 0,
             asked: false,
+            context: Vec::new(),
         });
         b.stall.clear();
         clock.advance(30_000);
@@ -5512,6 +5527,7 @@ mod tests {
             details: vec![String::new(), String::new()],
             selected: 0,
             asked: false,
+            context: Vec::new(),
         });
         // What a restart leaves behind: the session is known, its window id is not
         b.workers.warm_mut(&sid).window_id = None;
@@ -5562,6 +5578,7 @@ mod tests {
             options: vec!["Watch the screen".into(), "Update the laptop".into()],
             details: vec![String::new(), String::new()],
             asked: false,
+            context: Vec::new(),
             selected: 0,
         });
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -6006,6 +6023,7 @@ mod tests {
             options: vec!["Open System Settings".into(), "Try again".into()],
             details: vec![String::new(), String::new()],
             asked: false,
+            context: Vec::new(),
             selected: 0,
         });
 

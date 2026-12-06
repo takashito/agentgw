@@ -704,6 +704,11 @@ pub struct Dialog {
     /// it. False when it was found holding the screen — nobody chose to put it there, and the
     /// cursor's row is worth pointing out because that is what Enter would take.
     pub asked: bool,
+    /// What the modal shows besides its title, one paragraph a line: on a permission screen, the
+    /// kind of call, what it is for, and the command or path. Empty when the screen shows nothing
+    /// else (or the dialog came from the question tool).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<String>,
 }
 
 /// One question of the question tool, as its hook hands it over.
