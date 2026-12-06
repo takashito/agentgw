@@ -454,17 +454,22 @@ impl Bridge {
                 session_id: None,
                 thread_key: Some(key.clone()),
             };
+            let mut laid_out = None;
             let out = match agent.probe_as(argv, cwd, dir).await {
                 Ok(raw) => {
                     ctx.info("bridge", &format!("usage: probe ok bytes={}", raw.len()));
                     match agent.usage_rows(&raw) {
                         // 300 = the "Current session" window (5h). The "Current week" row's window
                         // is swapped in inside format_usage_report_with_projection
-                        Some(rows) => UsageReport {
-                            rows: &rows,
-                            projection: Some((crate::clock::WallClock::now_here(), 300)),
+                        Some(rows) => {
+                            let (text, blocks) = UsageReport {
+                                rows: &rows,
+                                projection: Some((crate::clock::WallClock::now_here(), 300)),
+                            }
+                            .blocks(named.then_some(account.as_str()));
+                            laid_out = Some(blocks);
+                            text
                         }
-                        .render(),
                         None => {
                             ctx.error(
                                 "bridge",
@@ -495,6 +500,12 @@ impl Bridge {
                     crate::t!("Something went wrong while getting your usage.", "利用量を取得する途中でエラーが起きました。")
                 }
             };
+            if let Some(blocks) = laid_out {
+                if let Err(e) = api.post_blocks(&channel, &out, blocks, Some(&root)).await {
+                    ctx.error("bridge", &format!("command post failed for {channel}:{root}: {e}"));
+                }
+                return;
+            }
             let out = if named { format!("`{account}`: {out}") } else { out };
             api.post_now(&channel, &root, out, &key).await;
         });
@@ -1780,48 +1791,66 @@ pub struct UsageReport<'a> {
 }
 
 impl UsageReport<'_> {
-    /// Parsed `/usage` rows as Slack mrkdwn: a bold label + a monospace bar + `<n>% used`,
-    /// with `Resets <when>` below. Labels and reset text are **verbatim**.
+    /// The blocks' texts, one limit per paragraph (for tests).
+    #[cfg(test)]
     pub fn render(&self) -> String {
-        match self.projection {
-            Some((now, w)) => Self::inner(self.rows, Some(now), w),
-            None => Self::inner(self.rows, None, 0),
-        }
+        let (_, blocks) = self.blocks(None);
+        blocks.as_array().unwrap().iter().map(|b| b["text"]["text"].as_str().unwrap().to_string()).collect::<Vec<_>>().join("\n\n")
     }
 
-    fn inner(rows: &[UsageRow], now: Option<WallClock>, window_minutes: i64) -> String {
-        let mut lines = vec![crate::t!("📊 *Claude Code usage*", "📊 *Claude Code の利用量*"), String::new()];
+    /// The answer to `usg` as Slack blocks: a title, then **one section per limit** (the gap between
+    /// blocks keeps the limits apart; the Owner chose it over a blank line), each a bold name and
+    /// `<bar> 10% used / Resets 12/06 16:30 JST`, with the expected hit below when at risk.
+    /// Returns (notification text with the same contents, blocks). `account` is named in the title.
+    pub fn blocks(&self, account: Option<&str>) -> (String, serde_json::Value) {
         let now_ms = crate::clock::now_ms();
-        for r in rows {
+        // `12/06 16:30 JST`: the form the Owner wrote for this answer (24-hour, the zone's short name)
+        let at = |clock: &WallClock, ms: u64| format!("{} {}", clock.format("%m/%d %H:%M"), crate::clock::zone_abbrev_at(ms));
+        let head = crate::t!("Claude Code usage", "Claude Code の利用量");
+        let title = match account {
+            Some(a) => format!("📊 *{head}* ・ `{a}`"),
+            None => format!("📊 *{head}*"),
+        };
+        let mut text = vec![match account {
+            Some(a) => format!("{head} ({a})"),
+            None => head.clone(),
+        }];
+        let mut blocks = vec![serde_json::json!({"type": "section", "text": {"type": "mrkdwn", "text": title}})];
+        for r in self.rows {
             let pct = r.pct.parse().unwrap_or(0.0);
             let label = match crate::i18n::lang() {
                 crate::i18n::Lang::Ja => crate::bridge::accounts::short_limit(&r.label),
                 crate::i18n::Lang::En => r.label.clone(),
             };
-            lines.push(format!("*{label}*"));
-            let (bar, n) = (Self::bar(pct, 24), &r.pct);
-            lines.push(crate::t!("`{bar}` {n}% used", "`{bar}` {n}% 使用"));
+            let n = &r.pct;
+            let mut line = crate::t!("{n}% used", "{n}% 使用");
             if !r.reset.is_empty() {
-                // `12/8 15:00 JST`, in the shown zone even when Claude Code wrote another (Windows ignores `TZ`)
-                let at = crate::bridge::turn::reset_shown(&r.reset, now_ms); // a 0% row prints no reset
-                lines.push(crate::t!("Resets {at}", "{at} にリセット"));
+                let when = match WallClock::parse_reset_epoch(&r.reset, now_ms) {
+                    Some(ms) => at(&WallClock::here(ms), ms),
+                    None => crate::clock::reset_text_here(&r.reset),
+                };
+                line.push_str(&crate::t!(" / Resets {when}", " / {when} にリセット"));
             }
-            if let Some(hit) = now.and_then(|now| {
-                UsageRow::window_minutes(&r.label, window_minutes)
+            let hit = self.projection.and_then(|(now, w)| {
+                UsageRow::window_minutes(&r.label, w)
                     .zip(WallClock::parse_reset_here(&r.reset, &now))
                     .map(|(window, reset)| UsageProjection::of(pct, &reset, &now, window))
                     .filter(|p| p.enough_data && p.at_risk)
                     .and_then(|p| p.projected_hit)
-            }) {
-                let at = crate::bridge::turn::hit_shown(&hit, now_ms);
-                lines.push(crate::t!("At this pace, the limit is reached around {at}", "このペースだと {at} ごろに上限に達します"));
+            });
+            let hit = hit.map(|h| {
+                let when = at(&h, now_ms);
+                crate::t!("- Expected to reach limit at : {when}", "- このペースだと {when} ごろに上限に達します")
+            });
+            let mut body = format!("*{label}*\n`{}` {line}", Self::bar(pct, 24));
+            text.push(format!("{label} {line}"));
+            if let Some(h) = hit {
+                body.push_str(&format!("\n{h}"));
+                text.push(h.trim_start_matches("- ").to_string());
             }
-            lines.push(String::new());
+            blocks.push(serde_json::json!({"type": "section", "text": {"type": "mrkdwn", "text": body}}));
         }
-        if lines.last().is_some_and(String::is_empty) {
-            lines.pop();
-        }
-        lines.join("\n")
+        (text.join(crate::t!(". ", "。").as_str()), serde_json::Value::Array(blocks))
     }
 
     /// A 0–100 percentage as a fixed-width unicode bar (a copy of the /usage TUI screen).
@@ -1976,14 +2005,14 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
             projection: None,
         }
         .render();
-        assert!(out.starts_with("📊 *Claude Code usage*"));
+        assert!(out.starts_with("📊 *Claude Code usage*"), "{out}");
         assert!(out.contains("*Current week (all models)*"));
         assert!(out.contains("66% used"));
-        assert!(out.contains("Resets 8/1 ") && out.contains(":00 JST"), "{out}");
+        assert!(out.contains("66% used / Resets 08/01 ") && out.contains(":00 JST"), "{out}");
         assert!(!crate::bridge::turn::tests::has_am_pm(&out), "{out}");
         let ja = crate::i18n::with(crate::i18n::Lang::Ja, || UsageReport { rows: &rows, projection: None }.render());
         assert!(ja.starts_with("📊 *Claude Code の利用量*"), "{ja}");
-        assert!(ja.contains("*1週間*") && ja.contains("66% 使用") && ja.contains("8/1 ") && ja.contains(":00 JST にリセット"), "{ja}");
+        assert!(ja.contains("*1週間*") && ja.contains("66% 使用 / 08/01 ") && ja.contains(":00 JST にリセット"), "{ja}");
         assert!(!crate::bridge::turn::tests::has_am_pm(&ja), "{ja}");
         assert_eq!(
             UsageReport::bar(50.0, 24),
@@ -2021,8 +2050,27 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
         ];
         for lang in [crate::i18n::Lang::Ja, crate::i18n::Lang::En] {
             let now = WallClock::new(2026, 12, 6, 12, 12).unwrap();
-            println!("==== {lang:?}\n{}\n", crate::i18n::with(lang, || UsageReport { rows: &rows, projection: Some((now, 300)) }.render()));
+            let (text, blocks) = crate::i18n::with(lang, || UsageReport { rows: &rows, projection: Some((now, 300)) }.blocks(Some("default")));
+            println!("==== {lang:?}\n{}", serde_json::json!({"text": text, "blocks": blocks}));
         }
+    }
+
+    /// `usg` is one section per limit, no blank lines (the gap between blocks keeps them apart), and
+    /// the notification text carries the same numbers (Owner's choice, 2026-12-06).
+    #[test]
+    fn usage_answer_is_one_section_per_limit() {
+        crate::clock::set_owner_zone("Asia/Tokyo");
+        let row = |l: &str, p: &str, r: &str| UsageRow { label: l.into(), pct: p.into(), reset: r.into() };
+        let rows = vec![row("Current session", "10", "Dec 6, 4:30pm (Asia/Tokyo)"), row("Current week (all models)", "18", "Dec 12, 12pm (Asia/Tokyo)")];
+        let (text, blocks) = crate::i18n::with(crate::i18n::Lang::Ja, || UsageReport { rows: &rows, projection: None }.blocks(Some("default")));
+        let b = blocks.as_array().unwrap();
+        assert_eq!(b.len(), 3, "a title and one section per limit");
+        assert_eq!(b[1]["text"]["text"], "*5時間*\n`██░░░░░░░░░░░░░░░░░░░░░░` 10% 使用 / 12/06 16:30 JST にリセット");
+        assert!(b.iter().all(|x| !x["text"]["text"].as_str().unwrap().contains("\n\n")));
+        assert_eq!(text, "Claude Code の利用量 (default)。5時間 10% 使用 / 12/06 16:30 JST にリセット。1週間 18% 使用 / 12/12 12:00 JST にリセット");
+        let (en, _) = crate::i18n::with(crate::i18n::Lang::En, || UsageReport { rows: &rows, projection: None }.blocks(None));
+        assert_eq!(en, "Claude Code usage. Current session 10% used / Resets 12/06 16:30 JST. Current week (all models) 18% used / Resets 12/12 12:00 JST");
+        assert!(!crate::bridge::turn::tests::has_am_pm(&en));
     }
 
     #[test]
@@ -2038,7 +2086,7 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
         }
         .render();
         // 24-hour, with the zone's short name, like the `Resets` line above it
-        assert!(out.contains("At this pace, the limit is reached around 7/29 13:45 "), "{out}");
+        assert!(out.contains("- Expected to reach limit at : 07/29 13:45 "), "{out}");
         assert!(!crate::bridge::turn::tests::has_am_pm(&out), "{out}");
 
         // Nothing is added to rows that can't be projected or aren't at risk
@@ -2053,7 +2101,7 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
                 projection: Some((sample_now(), 300))
             }
             .render()
-            .contains("At this pace")
+            .contains("Expected to reach limit")
         );
         let unknown = vec![UsageRow {
             label: "Current month".into(),
@@ -2066,7 +2114,7 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
                 projection: Some((sample_now(), 300))
             }
             .render()
-            .contains("At this pace")
+            .contains("Expected to reach limit")
         );
         // The week row is judged over a 7-day window (using the session window misjudges it)
         assert_eq!(
