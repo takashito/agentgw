@@ -2246,6 +2246,12 @@ impl Bridge {
     /// through the disposition channel; a person's last message sits a line or two above it, which
     /// lands on the same screen, and reads better as the thread's title than its opening line.
     fn remember_last_message(&mut self, root_ts: &str, msg: &InboundMsg) {
+        // **Not what another channel's agent or the gateway handed over.** A notice the gateway gives
+        // the agent without posting it ("the machine went offline") rides on a made-up ts that is in no
+        // channel, and a reply going back is posted in another one: Slack has no link for either
+        if msg.from_agent.is_some() {
+            return;
+        }
         let Some(e) = self.threads.entries.get_mut(root_ts) else {
             return; // a thread whose record is written a moment later, by the spawn path
         };
