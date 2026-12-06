@@ -1484,7 +1484,9 @@ impl Bridge {
                             .warm(&session_id)
                             .and_then(|h| h.window_id.clone());
                         let name = crate::agent::SessionId::from(session_id.clone()).window_name();
-                        let gone = self.deps.agent.pid_of(window.as_deref(), &name).is_none();
+                        // Not found while tmux is not answering is not gone
+                        let gone = self.deps.agent.windows_known()
+                            && self.deps.agent.pid_of(window.as_deref(), &name).is_none();
                         if !self.workers.is_starting(&session_id) || !gone {
                             return;
                         }

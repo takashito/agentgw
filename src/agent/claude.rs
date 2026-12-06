@@ -1090,7 +1090,7 @@ impl Claude {
             let pane = match self.tmux.capture(w) {
                 Ok(pane) => pane,
                 Err(e) => {
-                    ctx.info("spawn", &format!("{w}: window is gone ({e}) — ending the watch"));
+                    ctx.info("spawn", &format!("{w}: cannot read the window ({e}) — ending the watch"));
                     return SpawnOutcome::Exited;
                 }
             };
@@ -1747,6 +1747,10 @@ impl crate::agent::Agent for Claude {
 
     fn windows(&self) -> Vec<WindowRow> {
         self.tmux.rows()
+    }
+
+    fn windows_known(&self) -> bool {
+        super::tmux::server_answering()
     }
 
     fn terminate(&self, w: &Window) -> Result<(), String> {
@@ -2622,6 +2626,82 @@ mod tests {
         run: impl Fn(&[&str]) -> Result<String, String> + Send + Sync + 'static,
     ) -> Claude {
         Claude::new(Tmux { run: Box::new(run) })
+    }
+
+    /// The shape of the Bridge's main loop: it takes hooks from a channel and, on a timer, asks the
+    /// agent for its window list (as the cleanup and the dialog watch do). Hooks are sent while tmux
+    /// stays silent. Returns how many were taken within `within`, or None when the loop itself did
+    /// not come back in that time — it was stuck in a tmux call.
+    fn hooks_taken_while_tmux_is_silent(agent: Claude, within: std::time::Duration) -> Option<usize> {
+        use std::time::Duration;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let taken = rt.block_on(async move {
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<u32>(4);
+                tokio::spawn(async move {
+                    for i in 0..10 {
+                        if tx.send(i).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+                let mut taken = 0;
+                let mut tick = tokio::time::interval(Duration::from_millis(100));
+                let end = tokio::time::sleep(within);
+                tokio::pin!(end);
+                loop {
+                    tokio::select! {
+                        Some(_) = rx.recv() => taken += 1,
+                        _ = tick.tick() => { let _ = agent.windows(); }
+                        _ = &mut end => break,
+                    }
+                }
+                taken
+            });
+            let _ = done_tx.send(taken);
+        });
+        done_rx.recv_timeout(within + Duration::from_millis(500)).ok()
+    }
+
+    /// A tmux whose every command hangs until `hung` is cleared — the psmux server that stopped
+    /// answering on two Windows machines (2026-12-06).
+    fn silent_tmux(hung: std::sync::Arc<std::sync::atomic::AtomicBool>) -> crate::agent::tmux::gate::Raw {
+        std::sync::Arc::new(move |_args: &[&str]| {
+            while hung.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(String::new())
+        })
+    }
+
+    /// Before: with tmux run in place, the main loop sits in the first window list for as long as
+    /// tmux is silent, and takes no hook at all — the whole process looks dead.
+    #[test]
+    fn before_a_silent_tmux_stops_the_main_loop() {
+        let hung = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let raw = silent_tmux(hung.clone());
+        let agent = Claude::new(Tmux { run: Box::new(move |args| raw(args)) });
+        let taken = hooks_taken_while_tmux_is_silent(agent, std::time::Duration::from_millis(1500));
+        hung.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(taken, None, "the loop came back although tmux never answered");
+    }
+
+    /// After: through the gate, the main loop is held once for the hold, then every window list
+    /// fails at once, and all the hooks sent meanwhile are taken.
+    #[test]
+    fn after_a_silent_tmux_holds_the_main_loop_once_and_hooks_go_on() {
+        let hung = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gate = crate::agent::tmux::gate::Gate::timed(
+            crate::agent::tmux::TMUX_SESSION,
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(50),
+        );
+        let agent = Claude::new(Tmux::gated(gate, silent_tmux(hung.clone())));
+        let taken = hooks_taken_while_tmux_is_silent(agent, std::time::Duration::from_millis(1500));
+        hung.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(taken, Some(10), "every hook sent while tmux was silent is taken");
     }
 
     /// The launch line and prompts do not touch tmux — a fake that quietly succeeds is enough.

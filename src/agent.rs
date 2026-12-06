@@ -770,6 +770,13 @@ pub trait Agent: Send + Sync + 'static {
     }
     /// Every window the agent's session holds, workers or not.
     fn windows(&self) -> Vec<WindowRow>;
+    /// Whether the window list can be believed. False while the terminal multiplexer is not
+    /// answering: [`Self::windows`] is then empty and [`Self::pid_of`] finds nothing, **without the
+    /// windows being gone** — so nothing that closes, forgets or starts agents again for a missing
+    /// window may act on them until it answers.
+    fn windows_known(&self) -> bool {
+        true
+    }
     fn terminate(&self, w: &Window) -> Result<(), String>;
     /// Cancels what the worker is doing (Escape).
     fn interrupt(&self, w: &Window) -> Result<(), String>;
@@ -1006,6 +1013,9 @@ pub mod fake {
         pub last_activity: Mutex<Option<u64>>,
         /// What `usage_rows` answers (the rows `/usage` showed). Unset means unreadable.
         pub usage: Mutex<Option<Vec<UsageRow>>>,
+        /// When set, the terminal multiplexer is not answering: the window list comes back empty
+        /// and nothing is found by pid, though the windows are all still there.
+        pub silent_tmux: std::sync::atomic::AtomicBool,
         windows: Mutex<Vec<WindowRow>>,
         next: AtomicU64,
     }
@@ -1077,6 +1087,9 @@ pub mod fake {
             self.login_screen.load(Ordering::SeqCst)
         }
         fn pid_of(&self, id: Option<&str>, name: &str) -> Option<Pid> {
+            if self.silent_tmux.load(Ordering::SeqCst) {
+                return None;
+            }
             let rows = self.windows.lock().unwrap();
             rows.iter()
                 .find(|r| id == Some(r.id.as_str()))
@@ -1084,7 +1097,13 @@ pub mod fake {
                 .map(|r| r.pid)
         }
         fn windows(&self) -> Vec<WindowRow> {
+            if self.silent_tmux.load(Ordering::SeqCst) {
+                return Vec::new();
+            }
             self.windows.lock().unwrap().clone()
+        }
+        fn windows_known(&self) -> bool {
+            !self.silent_tmux.load(Ordering::SeqCst)
         }
         fn terminate(&self, w: &Window) -> Result<(), String> {
             // By id, or by name as tmux takes it (an agent that outlived a restart has no id yet)
