@@ -890,8 +890,15 @@ impl StatusReport {
                 parts.push(format!("Claude {}", gb(c)));
                 parts.push(crate::t!("everything else {}", "Claude 以外 {}", gb(other)));
             }
-            if let Some(k) = m.kernel {
-                parts.push(crate::t!("kernel {}", "カーネル {}", gb(k)));
+            match m.kernel {
+                Some(k) => parts.push(crate::t!("kernel {}", "カーネル {}", gb(k))),
+                // **Say why it is missing** (the Owner asked for it): only a Linux container hides it,
+                // where the host's kernel is not counted in this machine's memory
+                None if m.claude.is_some() => parts.push(crate::t!(
+                    "kernel not visible (in a container)",
+                    "カーネル 見えない(コンテナーの中)"
+                )),
+                None => {}
             }
             if !parts.is_empty() {
                 let total = gb(m.total);
@@ -1233,9 +1240,16 @@ mod tests {
         let _en = crate::i18n::pin(crate::i18n::Lang::En);
         let out = r.render();
         assert!(out.starts_with("*Machine*: `hub` `0.1.0-rs` (gateway)  `██████████░░░░░░░░░░░░░░` 41% used\n\u{3000}Memory, 24.0 GB in all: Claude 5.3 GB · everything else 4.2 GB · kernel 0.3 GB\n"), "{out}");
-        // Inside a container the kernel is not known
+        // Inside a container the kernel is not known: the line says so instead of dropping it
         let r = StatusReport { memory: Some(MemUse { kernel: None, ..r.memory.clone().unwrap() }), ..sample_report() };
-        assert!(r.render().contains("Memory, 24.0 GB in all: Claude 5.3 GB · everything else 4.5 GB\n"), "{}", r.render());
+        assert!(
+            r.render().contains("Memory, 24.0 GB in all: Claude 5.3 GB · everything else 4.5 GB · kernel not visible (in a container)\n"),
+            "{}",
+            r.render()
+        );
+        let _ja = crate::i18n::pin(crate::i18n::Lang::Ja);
+        assert!(r.render().contains("Claude 以外 4.5 GB · カーネル 見えない(コンテナーの中)\n"), "{}", r.render());
+        let _en = crate::i18n::pin(crate::i18n::Lang::En);
         // Without Claude's share, only the bar
         let r = StatusReport { memory: Some(MemUse { total: gib(24.0), used: gib(12.0), claude: None, kernel: None }), ..sample_report() };
         let out = r.render();
@@ -1478,4 +1492,61 @@ mod tests {
         assert!(h.contains("status") && h.contains("help / ?"));
     }
 
+    /// Writes `target/status-{ja,en}.txt`: the `status` answer with this machine's real memory and the
+    /// running build, for a test post. The machines and the running sessions come from
+    /// `target/status-input.json` (`machines`: [[name, online]], `channels`: [{id, name, folder,
+    /// threads: [{ts, idle_min, topic}]}]). Run by hand: `-- --ignored prints_the_status`.
+    #[test]
+    #[ignore]
+    fn prints_the_status() {
+        let input: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string("target/status-input.json").unwrap()).unwrap();
+        let now_ms = 10_000_000_000u64;
+        let machines = input["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| (m[0].as_str().unwrap().to_string(), m[1].as_bool().unwrap()))
+            .collect();
+        let channels: Vec<StatusChannel> = input["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| StatusChannel {
+                channel_id: c["id"].as_str().unwrap().into(),
+                name: Some(c["name"].as_str().unwrap().into()),
+                folder: c["folder"].as_str().unwrap().into(),
+                warm_on: false,
+                notices: c["notices"].as_bool().unwrap_or(false),
+                threads: c["threads"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| {
+                        let ts = t["ts"].as_str().unwrap();
+                        let link = format!(
+                            "https://example.slack.com/archives/{}/p{}",
+                            c["id"].as_str().unwrap(),
+                            ts.replace('.', "")
+                        );
+                        let idle = now_ms - t["idle_min"].as_u64().unwrap() * 60_000;
+                        thread(c["id"].as_str().unwrap(), ts, idle, t["topic"].as_str(), Some(&link))
+                    })
+                    .collect(),
+            })
+            .collect();
+        let report = StatusReport {
+            bridge_version: crate::build_label::LABEL.to_string(),
+            machine: "dock".into(),
+            role: StatusRole::Gateway { machines },
+            now_ms,
+            home: std::env::var("HOME").unwrap_or_default(),
+            channels,
+            memory: crate::memory::read(),
+        };
+        for (lang, file) in [(crate::i18n::Lang::Ja, "target/status-ja.txt"), (crate::i18n::Lang::En, "target/status-en.txt")] {
+            let _pin = crate::i18n::pin(lang);
+            std::fs::write(file, report.render() + "\n").unwrap();
+        }
+    }
 }
