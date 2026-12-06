@@ -4691,6 +4691,26 @@ mod tests {
         .await;
     }
 
+    /// Whether a Slack mark (`*bold*`, `` `code` ``) touches a Japanese letter or mark: Slack then
+    /// shows the `*` or `` ` `` as it is instead of reading it (seen 2026-12-06 in three texts).
+    fn marks_touch_japanese(text: &str) -> bool {
+        let jp = |c: Option<char>| c.is_some_and(|c| !c.is_ascii() && !c.is_whitespace());
+        let chars: Vec<char> = text.chars().collect();
+        for mark in ['`', '*'] {
+            let at: Vec<usize> = chars.iter().enumerate().filter(|(_, c)| **c == mark).map(|(i, _)| i).collect();
+            for pair in at.chunks(2) {
+                if let [open, close] = pair {
+                    let before = open.checked_sub(1).map(|i| chars[i]);
+                    let after = chars.get(close + 1).copied();
+                    if jp(before) || jp(after) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Lets the tasks Bridge spawned (posts, the status line, reaction flips) run.
     async fn settle() {
         for _ in 0..20 {
@@ -8407,6 +8427,8 @@ mod tests {
         let japanese = |p: &str| p.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c));
         let english: Vec<_> = posts.iter().filter(|p| !japanese(p)).collect();
         assert!(english.is_empty(), "posted in English: {english:#?}");
+        let broken: Vec<_> = posts.iter().filter(|p| marks_touch_japanese(p)).collect();
+        assert!(broken.is_empty(), "a mark touches a Japanese letter: {broken:#?}");
     }
 
     /// `logout` signs this machine's Claude Code out; the Owner stays, so later messages and `login`
@@ -8500,10 +8522,11 @@ mod tests {
         crate::bridge::thread_lang::scoped_inbound(&m, b.on_inbound(&m)).await;
         settle().await;
         let post = slack.calls().into_iter().find(|c| c.contains("のアカウント")).unwrap_or_else(|| panic!("{:?}", slack.calls()));
-        assert!(post.contains("*default*(標準)\n・サインイン: まだです。`login` と送ってサインインしてください\n・それまでは、このマシンにもとからあるサインインで動いています"), "{post}");
-        assert!(post.contains("*3dm-eu*"), "{post}");
-        assert!(post.contains("・サインイン: 済み\n・使っているチャンネル: なし\n・利用量: 5時間 14%・1週間 15%("), "{post}");
-        assert!(post.contains(" *このチャンネルは `default` を使っています*\n\n*") , "{post}");
+        assert!(post.contains(" 👉 *このチャンネルは default を使っています*\n\n*test-machine のアカウント* ("), "{post}");
+        assert!(post.contains("⚪ *default* (標準)\n・サインイン: まだです。 `login` と送ってサインインしてください\n・それまでは、このマシンにもとからあるサインインで動いています"), "{post}");
+        assert!(post.contains("✅ *3dm-eu*"), "{post}");
+        assert!(post.contains("・使っているチャンネル: なし\n・5時間 `▰▱▱▱▱▱▱▱▱▱` 14%\n・1週間 `▰▰▱▱▱▱▱▱▱▱` 15%"), "{post}");
+        assert!(!marks_touch_japanese(&post), "{post}");
         assert!(!post.contains("切り替えるには"), "{post}");
         assert!(!post.contains("used by") && !post.contains("Asia/Tokyo"), "{post}");
     }

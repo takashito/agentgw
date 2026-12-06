@@ -4008,13 +4008,13 @@ impl TurnFailureClass {
             "invalid_request",
             TurnFailureClass::TellUser,
             "The request was too large (or invalid). Run `compact` to shrink the conversation, or send a shorter message.",
-            "依頼が大きすぎるか、正しくありません。`compact` で会話を圧縮するか、短くして送り直してください。",
+            "依頼が大きすぎるか、正しくありません。 `compact` で会話を圧縮するか、短くして送り直してください。",
         ),
         (
             "model_not_found",
             TurnFailureClass::TellUser,
             "The selected model doesn't exist, so no reply was written. Check the model with `model`.",
-            "選んだモデルが見つからず、返信を書けませんでした。`model` でモデルを確認してください。",
+            "選んだモデルが見つからず、返信を書けませんでした。 `model` でモデルを確認してください。",
         ),
     ];
 

@@ -90,7 +90,7 @@ fn login_not_started_reply(start_error: Option<&str>, screen: &str, machine: &st
     };
     let next = crate::t!(
         "Send `login` to try again. If it fails the same way, sign in on *{machine}* itself by running `claude auth login` there.",
-        "`login` と送ってやり直してください。同じように失敗するときは、*{machine}* の上で `claude auth login` を実行してサインインしてください。"
+        "`login` と送ってやり直してください。同じように失敗するときは、 *{machine}* の上で `claude auth login` を実行してサインインしてください。"
     );
     if start_error.is_some() || screen.is_empty() {
         format!("{why}\n{next}")
@@ -542,7 +542,7 @@ impl Bridge {
             );
             return Err(crate::t!(
                 "The agent is busy. Send `stop` first, then `{label}`.",
-                "エージェントが作業中です。`stop` で止めてから `{label}` を送ってください。"
+                "エージェントが作業中です。 `stop` で止めてから `{label}` を送ってください。"
             ));
         }
         Ok((Window::of(window_id.as_deref().unwrap_or(&name)), sid))
@@ -1201,12 +1201,12 @@ impl Bridge {
                 let head = if outcome == "timeout" {
                     crate::t!(
                         "Sign-in did not finish within {CODE_POLL_MAX} seconds. Send `login` to try again.",
-                        "{CODE_POLL_MAX}秒たってもサインインが終わりませんでした。`login` と送ってやり直してください。"
+                        "{CODE_POLL_MAX}秒たってもサインインが終わりませんでした。 `login` と送ってやり直してください。"
                     )
                 } else {
                     crate::t!(
                         "Sign-in failed — the code may be wrong or expired. Send `login` to try again.",
-                        "サインインできませんでした。コードが違うか、期限が切れた可能性があります。`login` と送ってやり直してください。"
+                        "サインインできませんでした。コードが違うか、期限が切れた可能性があります。 `login` と送ってやり直してください。"
                     )
                 };
                 let text = if screen.is_empty() {
@@ -1536,7 +1536,7 @@ impl Bridge {
                         self.post_notice(
                             &crate::t!(
                                 "⚠️ An agent stopped at Claude's sign-in screen. Send `login` to sign in again.",
-                                "⚠️ エージェントが Claude のサインイン画面で止まりました。`login` と送ってサインインし直してください。"
+                                "⚠️ エージェントが Claude のサインイン画面で止まりました。 `login` と送ってサインインし直してください。"
                             ),
                             &ctx,
                         )
@@ -1853,7 +1853,7 @@ pub(super) fn help_sections(agent: &dyn Agent) -> Vec<(String, Vec<(String, Stri
         (
             crate::t!("Account", "アカウント"),
             vec![
-                (crate::t!("login [name]", "login [名前]"), crate::t!("sign in to an account (`default` if no name; a new name adds an account)", "アカウントにサインインする(名前が無ければ `default`。新しい名前ならアカウントを足す)")),
+                (crate::t!("login [name]", "login [名前]"), crate::t!("sign in to an account (`default` if no name; a new name adds an account)", "アカウントにサインインする(名前が無ければ `default` 。新しい名前ならアカウントを足す)")),
                 (crate::t!("logout [name]", "logout [名前]"), crate::t!("sign out and stop the conversations running on that account", "サインアウトして、そのアカウントで動いている会話を止める")),
                 ("account".to_string(), crate::t!("list the accounts: email, sign-in, channels using it, usage", "アカウントの一覧(メール・サインイン・使っているチャンネル・利用量)")),
                 (crate::t!("account <name>", "account <名前>"), crate::t!("use that account for new conversations in this channel", "このチャンネルの新しい会話を、そのアカウントで動かす")),

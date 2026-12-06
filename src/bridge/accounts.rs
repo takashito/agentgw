@@ -180,7 +180,7 @@ impl Bridge {
 pub fn signed_out_notice(name: &str) -> String {
     crate::t!(
         "The sign-in of `{name}` has expired, so this request can't run. Send `login {name}`, then send it again.",
-        "`{name}` のサインインが切れているので、この依頼は動かせません。`login {name}` と送ってから、もう一度送ってください。"
+        "`{name}` のサインインが切れているので、この依頼は動かせません。 `login {name}` と送ってから、もう一度送ってください。"
     )
 }
 
@@ -320,74 +320,75 @@ impl Bridge {
         }
         let (machine, now) = (self.machine_name.clone(), self.deps.clock.now_ms());
         let bullet = crate::t!("•", "・");
+        // Slack reads `*` and `` ` `` as marks only with a space or punctuation beside them, so they
+        // never touch a Japanese letter here
         // First the account this channel uses: what the Owner looks for first
         let mine = self.channel_account(channel);
         let from = self
             .channel_account_from(channel)
-            .map(|lead| crate::t!(" (taken over from #{lead})", "(#{lead} の設定を引き継いでいます)"))
+            .map(|lead| crate::t!(" (taken over from #{lead})", " (#{lead} の設定を引き継いでいます)"))
             .unwrap_or_default();
         let mine_email = names
             .iter()
             .position(|n| *n == mine)
             .and_then(|i| found[i].1.as_ref().map(|a| a.email.clone()))
-            .filter(|e| !e.is_empty());
-        let mut lines = vec![match mine_email {
-            Some(email) => crate::t!("*This channel uses `{mine}` ({email})*{from}", "*このチャンネルは `{mine}`({email})を使っています*{from}"),
-            None => crate::t!("*This channel uses `{mine}`*{from}", "*このチャンネルは `{mine}` を使っています*{from}"),
-        }];
-        lines.push(String::new());
-        lines.push(crate::t!("*Accounts on {machine}*", "*{machine} のアカウント*"));
+            .filter(|e| !e.is_empty())
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
+        let at = format!("{} {}", crate::clock::WallClock::here(now).format("%H:%M"), crate::clock::zone_abbrev_at(now));
+        let mut lines = vec![
+            crate::t!("👉 *This channel uses {mine}*{mine_email}{from}", "👉 *このチャンネルは {mine} を使っています*{mine_email}{from}"),
+            String::new(),
+            crate::t!("*Accounts on {machine}* (as of {at})", "*{machine} のアカウント* ({at} 時点)"),
+        ];
         for (name, (holds, a, usage)) in names.iter().zip(found) {
             let email = a.as_ref().map(|a| a.email.clone()).unwrap_or_default();
             if !email.is_empty() && holds {
                 self.accounts.emails.insert(name.clone(), email.clone());
             }
-            let usage_text = match &usage {
-                Some(rows) => {
-                    let text = usage_line(rows, now);
-                    self.accounts.usage.insert(name.clone(), (text.clone(), now));
-                    text
-                }
-                None => crate::t!("couldn't be read", "読み取れませんでした"),
-            };
-            let signed_in = a.as_ref().is_some_and(|a| a.logged_in) && !self.accounts.signed_out.contains(name);
-            lines.push(String::new()); // a blank line sets each account apart
-            if name == accounts::DEFAULT {
-                if holds {
-                    lines.push(crate::t!("*default* (standard) — {email}", "*default*(標準)— {email}"));
-                } else {
-                    lines.push(crate::t!("*default* (standard)", "*default*(標準)"));
-                    lines.push(crate::t!(
-                        "{bullet} Sign-in: not yet. Send `login` to sign in",
-                        "{bullet}サインイン: まだです。`login` と送ってサインインしてください"
-                    ));
-                    lines.push(if email.is_empty() {
-                        crate::t!(
-                            "{bullet} Until then, it runs on the sign-in this machine already had",
-                            "{bullet}それまでは、このマシンにもとからあるサインインで動いています"
-                        )
-                    } else {
-                        crate::t!(
-                            "{bullet} Until then, it runs on the sign-in this machine already had ({email})",
-                            "{bullet}それまでは、このマシンにもとからあるサインイン({email})で動いています"
-                        )
-                    });
-                    if signed_in {
-                        lines.push(crate::t!("{bullet} Usage: {usage_text}", "{bullet}利用量: {usage_text}"));
-                    }
-                    continue;
-                }
-            } else if email.is_empty() {
-                lines.push(format!("*{name}*"));
-            } else {
-                lines.push(format!("*{name}* — {email}"));
+            if let Some(rows) = &usage {
+                self.accounts.usage.insert(name.clone(), (usage_line(rows, now), now));
             }
-            let state = match &a {
-                Some(_) if signed_in => crate::t!("done", "済み"),
-                Some(_) => crate::t!("signed out — send `login {name}` to sign in again", "切れています(`login {name}` と送るとサインインし直せます)"),
-                None => crate::t!("couldn't be checked", "確かめられませんでした"),
+            let signed_in = a.as_ref().is_some_and(|a| a.logged_in) && !self.accounts.signed_out.contains(name);
+            let bars = usage.as_deref().map(|rows| usage_bars(rows, now)).unwrap_or_default();
+            let at_limit = bars.iter().any(|(_, full)| *full);
+            let inherited = name == accounts::DEFAULT && !holds;
+            let icon = match (&a, signed_in) {
+                (None, _) => "❔",
+                (Some(_), false) if !inherited => "❌",
+                _ if at_limit => "⛔",
+                _ if inherited => "⚪",
+                _ => "✅",
             };
-            lines.push(crate::t!("{bullet} Sign-in: {state}", "{bullet}サインイン: {state}"));
+            let title = if name == accounts::DEFAULT { crate::t!("*default* (standard)", "*default* (標準)") } else { format!("*{name}*") };
+            lines.push(String::new()); // a blank line sets each account apart
+            lines.push(if email.is_empty() || inherited { format!("{icon} {title}") } else { format!("{icon} {title} — {email}") });
+            if inherited {
+                lines.push(crate::t!(
+                    "{bullet} Sign-in: not yet. Send `login` to sign in",
+                    "{bullet}サインイン: まだです。 `login` と送ってサインインしてください"
+                ));
+                lines.push(if email.is_empty() {
+                    crate::t!(
+                        "{bullet} Until then, it runs on the sign-in this machine already had",
+                        "{bullet}それまでは、このマシンにもとからあるサインインで動いています"
+                    )
+                } else {
+                    crate::t!(
+                        "{bullet} Until then, it runs on the sign-in this machine already had ({email})",
+                        "{bullet}それまでは、このマシンにもとからあるサインイン ({email}) で動いています"
+                    )
+                });
+            } else {
+                match &a {
+                    Some(_) if signed_in => {}
+                    Some(_) => lines.push(crate::t!(
+                        "{bullet} Sign-in: expired. Send `login {name}` to sign in again",
+                        "{bullet}サインイン: 切れています。 `login {name}` と送るとサインインし直せます"
+                    )),
+                    None => lines.push(crate::t!("{bullet} Sign-in: couldn't be checked", "{bullet}サインイン: 確かめられませんでした")),
+                }
+            }
             if name != accounts::DEFAULT {
                 let users: Vec<String> = self
                     .accounts
@@ -396,11 +397,14 @@ impl Bridge {
                     .filter(|(_, v)| v["name"].as_str() == Some(name.as_str()) && v["machine"].as_str() == Some(machine.as_str()))
                     .map(|(c, _)| format!("<#{c}>"))
                     .collect();
-                let channels = if users.is_empty() { crate::t!("none", "なし") } else { users.join(crate::t!(", ", "・").as_str()) };
+                let channels = if users.is_empty() { crate::t!("none", "なし") } else { users.join(" ") };
                 lines.push(crate::t!("{bullet} Channels using it: {channels}", "{bullet}使っているチャンネル: {channels}"));
             }
-            if signed_in {
-                lines.push(crate::t!("{bullet} Usage: {usage_text}", "{bullet}利用量: {usage_text}"));
+            if signed_in || inherited {
+                if usage.is_none() {
+                    lines.push(crate::t!("{bullet} Usage: couldn't be read", "{bullet}利用量: 読み取れませんでした"));
+                }
+                lines.extend(bars.into_iter().map(|(line, _)| format!("{bullet}{}{line}", crate::t!(" ", ""))));
             }
         }
         self.post(channel, root_ts, lines.join("\n"), &key);
@@ -562,7 +566,7 @@ impl Bridge {
 fn bad_name_text() -> String {
     crate::t!(
         "Account names use lowercase letters, digits and `-` (up to 32 characters), like `3dm-jp`.",
-        "アカウントの名前に使えるのは、英小文字・数字・`-`(32文字まで)です。例: `3dm-jp`"
+        "アカウントの名前に使えるのは、英小文字・数字・ `-`(32文字まで)です。例: `3dm-jp`"
     )
 }
 
@@ -570,14 +574,14 @@ fn already_signed_in_text(machine: &str, name: &str, email: &str) -> String {
     let who = if email.is_empty() { String::new() } else { crate::t!(" as {email}", " {email} で") };
     crate::t!(
         "`{name}` on {machine} is already signed in{who}. To sign in with another Claude account, send `logout {name}`, then `login {name}`.",
-        "{machine} の `{name}` は、既に{who}サインインしています。別の Claude のアカウントでサインインし直すには、`logout {name}` のあとに `login {name}` を送ってください。"
+        "{machine} の `{name}` は、既に{who}サインインしています。別の Claude のアカウントでサインインし直すには、 `logout {name}` のあとに `login {name}` を送ってください。"
     )
 }
 
 fn no_such_account_text(machine: &str, name: &str) -> String {
     crate::t!(
         "There is no account `{name}` on {machine}. Send `login {name}` to add it.",
-        "{machine} に `{name}` というアカウントはありません。`login {name}` と送ると足せます。"
+        "{machine} に `{name}` というアカウントはありません。 `login {name}` と送ると足せます。"
     )
 }
 
@@ -591,7 +595,7 @@ fn not_signed_in_text(machine: &str, name: &str) -> String {
 fn signed_out_text(machine: &str, name: &str) -> String {
     crate::t!(
         "Signed `{name}` out on {machine} and stopped the conversations running on it. Requests in channels set to it won't run until you send `login {name}`.",
-        "{machine} の `{name}` をサインアウトしました。このアカウントで動いていた会話を止めました。このアカウントを選んでいるチャンネルの依頼は、`login {name}` でサインインし直すまで動きません。"
+        "{machine} の `{name}` をサインアウトしました。このアカウントで動いていた会話を止めました。このアカウントを選んでいるチャンネルの依頼は、 `login {name}` でサインインし直すまで動きません。"
     )
 }
 
@@ -653,6 +657,36 @@ pub(super) fn usage_line(rows: &[crate::agent::UsageRow], now: u64) -> String {
     let at = format!("{} {}", crate::clock::WallClock::here(now).format("%H:%M"), crate::clock::zone_abbrev_at(now));
     let parts = parts.join(crate::t!(", ", "・").as_str());
     crate::t!("{parts} (as of {at})", "{parts}({at} 時点)")
+}
+
+/// One account's usage as bars, one line per limit, each with whether it is used up:
+/// `5-hour \`▰▰▱▱▱▱▱▱▱▱\` 20%`; a used-up one says when it comes back, one at 80% or over is marked.
+pub(super) fn usage_bars(rows: &[crate::agent::UsageRow], now: u64) -> Vec<(String, bool)> {
+    rows.iter()
+        .filter(|r| crate::agent::UsageRow::window_minutes(&r.label, 300).is_some())
+        .map(|r| {
+            let pct = r.pct.parse::<f64>().unwrap_or(0.0);
+            let filled = ((pct.clamp(0.0, 100.0) / 10.0).round()) as usize;
+            let bar = "▰".repeat(filled) + &"▱".repeat(10 - filled);
+            let label = short_limit(&r.label);
+            let pct_text = &r.pct;
+            let full = pct >= 100.0;
+            let tail = if full {
+                match crate::clock::WallClock::parse_reset_epoch(&r.reset, now) {
+                    Some(ms) => {
+                        let when = crate::bridge::limits::when(ms);
+                        crate::t!(" — used up; back at {when}", " — 上限です。戻るのは {when}")
+                    }
+                    None => crate::t!(" — used up", " — 上限です"),
+                }
+            } else if pct >= 80.0 {
+                " ⚠️".to_string()
+            } else {
+                String::new()
+            };
+            (format!("{label} `{bar}` {pct_text}%{tail}"), full)
+        })
+        .collect()
 }
 
 /// Every text these accounts post that cannot be made on the spot, with where it appears: printed
