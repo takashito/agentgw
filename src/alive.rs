@@ -248,10 +248,19 @@ pub fn status_text(h: &Health, pid: u32, now: u64) -> StatusText {
                 "▲ 応答がありません。プロセス(pid {pid})は残っていますが、{}のあいだ動いた形跡がありません。",
                 how_long(*for_ms)
             )),
-            lines: vec![crate::t!(
-                "  agentgw starts a new one by itself within 3 minutes of the stop. If it does not, run: agentgw restart",
-                "  止まってから 3 分以内に、agentgw が自分で起動し直します。直らなければ次を実行してください: agentgw restart"
-            )],
+            // Only Windows has a supervisor that watches from outside. On Linux and macOS the watchdog is a
+            // thread of the same process, so a process stopped as a whole does not come back by itself
+            lines: vec![if cfg!(windows) {
+                crate::t!(
+                    "  agentgw starts a new one by itself within 3 minutes of the stop. If it does not, run: agentgw restart",
+                    "  止まってから 3 分以内に、agentgw が自分で起動し直します。直らなければ次を実行してください: agentgw restart"
+                )
+            } else {
+                crate::t!(
+                    "  If it does not start working again within 2 minutes, run: agentgw restart",
+                    "  2 分たっても動き出さなければ、次を実行してください: agentgw restart"
+                )
+            }],
         },
         Health::Fine { link: Some((false, since)), starting } => {
             let first = if *starting {

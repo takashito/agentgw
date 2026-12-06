@@ -220,7 +220,7 @@ impl RestartStep {
             return RestartStep::Gone;
         }
         if waited_ms >= timeout_ms {
-            return RestartStep::Force(crate::t!("it was still running after {timeout_ms}ms", "{timeout_ms}ms 待っても止まりませんでした"));
+            return RestartStep::Force(crate::t!("it was still running after {} seconds", "{} 秒待っても止まりませんでした", timeout_ms / 1000));
         }
         RestartStep::KeepWaiting
     }
