@@ -757,6 +757,12 @@ pub trait Agent: Send + Sync + 'static {
     fn login_required(&self, w: &Window) -> bool;
     /// The worker's process. The only proof that it is alive.
     fn pid_of(&self, window_id: Option<&str>, window_name: &str) -> Option<Pid>;
+    /// The config folder (`CLAUDE_CONFIG_DIR`) process `pid` actually runs with: `Some(None)` =
+    /// none set (agentgw's own, `~/.claude`), `None` = can't tell here (only Linux can read another
+    /// process's environment cheaply).
+    fn config_dir_of(&self, _pid: Pid) -> Option<Option<String>> {
+        None
+    }
     /// Every window the agent's session holds, workers or not.
     fn windows(&self) -> Vec<WindowRow>;
     fn terminate(&self, w: &Window) -> Result<(), String>;
@@ -1076,7 +1082,8 @@ pub mod fake {
             self.windows.lock().unwrap().clone()
         }
         fn terminate(&self, w: &Window) -> Result<(), String> {
-            self.windows.lock().unwrap().retain(|r| r.id != w.as_str());
+            // By id, or by name as tmux takes it (an agent that outlived a restart has no id yet)
+            self.windows.lock().unwrap().retain(|r| r.id != w.as_str() && Window::of(&r.name).as_str() != w.as_str());
             Ok(())
         }
         fn interrupt(&self, w: &Window) -> Result<(), String> {

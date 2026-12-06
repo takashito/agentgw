@@ -1683,6 +1683,9 @@ impl Bridge {
                 self.workers.warm_mut(sid).window_id = Some(id.clone());
                 // Just started = hold deliveries until the first turn (the TUI cannot take keys yet)
                 self.workers.mark_starting(sid);
+                if let (_, Some(root)) = key.split() {
+                    self.record_thread_dir(&root, req.config_dir.clone());
+                }
                 ctx.debug("bridge", &format!("spawned window={id}"));
                 self.milestone(Some(key), "spawn", ctx);
             }

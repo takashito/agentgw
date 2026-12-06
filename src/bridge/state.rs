@@ -218,6 +218,11 @@ pub struct ThreadEntry {
     /// accounts).
     #[serde(rename = "account", default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// The config folder (`CLAUDE_CONFIG_DIR`) this thread's conversation was last started with;
+    /// absent = agentgw's own (`~/.claude`), which is what every conversation from before accounts
+    /// ran on. Compared with its account's folder now, to tell whether it must be started again.
+    #[serde(rename = "configDir", default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
     /// The machine this thread is being handled by. **Written and read by the gateway only** — a
     /// machine has no use for it, since everything reaching a machine is already its own.
     ///

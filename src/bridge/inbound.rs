@@ -990,6 +990,7 @@ impl Bridge {
                 );
                 if assigned.is_ok() {
                     self.record_thread_account(&root_ts, account_name.as_deref());
+                    self.record_thread_dir(&root_ts, config_dir.clone());
                     self.schedule_started(scheduled.as_ref(), &root_ts);
                 }
                 // Assignment itself can fail before any delivery starts (threads.json, the pool). The

@@ -1732,6 +1732,18 @@ impl crate::agent::Agent for Claude {
     fn pid_of(&self, window_id: Option<&str>, window_name: &str) -> Option<Pid> {
         Claude::pid_of(self, window_id, window_name)
     }
+    fn config_dir_of(&self, pid: Pid) -> Option<Option<String>> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let env = std::fs::read(format!("/proc/{}/environ", pid.0)).ok()?;
+        Some(
+            env.split(|b| *b == 0)
+                .find_map(|kv| kv.strip_prefix(b"CLAUDE_CONFIG_DIR="))
+                .map(|d| String::from_utf8_lossy(d).into_owned())
+                .filter(|d| !d.is_empty()),
+        )
+    }
 
     fn windows(&self) -> Vec<WindowRow> {
         self.tmux.rows()

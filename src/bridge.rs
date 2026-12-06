@@ -1727,6 +1727,9 @@ impl Bridge {
         // tokio's signal is in features = ["full"] (no new dependency).
         // slack-morphism grabs TERM_SIGNALS first via signal-hook, but the registry
         // allows several receivers per signal, so both get it
+        // Conversations still running on another folder than their account's now (a switch or a
+        // first sign-in the previous process didn't finish) start again there once quiet
+        b.queue_moved_conversations(None, None);
         let mut signals = Signals::new()?;
         let mut flush = tokio::time::interval(FLUSH_INTERVAL);
         /// One step of the flush tick, timed. Over [`SLOW_STEP_MS`] it adds its name to `$slow`.
@@ -8518,6 +8521,86 @@ mod tests {
         settle().await;
         assert_eq!(b.access.owner, "U_OWNER");
         assert!(slack.calls().iter().any(|c| c.contains("Signed out of Claude Code on *test-machine*")), "{:?}", slack.calls());
+    }
+
+    /// Lets the conversation of `sid` finish its turn, as the stopping pass needs.
+    fn end_turn(b: &mut Bridge, clock: &FakeClock) {
+        let key = ThreadKey::new("C1", ROOT);
+        b.ledger.dispose_all(&key);
+        b.activity.lock().unwrap().turn_end(&key, crate::clock::Clock::now_ms(clock));
+    }
+
+    /// A conversation that outlived a Bridge restart has no window id until its next hook. It is
+    /// still running, so `account <name>` restarts it too. (Seen 2026-12-06 13:28 JST: the switch
+    /// counted 0 running conversations right after a deploy, and none moved.)
+    #[tokio::test]
+    async fn switching_restarts_a_conversation_that_outlived_a_bridge_restart() {
+        let (d, _slack, agent, clock) = flow_deps("account-switch-inherited");
+        let eu = crate::accounts::folder(d.dir.path(), "U_OWNER", "eu");
+        std::fs::create_dir_all(&eu).unwrap();
+        crate::accounts::mark_signed_in(&eu);
+        let (mut b, _fx) = Bridge::for_test(d);
+        let sid = running_thread(&mut b, &agent).await;
+        b.workers.warm_mut(&sid).window_id = None; // as after a restart
+        assert!(b.conversation_alive(&sid));
+        b.on_inbound(&channel_msg("1782000009.000100", "U_OWNER", "<@U_BOT> account eu")).await;
+        settle().await;
+        assert_eq!(b.accounts.switching, vec![ThreadKey::new("C1", ROOT)], "queued");
+        end_turn(&mut b, &clock);
+        b.stop_switched().await;
+        settle().await;
+        assert!(!b.conversation_alive(&sid), "stopped once quiet");
+    }
+
+    /// Restarting is decided by the folder, not the name: a conversation started on `~/.claude`
+    /// (no `CLAUDE_CONFIG_DIR`) moves when its channel picks `default` and `default` has its own
+    /// folder now, though the name it is recorded under is `default` both times.
+    #[tokio::test]
+    async fn the_same_account_name_on_another_folder_restarts() {
+        let (d, _slack, agent, clock) = flow_deps("account-switch-same-name");
+        let (mut b, _fx) = Bridge::for_test(d.clone());
+        let sid = running_thread(&mut b, &agent).await;
+        assert_eq!(b.threads.get(ROOT).and_then(|e| e.config_dir.clone()), None, "started on ~/.claude");
+        let own = crate::accounts::folder(d.dir.path(), "U_OWNER", crate::accounts::DEFAULT);
+        std::fs::create_dir_all(&own).unwrap();
+        crate::accounts::mark_signed_in(&own);
+        b.on_inbound(&channel_msg("1782000009.000100", "U_OWNER", "<@U_BOT> account default")).await;
+        settle().await;
+        assert_eq!(b.accounts.switching, vec![ThreadKey::new("C1", ROOT)], "queued by folder");
+        end_turn(&mut b, &clock);
+        b.stop_switched().await;
+        settle().await;
+        assert!(!b.conversation_alive(&sid));
+        let mut next = channel_msg("1782000010.000100", "U_OWNER", "go on");
+        next.thread_ts = Some(ROOT.into());
+        b.on_inbound(&next).await;
+        settle().await;
+        let last = agent.spawned.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.resume_from.as_ref().map(|s| s.as_str().to_string()), Some(sid), "the same conversation");
+        assert_eq!(last.config_dir.as_deref(), Some(own.to_str().unwrap()), "on default's own folder");
+        assert_eq!(b.threads.get(ROOT).and_then(|e| e.config_dir.clone()).as_deref(), Some(own.to_str().unwrap()), "recorded");
+    }
+
+    /// The first `login` to `default` moves it from `~/.claude` to its own folder: the conversations
+    /// still running on `~/.claude` restart there once quiet. A conversation already on the right
+    /// folder is left alone.
+    #[tokio::test]
+    async fn signing_in_to_default_restarts_the_conversations_on_the_old_folder() {
+        let (d, _slack, agent, clock) = flow_deps("account-login-moves");
+        let (mut b, _fx) = Bridge::for_test(d.clone());
+        let sid = running_thread(&mut b, &agent).await;
+        // Not signed in yet: nothing to move
+        b.on_cmd_fx(CmdFx::AccountSignedIn { name: crate::accounts::DEFAULT.into(), signed_in: true, email: "a@example.com".into() }).await;
+        assert!(b.accounts.switching.is_empty(), "same folder: left alone");
+        let own = crate::accounts::folder(d.dir.path(), "U_OWNER", crate::accounts::DEFAULT);
+        std::fs::create_dir_all(&own).unwrap();
+        crate::accounts::mark_signed_in(&own);
+        b.on_cmd_fx(CmdFx::AccountSignedIn { name: crate::accounts::DEFAULT.into(), signed_in: true, email: "a@example.com".into() }).await;
+        assert_eq!(b.accounts.switching, vec![ThreadKey::new("C1", ROOT)], "mid-turn: waits");
+        end_turn(&mut b, &clock);
+        b.stop_switched().await;
+        settle().await;
+        assert!(!b.conversation_alive(&sid), "stopped once quiet");
     }
 
     /// `account <name>` restarts the channel's running conversations on the new account: each is

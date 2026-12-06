@@ -1375,7 +1375,12 @@ impl Bridge {
                 if signed_in && self.limit_of(&name) > 0 {
                     self.set_limit(&name, 0, None);
                 }
-                self.on_account_signed_in(&name, signed_in, email)
+                self.on_account_signed_in(&name, signed_in, email);
+                // The first sign-in to `default` moves it from `~/.claude` to its own folder: the
+                // conversations still running on the old one start again there, keeping what was said
+                if signed_in && self.queue_moved_conversations(None, Some(&name)) > 0 {
+                    self.stop_switched().await;
+                }
             }
             CmdFx::LoginFinished { channel, bound } => {
                 self.deps.agent.login_kill();

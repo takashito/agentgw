@@ -14,6 +14,7 @@
 
 use crate::accounts::{self, Choice};
 use crate::bridge::{Bridge, ProbeDone};
+use crate::agent::SessionId;
 use crate::chat::ThreadKey;
 use crate::log::LogCtx;
 use std::collections::{HashMap, HashSet};
@@ -164,6 +165,73 @@ impl Bridge {
         }
     }
 
+    /// Writes down the config folder thread `root_ts`'s conversation was just started with.
+    pub(super) fn record_thread_dir(&mut self, root_ts: &str, dir: Option<String>) {
+        let Some(e) = self.threads.entries.get_mut(root_ts) else { return };
+        if e.config_dir == dir {
+            return;
+        }
+        e.config_dir = dir;
+        if let Err(err) = self.threads.save() {
+            LogCtx::default().error("bridge", &format!("threads.json save failed: {err}"));
+        }
+    }
+
+    /// Whether conversation `sid` has a process running. **Not `window_of` alone**: a conversation
+    /// that outlived a Bridge restart has no window id until its next hook, and is found by its
+    /// window name.
+    pub(super) fn conversation_alive(&self, sid: &str) -> bool {
+        let name = SessionId::from(sid.to_string()).window_name();
+        self.deps.agent.pid_of(self.workers.window_of(sid).as_deref(), &name).is_some()
+    }
+
+    /// Queues for a restart every running conversation whose config folder is not the one its
+    /// account uses now: its channel chose another account, or the account's folder changed (the
+    /// first `login` to `default` moves it from `~/.claude` to its own). Compared by folder, not
+    /// by name. Only `channel`'s threads, or only those on `account`, when given. Returns how many were
+    /// queued. An account that is signed out is left alone.
+    pub(super) fn queue_moved_conversations(&mut self, only_channel: Option<&str>, only_account: Option<&str>) -> usize {
+        let candidates: Vec<(String, String, String, Option<String>, String)> = self
+            .threads
+            .entries
+            .iter()
+            .filter(|(_, e)| only_channel.is_none_or(|c| e.channel_id.as_deref() == Some(c)))
+            .filter_map(|(ts, e)| {
+                Some((
+                    ts.clone(),
+                    e.channel_id.clone()?,
+                    e.agent_id.clone()?,
+                    e.config_dir.clone(),
+                    e.account.clone().unwrap_or_else(|| accounts::DEFAULT.to_string()),
+                ))
+            })
+            .collect();
+        let mut queued = 0;
+        for (root, channel, sid, has, account) in candidates {
+            if only_account.is_some_and(|a| a != account) {
+                continue;
+            }
+            let Ok(wants) = self.account_dir(&account) else { continue };
+            let name = SessionId::from(sid.clone()).window_name();
+            let Some(pid) = self.deps.agent.pid_of(self.workers.window_of(&sid).as_deref(), &name) else { continue };
+            // The folder the process really has, where it can be read; else the one it was started with
+            let has = self.deps.agent.config_dir_of(pid).unwrap_or(has);
+            if wants == has {
+                continue;
+            }
+            let key = ThreadKey::new(&channel, &root);
+            LogCtx { session_id: Some(sid.clone()), thread_key: Some(key.clone()) }.info(
+                "bridge",
+                &format!("account: {key} runs on {} but {account} uses {} — restarting it once it is quiet", has.as_deref().unwrap_or("~/.claude"), wants.as_deref().unwrap_or("~/.claude")),
+            );
+            queued += 1;
+            if !self.accounts.switching.contains(&key) {
+                self.accounts.switching.push(key);
+            }
+        }
+        queued
+    }
+
     /// The config folder warm pool agents start with: `default`'s. `Err` = `default` is signed out
     /// (no pool agents then).
     pub(super) fn pool_config_dir(&self) -> Result<Option<String>, String> {
@@ -276,7 +344,7 @@ impl Bridge {
             .filter(|(_, e)| e.account.as_deref().unwrap_or(accounts::DEFAULT) == name)
             .filter_map(|(ts, e)| {
                 let sid = e.agent_id.clone()?;
-                self.workers.window_of(&sid)?;
+                self.conversation_alive(&sid).then_some(())?;
                 Some((ThreadKey::new(e.channel_id.as_deref()?, ts), sid))
             })
             .collect();
@@ -458,19 +526,10 @@ impl Bridge {
             .filter(|(_, e)| e.channel_id.as_deref() == Some(channel))
             .map(|(ts, _)| ts.clone())
             .collect();
-        let mut running = 0;
         for root in roots {
             self.record_thread_account(&root, Some(name));
-            let live = self.threads.get(&root).and_then(|e| e.agent_id.clone()).is_some_and(|sid| self.workers.window_of(&sid).is_some());
-            if live {
-                running += 1;
-                let key = ThreadKey::new(channel, &root);
-                if !self.accounts.switching.contains(&key) {
-                    self.accounts.switching.push(key);
-                }
-            }
         }
-        running
+        self.queue_moved_conversations(Some(channel), None)
     }
 
     /// Stops the conversations waiting in [`AccountState::switching`] that are quiet now: not in a
@@ -486,7 +545,7 @@ impl Bridge {
             let (_, root) = key.split();
             let root = root.unwrap_or_default();
             let Some(sid) = self.threads.get(&root).and_then(|e| e.agent_id.clone()) else { continue };
-            if self.workers.window_of(&sid).is_none() {
+            if !self.conversation_alive(&sid) {
                 continue; // gone already: the next message starts it on the new account
             }
             let in_turn = !matches!(self.activity.lock().map(|a| a.settled(&key)), Ok(Some(true)) | Ok(None));
