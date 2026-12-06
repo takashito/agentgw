@@ -1653,7 +1653,7 @@ impl ContextReport {
     pub fn render(&self) -> String {
         let r = self;
         let mut lines = vec![
-            "📊 *Context Usage*".to_string(),
+            crate::t!("📊 *Context Usage*", "📊 *コンテキストの使用量*"),
             r.model_label.clone(),
         ];
 
@@ -1672,12 +1672,8 @@ impl ContextReport {
         } else {
             0
         };
-        lines.push(format!(
-            "`{}`  {} / {} ( {used_int}% used )",
-            UsageReport::bar(used_pct, 24),
-            r.used,
-            r.total
-        ));
+        let (bar, used, total) = (UsageReport::bar(used_pct, 24), &r.used, &r.total);
+        lines.push(crate::t!("`{bar}`  {used} / {total} ( {used_int}% used )", "`{bar}`  {used} / {total} ( {used_int}% 使用 )"));
 
         // Table: the consuming categories (raw Free space dropped) + a `Used space` total row
         let consumers: Vec<&ContextCategory> = r
@@ -1690,33 +1686,51 @@ impl ContextReport {
         } else {
             r.pct.clone()
         };
-        // Width is the max over "every consuming row + the total row + a minimum width"
-        let width = |min: usize, f: fn(&ContextCategory) -> &String, own: &str| {
-            consumers
-                .iter()
-                .map(|c| f(c).chars().count())
-                .chain([min, own.chars().count()])
-                .max()
-                .unwrap_or(min)
+        // Names in the thread's language. Widths in monospace columns: a Japanese letter takes two
+        let consumers: Vec<(String, &String, &String)> = consumers.iter().map(|(n, t, p)| (context_category_name(n), t, p)).collect();
+        let total_name = crate::t!("Used space", "使用中の合計");
+        let cols = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
+        let width = |min: usize, f: &dyn Fn(&(String, &String, &String)) -> String, own: &str| {
+            consumers.iter().map(|c| cols(&f(c))).chain([min, cols(own)]).max().unwrap_or(min)
         };
-        let name_w = width(10, |c| &c.0, "Used space");
-        let tok_w = width(6, |c| &c.1, &r.used);
-        let pct_w = width(5, |c| &c.2, &used_row_pct);
-        let row = |n: &str, t: &str, p: &str| format!("{n:<name_w$}  {t:>tok_w$}  {p:>pct_w$}");
+        let name_w = width(10, &|c| c.0.clone(), &total_name);
+        let tok_w = width(6, &|c| c.1.to_string(), &r.used);
+        let pct_w = width(5, &|c| c.2.to_string(), &used_row_pct);
+        let pad = |s: &str, w: usize, right: bool| {
+            let fill = " ".repeat(w.saturating_sub(cols(s)));
+            if right { format!("{fill}{s}") } else { format!("{s}{fill}") }
+        };
+        let row = |n: &str, t: &str, p: &str| format!("{}  {}  {}", pad(n, name_w, false), pad(t, tok_w, true), pad(p, pct_w, true));
         let divider = "─".repeat(name_w + tok_w + pct_w + 4);
 
         let mut body = vec![
             "```".to_string(),
-            row("Category", "Tokens", "%"),
+            row(&crate::t!("Category", "項目"), &crate::t!("Tokens", "トークン"), "%"),
             divider.clone(),
         ];
         body.extend(consumers.iter().map(|(n, t, p)| row(n, t, p)));
         body.push(divider);
-        body.push(row("Used space", &r.used, &used_row_pct));
+        body.push(row(&total_name, &r.used, &used_row_pct));
         body.push("```".to_string());
         lines.push(body.join("\n"));
         lines.join("\n")
     }
+}
+
+/// A `/context` category in the thread's language (Claude Code's own names; one it adds later stays as it is).
+fn context_category_name(name: &str) -> String {
+    let ja = match name.to_ascii_lowercase().as_str() {
+        "system prompt" => "システムプロンプト",
+        "system tools" => "システムのツール",
+        "mcp tools" => "MCP のツール",
+        "custom agents" => "カスタムエージェント",
+        "memory files" => "メモリのファイル",
+        "skills" => "スキル",
+        "messages" => "会話",
+        "autocompact buffer" => "自動圧縮の予備",
+        _ => return name.to_string(),
+    };
+    crate::t!("{name}", "{ja}")
 }
 
 // ── `usage` / `usg` — summary of the account's subscription limits ────
@@ -2028,6 +2042,12 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
         assert!(out.contains("43.8k / 1m ( 4% used )"));
         assert!(out.contains("Used space")); // total row
         assert!(!out.contains("Free space")); // the raw Free row is not shown
+        // In a Japanese thread: the heading, "used" and the table's names
+        let ja = crate::i18n::with(crate::i18n::Lang::Ja, || r.render());
+        println!("{ja}");
+        assert!(ja.starts_with("📊 *コンテキストの使用量*\n"), "{ja}");
+        assert!(ja.contains("43.8k / 1m ( 4% 使用 )") && ja.contains("項目") && ja.contains("使用中の合計"), "{ja}");
+        assert!(!ja.contains("Used space") && !ja.contains("Category") && !ja.contains("System prompt"), "{ja}");
     }
 
     #[test]
