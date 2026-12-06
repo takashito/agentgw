@@ -846,7 +846,7 @@ impl StatusReport {
         let who = crate::t!("*Machine*: `{me}` `{version}`", "*マシン*: `{me}` `{version}`");
         match &r.role {
             StatusRole::Gateway { machines } => {
-                lines.push(crate::t!("{who} (gateway)", "{who}(ゲートウェイ)"));
+                lines.push(crate::t!("{who} (gateway)", "{who} (ゲートウェイ)"));
                 let list = machines
                     .iter()
                     .map(|(name, online)| machine_mark(name, *online))
@@ -886,21 +886,18 @@ impl StatusReport {
             }
             StatusRole::Alone => lines.push(who),
         }
-        // **This machine's memory, beside its name** (Owner, 2026-12-06): a bar like `usg`'s, and under
-        // it what the memory goes to
+        // **This machine's memory, on the line under its name, in the Owner's own shape** (21:59 JST):
+        // `*メモリ:* `bar` 12.0 GB (50%) / 24.0 GB   内訳: Claude 4.0 GB · Claude 以外 8.0 GB`
         if let Some(m) = r.memory.as_ref().filter(|m| m.total > 0) {
             let pct = m.used as f64 / m.total as f64 * 100.0;
-            let bar = super::agent::UsageReport::bar(pct, 24);
+            let bar = super::agent::UsageReport::bar(pct, 20);
             let pct = pct.round() as u64;
             let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
-            // **The total, what is used now in GB, and the share** on one line (Owner, 21:39): the
-            // breakdown below adds up to the used figure, so nobody has to sum it
             let (total, used) = (gb(m.total), gb(m.used));
-            let used = used.trim_end_matches(" GB");
-            lines[0].push_str(&crate::t!(
-                "  `{bar}` memory {used} of {total} ({pct}%) used",
-                "　`{bar}` メモリ {total} 中 {used} GB({pct}%)使用"
-            ));
+            let mut line = crate::t!(
+                "*Memory:* `{bar}` {used} ({pct}%) / {total}",
+                "*メモリ:* `{bar}` {used} ({pct}%) / {total}"
+            );
             let mut parts = Vec::new();
             // Without Claude's share, "other" would be everything: leave both out
             if let Some(c) = m.claude {
@@ -908,20 +905,16 @@ impl StatusReport {
                 parts.push(format!("Claude {}", gb(c)));
                 parts.push(crate::t!("everything else {}", "Claude 以外 {}", gb(other)));
             }
-            match m.kernel {
-                Some(k) => parts.push(crate::t!("kernel {}", "カーネル {}", gb(k))),
-                // **Say why it is missing** (the Owner asked for it): only a Linux container hides it,
-                // where the host's kernel is not counted in this machine's memory
-                None if m.claude.is_some() => parts.push(crate::t!(
-                    "kernel not visible (in a container)",
-                    "カーネル 見えない(コンテナーの中)"
-                )),
-                None => {}
+            // The kernel only where it can be seen: inside a container it is not, and the Owner's shape
+            // leaves the "not visible" out
+            if let (Some(k), Some(_)) = (m.kernel, m.claude) {
+                parts.push(crate::t!("kernel {}", "カーネル {}", gb(k)));
             }
             if !parts.is_empty() {
                 let parts = parts.join(" · ");
-                lines.insert(1, crate::t!("\u{3000}Breakdown: {parts}", "\u{3000}内訳: {parts}"));
+                line.push_str(&crate::t!("   Breakdown: {parts}", "   内訳: {parts}"));
             }
+            lines.insert(1, line);
         }
         // A bare blank line only gives a paragraph gap in Slack, which loses to the bullet spacing below,
         // so the heading looks glued to the body. A line with one full-width space survives as a tall line
@@ -1241,36 +1234,33 @@ mod tests {
         }
     }
 
-    /// The machine's memory: a bar beside its name like `usg`'s, and under it what the memory goes
-    /// to (Owner, 2026-12-06). A value that could not be read is left out with its label.
+    /// The machine's memory, on the line under its name, in the shape the Owner wrote out (21:59 JST).
+    /// A value that could not be read is left out with its label.
     #[test]
     fn status_shows_the_machines_memory_beside_its_name() {
         use crate::memory::MemUse;
         let gib = |g: f64| (g * (1u64 << 30) as f64) as u64;
+        // dock: in a container, so no kernel figure — the Owner's own example, character for character
         let r = StatusReport {
-            memory: Some(MemUse { total: gib(24.0), used: gib(9.84), claude: Some(gib(5.3)), kernel: Some(gib(0.3)) }),
+            memory: Some(MemUse { total: gib(24.0), used: gib(12.0), claude: Some(gib(4.0)), kernel: None }),
             ..sample_report()
         };
         let _ja = crate::i18n::pin(crate::i18n::Lang::Ja);
         let out = r.render();
-        assert!(out.starts_with("*マシン*: `hub` `0.1.0-rs`(ゲートウェイ)　`██████████░░░░░░░░░░░░░░` メモリ 24.0 GB 中 9.8 GB(41%)使用\n　内訳: Claude 5.3 GB · Claude 以外 4.2 GB · カーネル 0.3 GB\n*つながっているマシン*"), "{out}");
+        assert!(out.starts_with("*マシン*: `hub` `0.1.0-rs` (ゲートウェイ)\n*メモリ:* `██████████░░░░░░░░░░` 12.0 GB (50%) / 24.0 GB   内訳: Claude 4.0 GB · Claude 以外 8.0 GB\n*つながっているマシン*"), "{out}");
         let _en = crate::i18n::pin(crate::i18n::Lang::En);
         let out = r.render();
-        assert!(out.starts_with("*Machine*: `hub` `0.1.0-rs` (gateway)  `██████████░░░░░░░░░░░░░░` memory 9.8 of 24.0 GB (41%) used\n\u{3000}Breakdown: Claude 5.3 GB · everything else 4.2 GB · kernel 0.3 GB\n"), "{out}");
-        // Inside a container the kernel is not known: the line says so instead of dropping it
-        let r = StatusReport { memory: Some(MemUse { kernel: None, ..r.memory.clone().unwrap() }), ..sample_report() };
-        assert!(
-            r.render().contains("Breakdown: Claude 5.3 GB · everything else 4.5 GB · kernel not visible (in a container)\n"),
-            "{}",
-            r.render()
-        );
-        let _ja = crate::i18n::pin(crate::i18n::Lang::Ja);
-        assert!(r.render().contains("Claude 以外 4.5 GB · カーネル 見えない(コンテナーの中)\n"), "{}", r.render());
-        let _en = crate::i18n::pin(crate::i18n::Lang::En);
-        // Without Claude's share, only the bar
+        assert!(out.starts_with("*Machine*: `hub` `0.1.0-rs` (gateway)\n*Memory:* `██████████░░░░░░░░░░` 12.0 GB (50%) / 24.0 GB   Breakdown: Claude 4.0 GB · everything else 8.0 GB\n*Connected machines*"), "{out}");
+        // Where the kernel can be seen, it is one more part, and the parts still add up to the used figure
+        let r = StatusReport {
+            memory: Some(MemUse { total: gib(24.0), used: gib(9.84), claude: Some(gib(5.3)), kernel: Some(gib(0.3)) }),
+            ..sample_report()
+        };
+        assert!(r.render().contains("9.8 GB (41%) / 24.0 GB   Breakdown: Claude 5.3 GB · everything else 4.2 GB · kernel 0.3 GB\n"), "{}", r.render());
+        // Without Claude's share, only the bar and the figures
         let r = StatusReport { memory: Some(MemUse { total: gib(24.0), used: gib(12.0), claude: None, kernel: None }), ..sample_report() };
         let out = r.render();
-        assert!(out.contains("memory 12.0 of 24.0 GB (50%) used\n*Connected machines*"), "{out}");
+        assert!(out.contains("*Memory:* `██████████░░░░░░░░░░` 12.0 GB (50%) / 24.0 GB\n*Connected machines*"), "{out}");
         assert!(!out.contains("Breakdown"), "{out}");
     }
 
