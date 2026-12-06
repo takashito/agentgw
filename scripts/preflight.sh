@@ -13,7 +13,8 @@
 #   3. every commit in the running build is in HEAD (rebased or cherry-picked copies count)
 #   4. the built binaries never start agents with `--strict-mcp-config` (it hides the user's MCP
 #      servers and claude.ai connectors from every agent)
-# 2 and 3 can be overridden with --force; 1 and 4 can't.
+#   5. the code deciding who answers a permission prompt has not come back
+# 2 and 3 can be overridden with --force; 1, 4 and 5 can't.
 #
 # AGENTGW_BIN names the running binary to compare with (default ~/.local/bin/agentgw).
 set -euo pipefail
@@ -101,6 +102,17 @@ for a in "${artifacts[@]}"; do
   fi
 done
 [ $fail -eq 1 ] || say "✓ no artifact contains --strict-mcp-config"
+
+# 5. no code deciding who answers a permission prompt. The Owner had it deleted (2026-12-06 22:23
+# JST): every prompt goes to the thread that asked, and only passing it up brings the Owner in.
+# A branch made before that still has it, and a merge that keeps its side of the conflict would
+# bring it back
+if git cat-file -e HEAD:src/bridge/perm_class.rs 2>/dev/null; then
+  say "✗ src/bridge/perm_class.rs is back: agentgw must not decide who answers a permission prompt — delete it (keep the deletion when merging)"
+  fail=1
+else
+  say "✓ no code deciding who answers a permission prompt"
+fi
 
 if [ $fail -eq 1 ]; then exit 1; fi
 if [ $drop -eq 1 ]; then
