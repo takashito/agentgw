@@ -3,6 +3,7 @@
 Usage: topic-probe.py <channel> info | set <topic> | all | delete <ts> | post <file> [thread_ts]
        | post-md <file> [thread_ts]   (as a Markdown block, the way the gateway posts a table)
        | rows <ts> <thread_ts>   (read a post back: its blocks, a table's rows)
+       | link <ts>...   (each message's link, as `status` asks for it)
        | wait <text> [seconds]   (until the topic contains the text)
        | backup | report | save <file>   (the channel argument is ignored: any value)
 `set` also deletes the "set the channel topic" notice it causes. Prints no secrets."""
@@ -149,6 +150,11 @@ elif mode in ("report", "save"):
         print("saved", len(out), "channels to", sys.argv[3], time.strftime("%H:%M:%S"))
     else:
         print(text)
+elif mode == "link":
+    # Ask Slack for each message's link, as `status` does: ok and the link, or the error
+    for ts in sys.argv[3:]:
+        r = call("chat.getPermalink", channel=CH, message_ts=ts)
+        print(CH, ts, r.get("ok"), r.get("permalink") or r.get("error"))
 elif mode == "delete":
     d = call("chat.delete", channel=CH, ts=sys.argv[3])
     print("delete", sys.argv[3], d.get("ok"), d.get("error"))
