@@ -301,10 +301,12 @@ impl Cmd {
         }
         // The names are checked by the gateway, which can say which rule a name broke
         if let Some(args) = msg.verb_args("rename-machine") {
-            return Some(Cmd::RenameMachine(match args.as_slice() {
-                [from, to] => Some((from.clone(), to.clone())),
-                _ => None,
-            }));
+            let shaped = |n: &String| crate::bridge::state::is_machine_name(n);
+            match args.as_slice() {
+                [] => return Some(Cmd::RenameMachine(None)),
+                [from, to] if shaped(from) && shaped(to) => return Some(Cmd::RenameMachine(Some((from.clone(), to.clone())))),
+                _ => {} // not two machine names: a sentence for the agent
+            }
         }
         // `schedules <label>`: one word (labels are one word)
         if let Some(args) = msg.verb_args("schedules")
@@ -316,6 +318,7 @@ impl Cmd {
         for (verb, make) in [("login", Cmd::LoginAs as fn(String) -> Cmd), ("logout", Cmd::LogoutAs)] {
             if let Some(args) = msg.verb_names(verb)
                 && let [name] = args.as_slice()
+                && crate::accounts::valid_name(name)
             {
                 return Some(make(name.clone()));
             }
@@ -323,7 +326,8 @@ impl Cmd {
         if let Some(args) = msg.verb_names("account").or_else(|| msg.verb_names("accounts")) {
             match args.as_slice() {
                 [] => return Some(Cmd::Account(None)),
-                [name] => return Some(Cmd::Account(Some(name.clone()))),
+                // Not an account name ("account を見せて"): a sentence for the agent
+                [name] if crate::accounts::valid_name(name) => return Some(Cmd::Account(Some(name.clone()))),
                 _ => {}
             }
         }
@@ -406,15 +410,13 @@ impl Cmd {
             return Some(Target::Path(args.join(" ")));
         }
         let joined = args.join(" ");
+        // Not the shape of a target (a machine, `machine:path` or a path): a sentence for the agent
         let (machine, path) = match joined.split_once(':') {
             Some((m, p)) => (m.to_string(), Some(p.trim().to_string()).filter(|p| !p.is_empty())),
             None if args.len() == 1 => (joined, None),
-            None => return Some(Target::Usage),
+            None => return None,
         };
-        Some(match crate::bridge::state::is_machine_name(&machine) {
-            true => Target::Machine { machine, path },
-            false => Target::Usage,
-        })
+        crate::bridge::state::is_machine_name(&machine).then_some(Target::Machine { machine, path })
     }
 
     /// `pwd` **shows, and nothing else** — anything after it is a mistake to point out rather than a
@@ -422,7 +424,8 @@ impl Cmd {
     /// word no longer means three things and the heavier of them is no longer chosen by where the
     /// message was typed. `true` = a bare `pwd`.
     pub(crate) fn pwd(msg: &Message<'_>) -> Option<bool> {
-        Some(msg.verb_args("pwd")?.is_empty())
+        // Anything after it is a sentence for the agent ("pwd が違う")
+        msg.verb_args("pwd")?.is_empty().then_some(true)
     }
 
     /// Whether this is an **attempt** at the verb or just a sentence that starts with that word. Decided only by
@@ -1202,6 +1205,11 @@ mod tests {
         }
         assert_eq!(parse("login *personal*"), Some(Cmd::LoginAs("personal".into())));
         assert_eq!(parse("logout `personal`"), Some(Cmd::LogoutAs("personal".into())));
+        // Words after the verb that are not an account name: a sentence for the agent, not an error
+        // (Owner, 2026-12-06: "login した" was answered with the account-name rule)
+        for t in ["login した", "logout したい", "account を見せて", "account Bad_Name", "login 3DM", "accounts どうなってる"] {
+            assert_eq!(parse(t), None, "{t:?}");
+        }
     }
 
     #[test]
@@ -1416,10 +1424,11 @@ mod tests {
             Cmd::value_of(&Message::new("mode を実装して", None), "mode", &modes),
             None
         );
-        // `pwd` shows and takes nothing. An argument is a mistake to point out (false), not a setting
+        // `pwd` shows and takes nothing. Anything after it does not fit the command, so the message
+        // is a sentence for the agent (Owner, 2026-12-06: "フォーマットに合わない場合は、Agent に送らないとだめ")
         assert_eq!(Cmd::pwd(&Message::new("pwd", None)), Some(true));
-        assert_eq!(Cmd::pwd(&Message::new("pwd /srv/app", None)), Some(false));
-        assert_eq!(Cmd::pwd(&Message::new("pwd の使い方", None)), Some(false));
+        assert_eq!(Cmd::pwd(&Message::new("pwd /srv/app", None)), None);
+        assert_eq!(Cmd::pwd(&Message::new("pwd の使い方", None)), None);
         assert_eq!(Cmd::pwd(&Message::new("please pwd", None)), None); // not the first word = a sentence
 
         // `cd` and `route` read the same shapes — the scope is the verb, not where it was typed
@@ -1435,9 +1444,9 @@ mod tests {
             assert_eq!(t(&format!("{verb} laptop")), on("laptop", None));
             assert_eq!(t(&format!("{verb} laptop:")), on("laptop", None));
             assert_eq!(t(&format!("{verb} hub:~/a b")), on("hub", Some("~/a b")));
-            // Starts with the verb but isn't one of the forms → the usage, not a sentence
-            assert_eq!(t(&format!("{verb} is handy")), Some(Target::Usage));
-            assert_eq!(t(&format!("{verb} 何か変な値")), Some(Target::Usage));
+            // Starts with the verb but isn't one of the forms → a sentence for the agent (Owner, 2026-12-06)
+            assert_eq!(t(&format!("{verb} is handy")), None);
+            assert_eq!(t(&format!("{verb} 何か変な値")), None);
             assert_eq!(t(verb), Some(Target::Usage)); // bare: says nothing about where
             assert_eq!(t(&format!("please {verb} /x")), None);
         }
@@ -1473,7 +1482,7 @@ mod tests {
         );
         let agent = crate::agent::fake::FakeAgent::default();
         let is_command = |text: &str| Cmd::parse(&Message::new(text, None), &agent).is_some();
-        assert!(is_command("restart") && is_command("pwd all"));
+        assert!(is_command("restart") && is_command("pwd"));
         assert!(!is_command("restart してください"));
     }
 
@@ -1498,10 +1507,10 @@ mod tests {
             Some(Cmd::RenameMachine(Some(("tyo-mpv5l".into(), "mac".into()))))
         );
         assert_eq!(parse("rename-machine Old New"), Some(Cmd::RenameMachine(Some(("Old".into(), "New".into())))));
-        // Anything but two names gets the usage
+        // The bare verb gets the usage; anything else but two names is a sentence for the agent
         assert_eq!(parse("rename-machine"), Some(Cmd::RenameMachine(None)));
-        assert_eq!(parse("rename-machine mac"), Some(Cmd::RenameMachine(None)));
-        assert_eq!(parse("rename-machine a b c"), Some(Cmd::RenameMachine(None)));
+        assert_eq!(parse("rename-machine mac"), None);
+        assert_eq!(parse("rename-machine a b c"), None);
     }
 
     #[test]

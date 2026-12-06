@@ -7915,21 +7915,30 @@ mod tests {
         );
     }
 
-    /// A message that starts with `pwd` but isn't one of the forms gets the usage — it used to go to the
-    /// agent as a sentence, so a mistyped path just vanished into the conversation.
+    /// A message that starts with `pwd` but isn't the bare command goes to the agent as a sentence:
+    /// a message that does not fit a command's form is not a command (Owner, 2026-12-06).
     #[tokio::test]
-    async fn a_pwd_in_no_known_shape_answers_with_the_usage() {
+    async fn a_pwd_in_no_known_shape_goes_to_the_agent() {
         let (d, slack, agent, _clock) = flow_deps("pwd-usage");
         let (mut b, _fx) = Bridge::for_test(d);
         b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> pwd 何か変な値")).await;
         settle().await;
-        assert!(agent.spawned.lock().unwrap().is_empty(), "not handed to an agent");
-        // The usage names the two verbs that do change something — that is the question being asked
-        assert!(
-            slack.calls().iter().any(|c| c.contains("`cd …`") && c.contains("`route …`")),
-            "{:?}",
-            slack.calls()
-        );
+        assert_eq!(agent.spawned.lock().unwrap().len(), 1, "handed to an agent");
+        assert!(!slack.calls().iter().any(|c| c.contains("`cd …`")), "no usage: {:?}", slack.calls());
+    }
+
+    /// `login した` / `account を見せて` are sentences for the agent, not account commands with a
+    /// bad name (seen 2026-12-06: "login した" was answered with the account-name rule).
+    #[tokio::test]
+    async fn words_that_are_not_an_account_name_go_to_the_agent() {
+        for text in ["<@U_BOT> login した", "<@U_BOT> account を見せて"] {
+            let (d, slack, agent, _clock) = flow_deps("not-an-account-name");
+            let (mut b, _fx) = Bridge::for_test(d);
+            b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", text)).await;
+            settle().await;
+            assert_eq!(agent.spawned.lock().unwrap().len(), 1, "{text}: handed to an agent");
+            assert!(!slack.calls().iter().any(|c| c.contains("Account names use")), "{text}: {:?}", slack.calls());
+        }
     }
 
     /// `pwd ~/…` is stored as the absolute path on this machine (no shell ever expands `~` later).
@@ -8396,7 +8405,7 @@ mod tests {
         };
         let mut msgs = vec![said("<@U_BOT> login")];
         msgs.push(said("abc-123#xyz")); // the code pasted after the link
-        for t in ["account", "account 3dm-eu", "account default", "account nope", "account BAD", "login BAD", "logout 3dm-eu"] {
+        for t in ["account", "account 3dm-eu", "account default", "account nope", "logout 3dm-eu"] {
             msgs.push(said(t));
         }
         let posts = |slack: &FakeChat| slack.calls().into_iter().filter(|c| c.starts_with("post ")).collect::<Vec<_>>();
@@ -8421,7 +8430,7 @@ mod tests {
             settle().await;
         }
         let posts = posts(&slack);
-        for want in ["サインインします", "サインインしました", "のアカウント", "3dm-eu", "`nope` というアカウントはありません", "アカウントの名前に使えるのは", "サインアウトしました"] {
+        for want in ["サインインします", "サインインしました", "のアカウント", "3dm-eu", "`nope` というアカウントはありません", "サインアウトしました"] {
             assert!(posts.iter().any(|p| p.contains(want)), "{want}: {posts:#?}");
         }
         let japanese = |p: &str| p.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c));

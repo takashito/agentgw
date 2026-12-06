@@ -210,8 +210,9 @@ impl Bridge {
     /// `login <name>` (and the bare `login` once there is an Owner, which is `login default`).
     pub(super) async fn account_login(&mut self, channel: &str, user: &str, root_ts: &str, name: &str) {
         let key = ThreadKey::new(channel, root_ts);
+        // Only account names reach here: other words after the verb go to the agent as a sentence
         if !accounts::valid_name(name) {
-            self.post(channel, root_ts, bad_name_text(), &key);
+            LogCtx::default().error("bridge", &format!("account command with a name that is not one: {name:?}"));
             return;
         }
         let machine = self.machine_name.clone();
@@ -243,8 +244,9 @@ impl Bridge {
     pub(super) async fn account_logout(&mut self, channel: &str, root_ts: &str, name: &str) {
         let key = ThreadKey::new(channel, root_ts);
         let machine = self.machine_name.clone();
+        // Only account names reach here: other words after the verb go to the agent as a sentence
         if !accounts::valid_name(name) {
-            self.post(channel, root_ts, bad_name_text(), &key);
+            LogCtx::default().error("bridge", &format!("account command with a name that is not one: {name:?}"));
             return;
         }
         let dir = accounts::folder(self.deps.dir.path(), &self.access.owner, name);
@@ -400,8 +402,9 @@ impl Bridge {
     pub(super) async fn account_set(&mut self, channel: &str, root_ts: &str, name: &str) {
         let key = ThreadKey::new(channel, root_ts);
         let machine = self.machine_name.clone();
+        // Only account names reach here: other words after the verb go to the agent as a sentence
         if !accounts::valid_name(name) {
-            self.post(channel, root_ts, bad_name_text(), &key);
+            LogCtx::default().error("bridge", &format!("account command with a name that is not one: {name:?}"));
             return;
         }
         match self.account_choice(name) {
@@ -549,13 +552,6 @@ impl Bridge {
 
 }
 
-fn bad_name_text() -> String {
-    crate::t!(
-        "Account names use lowercase letters, digits and `-` (up to 32 characters), like `3dm-jp`.",
-        "アカウントの名前に使えるのは、英小文字・数字・ `-`(32文字まで)です。例: `3dm-jp`"
-    )
-}
-
 fn already_signed_in_text(machine: &str, name: &str, email: &str) -> String {
     let who = if email.is_empty() { String::new() } else { crate::t!(" as {email}", " {email} で") };
     crate::t!(
@@ -566,8 +562,8 @@ fn already_signed_in_text(machine: &str, name: &str, email: &str) -> String {
 
 fn no_such_account_text(machine: &str, name: &str) -> String {
     crate::t!(
-        "There is no account `{name}` on {machine}. Send `login {name}` to add it.",
-        "{machine} に `{name}` というアカウントはありません。 `login {name}` と送ると足せます。"
+        "There is no account `{name}` on {machine}.",
+        "{machine} に `{name}` というアカウントはありません。"
     )
 }
 
@@ -704,7 +700,6 @@ pub(crate) fn sample_texts() -> Vec<(&'static str, String)> {
         ("T2 signed in, default (thread)", signed_in_text("dock", "default", "tito@puramatrix.com")),
         ("T2 signed in, 3dm-jp (thread)", signed_in_text("dock", "3dm-jp", "tito@3d-matrix.co.jp")),
         ("T3 already signed in (thread)", already_signed_in_text("dock", "3dm-jp", "tito@3d-matrix.co.jp")),
-        ("T4 bad name (thread)", bad_name_text()),
         ("T7 no such account (thread)", no_such_account_text("dock", "3dm-us")),
         ("T8 not signed in (thread)", not_signed_in_text("dock", "3dm-jp")),
         ("T9 logout 3dm-jp (thread)", signed_out_text("dock", "3dm-jp")),
