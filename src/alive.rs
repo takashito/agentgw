@@ -320,6 +320,32 @@ pub fn wait_for_new(dir: &StateDir, old: Option<u32>, ms: u64) -> Option<u32> {
 mod tests {
     use super::*;
 
+    /// Every status line as people see it, in both languages (`--nocapture` prints them).
+    #[test]
+    fn every_status_text_in_both_languages() {
+        let now = 10_000_000;
+        let cases = [
+            Health::Silent { for_ms: 245_000 },
+            Health::Fine { link: Some((false, now - 190_000)), starting: false },
+            Health::Fine { link: Some((false, now - 40_000)), starting: true },
+            Health::Fine { link: Some((true, now - 5_000)), starting: false },
+            Health::Fine { link: None, starting: true },
+        ];
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ja] {
+            crate::i18n::with(lang, || {
+                for h in &cases {
+                    let t = status_text(h, 27460, now);
+                    println!("{}", t.instead.as_deref().unwrap_or("● running (pid 27460)"));
+                    for l in &t.lines {
+                        assert!(!l.trim().is_empty());
+                        println!("{l}");
+                    }
+                    println!("--");
+                }
+            });
+        }
+    }
+
     #[test]
     fn the_watchdog_waits_for_the_loop_to_start() {
         let mut s = Stall::default();
