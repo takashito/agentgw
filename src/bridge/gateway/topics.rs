@@ -86,11 +86,12 @@ fn is_tag(word: &str) -> bool {
 }
 
 /// The purpose a channel's old topic moves into, `None` when there is nothing to move (an empty
-/// topic, or one that is already our line). The topic goes after the purpose's own text; when both
-/// do not fit, the purpose keeps its own text with the topic's tags in front of it.
+/// topic, one that is already our line, or a purpose that already carries a `role=` tag: someone
+/// wrote that purpose in its final form). The topic goes after the purpose's own text; when both
+/// do not fit, the purpose keeps its own text with the topic's tags after it.
 pub fn moved_purpose(topic: &str, purpose: &str) -> Option<String> {
     let (topic, purpose) = (topic.trim(), purpose.trim());
-    if topic.is_empty() || is_ours(topic) {
+    if topic.is_empty() || is_ours(topic) || purpose.split_whitespace().any(|w| w.split_once('=').is_some_and(|(k, _)| k.eq_ignore_ascii_case("role"))) {
         return None;
     }
     let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
@@ -106,12 +107,15 @@ pub fn moved_purpose(topic: &str, purpose: &str) -> Option<String> {
         .split_whitespace()
         .filter(|w| is_tag(w) && !purpose.split_whitespace().any(|p| p == *w))
         .collect();
-    let short = join(&tags.join(" "), purpose);
+    let tags = tags.join(" ");
+    let short = join(purpose, &tags);
     if short.chars().count() <= PURPOSE_MAX {
         return Some(short);
     }
-    // Still too long: Slack would refuse it whole, so the end of the text goes
-    Some(format!("{}…", short.chars().take(PURPOSE_MAX - 1).collect::<String>()))
+    // Still too long: Slack would refuse it whole, so the end of the purpose's text goes and the
+    // tags stay at the end
+    let room = PURPOSE_MAX.saturating_sub(tags.chars().count() + if tags.is_empty() { 1 } else { 2 });
+    Some(join(&format!("{}…", purpose.chars().take(room).collect::<String>()), &tags))
 }
 
 /// What the gateway knows of one channel's topic.
@@ -322,19 +326,38 @@ mod tests {
     }
 
     /// Both together longer than Slack's 250 characters: the purpose's own text with the topic's
-    /// tags in front; the topic's text goes (a copy is kept).
+    /// tags after it; the topic's text goes (a copy is kept).
     #[test]
     fn a_topic_that_does_not_fit_keeps_only_its_tags() {
         let topic = format!("role=repo team=work {}", "あ".repeat(100));
         let purpose = "い".repeat(160);
         let got = moved_purpose(&topic, &purpose).unwrap();
-        assert_eq!(got, format!("role=repo team=work {purpose}"));
+        assert_eq!(got, format!("{purpose} role=repo team=work"));
         // A purpose already holding a tag does not get it twice
         let got = moved_purpose(&topic, &format!("{purpose} team=work")).unwrap();
-        assert_eq!(got, format!("role=repo {purpose} team=work"));
-        // Even that too long: cut to the limit
+        assert_eq!(got, format!("{purpose} team=work role=repo"));
+        // Even that too long: the purpose's text is cut, the tags stay at the end
         let got = moved_purpose(&topic, &"う".repeat(249)).unwrap();
         assert_eq!(got.chars().count(), 250);
-        assert!(got.starts_with("role=repo team=work う") && got.ends_with('…'));
+        assert!(got.starts_with('う') && got.ends_with("う… role=repo team=work"), "{got}");
+    }
+
+    /// A purpose that already says what the channel is (`role=`) was written in its final form:
+    /// the topic is only overwritten with the line, not moved.
+    #[test]
+    fn a_purpose_with_a_role_tag_is_left_as_it_is() {
+        assert_eq!(moved_purpose("role=lead team=home linear=HOME", "The home team's lead. role=lead team=home"), None);
+        assert_eq!(moved_purpose("old words", "The app. ROLE=repo team=work"), None);
+        // team= alone does not count
+        assert_eq!(moved_purpose("old words", "The app. team=work").as_deref(), Some("The app. team=work old words"));
+    }
+
+    /// The tags are read wherever they sit in the purpose, and without `linear=`.
+    #[test]
+    fn tags_after_the_text_and_without_linear_are_read() {
+        use super::super::accounts::ChannelRow;
+        let row = ChannelRow { id: "C".into(), name: "n".into(), topic: "machine: x".into(), purpose: "家のチームの Lead。 role=lead team=home".into() };
+        assert_eq!((row.tag("role").as_deref(), row.tag("team").as_deref(), row.tag("linear")), (Some("lead"), Some("home"), None));
+        assert!(super::super::plan_reports::is_repo("アプリの開発 role=repo team=home"));
     }
 }
