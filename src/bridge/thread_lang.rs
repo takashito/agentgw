@@ -233,9 +233,10 @@ pub async fn of(channel: &str, thread_ts: &str, parent: Option<(&str, &str)>) ->
     book().reading.remove(&k);
     let lang = match (found, had, parent) {
         (Some(l), _, _) => l,
-        // Read, nothing says: a language already on record stands
-        (None, Some(l), _) => l,
-        (None, None, Some((pc, pt))) if (pc, pt) != (channel, thread_ts) => Box::pin(of(pc, pt, None)).await,
+        // Read, nothing says: what is on record came from an earlier read (a post seen coming in is
+        // never read again), which had no more to go on than this one, so it does not stand; the
+        // thread that asked, else the language people usually write in
+        (None, _, Some((pc, pt))) if (pc, pt) != (channel, thread_ts) => Box::pin(of(pc, pt, None)).await,
         _ => usual(),
     };
     if answered || had.is_none() {
@@ -504,5 +505,25 @@ mod tests {
         set("C_TL_ASK", "1.1", Lang::Ja);
         scoped_inbound(&delivered("C_TL_ASK", DeliveryKind::Ask, "Please check the deploy script for errors"), async {}).await;
         assert_eq!(recorded("C_TL_ASK", "1.1"), Some(Lang::En), "a request does");
+    }
+
+    /// 2026-12-06: the Owner sent a bare `account` in a thread where only commands and our English
+    /// replies had been posted. An earlier read had put English on record from the fallback of its day,
+    /// and every read after it, finding nothing, kept that: the list came out in English three times.
+    /// A read that finds nothing goes by the language people usually write in.
+    #[tokio::test]
+    async fn a_read_that_finds_nothing_does_not_keep_an_older_reads_guess() {
+        let mut chat = crate::chat::fake::FakeChat::default();
+        chat.msgs = vec![
+                post("1796520108.790619", "U_OWNER", "<@U_BOT> account"),
+                post("1796520109.631089", "U_BOT", "*Accounts on dock* the default account is not signed in yet"),
+                post("1796521538.405909", "U_OWNER", "account"),
+        ];
+        open(None, std::sync::Arc::new(chat), Some("U_BOT".into()));
+        set("C_TL_OTHER", "9.9", Lang::Ja); // the Owner wrote Japanese elsewhere
+        put("C_TL_CMD", "1796520108.790619", Lang::En, true);
+        book().rows.get_mut(&key("C_TL_CMD", "1796520108.790619")).unwrap().at = 0; // read long ago
+        assert_eq!(of("C_TL_CMD", "1796520108.790619", None).await, Lang::Ja);
+        assert_eq!(recorded("C_TL_CMD", "1796520108.790619"), Some(Lang::Ja));
     }
 }

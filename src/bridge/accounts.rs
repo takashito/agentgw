@@ -317,7 +317,23 @@ impl Bridge {
         }
         let (machine, now) = (self.machine_name.clone(), self.deps.clock.now_ms());
         let bullet = crate::t!("•", "・");
-        let mut lines = vec![crate::t!("*Accounts on {machine}*", "*{machine} のアカウント*")];
+        // First the account this channel uses: what the Owner looks for first
+        let mine = self.channel_account(channel);
+        let from = self
+            .channel_account_from(channel)
+            .map(|lead| crate::t!(" (taken over from #{lead})", "(#{lead} の設定を引き継いでいます)"))
+            .unwrap_or_default();
+        let mine_email = names
+            .iter()
+            .position(|n| *n == mine)
+            .and_then(|i| found[i].1.as_ref().map(|a| a.email.clone()))
+            .filter(|e| !e.is_empty());
+        let mut lines = vec![match mine_email {
+            Some(email) => crate::t!("*This channel uses `{mine}` ({email})*{from}", "*このチャンネルは `{mine}`({email})を使っています*{from}"),
+            None => crate::t!("*This channel uses `{mine}`*{from}", "*このチャンネルは `{mine}` を使っています*{from}"),
+        }];
+        lines.push(String::new());
+        lines.push(crate::t!("*Accounts on {machine}*", "*{machine} のアカウント*"));
         for (name, (holds, a, usage)) in names.iter().zip(found) {
             let email = a.as_ref().map(|a| a.email.clone()).unwrap_or_default();
             if !email.is_empty() && holds {
@@ -384,16 +400,6 @@ impl Bridge {
                 lines.push(crate::t!("{bullet} Usage: {usage_text}", "{bullet}利用量: {usage_text}"));
             }
         }
-        let mine = self.channel_account(channel);
-        let from = self
-            .channel_account_from(channel)
-            .map(|lead| crate::t!(" (taken over from #{lead})", "(#{lead} の設定を引き継いでいます)"))
-            .unwrap_or_default();
-        lines.push(String::new());
-        lines.push(crate::t!(
-            "This channel uses `{mine}`{from}. To switch, send `account <name>`.",
-            "このチャンネルは `{mine}` を使っています{from}。切り替えるには `account <名前>` と送ってください。"
-        ));
         self.post(channel, root_ts, lines.join("\n"), &key);
     }
 
