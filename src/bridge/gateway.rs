@@ -14663,7 +14663,7 @@ mod ask_tests {
     async fn the_owners_notice_names_the_place_for_a_read_and_a_screen() {
         use crate::bridge::perm_class::Class;
         for (lang, ts) in [(crate::i18n::Lang::Ja, "8.21"), (crate::i18n::Lang::En, "8.22")] {
-            let (r, thread, _) = perm_rig_from(&format!("place-{ts}"), "on", Ok("x".into()), ts).await;
+            let (mut r, thread, _) = perm_rig_from(&format!("place-{ts}"), "on", Ok("x".into()), ts).await;
             crate::bridge::thread_lang::set("C1", ts, lang);
             // A tool's prompt: Read of a file outside the work folder
             let mut f = perm_ask(&thread, "p1", "/mnt/dev/3dm-ms365/out/before.png", Class::Owner);
@@ -14672,6 +14672,11 @@ mod ask_tests {
                 *input = serde_json::json!({"file_path": "/mnt/dev/3dm-ms365/out/before.png", "description": "Compare the before and after screenshots"});
             }
             r.fleet.on_machine_frame("parent", f).await;
+            // The asking agent hears the place and the purpose too, said for what the call does
+            let told = r.msgs.try_recv().expect("the asker is told").text;
+            for part in ["What it is for (the agent's own words): Compare the before and after screenshots", "The file it reads: /mnt/dev/3dm-ms365/out/before.png"] {
+                assert!(told.contains(part), "missing {part}: {told}");
+            }
             r.fleet.answer_permission("parent", "C1", ts, "p1", false, true, "outside my work folder").await.unwrap();
             // A confirmation found on the screen, with the lines its modal shows
             let first = "Reads outside the working directories are blocked (permissions.blockReadsOutsideWorkingDirectories). Add the directory with /add-dir, or remove that setting.";

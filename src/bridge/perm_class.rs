@@ -647,7 +647,11 @@ const READ_COMMANDS: &[&str] = &[
 ];
 
 const GIT_READ: &[&str] =
-    &["status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "grep", "reflog"];
+    &[
+        "status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "grep", "reflog",
+        // Which commits are where: they print, and change nothing
+        "merge-base", "rev-list", "cat-file", "ls-tree", "name-rev", "for-each-ref", "show-ref", "cherry", "whatchanged",
+    ];
 
 const SCRATCH_COMMANDS: &[&str] = &["rm", "rmdir", "mkdir", "touch", "mv", "cp", "ln", "chmod"];
 
@@ -1443,6 +1447,29 @@ mod tests {
         ] {
             assert_eq!(bash_class(cmd), Class::Lead, "{cmd}");
         }
+    }
+
+    /// 2026-12-06 19:09 JST: a check whether one commit is in another went to the Owner as "a git
+    /// command that changes the repository". These only read, wherever `cd` points first.
+    #[test]
+    fn git_that_only_reads_is_the_leads_after_a_cd_too() {
+        for cmd in [
+            "git merge-base --is-ancestor 6ac26d1 HEAD",
+            "cd /home/u/dev/proj && git merge-base --is-ancestor 6ac26d1 HEAD; echo $?",
+            "cd /home/u/dev/proj && git log --oneline -3 && git status --short",
+            "cd /home/u/dev/proj && git show --stat HEAD && git diff HEAD~1",
+            "git rev-list --count HEAD",
+            "git cat-file -t HEAD",
+            "git ls-tree HEAD src",
+            "git for-each-ref refs/heads",
+            "git show-ref --heads",
+            "git name-rev HEAD",
+            // The main checkout, from a worktree under it
+            "cd /home/u/dev && git merge-base --is-ancestor 6ac26d1 HEAD; echo $?",
+        ] {
+            assert_eq!(bash_class(cmd), Class::Lead, "{cmd}");
+        }
+        assert_eq!(bash_class("cd /home/u/dev/proj && git push origin main"), Class::Owner);
     }
 
     #[test]
