@@ -1790,14 +1790,21 @@ impl UsageReport<'_> {
     }
 
     fn inner(rows: &[UsageRow], now: Option<WallClock>, window_minutes: i64) -> String {
-        let mut lines = vec!["📊 *Claude Code Usage*".to_string(), String::new()];
+        let mut lines = vec![crate::t!("📊 *Claude Code usage*", "📊 *Claude Code の利用量*"), String::new()];
+        let now_ms = crate::clock::now_ms();
         for r in rows {
             let pct = r.pct.parse().unwrap_or(0.0);
-            lines.push(format!("*{}*", r.label));
-            lines.push(format!("`{}` {}% used", Self::bar(pct, 24), r.pct));
+            let label = match crate::i18n::lang() {
+                crate::i18n::Lang::Ja => crate::bridge::accounts::short_limit(&r.label),
+                crate::i18n::Lang::En => r.label.clone(),
+            };
+            lines.push(format!("*{label}*"));
+            let (bar, n) = (Self::bar(pct, 24), &r.pct);
+            lines.push(crate::t!("`{bar}` {n}% used", "`{bar}` {n}% 使用"));
             if !r.reset.is_empty() {
-                // In the shown zone even when Claude Code wrote another (Windows ignores `TZ`)
-                lines.push(format!("Resets {}", crate::clock::reset_text_here(&r.reset))); // a 0% row prints no reset
+                // `12/8 15:00 JST`, in the shown zone even when Claude Code wrote another (Windows ignores `TZ`)
+                let at = crate::bridge::turn::reset_shown(&r.reset, now_ms); // a 0% row prints no reset
+                lines.push(crate::t!("Resets {at}", "{at} にリセット"));
             }
             if let Some(hit) = now.and_then(|now| {
                 UsageRow::window_minutes(&r.label, window_minutes)
@@ -1806,10 +1813,8 @@ impl UsageReport<'_> {
                     .filter(|p| p.enough_data && p.at_risk)
                     .and_then(|p| p.projected_hit)
             }) {
-                lines.push(format!(
-                    "- Expected to reach limit at : {}",
-                    hit.reset_like_here()
-                ));
+                let at = crate::bridge::turn::hit_shown(&hit, now_ms);
+                lines.push(crate::t!("At this pace, the limit is reached around {at}", "このペースだと {at} ごろに上限に達します"));
             }
             lines.push(String::new());
         }
@@ -1965,15 +1970,21 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
             pct: "66".into(),
             reset: "Aug 1 at 9am".into(),
         }];
+        crate::clock::set_owner_zone("Asia/Tokyo");
         let out = UsageReport {
             rows: &rows,
             projection: None,
         }
         .render();
-        assert!(out.starts_with("📊 *Claude Code Usage*"));
+        assert!(out.starts_with("📊 *Claude Code usage*"));
         assert!(out.contains("*Current week (all models)*"));
         assert!(out.contains("66% used"));
-        assert!(out.contains("Resets Aug 1 at 9am"));
+        assert!(out.contains("Resets 8/1 ") && out.contains(":00 JST"), "{out}");
+        assert!(!crate::bridge::turn::tests::has_am_pm(&out), "{out}");
+        let ja = crate::i18n::with(crate::i18n::Lang::Ja, || UsageReport { rows: &rows, projection: None }.render());
+        assert!(ja.starts_with("📊 *Claude Code の利用量*"), "{ja}");
+        assert!(ja.contains("*1週間*") && ja.contains("66% 使用") && ja.contains("8/1 ") && ja.contains(":00 JST にリセット"), "{ja}");
+        assert!(!crate::bridge::turn::tests::has_am_pm(&ja), "{ja}");
         assert_eq!(
             UsageReport::bar(50.0, 24),
             format!("{}{}", "█".repeat(12), "░".repeat(12))
@@ -1996,6 +2007,24 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
         );
     }
 
+    /// Not a check: prints `usg`'s answer for the rows Owner saw on 2026-12-06 12:12 JST.
+    /// `cargo test --lib show_the_usage_answer -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn show_the_usage_answer() {
+        crate::clock::set_owner_zone("Asia/Tokyo");
+        let row = |l: &str, p: &str, r: &str| UsageRow { label: l.into(), pct: p.into(), reset: r.into() };
+        let rows = vec![
+            row("Current session", "10", "Dec 6, 4:30pm (Asia/Tokyo)"),
+            row("Current week (all models)", "18", "Dec 12, 12pm (Asia/Tokyo)"),
+            row("Current week (Fable)", "0", "Dec 12, 12pm (Asia/Tokyo)"),
+        ];
+        for lang in [crate::i18n::Lang::Ja, crate::i18n::Lang::En] {
+            let now = WallClock::new(2026, 12, 6, 12, 12).unwrap();
+            println!("==== {lang:?}\n{}\n", crate::i18n::with(lang, || UsageReport { rows: &rows, projection: Some((now, 300)) }.render()));
+        }
+    }
+
     #[test]
     fn usage_report_appends_projection_line_only_when_at_risk() {
         let rows = vec![UsageRow {
@@ -2008,11 +2037,9 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
             projection: Some((sample_now(), 300)),
         }
         .render();
-        assert!(out.contains("Expected to reach limit at"));
-        // Verbatim `at :` (space + colon + space) + the fmtResetLike form
-        // With the zone it is in, like the `Resets` line above it
-        assert!(out.contains("- Expected to reach limit at : Jul 29 at 1:45 pm ("), "{out}");
-        assert!(out.ends_with(')'), "{out}");
+        // 24-hour, with the zone's short name, like the `Resets` line above it
+        assert!(out.contains("At this pace, the limit is reached around 7/29 13:45 "), "{out}");
+        assert!(!crate::bridge::turn::tests::has_am_pm(&out), "{out}");
 
         // Nothing is added to rows that can't be projected or aren't at risk
         let calm = vec![UsageRow {
@@ -2026,7 +2053,7 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
                 projection: Some((sample_now(), 300))
             }
             .render()
-            .contains("Expected to reach limit")
+            .contains("At this pace")
         );
         let unknown = vec![UsageRow {
             label: "Current month".into(),
@@ -2039,7 +2066,7 @@ some preamble\n\n**Model:** claude-opus-4-8[1m]\n**Tokens:** 43.8k / 1m (4%)\n\n
                 projection: Some((sample_now(), 300))
             }
             .render()
-            .contains("Expected to reach limit")
+            .contains("At this pace")
         );
         // The week row is judged over a 7-day window (using the session window misjudges it)
         assert_eq!(

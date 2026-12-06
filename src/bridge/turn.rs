@@ -4163,28 +4163,23 @@ pub(super) fn limit_name(label: &str) -> String {
     label.to_string()
 }
 
-/// A time for Japanese text: `12/8 15:00 JST`.
-fn ja_time(clock: &WallClock, at_ms: u64) -> String {
+/// A time shown to people, in both languages: `12/8 15:00 JST` (24-hour, the zone's short name).
+fn shown_time(clock: &WallClock, at_ms: u64) -> String {
     format!("{} {}", clock.format("%-m/%-d %H:%M"), crate::clock::zone_abbrev_at(at_ms))
 }
 
-/// When a row resets. English keeps `/usage`'s own clause in the shown zone; Japanese writes it as
-/// `12/8 15:00 JST`, falling back to the clause when it cannot be read.
-fn reset_shown(reset: &str, now_ms: u64) -> String {
-    match crate::i18n::lang() {
-        crate::i18n::Lang::Ja => match WallClock::parse_reset_epoch(reset, now_ms) {
-            Some(ms) => ja_time(&WallClock::here(ms), ms),
-            None => crate::clock::reset_text_here(reset),
-        },
-        crate::i18n::Lang::En => crate::clock::reset_text_here(reset),
+/// When a `/usage` row resets, as `12/8 15:00 JST`; `/usage`'s own clause (in the shown zone) only
+/// when it cannot be read.
+pub(crate) fn reset_shown(reset: &str, now_ms: u64) -> String {
+    match WallClock::parse_reset_epoch(reset, now_ms) {
+        Some(ms) => shown_time(&WallClock::here(ms), ms),
+        None => crate::clock::reset_text_here(reset),
     }
 }
 
-fn hit_shown(hit: &WallClock, now_ms: u64) -> String {
-    match crate::i18n::lang() {
-        crate::i18n::Lang::Ja => ja_time(hit, now_ms),
-        crate::i18n::Lang::En => hit.claude_like_here(),
-    }
+/// When the limit is expected to be hit, as `12/8 15:00 JST`.
+pub(crate) fn hit_shown(hit: &WallClock, now_ms: u64) -> String {
+    shown_time(hit, now_ms)
 }
 
 /// The limit is near (rows crossed 80% / 90%). Sent once to each live thread, one post for all
@@ -4198,7 +4193,7 @@ fn usage_warning_notice(rows: &[UsageWarning], now_ms: u64) -> String {
         )];
         if !row.reset.is_empty() {
             let reset = reset_shown(&row.reset, now_ms);
-            lines.push(crate::t!("Resets {reset}", "リセット: {reset}"));
+            lines.push(crate::t!("Resets {reset}", "{reset} にリセットされます"));
         }
         if let Some(hit) = &row.projected_hit {
             let at = hit_shown(hit, now_ms);
@@ -4224,7 +4219,7 @@ fn usage_warning_notice(rows: &[UsageWarning], now_ms: u64) -> String {
         let mut line = crate::t!("{name} *{pct}% used*", "{name}の *{pct}%* を使用");
         if !row.reset.is_empty() {
             let reset = reset_shown(&row.reset, now_ms);
-            line.push_str(&crate::t!(" — resets {reset}", " — リセット: {reset}"));
+            line.push_str(&crate::t!(" — resets {reset}", " — {reset} にリセット"));
         }
         if let Some(hit) = &row.projected_hit {
             let at = hit_shown(hit, now_ms);
@@ -4953,7 +4948,7 @@ fn redacted_edit_input(name: &str, input: &serde_json::Value) -> serde_json::Val
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     #[test]
     fn only_work_that_goes_on_after_the_turn_counts_as_waiting() {
@@ -5149,8 +5144,21 @@ mod tests {
         assert!(!UsageProjection::of(40.0, &reset, &now, 300).enough_data);
     }
 
+    /// A 12-hour time (`4:30pm`, `2:27 am`) left in a text people see.
+    pub(crate) fn has_am_pm(text: &str) -> bool {
+        let t = text.to_ascii_lowercase();
+        ["am", "pm"].iter().any(|m| {
+            t.match_indices(m).any(|(i, _)| {
+                let before = t[..i].trim_end();
+                let after = t[i + 2..].chars().next();
+                before.ends_with(|c: char| c.is_ascii_digit()) && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+            })
+        })
+    }
+
     #[test]
     fn usage_warnings_name_the_limit_and_write_japanese_times_with_the_zone() {
+        crate::clock::set_owner_zone("Asia/Tokyo");
         let week = UsageWarning {
             label: "Current week (all models)".into(),
             pct: 85,
@@ -5162,12 +5170,15 @@ mod tests {
         let mut lines = ja.lines();
         assert_eq!(lines.next(), Some("⚠️ 利用上限が近づいています — 週の上限の *85%* を使用"));
         let reset = lines.next().unwrap();
-        assert!(reset.starts_with("リセット: 12/8 ") || reset.starts_with("リセット: 12/9 "), "{ja}");
+        assert_eq!(reset, "12/8 15:00 JST にリセットされます", "{ja}");
         let pace = lines.next().unwrap();
         assert!(pace.starts_with("このペースだと 12/7 21:00 ") && pace.ends_with(" ごろに上限に達します。"), "{ja}");
         let en = crate::i18n::with(crate::i18n::Lang::En, || usage_warning_notice(std::slice::from_ref(&week), now));
-        assert!(en.starts_with("⚠️ You're close to your usage limit — weekly limit *85% used*\nResets "), "{en}");
-        assert!(en.contains("\nAt this pace you'll hit the limit around Dec 7, 9pm ("), "{en}");
+        assert!(en.starts_with("⚠️ You're close to your usage limit — weekly limit *85% used*\nResets 12/8 15:00 JST\n"), "{en}");
+        assert!(en.contains("\nAt this pace you'll hit the limit around 12/7 21:00 JST."), "{en}");
+        for text in [&ja, &en] {
+            assert!(!has_am_pm(text), "24-hour times only: {text}");
+        }
 
         let other = UsageWarning { label: "Current week (Sonnet only)".into(), pct: 90, reset: String::new(), projected_hit: None };
         let ja = crate::i18n::with(crate::i18n::Lang::Ja, || usage_warning_notice(std::slice::from_ref(&other), now));

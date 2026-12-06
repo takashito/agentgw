@@ -578,7 +578,7 @@ fn one_account_text(machine: &str) -> String {
 }
 
 /// Short names of `/usage`'s rows: `5-hour` / `weekly` / `weekly (Fable)`.
-fn short_limit(label: &str) -> String {
+pub(crate) fn short_limit(label: &str) -> String {
     let l = label.to_ascii_lowercase();
     if l.contains("current session") {
         return crate::t!("5-hour", "5時間");
