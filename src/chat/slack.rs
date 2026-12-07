@@ -3002,8 +3002,9 @@ static SAID_HELLO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 const CATCH_UP_THREADS_BACK_S: f64 = 7.0 * 24.0 * 3600.0;
 /// The kinds of conversation read back: the ones the app holds `*:read` and `*:history` for.
 const CATCH_UP_TYPES: &str = "public_channel,private_channel,im";
-/// Conversations read at the same time.
-const CATCH_UP_AT_ONCE: usize = 8;
+/// Conversations read at the same time. With 8 the 24 conversations took 2.9s (three rounds of
+/// about a second each, 2026-12-07); Slack takes this many at once.
+const CATCH_UP_AT_ONCE: usize = 32;
 
 /// Hands on the posts sent while no process of ours was connected to Slack: from `since_ms` (when
 /// the previous process stopped taking posts) until this one is connected. **Slack does send them
