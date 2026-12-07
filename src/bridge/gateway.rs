@@ -2880,6 +2880,46 @@ const ACTIVITY_WAIT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(5)
 };
 
+/// The posts taken while one post may still come twice after a restart: read back from Slack
+/// (`slack::catch_up`) and sent again by Slack, which retries what it could not hand over about a
+/// minute later. **Closed by default**: outside the window nothing is remembered or dropped.
+#[derive(Debug, Default)]
+pub struct RecentPosts {
+    until_ms: u64,
+    seen: std::collections::HashSet<String>,
+}
+
+impl RecentPosts {
+    /// How long after start-up a post can still come twice (Slack retries after 1 and 5 minutes).
+    pub const WINDOW_MS: u64 = 10 * 60 * 1000;
+
+    pub fn open_until(until_ms: u64) -> RecentPosts {
+        RecentPosts { until_ms, seen: Default::default() }
+    }
+
+    /// The key of a person's or bot's new post (`channel:ts`). None for anything else: an edit, a
+    /// deletion, a join or a reaction is not a post that can come twice this way.
+    pub fn key_of(ev: &Event<'_>) -> Option<String> {
+        if ev.name != "message" {
+            return None;
+        }
+        match ev.str_at("subtype") {
+            None | Some("file_share") | Some("thread_broadcast") | Some("bot_message") => {}
+            Some(_) => return None,
+        }
+        Some(format!("{}:{}", ev.channel()?, ev.str_at("ts")?))
+    }
+
+    /// True the first time a post is seen, and always once the window has closed.
+    pub fn first_time(&mut self, now_ms: u64, key: &str) -> bool {
+        if now_ms > self.until_ms {
+            self.seen.clear();
+            return true;
+        }
+        self.seen.insert(key.to_string())
+    }
+}
+
 pub struct Fleet {
     pub links: LinkServer,
     /// The key machines present.
@@ -2923,6 +2963,9 @@ pub struct Fleet {
     pub live_here: Option<std::sync::Arc<dyn Fn() -> serde_json::Value + Send + Sync>>,
     /// The ssh tunnels we keep open (to show the route in `status`).
     pub tunnels: std::sync::Mutex<Tunnels>,
+    /// Posts already taken in the minutes after start-up, when the same post can come twice: once
+    /// read back from Slack (`slack::catch_up`) and once sent again by Slack itself.
+    pub recent_posts: std::sync::Mutex<RecentPosts>,
     /// A `rename-machine` under way. **Memory only**: the gateway is not the one restarting, so
     /// nothing has to outlive this process.
     pub renaming: AsyncMutex<Option<Renaming>>,
@@ -3665,6 +3708,12 @@ impl Fleet {
         match item {
             FleetEvent::Event { name, event } => {
                 let ev = Event::new(&name, &event);
+                if let Some(key) = RecentPosts::key_of(&ev)
+                    && !self.recent_posts.lock().unwrap_or_else(|e| e.into_inner()).first_time(crate::clock::now_ms(), &key)
+                {
+                    rlog("info", &format!("dropped a post already taken after the restart: {key}"));
+                    return;
+                }
                 let at = ev.channel().zip(ev.thread().or_else(|| ev.str_at("ts"))).map(|(c, t)| (c.to_string(), t.to_string()));
                 self.note_language(&ev);
                 // Only a person's post may read Slack for the thread's language: our own posts come back
@@ -10127,6 +10176,7 @@ mod tests {
             to_self: tokio::sync::mpsc::channel(4).0,
             live_here: None,
             tunnels: Default::default(),
+            recent_posts: Default::default(),
             renaming: Default::default(),
             asks: Default::default(),
             reads: Default::default(),
@@ -10424,6 +10474,49 @@ mod tests {
         let calls = api.calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert!(calls[0].starts_with("post C2 1.1 ") && calls[0].contains("*mac*"), "{calls:?}");
+    }
+
+    /// After a restart the same post can come twice: read back from Slack, and sent again by Slack a
+    /// minute later. Within the window it is handed on once; an edit is not a second copy.
+    #[tokio::test]
+    async fn a_post_read_back_after_a_restart_is_handed_on_once() {
+        let dir = StateDir::at(std::env::temp_dir().join(format!("agentgw-caught-up-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let mut access = Access::default();
+        access.owner = "U_OWNER".into();
+        access.save(&dir).unwrap();
+        let (fleet, mut msgs) = a_fleet_with(dir, Arc::new(crate::chat::fake::FakeChat::default()));
+        *fleet.recent_posts.lock().unwrap() = RecentPosts::open_until(u64::MAX);
+        let post = |ts: &str| {
+            FleetEvent::Event {
+                name: "message".into(),
+                event: serde_json::json!({"type": "message", "channel": "C1", "user": "U_OWNER", "text": "<@U_BOT> hi", "ts": ts}),
+            }
+        };
+        fleet.on_fleet_event(post("7.1")).await;
+        fleet.on_fleet_event(post("7.1")).await;
+        fleet.on_fleet_event(post("7.2")).await;
+        let mut got = Vec::new();
+        while let Ok(m) = msgs.try_recv() {
+            got.push(m.ts);
+        }
+        assert_eq!(got, vec!["7.1".to_string(), "7.2".to_string()]);
+
+        let edit = serde_json::json!({"type": "message", "subtype": "message_changed", "channel": "C1", "ts": "7.1"});
+        let ev = Event::new("message", &edit);
+        assert_eq!(RecentPosts::key_of(&ev), None, "an edit is never taken for a second copy");
+    }
+
+    /// Outside the window nothing is remembered, so nothing is dropped.
+    #[test]
+    fn recent_posts_drop_nothing_once_the_window_has_closed() {
+        let mut book = RecentPosts::open_until(1_000);
+        assert!(book.first_time(500, "C1:1.1"));
+        assert!(!book.first_time(900, "C1:1.1"), "inside the window: the second copy");
+        assert!(book.first_time(1_001, "C1:1.1"), "after it: taken");
+        assert!(book.first_time(1_002, "C1:1.1"));
+        assert!(RecentPosts::default().first_time(0, "C1:1.1") && RecentPosts::default().first_time(0, "C1:1.1"));
     }
 
     /// A post for a machine whose link dropped a moment ago (an update restarting it) is not
@@ -12962,6 +13055,7 @@ mod ask_tests {
             to_self,
             live_here: None,
             tunnels: Default::default(),
+            recent_posts: Default::default(),
             renaming: Default::default(),
             reads: Default::default(),
             late_perm_answers: Default::default(),

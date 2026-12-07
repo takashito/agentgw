@@ -829,6 +829,10 @@ impl Bridge {
         }
         self.restarting = true;
         machine::LEAVING.store(true, std::sync::atomic::Ordering::SeqCst);
+        // From here no post is taken: the successor reads back from Slack what is posted after this
+        if let Err(e) = write_stepped_down(&self.deps.dir, self.deps.clock.now_ms()) {
+            ctx.error("bridge", &format!("could not note when this process stopped taking posts (posts sent during the restart come a minute late): {e}"));
+        }
         // exit(0) doesn't run Drop — restart alone skips the slack::Thinking guard and
         // **awaits** both set and clear on the spot (fire-and-forget would be killed along with its task by exit)
         if let Some((channel, root_ts)) = req {
@@ -1297,6 +1301,14 @@ impl Bridge {
         );
     }
 
+    /// access.json alone, as the fleet side or the gateway wrote it.
+    fn reload_access_from_disk(&mut self) {
+        let ctx = LogCtx::default();
+        let access = bridge::Access::load(&self.deps.dir);
+        self.use_access(access, &ctx);
+        ctx.info("bridge", "access.json reloaded from disk");
+    }
+
     /// Wires things up and runs the select loop. The signal contract is
     /// SIGTERM/SIGINT=graceful shutdown / SIGUSR1=maintenance restart / SIGHUP=reload.
     pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -1570,6 +1582,11 @@ impl Bridge {
                     std::sync::Arc::new(move || live_here(&dir, Some(&agent)))
                 }),
                 tunnels: Default::default(),
+                // A post can come twice in the minutes after start-up: read back from Slack, and
+                // sent again by Slack (`slack::catch_up`)
+                recent_posts: std::sync::Mutex::new(gateway::RecentPosts::open_until(
+                    crate::clock::now_ms() + gateway::RecentPosts::WINDOW_MS,
+                )),
                 renaming: Default::default(),
                 asks: tokio::sync::Mutex::new(crate::bridge::state::Threads::load(&dir).asked()),
                 reads: Default::default(),
@@ -1714,11 +1731,13 @@ impl Bridge {
 
         match (mode, relay_rx) {
             (machine::Mode::Direct { app_token, bot_token }, _) => {
+                // Restarted: read back what was posted while no process was connected to Slack
+                let catch_up_since = take_stepped_down(&dir, crate::clock::now_ms());
                 tokio::spawn(async move {
                     // **Returning is a failure too.** `listen` ends with `Ok(())` when the socket closes for
                     // good, so an `if let Err` here caught nothing: the Bridge stayed up with an empty inbox
                     // and looked, from Slack, exactly like a hang. Going down hands it to the service manager
-                    let why = match slack::Api::listen(&app_token, &bot_token, msg_tx, click_tx, fleet_tx).await {
+                    let why = match slack::Api::listen(&app_token, &bot_token, msg_tx, click_tx, fleet_tx, catch_up_since).await {
                         Err(e) => format!("socket mode stopped: {e}"),
                         Ok(()) => "socket mode closed and will not reopen".to_string(),
                     };
@@ -1959,8 +1978,14 @@ impl Bridge {
                 _ = signals.term.recv() => b.shutdown("signal:SIGTERM").await,
                 _ = signals.int.recv() => b.shutdown("signal:SIGINT").await,
                 _ = signals.hup.recv() => b.reload_from_disk(),
-                // The fleet side wrote access.json (route / set-home / owner). Same as SIGHUP
-                Some(()) = reload_rx.recv() => b.reload_from_disk(),
+                // The fleet side wrote access.json (route / set-home / owner). Only that file: every
+                // sender writes access.json alone, and threads.json (2.7MB) took 0.2s a read, nine
+                // times in two seconds of a rollout, with posts waiting behind it. Signals already
+                // queued are read by this one reload
+                Some(()) = reload_rx.recv() => {
+                    while reload_rx.try_recv().is_ok() {}
+                    b.reload_access_from_disk();
+                }
                 // The gateway decided which machine a thread belongs to. Writing it is this loop's
                 // job alone — see `Threads::set_bridge`
                 Some(note) = remember_rx.recv() => b.note_thread_routes(note),
@@ -2902,6 +2927,23 @@ fn take_quiet_start(dir: &crate::state_dir::StateDir, now_ms: u64) -> bool {
         .is_ok_and(|at| now_ms.saturating_sub(at) <= QUIET_START_MAX_AGE_MS)
 }
 
+/// When the process going down for a restart stopped taking posts (ms), so its successor can read
+/// back from Slack what was posted after it.
+const STEPPED_DOWN_FILE: &str = "stepped-down";
+
+fn write_stepped_down(dir: &crate::state_dir::StateDir, now_ms: u64) -> std::io::Result<()> {
+    dir.write_atomic(STEPPED_DOWN_FILE, &now_ms.to_string())
+}
+
+/// Read and delete the note. A note from long ago is not from the restart that just happened (the
+/// process stopped some other way in between): nothing is read back for it.
+fn take_stepped_down(dir: &crate::state_dir::StateDir, now_ms: u64) -> Option<u64> {
+    let path = dir.join(STEPPED_DOWN_FILE);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    raw.trim().parse::<u64>().ok().filter(|at| now_ms.saturating_sub(*at) <= QUIET_START_MAX_AGE_MS)
+}
+
 /// The stop notice in home. `reason` is the internal name for why it stopped, so turn it into human words before showing.
 fn offline_notice(label: &str, version: &str, reason: &str) -> String {
     let why = if reason.starts_with("signal:") {
@@ -2952,6 +2994,20 @@ mod tests {
         assert!(!is_update_restart("update after the gateway refused this version"));
         assert!(!is_update_restart("SIGUSR1"));
         assert!(!is_update_restart("slack restart command"));
+    }
+
+    /// The note of when the old process stopped taking posts is read once, and a stale one is not used.
+    #[test]
+    fn the_stepped_down_note_is_taken_once_and_only_when_fresh() {
+        let dir = crate::state_dir::StateDir::at(std::env::temp_dir().join(format!("agentgw-stepped-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        assert_eq!(take_stepped_down(&dir, 1_000), None, "no note: nothing to read back");
+        write_stepped_down(&dir, 1_000).unwrap();
+        assert_eq!(take_stepped_down(&dir, 3_000), Some(1_000));
+        assert_eq!(take_stepped_down(&dir, 3_000), None, "taken once");
+        write_stepped_down(&dir, 1_000).unwrap();
+        assert_eq!(take_stepped_down(&dir, 1_000 + QUIET_START_MAX_AGE_MS + 1), None, "too old");
     }
 
     /// The quiet-start note is read once, and a stale one is not obeyed.

@@ -924,7 +924,12 @@ impl Api {
         tx: tokio::sync::mpsc::Sender<InboundMsg>,
         clicks: tokio::sync::mpsc::Sender<PermClick>,
         fleet: Option<tokio::sync::mpsc::Sender<FleetEvent>>,
+        catch_up_since_ms: Option<u64>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // Read back what was posted while no process of ours was connected, once this one is
+        if let Some(since_ms) = catch_up_since_ms {
+            tokio::spawn(catch_up(bot_token.to_string(), since_ms, tx.clone(), fleet.clone()));
+        }
         let token = SlackApiToken::new(app_token.to_string().into());
         let client = Arc::new(SlackClient::new(SlackClientHyperConnector::new()?));
         let mut listener_env = SlackClientEventsListenerEnvironment::new(client.clone())
@@ -938,6 +943,7 @@ impl Api {
         let env = Arc::new(listener_env);
         let callbacks = SlackSocketModeListenerCallbacks::new()
             .with_hello_events(|hello, _client, _state| async move {
+                SAID_HELLO.store(true, std::sync::atomic::Ordering::SeqCst);
                 match connection_warning(hello.num_connections) {
                     Some(w) => LogCtx::default().error("slack", &w),
                     None => LogCtx::default()
@@ -2986,8 +2992,218 @@ impl SlackId {
     }
 }
 
+
+// ── reading back what was posted during a restart ──────────────────────────────────────────
+
+/// Set by Slack's first `hello`: from then on Slack hands new posts to this process.
+static SAID_HELLO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How far back a conversation's history is read for threads that may have new replies.
+const CATCH_UP_THREADS_BACK_S: f64 = 7.0 * 24.0 * 3600.0;
+/// Conversations read at the same time.
+const CATCH_UP_AT_ONCE: usize = 8;
+
+/// Hands on the posts sent while no process of ours was connected to Slack: from `since_ms` (when
+/// the previous process stopped taking posts) until this one is connected. **Slack does send them
+/// again itself, but only about a minute later** (2026-12-07: a post sent 1 second into the gap came
+/// 60 seconds later). They go down the same path as a post Slack sends: the gateway's routing, or
+/// the local intake. A post that comes both ways is taken once: the gateway's [`RecentPosts`] and
+/// the Bridge's dedup drop the second.
+///
+/// [`RecentPosts`]: crate::bridge::gateway::RecentPosts
+pub async fn catch_up(
+    bot_token: String,
+    since_ms: u64,
+    tx: tokio::sync::mpsc::Sender<InboundMsg>,
+    fleet: Option<tokio::sync::mpsc::Sender<FleetEvent>>,
+) {
+    let ctx = LogCtx::default();
+    let started = std::time::Instant::now();
+    // Read only once Slack hands posts to this process, so no post falls between the two
+    for _ in 0..200 {
+        if SAID_HELLO.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let api = match Api::new(&bot_token) {
+        Ok(api) => std::sync::Arc::new(api),
+        Err(e) => return ctx.error("slack", &format!("catch-up: no client: {e}")),
+    };
+    let since = since_ms as f64 / 1000.0;
+    let channels = match api.conversations_to_catch_up().await {
+        Ok(c) => c,
+        Err(e) => return ctx.error("slack", &format!("catch-up: could not list the conversations: {e}")),
+    };
+    let mut reads = tokio::task::JoinSet::new();
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(CATCH_UP_AT_ONCE));
+    for channel in channels.clone() {
+        let (api, gate) = (api.clone(), gate.clone());
+        reads.spawn(async move {
+            let _turn = gate.acquire_owned().await;
+            let posts = api.posts_since_in(&channel, since).await;
+            (channel, posts)
+        });
+    }
+    let (mut found, mut failed) = (0usize, 0usize);
+    while let Some(done) = reads.join_next().await {
+        let Ok((channel, posts)) = done else { continue };
+        let posts = match posts {
+            Ok(p) => p,
+            Err(e) => {
+                failed += 1;
+                ctx.debug("slack", &format!("catch-up: could not read {channel}: {e}"));
+                continue;
+            }
+        };
+        for raw in posts {
+            let ts = raw["ts"].as_str().unwrap_or_default().to_string();
+            let Ok(ev) = serde_json::from_value::<SlackMessageEvent>(raw) else {
+                ctx.debug("slack", &format!("catch-up: could not read the post {channel}:{ts}"));
+                continue;
+            };
+            let mut body = SlackEventCallbackBody::Message(ev);
+            words_from_blocks(&mut body);
+            found += 1;
+            ctx.info("slack", &format!("catch-up: handing on {channel}:{ts}, posted while restarting"));
+            match &fleet {
+                Some(fleet) => {
+                    if let Some(item) = fleet_event_of(&body) {
+                        let _ = fleet.send(item).await;
+                    }
+                }
+                None => {
+                    if let Some(msg) = inbound_of(body) {
+                        let _ = tx.send(msg).await;
+                    }
+                }
+            }
+        }
+    }
+    ctx.info(
+        "slack",
+        &format!(
+            "catch-up: read {} conversation(s) for posts since the restart: {found} handed on, {failed} could not be read, {}ms",
+            channels.len(),
+            started.elapsed().as_millis()
+        ),
+    );
+}
+
+impl Api {
+    /// Every conversation the bot is in, DMs included: anywhere a post can be meant for it.
+    async fn conversations_to_catch_up(&self) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        let mut cursor = String::new();
+        for _ in 0..5 {
+            let mut params = vec![
+                ("types", "public_channel,private_channel,im,mpim"),
+                ("exclude_archived", "true"),
+                ("limit", "200"),
+            ];
+            if !cursor.is_empty() {
+                params.push(("cursor", cursor.as_str()));
+            }
+            let page = self.get_json("users.conversations", &params).await?;
+            out.extend(page["channels"].as_array().into_iter().flatten().filter_map(|c| c["id"].as_str().map(str::to_string)));
+            cursor = page["response_metadata"]["next_cursor"].as_str().unwrap_or_default().to_string();
+            if cursor.is_empty() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The posts one conversation got after `since` (Slack's seconds), oldest first, each carrying
+    /// its channel like a Slack event: new top-level posts, and the newer replies of the threads
+    /// whose latest reply came after `since`.
+    async fn posts_since_in(&self, channel: &str, since: f64) -> Result<Vec<serde_json::Value>, String> {
+        let oldest = format!("{:.6}", (since - CATCH_UP_THREADS_BACK_S).max(0.0));
+        let page = self
+            .get_json("conversations.history", &[("channel", channel), ("oldest", &oldest), ("limit", "200")])
+            .await?;
+        let since_s = format!("{since:.6}");
+        let mut out = Vec::new();
+        for m in messages_of(&page) {
+            if ts_of(m, "ts") > since {
+                out.push(m.clone());
+            }
+            if ts_of(m, "latest_reply") > since
+                && let Some(root) = str_of(m, "ts")
+            {
+                let replies = self
+                    .get_json(
+                        "conversations.replies",
+                        &[("channel", channel), ("ts", root), ("oldest", &since_s), ("limit", "200")],
+                    )
+                    .await?;
+                out.extend(messages_of(&replies).filter(|r| str_of(r, "ts") != Some(root)).cloned());
+            }
+        }
+        Ok(posts_after(out, channel, since))
+    }
+}
+
+/// A Slack ts field as seconds (0 when missing).
+fn ts_of(m: &serde_json::Value, key: &str) -> f64 {
+    str_of(m, key).and_then(|t| t.parse().ok()).unwrap_or(0.0)
+}
+
+/// The posts after `since` that are new posts (not joins, edits or other notices), oldest first,
+/// each once and carrying `channel` like an event.
+fn posts_after(mut posts: Vec<serde_json::Value>, channel: &str, since: f64) -> Vec<serde_json::Value> {
+    posts.retain(|m| {
+        ts_of(m, "ts") > since
+            && matches!(str_of(m, "subtype"), None | Some("file_share") | Some("thread_broadcast") | Some("bot_message"))
+    });
+    posts.sort_by(|a, b| ts_of(a, "ts").total_cmp(&ts_of(b, "ts")));
+    posts.dedup_by(|a, b| a["ts"] == b["ts"]);
+    for m in &mut posts {
+        m["channel"] = serde_json::Value::String(channel.to_string());
+    }
+    posts
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// What a restart reads back: only new posts after the moment the old process stopped taking
+    /// them, oldest first, each once, carrying the channel like an event.
+    #[test]
+    fn read_back_posts_are_the_new_posts_after_the_stop() {
+        let posts = vec![
+            serde_json::json!({"type": "message", "user": "U1", "text": "b", "ts": "102.000002"}),
+            serde_json::json!({"type": "message", "user": "U1", "text": "before", "ts": "99.000000"}),
+            serde_json::json!({"type": "message", "subtype": "channel_join", "user": "U2", "ts": "101.5"}),
+            serde_json::json!({"type": "message", "user": "U1", "text": "a", "ts": "101.000001", "thread_ts": "50.0"}),
+            serde_json::json!({"type": "message", "user": "U1", "text": "a", "ts": "101.000001", "thread_ts": "50.0"}),
+            serde_json::json!({"type": "message", "subtype": "bot_message", "bot_id": "B1", "text": "bot", "ts": "103.0"}),
+        ];
+        let got = posts_after(posts, "C9", 100.0);
+        let ts: Vec<&str> = got.iter().map(|m| m["ts"].as_str().unwrap()).collect();
+        assert_eq!(ts, vec!["101.000001", "102.000002", "103.0"]);
+        assert!(got.iter().all(|m| m["channel"] == "C9"));
+    }
+
+    /// A post read back from history goes down the same path as one Slack sends: it becomes the
+    /// same event for the gateway and the same message for the Bridge.
+    #[test]
+    fn a_post_read_back_from_history_reads_like_a_sent_one() {
+        let raw = serde_json::json!({
+            "type": "message", "user": "U_OWNER", "text": "<@U_BOT> are you there", "ts": "101.000001",
+            "thread_ts": "50.000000", "channel": "C9", "client_msg_id": "x", "team": "T1",
+            "blocks": [], "reply_count": 0
+        });
+        let ev: SlackMessageEvent = serde_json::from_value(raw).unwrap();
+        let body = SlackEventCallbackBody::Message(ev);
+        let Some(FleetEvent::Event { name, event }) = fleet_event_of(&body) else { panic!("no fleet event") };
+        let msg = inbound_from_relay(&name, &event).expect("an inbound message");
+        assert_eq!((msg.channel.as_str(), msg.ts.as_str()), ("C9", "101.000001"));
+        assert_eq!(msg.thread_ts.as_deref(), Some("50.000000"));
+        assert_eq!(msg.user.as_deref(), Some("U_OWNER"));
+        assert!(msg.text.contains("are you there"));
+    }
+
     use super::NameCache;
 
     /// A post of blocks reads as what it shows, buttons included, not as its notification line.
