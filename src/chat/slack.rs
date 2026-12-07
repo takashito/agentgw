@@ -3006,6 +3006,17 @@ const CATCH_UP_TYPES: &str = "public_channel,private_channel,im";
 /// about a second each, 2026-12-07); Slack takes this many at once.
 const CATCH_UP_AT_ONCE: usize = 32;
 
+/// How far before the old process stopped taking posts the read-back starts (ms).
+const CATCH_UP_MARGIN_MS: u64 = 10_000;
+
+/// Whether a post read back already carries a reaction of ours: the process before took it (its 👀,
+/// or the 🤖 that replaces it), so it is not handed on a second time.
+fn taken_already(post: &serde_json::Value, bot: &str) -> bool {
+    post["reactions"].as_array().into_iter().flatten().any(|r| {
+        r["users"].as_array().into_iter().flatten().any(|u| u.as_str() == Some(bot))
+    })
+}
+
 /// Hands on the posts sent while no process of ours was connected to Slack: from `since_ms` (when
 /// the previous process stopped taking posts) until this one is connected. **Slack does send them
 /// again itself, but only about a minute later** (2026-12-07: a post sent 1 second into the gap came
@@ -3033,7 +3044,15 @@ pub async fn catch_up(
         Ok(api) => std::sync::Arc::new(api),
         Err(e) => return ctx.error("slack", &format!("catch-up: no client: {e}")),
     };
-    let since = since_ms as f64 / 1000.0;
+    // **From a little before the stop**: Slack hands a post over a moment after it is sent, and a
+    // post sent just before the old process stopped taking posts can reach nobody (2026-12-07: three
+    // posts reached the gateway two seconds late, after the old process had stopped reading). The
+    // posts the old process did take in that margin carry our reaction, and are skipped below
+    let since = since_ms.saturating_sub(CATCH_UP_MARGIN_MS) as f64 / 1000.0;
+    let bot = match api.auth_test().await {
+        Ok((id, _)) => id,
+        Err(e) => return ctx.error("slack", &format!("catch-up: could not tell which reactions are ours: {e}")),
+    };
     let channels = match api.conversations_to_catch_up().await {
         Ok(c) => c,
         Err(e) => return ctx.error("slack", &format!("catch-up: could not list the conversations: {e}")),
@@ -3048,7 +3067,7 @@ pub async fn catch_up(
             (channel, posts)
         });
     }
-    let (mut found, mut failed) = (0usize, 0usize);
+    let (mut found, mut failed, mut taken) = (0usize, 0usize, 0usize);
     while let Some(done) = reads.join_next().await {
         let Ok((channel, posts)) = done else { continue };
         let posts = match posts {
@@ -3061,6 +3080,10 @@ pub async fn catch_up(
         };
         for raw in posts {
             let ts = raw["ts"].as_str().unwrap_or_default().to_string();
+            if taken_already(&raw, &bot) {
+                taken += 1;
+                continue;
+            }
             let Ok(ev) = serde_json::from_value::<SlackMessageEvent>(raw) else {
                 ctx.debug("slack", &format!("catch-up: could not read the post {channel}:{ts}"));
                 continue;
@@ -3086,7 +3109,7 @@ pub async fn catch_up(
     ctx.info(
         "slack",
         &format!(
-            "catch-up: read {} conversation(s) for posts since the restart: {found} handed on, {failed} could not be read, {}ms",
+            "catch-up: read {} conversation(s) for posts since the restart: {found} handed on, {taken} taken already by the previous process, {failed} could not be read, {}ms",
             channels.len(),
             started.elapsed().as_millis()
         ),
@@ -3183,6 +3206,18 @@ fn posts_after(mut posts: Vec<serde_json::Value>, channel: &str, since: f64) -> 
 
 #[cfg(test)]
 mod tests {
+
+    /// A post the process before took carries our reaction, and is not read back a second time;
+    /// one with only other people's reactions, or none, is.
+    #[test]
+    fn a_post_with_our_reaction_was_taken_already() {
+        let ours = serde_json::json!({"ts": "1.1", "reactions": [{"name": "eyes", "users": ["UBOT"], "count": 1}]});
+        let theirs = serde_json::json!({"ts": "1.2", "reactions": [{"name": "eyes", "users": ["U1"], "count": 1}]});
+        let none = serde_json::json!({"ts": "1.3"});
+        assert!(super::taken_already(&ours, "UBOT"));
+        assert!(!super::taken_already(&theirs, "UBOT"));
+        assert!(!super::taken_already(&none, "UBOT"));
+    }
 
     /// What a restart reads back: only new posts after the moment the old process stopped taking
     /// them, oldest first, each once, carrying the channel like an event.

@@ -837,14 +837,17 @@ impl Bridge {
             return;
         }
 
-        // Signal "seen" right away and record it as pending in the ledger (the switch to 🤖 is the user_prompt hook)
-        self.react(
-            &msg.channel,
-            &msg.ts,
-            self.access.ack_emoji(),
-            &key,
-        )
-        .await;
+        // Signal "seen" right away and record it as pending in the ledger (the switch to 🤖 is the user_prompt hook).
+        // Not again for a post the process before already acknowledged and left to this one
+        if !self.acked_before.remove(&msg.ts) {
+            self.react(
+                &msg.channel,
+                &msg.ts,
+                self.access.ack_emoji(),
+                &key,
+            )
+            .await;
+        }
         // **Stepping down for a restart: seen, and kept for the next process.** Until it goes, this
         // process still takes posts, so a post sent meanwhile gets its 👀 at once instead of waiting
         // for the successor. It is not handed to the agent here: the agent's tool calls are being
@@ -1331,7 +1334,10 @@ impl Bridge {
                 ),
             );
             for msg in msgs {
+                // It was acknowledged before it was saved (the saving path comes after the 👀)
+                self.acked_before.insert(msg.ts.clone());
                 self.on_inbound(&msg).await;
+                self.acked_before.remove(&msg.ts);
             }
         }
         if let Err(e) = self.threads.save() {

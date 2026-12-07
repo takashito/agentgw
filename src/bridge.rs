@@ -373,6 +373,10 @@ pub struct Bridge {
     /// loop then takes the last posts and goes ([`Bridge::step_down_now`]). Until then it keeps
     /// taking posts, so they get their 👀 at once.
     step_down: Arc<tokio::sync::Notify>,
+    /// Posts the process before already acknowledged (👀) and left for this one to hand over. Their
+    /// 👀 is not added again: one Slack call each held every post behind the hand-over at start-up
+    /// (16 posts, 4.35s, 2026-12-07).
+    acked_before: std::collections::HashSet<String>,
     /// Reset time of the usage limit (epoch ms). While now is below it, new deliveries are blocked.
     /// 0 = gate open. The periodic polling is what actually fills it.
     limited_until_ms: u64,
@@ -671,6 +675,7 @@ impl Bridge {
             sign_in: command::SignIn::default(),
             restarting: false,
             step_down: Arc::new(tokio::sync::Notify::new()),
+            acked_before: Default::default(),
             limited_until_ms: 0,
             accounts: Default::default(),
             usage_polled_at_ms: 0,
@@ -5350,6 +5355,8 @@ mod tests {
 
     /// A request the previous process never handed over is handed over before any post is taken, and
     /// the same message coming again (Slack sends again what it saw unanswered) reaches the agent once.
+    /// Its 👀 is not added again: the previous process added it before saving it, and a Slack call per
+    /// saved post held every new post behind the hand-over (16 posts, 4.35s, 2026-12-07).
     #[tokio::test]
     async fn a_request_left_undelivered_is_handed_over_before_posts_and_only_once() {
         let (d, slack, agent, _clock) = flow_deps("start-up-pending");
@@ -5360,14 +5367,14 @@ mod tests {
 
         b.start_up_before_posts().await;
         assert_eq!(agent.spawned.lock().unwrap().len(), 1, "handed over at start-up");
-        assert!(slack.calls().iter().any(|c| c.starts_with("react C1 5.5 eyes")), "{:?}", slack.calls());
+        assert!(slack.calls().iter().all(|c| !c.starts_with("react C1 5.5 eyes")), "no second 👀: {:?}", slack.calls());
         // The same post arrives again once posts are taken
         b.on_inbound(&msg).await;
         b.start_up_after_posts(Vec::new()).await.unwrap();
 
         assert_eq!(agent.spawned.lock().unwrap().len(), 1, "no second agent for the same post");
         let eyes = slack.calls().iter().filter(|c| c.starts_with("react C1 5.5 eyes")).count();
-        assert_eq!(eyes, 1, "{:?}", slack.calls());
+        assert_eq!(eyes, 0, "{:?}", slack.calls());
     }
 
     #[tokio::test]
