@@ -1859,7 +1859,18 @@ impl Bridge {
             LogCtx::default().info("bridge", "no owner in access.json — serving nobody");
         }
         // Asked once at start-up. A failure doesn't stop start-up — command checks just only match the form without a mention
-        let (bot_user_id, _bot_name) = match api.auth_test().await {
+        // **Asked again until Slack answers** (up to a minute): without the bot's id every post that
+        // calls it by @mention is dropped for as long as this process runs (2026-12-07: started while
+        // the name server was down, it dropped them for 90 minutes)
+        let mut asked = api.auth_test().await;
+        for _ in 0..AUTH_TEST_RETRIES {
+            if asked.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            asked = api.auth_test().await;
+        }
+        let (bot_user_id, _bot_name) = match asked {
             Ok((id, name)) => {
                 LogCtx::default().info(
                     "bridge",
@@ -3020,6 +3031,9 @@ fn write_stepped_down(dir: &crate::state_dir::StateDir, now_ms: u64) -> std::io:
 
 /// How long a process going down still takes the posts sent before it stopped taking posts: Slack
 /// hands a post over a few hundred ms after it is sent.
+/// How many times start-up asks Slack again who the bot is, 3s apart.
+const AUTH_TEST_RETRIES: usize = 20;
+
 const LAST_POSTS_WAIT: Duration = Duration::from_millis(1_000);
 
 /// Whether a post (its Slack ts, seconds) was sent before `cut_ms`. Something without a readable ts
