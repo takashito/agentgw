@@ -228,6 +228,10 @@ pub const END_CANCELED: &str = "canceled";
 pub struct Edited {
     pub ts: String,
     pub revision: String,
+    /// The post's text before this edit — to tell an edit that **adds** the mention to a post that
+    /// was never taken (it is taken now, as a new post) from one that only rewords it.
+    #[serde(default)]
+    pub previous_text: String,
 }
 
 /// One reaction.

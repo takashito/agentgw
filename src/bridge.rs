@@ -3486,6 +3486,36 @@ mod tests {
         }
     }
 
+    /// An edit of `msg` (its ts) to `text`, with the text it had before.
+    fn edit_of(msg: &InboundMsg, text: &str, revision: &str) -> InboundMsg {
+        let mut e = msg.clone();
+        e.text = text.into();
+        e.edited = Some(crate::chat::Edited { ts: msg.ts.clone(), revision: revision.into(), previous_text: msg.text.clone() });
+        e
+    }
+
+    /// The Owner forgot the mention, then edited it in: the post is taken then, as a new request.
+    #[tokio::test]
+    async fn an_edit_that_adds_the_mention_starts_the_work() {
+        let (d, _slack, agent, _clock) = flow_deps("edit-adds-mention");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let post = channel_msg("1782000000.000100", "U_OWNER", "fix the tests");
+        b.on_inbound(&post).await;
+        assert_eq!(agent.spawned.lock().unwrap().len(), 0, "no mention: not taken");
+        b.on_inbound(&edit_of(&post, "<@U_BOT> fix the tests", "1782000010.000000")).await;
+        assert_eq!(agent.spawned.lock().unwrap().len(), 1, "the mention was edited in: taken now");
+    }
+
+    /// Rewording a post that already called us, in a thread with no agent, does not start it again.
+    #[tokio::test]
+    async fn an_edit_of_a_post_that_already_had_the_mention_is_not_a_new_request() {
+        let (d, _slack, agent, _clock) = flow_deps("edit-keeps-mention");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let post = channel_msg("1782000000.000100", "U_OWNER", "<@U_BOT> fix the tests");
+        b.on_inbound(&edit_of(&post, "<@U_BOT> fix the tests please", "1782000010.000000")).await;
+        assert_eq!(agent.spawned.lock().unwrap().len(), 0);
+    }
+
     #[tokio::test]
     async fn an_owner_message_in_a_new_thread_starts_an_agent_and_acks() {
         let (d, slack, agent, _clock) = flow_deps("owner");

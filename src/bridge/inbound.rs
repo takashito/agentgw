@@ -677,6 +677,40 @@ impl Bridge {
             return;
         }
 
+        // An edit that **adds the mention** to a post nobody took (it had none, so the gate dropped
+        // it, and its thread has no agent): the person is calling us now. Take it as the post it is
+        // — a new request, not a rewording — or it is dropped a second time for having no agent.
+        // Only when the mention is new: rewording a post that already called us, in a thread that
+        // has ended, must not start the work again.
+        let taken_as_new;
+        let msg = match &msg.edited {
+            Some(edited)
+                if !dm
+                    && !context_only
+                    && !is_active_thread
+                    && is_mention
+                    && self.threads.get(&root_ts).and_then(|e| e.agent_id.as_ref()).is_none()
+                    && !crate::bridge::command::Message::new(&edited.previous_text, self.bot_user_id.as_deref())
+                        .mentions_bot() =>
+            {
+                ctx(None).info(
+                    "bridge",
+                    &format!(
+                        "message_changed chan={} ts={} -> the edit added the mention to a post nobody took: \
+                         handled as a new post",
+                        msg.channel, edited.ts
+                    ),
+                );
+                let mut m = msg.clone();
+                m.ts = edited.ts.clone();
+                m.thread_ts = (edited.ts != root_ts).then(|| root_ts.clone());
+                m.edited = None;
+                taken_as_new = m;
+                &taken_as_new
+            }
+            _ => msg,
+        };
+
         // The user edited a request. If it's **the one in progress**, interrupt and redo it with
         // the new text; if it's an old one, keep the current work going and say "when you're free"
         if let Some(edited) = msg.edited.clone() {

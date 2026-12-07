@@ -1,5 +1,6 @@
 //! Traffic in and out of Slack. slack-morphism types never leave this file.
 
+pub mod rich_text;
 pub mod sticky;
 pub use sticky::{StickyAction, StickyBoard, ToolStatus};
 
@@ -1057,8 +1058,12 @@ fn str_of<'a>(m: &'a serde_json::Value, key: &str) -> Option<&'a str> {
 /// buttons their labels in brackets.
 fn shown_text(m: &serde_json::Value) -> String {
     let plain = str_of(m, "text").unwrap_or_default().to_string();
-    // A person's post keeps its text: that is what they typed
+    // A person's post keeps its text: that is what they typed. Unless Slack stored only its
+    // placeholder there — then the words are in the blocks (`rich_text::post_text`)
     let is_bot = m.get("bot_id").is_some_and(|b| !b.is_null());
+    if !is_bot {
+        return rich_text::post_text(Some(&plain), &m["blocks"]).unwrap_or(plain);
+    }
     let Some(blocks) = m.get("blocks").and_then(|b| b.as_array()).filter(|_| is_bot) else { return plain };
     let mut parts: Vec<String> = Vec::new();
     for b in blocks {
@@ -1839,9 +1844,10 @@ fn lost_content(ev: &SlackMessageEvent) -> bool {
 }
 
 /// The content of one post read as plain JSON: its text and its files. **The blocks are left out** — they
-/// are what the library could not read, and the text already carries the same words.
+/// are what the library could not read. Their words are kept: when Slack stored only its placeholder as
+/// `text`, the text is read from them ([`rich_text::post_text`]).
 fn content_from_raw(m: &serde_json::Value) -> Option<SlackMessageContent> {
-    let text = str_of(m, "text").map(str::to_string);
+    let text = rich_text::post_text(str_of(m, "text"), &m["blocks"]).or_else(|| str_of(m, "text").map(str::to_string));
     // A file the library cannot read is skipped, not the post
     let files: Vec<SlackFile> = m["files"]
         .as_array()
@@ -1935,6 +1941,50 @@ async fn read_back_lost_content(
     }
 }
 
+/// Give a post whose `text` is only Slack's placeholder (or empty) the words of its blocks
+/// ([`rich_text`]): the post itself, and for an edit the new and the previous version — both, so an
+/// unfurl added to such a post still compares as unchanged. Logged, so the log tells a post read
+/// this way from one whose text came as is.
+fn words_from_blocks(event: &mut SlackEventCallbackBody) {
+    let SlackEventCallbackBody::Message(ev) = event else {
+        return;
+    };
+    let at = format!(
+        "{}:{}",
+        ev.origin.channel.as_ref().map(|c| c.to_string()).unwrap_or_default(),
+        ev.origin.ts
+    );
+    let fill = |content: &mut Option<SlackMessageContent>, which: &str| {
+        let Some(c) = content.as_mut() else { return };
+        if !rich_text::text_is_missing(c.text.as_deref()) || c.blocks.is_none() {
+            return;
+        }
+        let blocks = serde_json::to_value(&c.blocks).unwrap_or_default();
+        match rich_text::post_text(c.text.as_deref(), &blocks) {
+            Some(text) => {
+                let read = if text == rich_text::NO_WORDS {
+                    "its blocks hold no words — the agent is told it could not be read".to_string()
+                } else {
+                    format!("read {} chars from its blocks", text.chars().count())
+                };
+                LogCtx::default().info("slack", &format!("{which} {at}: text was {:?}; {read}", c.text.as_deref().unwrap_or("")));
+                c.text = Some(text);
+            }
+            None => LogCtx::default().info(
+                "slack",
+                &format!("{which} {at}: text was {:?} and its blocks hold no words", c.text.as_deref().unwrap_or("")),
+            ),
+        }
+    };
+    fill(&mut ev.content, "post");
+    if let Some(m) = ev.message.as_mut() {
+        fill(&mut m.content, "edited post");
+    }
+    if let Some(p) = ev.previous_message.as_mut() {
+        fill(&mut p.content, "previous version of");
+    }
+}
+
 /// How often, and how far apart, a lost post is read back before its thread is told.
 const READ_BACK_TRIES: u32 = 3;
 const READ_BACK_GAP: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1958,6 +2008,9 @@ async fn on_push_event(
     }
     // Before either path below: both the gateway's routing and the local fold need the text
     read_back_lost_content(&mut event, &client, &state).await;
+    // Before either path too: a post whose words are only in its blocks gets them as its text, so the
+    // mention gate, the gateway's routing and the copy a machine is sent all read the same words
+    words_from_blocks(&mut event.event);
     let guard = state.read().await;
     // A gateway (a Bridge with machines) does not fold before deciding who handles it
     if let Some(fleet) = guard.get_user_state::<tokio::sync::mpsc::Sender<FleetEvent>>() {
@@ -2161,6 +2214,7 @@ fn edit_of(ev: &SlackMessageEvent) -> Option<InboundMsg> {
                         .to_string()
                 }),
             ts: edited_ts,
+            previous_text: old_text,
         }),
         session_title: None,
         from_agent: None,
@@ -3557,6 +3611,99 @@ mod tests {
 
     fn ev(json: &str) -> SlackMessageEvent {
         serde_json::from_str(json).expect("event json")
+    }
+
+    /// A post pasted as rich text: Slack's placeholder as `text`, the words (the mention too) only in
+    /// the blocks, link cards attached. The shape of the Owner's post that went unread.
+    fn blocks_only_post(extra: serde_json::Value) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "type": "message", "channel": "C1", "channel_type": "channel", "user": "U_OWNER",
+            "ts": "1796603411.324889", "client_msg_id": "X", "team": "T1",
+            "text": rich_text::PLACEHOLDER,
+            "attachments": [{"id": 1, "from_url": "https://example.com/a", "title": "A", "fallback": "A"}],
+            "blocks": [{"type": "rich_text", "block_id": "b1", "elements": [
+                {"type": "rich_text_section", "elements": [
+                    {"type": "user", "user_id": "U_BOT"},
+                    {"type": "text", "text": " translate this\n"},
+                    {"type": "text", "text": "Gel stops bleeding. ["},
+                    {"type": "link", "url": "https://example.com/a", "text": "1", "style": {"underline": true}},
+                    {"type": "text", "text": "]\n"},
+                    {"type": "text", "text": "Uses", "style": {"bold": true, "italic": false}},
+                    {"type": "text", "text": "\n"}
+                ]},
+                {"type": "rich_text_list", "style": "bullet", "indent": 0, "border": 0, "elements": [
+                    {"type": "rich_text_section", "elements": [{"type": "text", "text": "Endoscopy", "style": {"bold": true}}]},
+                    {"type": "rich_text_section", "elements": []}
+                ]}
+            ]}]
+        });
+        if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        v
+    }
+
+    const BLOCKS_ONLY_WORDS: &str =
+        "<@U_BOT> translate this\nGel stops bleeding. [<https://example.com/a|1>]\n*Uses*\n• *Endoscopy*\n•";
+
+    #[test]
+    fn a_post_with_only_blocks_arrives_with_their_words_and_its_mention() {
+        let mut body = SlackEventCallbackBody::Message(serde_json::from_value(blocks_only_post(serde_json::json!({}))).unwrap());
+        words_from_blocks(&mut body);
+        let msg = inbound_of(body.clone()).expect("delivered");
+        assert_eq!(msg.text, BLOCKS_ONLY_WORDS);
+        assert!(crate::bridge::command::Message::new(&msg.text, Some("U_BOT")).mentions_bot());
+        // The gateway forwards the event as JSON and the machine reads it back: the words go along
+        let SlackEventCallbackBody::Message(e) = &body else { unreachable!() };
+        let relayed = inbound_from_relay("message", &serde_json::to_value(e).unwrap()).unwrap();
+        assert_eq!(relayed.text, BLOCKS_ONLY_WORDS);
+        // and the gateway's own reading (routing, `brings_in_the_bot`) sees the same text
+        assert_eq!(serde_json::to_value(e).unwrap()["text"], BLOCKS_ONLY_WORDS);
+    }
+
+    #[test]
+    fn a_post_with_its_own_text_is_left_as_it_came() {
+        let mut body = SlackEventCallbackBody::Message(
+            serde_json::from_value(blocks_only_post(serde_json::json!({"text": "<@U_BOT> as typed"}))).unwrap(),
+        );
+        words_from_blocks(&mut body);
+        assert_eq!(inbound_of(body).unwrap().text, "<@U_BOT> as typed");
+    }
+
+    #[test]
+    fn a_post_with_no_words_anywhere_tells_the_agent_it_could_not_be_read() {
+        let mut body = SlackEventCallbackBody::Message(
+            serde_json::from_value(blocks_only_post(serde_json::json!({"blocks": [
+                {"type": "actions", "block_id": "a", "elements": [{"type": "button", "action_id": "x", "text": {"type": "plain_text", "text": "Go"}}]}
+            ]})))
+            .unwrap(),
+        );
+        words_from_blocks(&mut body);
+        assert_eq!(inbound_of(body).unwrap().text, rich_text::NO_WORDS);
+    }
+
+    #[test]
+    fn an_unfurl_on_a_blocks_only_post_is_still_no_edit() {
+        let post = blocks_only_post(serde_json::json!({}));
+        let mut card_added = post.clone();
+        card_added["attachments"] = serde_json::json!([]);
+        let mut body = SlackEventCallbackBody::Message(
+            serde_json::from_value(serde_json::json!({
+                "type": "message", "subtype": "message_changed", "channel": "C1", "ts": "1796603420.000100",
+                "message": post, "previous_message": card_added
+            }))
+            .unwrap(),
+        );
+        words_from_blocks(&mut body);
+        assert!(inbound_of(body).is_none(), "same words before and after: not an edit");
+    }
+
+    #[test]
+    fn fetch_messages_reads_a_blocks_only_post_from_its_blocks() {
+        let post = blocks_only_post(serde_json::json!({}));
+        assert_eq!(super::fetched_msg(&post).text, BLOCKS_ONLY_WORDS);
+        // A post read back because the library could not read it gets the same words
+        assert_eq!(content_from_raw(&post).unwrap().text.as_deref(), Some(BLOCKS_ONLY_WORDS));
     }
 
     #[test]
