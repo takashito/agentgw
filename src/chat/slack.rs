@@ -3009,6 +3009,24 @@ const CATCH_UP_AT_ONCE: usize = 32;
 /// How far before the old process stopped taking posts the read-back starts (ms).
 const CATCH_UP_MARGIN_MS: u64 = 10_000;
 
+/// How many times a conversation Slack refused for its rate limit is read again.
+const CATCH_UP_RETRIES: usize = 4;
+
+/// How long Slack asks to wait, when an error is its rate limit (`Retry after: `Some(10s)``); a
+/// little more than it asks, and 10s when it does not say.
+fn retry_after(err: &str) -> Option<std::time::Duration> {
+    if !err.contains("ratelimited") && !err.contains("rate limit") {
+        return None;
+    }
+    let secs = err
+        .split("Some(")
+        .nth(1)
+        .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(10);
+    Some(std::time::Duration::from_millis(secs * 1000 + 500))
+}
+
 /// Whether a post read back already carries a reaction of ours: the process before took it (its 👀,
 /// or the 🤖 that replaces it), so it is not handed on a second time.
 fn taken_already(post: &serde_json::Value, bot: &str) -> bool {
@@ -3063,7 +3081,17 @@ pub async fn catch_up(
         let (api, gate) = (api.clone(), gate.clone());
         reads.spawn(async move {
             let _turn = gate.acquire_owned().await;
-            let posts = api.posts_since_in(&channel, since).await;
+            let mut posts = api.posts_since_in(&channel, since).await;
+            // **Slack's rate limit is waited out, not taken as "nothing there"**: a busy restart reads
+            // many threads at once, and a refused read lost every post it held (2026-12-07: 26 posts,
+            // `ratelimited`, retry after 10s)
+            for _ in 0..CATCH_UP_RETRIES {
+                let Err(e) = &posts else { break };
+                let Some(wait) = retry_after(e) else { break };
+                LogCtx::default().info("slack", &format!("catch-up: {channel} is rate limited — reading it again in {}s", wait.as_secs()));
+                tokio::time::sleep(wait).await;
+                posts = api.posts_since_in(&channel, since).await;
+            }
             (channel, posts)
         });
     }
@@ -3206,6 +3234,16 @@ fn posts_after(mut posts: Vec<serde_json::Value>, channel: &str, since: f64) -> 
 
 #[cfg(test)]
 mod tests {
+
+    /// A read Slack refused for its rate limit is read again after the wait it asks for; any
+    /// other error is not.
+    #[test]
+    fn a_rate_limited_read_is_read_again_after_the_wait_slack_asks_for() {
+        let e = "Slack API rate limit error: ratelimited\nBody: '{\"ok\":false,\"error\":\"ratelimited\"}'. Retry after: `Some(10s)`";
+        assert_eq!(super::retry_after(e), Some(std::time::Duration::from_millis(10_500)));
+        assert_eq!(super::retry_after("ratelimited"), Some(std::time::Duration::from_millis(10_500)));
+        assert_eq!(super::retry_after("Slack API error: channel_not_found"), None);
+    }
 
     /// A post the process before took carries our reaction, and is not read back a second time;
     /// one with only other people's reactions, or none, is.
