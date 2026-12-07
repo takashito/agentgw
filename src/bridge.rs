@@ -9876,38 +9876,4 @@ mod tests {
         b.start_up_after_posts(stale).await.unwrap();
         println!("after posts: {}ms", started.elapsed().as_millis());
     }
-
-    /// Times the **read-only** steps of the cleanup round on a copy of a real state folder, against
-    /// the real tmux server and transcripts. Nothing is closed or killed: the steps that take an agent
-    /// down (`reap_stray_windows`, the teardown in `evict_idle_worker`) are not run.
-    /// `CLEANUP_PROBE_DIR=<copy> cargo test --lib cleanup_reads_on_a_copy -- --ignored --nocapture`
-    #[tokio::test]
-    #[ignore]
-    async fn cleanup_reads_on_a_copy_of_a_real_state_dir() {
-        let Ok(dir) = std::env::var("CLEANUP_PROBE_DIR") else { return };
-        let deps = Deps {
-            slack: Arc::new(FakeChat::default()),
-            agent: Arc::new(crate::agent::claude::Claude::real()),
-            clock: Arc::new(crate::clock::SystemClock),
-            dir: crate::state_dir::StateDir::at(dir),
-        };
-        let (mut b, _cmd_rx) = Bridge::for_test(deps);
-        for round in 0..3 {
-            let t = std::time::Instant::now();
-            let known = b.deps.agent.windows_known();
-            let a = t.elapsed().as_millis();
-            let live = b.live_windows();
-            let w = t.elapsed().as_millis();
-            b.notice_lost_agents(&live);
-            let n = t.elapsed().as_millis();
-            let rows = b.deps.agent.windows();
-            let r = t.elapsed().as_millis();
-            let (snaps, _) = b.idle_snapshots(&live);
-            let s = t.elapsed().as_millis();
-            println!(
-                "round {round}: known={known} {a}ms, windows {}ms ({} live), lost-check {}ms, windows again {}ms ({} rows), idle {}ms ({} snaps)",
-                w - a, live.len(), n - w, r - n, rows.len(), s - r, snaps.len()
-            );
-        }
-    }
 }
