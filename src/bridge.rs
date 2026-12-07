@@ -1732,7 +1732,10 @@ impl Bridge {
         match (mode, relay_rx) {
             (machine::Mode::Direct { app_token, bot_token }, _) => {
                 // Restarted: read back what was posted while no process was connected to Slack
-                let catch_up_since = take_stepped_down(&dir, crate::clock::now_ms());
+                // (a predecessor older than the stepped-down note left only the quiet-start one, which
+                // it wrote a moment later, while going down for an update)
+                let now = crate::clock::now_ms();
+                let catch_up_since = take_stepped_down(&dir, now).or_else(|| peek_quiet_start(&dir, now));
                 tokio::spawn(async move {
                     // **Returning is a failure too.** `listen` ends with `Ok(())` when the socket closes for
                     // good, so an `if let Err` here caught nothing: the Bridge stayed up with an empty inbox
@@ -2944,6 +2947,12 @@ fn take_stepped_down(dir: &crate::state_dir::StateDir, now_ms: u64) -> Option<u6
     raw.trim().parse::<u64>().ok().filter(|at| now_ms.saturating_sub(*at) <= QUIET_START_MAX_AGE_MS)
 }
 
+/// When the quiet-start note was left, without taking it (start-up takes it later).
+fn peek_quiet_start(dir: &crate::state_dir::StateDir, now_ms: u64) -> Option<u64> {
+    let raw = std::fs::read_to_string(dir.join(QUIET_START_FILE)).ok()?;
+    raw.trim().parse::<u64>().ok().filter(|at| now_ms.saturating_sub(*at) <= QUIET_START_MAX_AGE_MS)
+}
+
 /// The stop notice in home. `reason` is the internal name for why it stopped, so turn it into human words before showing.
 fn offline_notice(label: &str, version: &str, reason: &str) -> String {
     let why = if reason.starts_with("signal:") {
@@ -3008,6 +3017,9 @@ mod tests {
         assert_eq!(take_stepped_down(&dir, 3_000), None, "taken once");
         write_stepped_down(&dir, 1_000).unwrap();
         assert_eq!(take_stepped_down(&dir, 1_000 + QUIET_START_MAX_AGE_MS + 1), None, "too old");
+        write_quiet_start(&dir, 2_000).unwrap();
+        assert_eq!(peek_quiet_start(&dir, 3_000), Some(2_000), "an older predecessor's note stands in");
+        assert!(take_quiet_start(&dir, 3_000), "and is still there for start-up to take");
     }
 
     /// The quiet-start note is read once, and a stale one is not obeyed.
