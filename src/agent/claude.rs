@@ -2412,7 +2412,7 @@ use tokio::sync::mpsc;
 /// other processes on the same machine could still hit it).
 #[derive(Clone)]
 struct HookState {
-    tx: mpsc::Sender<HookEvent>,
+    tx: mpsc::UnboundedSender<HookEvent>,
     token: String,
 }
 
@@ -2454,7 +2454,7 @@ impl HookIntake {
     /// agents bake the URL in, so it has to survive a Bridge restart.
     pub async fn serve(
         state_dir: &StateDir,
-        tx: mpsc::Sender<HookEvent>,
+        tx: mpsc::UnboundedSender<HookEvent>,
     ) -> std::io::Result<(u16, String)> {
         let port = state_dir.remembered_port("hook", StateDir::free_port);
         let token = state_dir.remembered_token("hook");
@@ -2590,13 +2590,13 @@ impl HookIntake {
 
     /// Hands off to the receiver and waits for the answer. No answer, too slow, or the receiver gone all mean `{}` (= abstain).
     async fn decide_or_default(
-        tx: &mpsc::Sender<HookEvent>,
+        tx: &mpsc::UnboundedSender<HookEvent>,
         mut ev: HookEvent,
         cap: Duration,
     ) -> String {
         let (respond, answer) = tokio::sync::oneshot::channel();
         ev.respond = Some(respond);
-        if tx.send(ev).await.is_err() {
+        if tx.send(ev).is_err() {
             return "{}".into();
         }
         match tokio::time::timeout(cap, answer).await {
@@ -2645,7 +2645,7 @@ impl HookIntake {
                 Self::decide_or_default(&st.tx, ev, cap).await,
             ));
         }
-        if let Err(e) = st.tx.send(ev).await {
+        if let Err(e) = st.tx.send(ev) {
             ctx.error("hooks", &format!("hook queue closed: {e}"));
         }
         Ok(Self::json_body("{}".into()))
@@ -3403,7 +3403,7 @@ mod tests {
     async fn stop_decision_answers_or_declines() {
         use std::time::Duration;
         // The case where the main-loop stand-in returns block
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             let ev: HookEvent = rx.recv().await.unwrap();
             ev.respond
@@ -3420,7 +3420,7 @@ mod tests {
         let body = HookIntake::decide_or_default(&tx, ev, Duration::from_secs(1)).await;
         assert_eq!(body, r#"{"decision":"block"}"#);
         // The endpoint itself is closed (main went down) → cannot send, so abstain with {}
-        let (tx2, rx2) = tokio::sync::mpsc::channel(1);
+        let (tx2, rx2) = tokio::sync::mpsc::unbounded_channel();
         drop(rx2);
         let ev = HookEvent {
             kind: "stop".into(),
@@ -3432,12 +3432,44 @@ mod tests {
         assert_eq!(body, "{}");
     }
 
+    /// **A report is queued the moment it arrives, however far behind the loop is.** Claude Code
+    /// gives a report hook 3 seconds and then drops the request; a handler still waiting for room
+    /// in the queue then lost the report. A lost PostToolUse left `thread_activity` saying a
+    /// finished command was still running, for as long as the turn went on.
+    #[tokio::test]
+    async fn a_report_is_queued_at_once_while_the_loop_is_behind() {
+        use std::time::Duration;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // The loop is busy: nothing takes hooks off the queue while these come in
+        for _ in 0..500 {
+            tx.send(HookEvent { kind: "progress".into(), session_id: "s1".into(), payload: serde_json::Value::Null, respond: None })
+                .unwrap();
+        }
+        let st = HookState { tx, token: "t".into() };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-agentgw-token", "t".parse().unwrap());
+        headers.insert("x-agentgw-session", "s2".parse().unwrap());
+        let body = r#"{"hook_event_name":"PostToolUse","tool_use_id":"toolu_1"}"#.to_string();
+        let answer = tokio::time::timeout(
+            Duration::from_millis(500),
+            HookIntake::on_hook(State(st), axum::extract::Path("progress".to_string()), headers, body),
+        )
+        .await;
+        assert!(answer.is_ok(), "a report must be answered at once, not after the loop catches up");
+        let mut last = None;
+        while let Ok(ev) = rx.try_recv() {
+            last = Some(ev);
+        }
+        let last = last.expect("queued");
+        assert_eq!((last.session_id.as_str(), last.payload["tool_use_id"].as_str()), ("s2", Some("toolu_1")));
+    }
+
     /// When the receiver drops it without sending a respond. The oneshot errors at once, so the
     /// requirement is abstaining without waiting out the 5-second cap (do not hang the turn).
     #[tokio::test]
     async fn stop_declines_at_once_when_the_answer_is_dropped() {
         use std::time::Duration;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move { drop(rx.recv().await.unwrap()) });
         let ev = HookEvent {
             kind: "stop".into(),

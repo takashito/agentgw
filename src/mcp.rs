@@ -399,7 +399,7 @@ impl Mcp {
     pub async fn serve(
         state_dir: &StateDir,
         executor: Arc<dyn ToolExecutor>,
-        hook_tx: mpsc::Sender<HookEvent>,
+        hook_tx: mpsc::UnboundedSender<HookEvent>,
     ) -> std::io::Result<(u16, String)> {
         let port = state_dir.remembered_port("mcp", StateDir::free_port);
         let token = state_dir.remembered_token("mcp");
@@ -487,7 +487,7 @@ pub fn server_instructions() -> String {
 #[derive(Clone)]
 struct McpServer {
     exec: Arc<dyn ToolExecutor>,
-    hooks: mpsc::Sender<HookEvent>,
+    hooks: mpsc::UnboundedSender<HookEvent>,
 }
 
 impl McpServer {
@@ -530,8 +530,7 @@ impl ServerHandler for McpServer {
                     session_id,
                     payload: serde_json::Value::Null,
                     respond: None,
-                })
-                .await;
+                });
         }
         // The rest is the default implementation as-is (rmcp 0.8.5 handler/server.rs:110)
         if context.peer.peer_info().is_none() {
@@ -597,8 +596,7 @@ impl ServerHandler for McpServer {
                 session_id: session_id.clone(),
                 payload: serde_json::Value::Null,
                 respond: None,
-            })
-            .await;
+            });
         let Some(_running) = GATE.enter() else {
             ctx.info("mcp", &format!("tool {tool} refused: restarting"));
             return Ok(CallToolResult::error(vec![Content::text(RESTARTING)]));
@@ -763,7 +761,7 @@ mod tests {
     #[tokio::test]
     async fn stale_mcp_session_id_survives_a_bridge_restart() {
         async fn status(stateful_mode: bool) -> u16 {
-            let (tx, _rx) = mpsc::channel(1);
+            let (tx, _rx) = mpsc::unbounded_channel();
             let svc = StreamableHttpService::new(
                 move || {
                     Ok(McpServer {

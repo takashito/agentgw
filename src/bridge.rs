@@ -1569,7 +1569,7 @@ impl Bridge {
 
         // Every call goes through the one place a quiet scheduled run's output stops
         let api: crate::chat::ChatRef = crate::chat::quiet::Quiet::wrap(Arc::new(slack::Api::new(&bot_token)?));
-        let (hook_tx, mut hook_rx) = mpsc::channel(64);
+        let (hook_tx, mut hook_rx) = mpsc::unbounded_channel();
         let (dispo_tx, mut dispo_rx) = mpsc::channel(64);
         let (hook_port, hook_token) = HookIntake::serve(&dir, hook_tx.clone()).await?;
         let (mcp_port, mcp_token) = mcp::Mcp::serve(
