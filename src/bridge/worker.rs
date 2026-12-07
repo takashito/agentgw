@@ -536,7 +536,17 @@ impl Bridge {
     ) {
         // What it posts is in the thread's language
         let key2 = key.clone();
-        crate::bridge::thread_lang::scoped_key(Some(&key2), self.terminate_here(key, sid, farewell)).await
+        crate::bridge::thread_lang::scoped_key(Some(&key2), self.terminate_here(key, sid, farewell, true)).await
+    }
+
+    /// [`Self::terminate`] for the cleanup of a cold agent: **the wait for its process to exit runs
+    /// off the loop.** Waited for here, it held every post, hook and answer for up to a second each
+    /// minute (2026-12-07, `worker-cleanup=1071ms`). Nothing after a cold agent's teardown needs it
+    /// gone at once: its records are dropped here as before, and the next message to the thread
+    /// resumes the conversation in a new window.
+    pub(super) async fn terminate_cold(&mut self, key: &ThreadKey, sid: Option<&str>) {
+        let key2 = key.clone();
+        crate::bridge::thread_lang::scoped_key(Some(&key2), self.terminate_here(key, sid, None, false)).await
     }
 
     async fn terminate_here(
@@ -544,6 +554,7 @@ impl Bridge {
         key: &ThreadKey,
         sid: Option<&str>,
         farewell: Option<Farewell>,
+        wait: bool,
     ) {
         let ctx = LogCtx {
             session_id: sid.map(str::to_string),
@@ -559,17 +570,15 @@ impl Bridge {
         if let Some(sid) = sid {
             let name = SessionId::from(sid.to_string()).window_name();
             let window_id = self.workers.window_of(sid);
-            match self.deps.agent.pid_of(window_id.as_deref(), &name) {
-                Some(pid) => {
-                    ctx.info(
-                        "bridge",
-                        &format!(
-                            "exit: terminating worker session={sid} by pid [{pid}] and closing \
-                             window key={key}"
-                        ),
-                    );
-                    pid.kill_graceful(KILL_GRACE_MS).await;
-                }
+            let pid = self.deps.agent.pid_of(window_id.as_deref(), &name);
+            match pid {
+                Some(pid) => ctx.info(
+                    "bridge",
+                    &format!(
+                        "exit: terminating worker session={sid} by pid [{pid}] and closing \
+                         window key={key}"
+                    ),
+                ),
                 None => ctx.info(
                     "bridge",
                     &format!(
@@ -581,16 +590,30 @@ impl Bridge {
             // There is a path that arrives by window name (inherited agents do not remember window_id). Passing
             // a bare name to -t makes tmux target **the current session** — always qualify with the session
             let target = Window::of(window_id.as_deref().unwrap_or(&name));
-            if let Err(e) = self.deps.agent.terminate(&target) {
-                // **Killing the process usually closes the window with it**, so "can't find window"
-                // here is the normal ending, not a fault. Logged as one, it made every clean
-                // teardown look like a failure
-                let gone = e.contains("can't find window");
-                let line = format!("exit: kill-window failed: {e}");
-                match gone {
-                    true => ctx.debug("bridge", &line),
-                    false => ctx.error("bridge", &line),
+            let agent = self.deps.agent.clone();
+            let (kill_ctx, kill) = (ctx.clone(), async move {
+                if let Some(pid) = pid {
+                    pid.kill_graceful(KILL_GRACE_MS).await;
                 }
+                if let Err(e) = agent.terminate(&target) {
+                    // **Killing the process usually closes the window with it**, so "can't find window"
+                    // here is the normal ending, not a fault. Logged as one, it made every clean
+                    // teardown look like a failure
+                    let gone = e.contains("can't find window");
+                    (gone, format!("exit: kill-window failed: {e}"))
+                } else {
+                    (true, String::new())
+                }
+            });
+            let report = move |(gone, line): (bool, String)| match (gone, line.is_empty()) {
+                (_, true) => {}
+                (true, false) => kill_ctx.debug("bridge", &line),
+                (false, false) => kill_ctx.error("bridge", &line),
+            };
+            if wait {
+                report(kill.await);
+            } else {
+                tokio::spawn(async move { report(kill.await) });
             }
             // 3. Drop only the session-key memory (threads.json intact → the next message uses --resume)
             self.workers.forget(sid);
@@ -1521,7 +1544,7 @@ impl Bridge {
                 evict.len()
             ),
         );
-        self.terminate(&key, sid.as_deref(), None).await;
+        self.terminate_cold(&key, sid.as_deref()).await;
     }
 
     /// **Only drops** this session_id's pool entry from the registry (called from the per-session

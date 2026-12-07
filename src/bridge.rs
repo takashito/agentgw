@@ -369,6 +369,10 @@ pub struct Bridge {
     sign_in: command::SignIn,
     /// Whether a restart has begun. A flag so the few hundred ms until exit(0) don't run twice
     restarting: bool,
+    /// Rung by the restart once its slow steps are done (notices, letting tool calls finish): the
+    /// loop then takes the last posts and goes ([`Bridge::step_down_now`]). Until then it keeps
+    /// taking posts, so they get their 👀 at once.
+    step_down: Arc<tokio::sync::Notify>,
     /// Reset time of the usage limit (epoch ms). While now is below it, new deliveries are blocked.
     /// 0 = gate open. The periodic polling is what actually fills it.
     limited_until_ms: u64,
@@ -666,6 +670,7 @@ impl Bridge {
             owner_todos: None,
             sign_in: command::SignIn::default(),
             restarting: false,
+            step_down: Arc::new(tokio::sync::Notify::new()),
             limited_until_ms: 0,
             accounts: Default::default(),
             usage_polled_at_ms: 0,
@@ -833,127 +838,178 @@ impl Bridge {
         }
         self.restarting = true;
         machine::LEAVING.store(true, std::sync::atomic::Ordering::SeqCst);
-        // From here no post is taken: the successor reads back from Slack what is posted after this
-        if let Err(e) = write_stepped_down(&self.deps.dir, self.deps.clock.now_ms()) {
-            ctx.error("bridge", &format!("could not note when this process stopped taking posts (posts sent during the restart come a minute late): {e}"));
-        }
-        // exit(0) doesn't run Drop — restart alone skips the slack::Thinking guard and
-        // **awaits** both set and clear on the spot (fire-and-forget would be killed along with its task by exit)
-        if let Some((channel, root_ts)) = req {
-            slack::Api::brief_call(
-                "restart: thinking status set failed",
-                self.deps.slack
-                    .set_presence(channel, root_ts, crate::chat::Presence::Working),
-                ctx,
-            )
-            .await;
-        }
-        // (a) Post one progress checklist and note its ts (it's edited from then on). **A failed post
-        // doesn't stop the restart** — the list is decoration
-        let progress_ts = match req {
-            Some((channel, root_ts)) => {
-                let first = RestartPhase::Received.render(None);
-                slack::Api::brief_call(
-                    &format!("slack-events: restart progress post failed for {channel}:{root_ts}"),
-                    self.deps.slack
-                        .post_message_no_unfurl(channel, &first, Some(root_ts)),
-                    ctx,
-                )
-                .await
-            }
-            None => None,
-        };
         ctx.info(
             "bridge",
             &format!("maintenance restart triggered ({source})"),
         );
-        // (b) Tell threads still owed a reply
-        for key in self.ledger.pending_keys() {
-            let (channel, thread) = key.split();
-            // In the thread's language (it was always English, in Japanese threads too)
-            let notice = restart_notice_for(&channel, thread.as_deref()).await;
-            slack::Api::brief_call(
-                &format!("restart notice failed key={key}"),
-                self.deps.slack
-                    .post_message_no_unfurl(&channel, &notice, thread.as_deref()),
-                ctx,
-            )
-            .await;
-        }
-        // (c) The handoff to the successor. Without it the checklist freezes at "◌ …".
-        //     Not written when there's no requester — leaving a marker with nowhere to send ✅
-        // makes a later, unrelated start pick it up and post a bogus "done" (invariant)
-        if let Some((channel, root_ts)) = req {
-            let marker = serde_json::json!({
-                "channel": channel,
-                "thread_ts": root_ts,
-                "progress_ts": progress_ts,
-            });
-            match self.deps.dir.write_json_atomic("restart-marker.json", &marker) {
-                Ok(()) => ctx.info("bridge", &format!(
-                        "wrote restart marker (requester carrier for the ✅ reply) \
-                         (requester {channel}:{root_ts})"
-                    )),
-                Err(e) => ctx.error("bridge", &format!(
-                        "could not write restart marker (the ✅ back-online reply may be skipped): {e}"
-                    )),
-            }
-        }
-        // (d) Tell home once that we're going down (the successor posts the online notice)
-        // An `update` the gateway is carrying through already says so in its one progress message:
+        // (d) An `update` the gateway is carrying through already says so in its one progress message:
         // going quietly here (and leaving a note so the successor's start is quiet too) keeps a
         // rollout from posting a stop and a start for every machine
-        if quiet_updates() && is_update_restart(source) {
+        let offline = if quiet_updates() && is_update_restart(source) {
             match write_quiet_start(&self.deps.dir, self.deps.clock.now_ms()) {
                 Ok(()) => ctx.info("bridge", &format!("restart for {source}: no offline notice (update notices are quiet)")),
                 Err(e) => ctx.error("bridge", &format!("could not leave the quiet-start note (the next start will post online): {e}")),
             }
+            None
         } else {
-            let offline = offline_notice(&self.machine_name, crate::build_label::LABEL, "restart");
-            self.post_notice(&offline, ctx).await;
+            Some(offline_notice(&self.machine_name, crate::build_label::LABEL, "restart"))
+        };
+        // **The slow steps run off the loop**, and the loop keeps taking posts meanwhile: each gets
+        // its 👀 and is kept for the successor. They used to run here, with the loop stopped — two
+        // seconds on 2026-12-07 (one notice per thread owed a reply, one after another), up to 20 more
+        // waiting on tool calls — and every post sent in that time waited for the successor
+        let slack = self.deps.slack.clone();
+        let dir = self.deps.dir.clone();
+        let owed = self.ledger.pending_keys();
+        let home = bridge::NoticeTarget::of(self.access.home_channel.as_deref(), &self.access.owner);
+        let req = req.map(|(c, t)| (c.to_string(), t.to_string()));
+        let bell = self.step_down.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let req = req.as_ref().map(|(c, t)| (c.as_str(), t.as_str()));
+            if let Some((channel, root_ts)) = req {
+                slack::Api::brief_call(
+                    "restart: thinking status set failed",
+                    slack.set_presence(channel, root_ts, crate::chat::Presence::Working),
+                    &ctx,
+                )
+                .await;
+            }
+            // (a) Post one progress checklist and note its ts (it's edited from then on). **A failed post
+            // doesn't stop the restart** — the list is decoration
+            let progress_ts = match req {
+                Some((channel, root_ts)) => {
+                    let first = RestartPhase::Received.render(None);
+                    slack::Api::brief_call(
+                        &format!("slack-events: restart progress post failed for {channel}:{root_ts}"),
+                        slack.post_message_no_unfurl(channel, &first, Some(root_ts)),
+                        &ctx,
+                    )
+                    .await
+                }
+                None => None,
+            };
+            // (b) Tell threads still owed a reply — all at once, not one after another
+            let notices = owed.into_iter().map(|key| {
+                let (slack, ctx) = (slack.clone(), ctx.clone());
+                async move {
+                    let (channel, thread) = key.split();
+                    // In the thread's language (it was always English, in Japanese threads too)
+                    let notice = restart_notice_for(&channel, thread.as_deref()).await;
+                    slack::Api::brief_call(
+                        &format!("restart notice failed key={key}"),
+                        slack.post_message_no_unfurl(&channel, &notice, thread.as_deref()),
+                        &ctx,
+                    )
+                    .await;
+                }
+            });
+            futures_util::future::join_all(notices).await;
+            // (c) The handoff to the successor. Without it the checklist freezes at "◌ …".
+            //     Not written when there's no requester — leaving a marker with nowhere to send ✅
+            // makes a later, unrelated start pick it up and post a bogus "done" (invariant)
+            if let Some((channel, root_ts)) = req {
+                let marker = serde_json::json!({
+                    "channel": channel,
+                    "thread_ts": root_ts,
+                    "progress_ts": progress_ts,
+                });
+                match dir.write_json_atomic("restart-marker.json", &marker) {
+                    Ok(()) => ctx.info("bridge", &format!(
+                            "wrote restart marker (requester carrier for the ✅ reply) \
+                             (requester {channel}:{root_ts})"
+                        )),
+                    Err(e) => ctx.error("bridge", &format!(
+                            "could not write restart marker (the ✅ back-online reply may be skipped): {e}"
+                        )),
+                }
+            }
+            // (d) Tell home once that we're going down (the successor posts the online notice)
+            if let Some(offline) = offline {
+                post_notice_to(slack.as_ref(), &home, &offline, &ctx).await;
+            }
+            // (e) Mark up to "stop the Bridge" as done before going down. The list freezes for the few seconds until the successor connects
+            if let (Some((channel, _)), Some(ts)) = (req, &progress_ts) {
+                let switching = RestartPhase::Switching.render(None);
+                slack::Api::brief_call(
+                    &format!("restart: progress checklist update failed for {channel}:{ts}"),
+                    slack.update_message(channel, ts, &switching),
+                    &ctx,
+                )
+                .await;
+            }
+            // (f) The pool is **not torn down**. Tearing it down makes the successor start fresh sessions,
+            //     piling a throwaway pool session into claude's history on every restart.
+            //     The successor relies on the pools.json nominations to pick up survivors with `restore_pools`
+            //     (only dead slots are started with the same session_id via `--resume`)
+            // (g) Nothing to clear here. This used to take the status down for **the thread that asked
+            //     for the restart**, which left every other thread showing "Claude is working…" — and
+            //     when the restart came from the shell there was no such thread at all. The successor
+            //     puts the reason back (`restore_pending`) and takes it down when the answer lands.
+            // (h) Let the agents' tool calls under way finish: one cut off here may have done its work or
+            //     not, and the agent cannot tell (an ask was lost this way, 2026-12-07). New calls are told
+            //     plainly that nothing was done. The loop keeps running, so a call waiting on it finishes
+            // (Not in tests: the gate is one for the whole process, and closing it would refuse the
+            // tool calls of every other test running alongside)
+            #[cfg(not(test))]
+            let left = crate::mcp::drain(std::time::Duration::from_secs(20)).await;
+            #[cfg(test)]
+            let left = 0;
+            if left > 0 {
+                ctx.info("bridge", &format!("maintenance restart: {left} tool call(s) still running after 20s — going anyway"));
+            }
+            // The answer of the last call is written to its connection after the call returns
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            bell.notify_one();
+        });
+    }
+
+    /// The last step of a restart, on the loop: stop taking posts, save, go.
+    ///
+    /// The note of when this process stopped taking posts is written **here**, not when the restart
+    /// began: the successor reads back from Slack what was posted after it. A post sent a moment
+    /// before is still on its way, so the last [`LAST_POSTS_WAIT`] is spent taking only those; one sent
+    /// after the note is left for the successor to read back, and taking it here too would hand it over twice.
+    async fn step_down_now(&mut self, msg_rx: &mut mpsc::Receiver<InboundMsg>) {
+        let ctx = LogCtx::default();
+        let cut_ms = self.deps.clock.now_ms();
+        if let Err(e) = write_stepped_down(&self.deps.dir, cut_ms) {
+            ctx.error("bridge", &format!("could not note when this process stopped taking posts (posts sent during the restart come a minute late): {e}"));
         }
-        // (e) Mark up to "stop the Bridge" as done before going down. The list freezes for the few seconds until the successor connects
-        if let (Some((channel, _)), Some(ts)) = (req, &progress_ts) {
-            let switching = RestartPhase::Switching.render(None);
-            slack::Api::brief_call(
-                &format!("restart: progress checklist update failed for {channel}:{ts}"),
-                self.deps.slack.update_message(channel, ts, &switching),
-                ctx,
-            )
-            .await;
-        }
-        // (f) The pool is **not torn down**. Tearing it down makes the successor start fresh sessions,
-        //     piling a throwaway pool session into claude's history on every restart.
-        //     The successor relies on the pools.json nominations to pick up survivors with `restore_pools`
-        //     (only dead slots are started with the same session_id via `--resume`)
-        // (g) Nothing to clear here. This used to take the status down for **the thread that asked
-        //     for the restart**, which left every other thread showing "Claude is working…" — and
-        //     when the restart came from the shell there was no such thread at all. The successor
-        //     puts the reason back (`restore_pending`) and takes it down when the answer lands.
         ctx.info(
             "bridge",
             "maintenance restart: stepping down now (the supervisor brings the successor up)",
         );
-        // (h) Let the agents' tool calls under way finish: one cut off here may have done its work or
-        //     not, and the agent cannot tell (an ask was lost this way, 2026-12-07). New calls are told
-        //     plainly that nothing was done. A call waiting on this loop cannot finish, hence the cap
-        let left = crate::mcp::drain(std::time::Duration::from_secs(20)).await;
-        if left > 0 {
-            ctx.info("bridge", &format!("maintenance restart: {left} tool call(s) still running after 20s — going anyway"));
-        }
-        // The answer of the last call is written to its connection after the call returns
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        // Save changes since the last tick before going down — agents survive, so if the successor
-        // can't pick up the unanswered messages, those threads fall outside the watch
+        self.take_last_posts(msg_rx, cut_ms, LAST_POSTS_WAIT).await;
         // A message being typed in now is waited for, so it is not saved to be typed in again
         let running = self.await_deliveries(std::time::Duration::from_secs(5)).await;
         if running > 0 {
             ctx.info("bridge", &format!("maintenance restart: {running} delivery(ies) still running after 5s — saving them as undelivered"));
         }
+        // Save changes since the last tick before going down — agents survive, so if the successor
+        // can't pick up the unanswered messages, those threads fall outside the watch
         self.save_ledger();
         self.save_books();
-        self.flush_pending_to_disk(ctx);
+        self.flush_pending_to_disk(&ctx);
         std::process::exit(0);
+    }
+
+    /// For `wait`, take the posts still arriving that were sent before `cut_ms`; leave the rest (the
+    /// successor reads them back from Slack). Returns how many were left.
+    async fn take_last_posts(&mut self, msg_rx: &mut mpsc::Receiver<InboundMsg>, cut_ms: u64, wait: Duration) -> usize {
+        let until = tokio::time::Instant::now() + wait;
+        let mut left = 0;
+        while let Ok(Some(msg)) = tokio::time::timeout_at(until, msg_rx.recv()).await {
+            if posted_before(&msg.ts, cut_ms) {
+                thread_lang::scoped_inbound(&msg, self.on_inbound(&msg)).await;
+            } else {
+                left += 1;
+            }
+        }
+        if left > 0 {
+            LogCtx::default().info("bridge", &format!("maintenance restart: left {left} post(s) sent after it stopped taking posts for the next process to read back"));
+        }
+        left
     }
 
     /// Adopts the mutated access and saves it. From then on gate / resolve_repo_path read this
@@ -1898,6 +1954,7 @@ impl Bridge {
             }};
         }
 
+        let step_down = b.step_down.clone();
         loop {
             tokio::select! {
                 // **Each step speaks the language of the thread it is about** (`thread_lang`)
@@ -2016,6 +2073,8 @@ impl Bridge {
                 // A restart request from the operator. Joins the same path as Slack's `restart`,
                 // skipping the checklist, status and marker since there's no requester thread
                 _ = signals.usr1.recv() => b.maintenance_restart("SIGUSR1", None, &LogCtx::default()).await,
+                // A restart's slow steps are done: take the last posts, save and go
+                _ = step_down.notified() => b.step_down_now(&mut msg_rx).await,
                 // `update` put a new binary where this one was started from. The same restart as
                 // `restart`: agents keep running, and the service manager starts the new file
                 Some(why) = updated_rx.recv() => b.maintenance_restart(&why, None, &LogCtx::default()).await,
@@ -2945,6 +3004,16 @@ const STEPPED_DOWN_FILE: &str = "stepped-down";
 
 fn write_stepped_down(dir: &crate::state_dir::StateDir, now_ms: u64) -> std::io::Result<()> {
     dir.write_atomic(STEPPED_DOWN_FILE, &now_ms.to_string())
+}
+
+/// How long a process going down still takes the posts sent before it stopped taking posts: Slack
+/// hands a post over a few hundred ms after it is sent.
+const LAST_POSTS_WAIT: Duration = Duration::from_millis(1_000);
+
+/// Whether a post (its Slack ts, seconds) was sent before `cut_ms`. Something without a readable ts
+/// (not a post of its own) counts as before: it is taken here, as it always was.
+fn posted_before(ts: &str, cut_ms: u64) -> bool {
+    ts.parse::<f64>().map_or(true, |s| ((s * 1000.0) as u64) < cut_ms)
 }
 
 /// Read and delete the note. A note from long ago is not from the restart that just happened (the
@@ -5427,6 +5496,56 @@ mod tests {
         // The fake notes the keys of the cut-off attempt as it starts, so that attempt counts once too
         assert_eq!(count("stuck"), 2, "handed over once more after the restart: {delivered:?}");
         assert_eq!(count("behind"), 1, "{delivered:?}");
+    }
+
+    /// While a restart steps down, this process still takes posts: each gets its 👀 at once and is
+    /// kept for the successor, which hands it over once. The slow steps (notices, letting tool calls
+    /// finish) run off the loop. At the very end, a post still arriving that was sent before the
+    /// process stopped taking posts is taken; one sent after is left for the successor to read back.
+    #[tokio::test]
+    async fn posts_sent_while_a_restart_steps_down_get_their_eyes_and_go_to_the_next_process() {
+        let (mut d, _slack, agent, clock) = flow_deps("restart-stepping-down");
+        let mut fake = FakeChat::in_channels(&[("C1", "hub")]);
+        fake.update_delay_ms = 1_500;
+        let slack = Arc::new(fake);
+        d.slack = slack.clone();
+        let path = d.dir.path().to_path_buf();
+        let ((mut b, _fx), _deliv) = Bridge::for_test_with_deliveries(d);
+        running_thread(&mut b, &agent).await;
+
+        let started = std::time::Instant::now();
+        b.maintenance_restart("SIGUSR1", Some(("C1", ROOT)), &LogCtx::default()).await;
+        assert!(started.elapsed() < Duration::from_millis(500), "the slow steps held the loop: {:?}", started.elapsed());
+        b.on_inbound(&in_thread("1782000000.000200", "sent while stepping down")).await;
+        assert!(slack.calls().iter().any(|c| c.starts_with("react C1 1782000000.000200 eyes")), "{:?}", slack.calls());
+        let typed = |w: &str| agent.delivered.lock().unwrap().iter().filter(|(_, t)| t.contains(w)).count();
+        assert_eq!(typed("sent while stepping down"), 0, "kept for the next process, not handed over");
+        // A new thread does not start an agent in a process about to go
+        b.on_inbound(&channel_msg("1782000000.000400", "U_OWNER", "<@U_BOT> a new thread")).await;
+        assert_eq!(agent.spawned.lock().unwrap().len(), 1, "no agent started while stepping down");
+
+        tokio::time::timeout(Duration::from_secs(5), b.step_down.notified()).await.expect("the slow steps ring when done");
+        let (tx, mut rx) = mpsc::channel(4);
+        tx.send(in_thread("1782000000.000300", "still on its way")).await.unwrap();
+        tx.send(in_thread("1782000009.000100", "sent after the cut")).await.unwrap();
+        let left = b.take_last_posts(&mut rx, 1_782_000_005_000, Duration::from_millis(100)).await;
+        assert_eq!(left, 1, "the one sent after the cut is left to be read back");
+        b.save_ledger();
+        b.flush_pending_to_disk(&LogCtx::default());
+
+        let deps = Deps {
+            slack: Arc::new(FakeChat::in_channels(&[("C1", "hub")])),
+            agent: agent.clone(),
+            clock,
+            dir: crate::state_dir::StateDir::at(path),
+        };
+        let ((mut next, _fx2), mut deliv2) = Bridge::for_test_with_deliveries(deps);
+        next.start_up_before_posts().await;
+        settle_deliveries(&mut next, &mut deliv2).await;
+        assert_eq!(typed("sent while stepping down"), 1, "{:?}", agent.delivered.lock().unwrap());
+        assert_eq!(typed("still on its way"), 1, "{:?}", agent.delivered.lock().unwrap());
+        assert_eq!(typed("sent after the cut"), 0, "{:?}", agent.delivered.lock().unwrap());
+        assert_eq!(agent.spawned.lock().unwrap().len(), 2, "the new thread starts in the next process");
     }
 
     /// A delivery that never reports must not silence its window for good. The watchdog gives up on it,
@@ -9749,5 +9868,39 @@ mod tests {
         let started = std::time::Instant::now();
         b.start_up_after_posts(stale).await.unwrap();
         println!("after posts: {}ms", started.elapsed().as_millis());
+    }
+
+    /// Times the **read-only** steps of the cleanup round on a copy of a real state folder, against
+    /// the real tmux server and transcripts. Nothing is closed or killed: the steps that take an agent
+    /// down (`reap_stray_windows`, the teardown in `evict_idle_worker`) are not run.
+    /// `CLEANUP_PROBE_DIR=<copy> cargo test --lib cleanup_reads_on_a_copy -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn cleanup_reads_on_a_copy_of_a_real_state_dir() {
+        let Ok(dir) = std::env::var("CLEANUP_PROBE_DIR") else { return };
+        let deps = Deps {
+            slack: Arc::new(FakeChat::default()),
+            agent: Arc::new(crate::agent::claude::Claude::real()),
+            clock: Arc::new(crate::clock::SystemClock),
+            dir: crate::state_dir::StateDir::at(dir),
+        };
+        let (mut b, _cmd_rx) = Bridge::for_test(deps);
+        for round in 0..3 {
+            let t = std::time::Instant::now();
+            let known = b.deps.agent.windows_known();
+            let a = t.elapsed().as_millis();
+            let live = b.live_windows();
+            let w = t.elapsed().as_millis();
+            b.notice_lost_agents(&live);
+            let n = t.elapsed().as_millis();
+            let rows = b.deps.agent.windows();
+            let r = t.elapsed().as_millis();
+            let (snaps, _) = b.idle_snapshots(&live);
+            let s = t.elapsed().as_millis();
+            println!(
+                "round {round}: known={known} {a}ms, windows {}ms ({} live), lost-check {}ms, windows again {}ms ({} rows), idle {}ms ({} snaps)",
+                w - a, live.len(), n - w, r - n, rows.len(), s - r, snaps.len()
+            );
+        }
     }
 }

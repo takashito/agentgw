@@ -3129,6 +3129,7 @@ impl Api {
             .await?;
         let since_s = format!("{since:.6}");
         let mut out = Vec::new();
+        let mut roots = Vec::new();
         for m in messages_of(&page) {
             if ts_of(m, "ts") > since {
                 out.push(m.clone());
@@ -3136,14 +3137,25 @@ impl Api {
             if ts_of(m, "latest_reply") > since
                 && let Some(root) = str_of(m, "ts")
             {
+                roots.push(root.to_string());
+            }
+        }
+        // **The threads are read all at once.** One after another, a conversation with eight busy
+        // threads took 2.7s of a restart (2026-12-07), and every post read back waited for it
+        let reads = roots.iter().map(|root| {
+            let since_s = since_s.clone();
+            async move {
                 let replies = self
                     .get_json(
                         "conversations.replies",
                         &[("channel", channel), ("ts", root), ("oldest", &since_s), ("limit", "200")],
                     )
                     .await?;
-                out.extend(messages_of(&replies).filter(|r| str_of(r, "ts") != Some(root)).cloned());
+                Ok::<_, String>(messages_of(&replies).filter(|r| str_of(r, "ts") != Some(root.as_str())).cloned().collect::<Vec<_>>())
             }
+        });
+        for replies in futures_util::future::join_all(reads).await {
+            out.extend(replies?);
         }
         Ok(posts_after(out, channel, since))
     }

@@ -845,6 +845,16 @@ impl Bridge {
             &key,
         )
         .await;
+        // **Stepping down for a restart: seen, and kept for the next process.** Until it goes, this
+        // process still takes posts, so a post sent meanwhile gets its 👀 at once instead of waiting
+        // for the successor. It is not handed to the agent here: the agent's tool calls are being
+        // refused while the restart lets the running ones finish. The queue is saved on the way out
+        // and the successor hands it over before any new post
+        if self.restarting {
+            ctx(None).info("bridge", &format!("restarting: took message_id={} and kept it for the next process", msg.ts));
+            self.queue_pending(&key, &root_ts, msg.clone(), &ctx(None));
+            return;
+        }
         match from_agent.as_ref().map(|o| o.kind) {
             Some(crate::chat::DeliveryKind::Ask) => {
                 self.ledger.track_from_agent(&key, &msg.ts);
@@ -2134,6 +2144,11 @@ impl Bridge {
     ) {
         if self.delivering.contains_key(window) {
             return; // busy: the report will come back and ask for the next one
+        }
+        // Stepping down: what is queued now is saved for the next process, not typed in (the agent's
+        // tool calls are being refused until it goes)
+        if self.restarting {
+            return;
         }
         // A window that just refused is left alone for a while. Typing the same message in again every
         // tick stacks it in the input box, and the person hears about each attempt
