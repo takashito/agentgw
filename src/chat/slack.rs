@@ -3000,6 +3000,8 @@ static SAID_HELLO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// How far back a conversation's history is read for threads that may have new replies.
 const CATCH_UP_THREADS_BACK_S: f64 = 7.0 * 24.0 * 3600.0;
+/// The kinds of conversation read back: the ones the app holds `*:read` and `*:history` for.
+const CATCH_UP_TYPES: &str = "public_channel,private_channel,im";
 /// Conversations read at the same time.
 const CATCH_UP_AT_ONCE: usize = 8;
 
@@ -3097,7 +3099,9 @@ impl Api {
         let mut cursor = String::new();
         for _ in 0..5 {
             let mut params = vec![
-                ("types", "public_channel,private_channel,im,mpim"),
+                // Not `mpim`: the app has no `mpim:read`, and asking for it fails the whole call
+                // (2026-12-07, `missing_scope`)
+                ("types", CATCH_UP_TYPES),
                 ("exclude_archived", "true"),
                 ("limit", "200"),
             ];
