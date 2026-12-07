@@ -1856,12 +1856,14 @@ impl Bridge {
     /// **Await** adding the ack. Fire-and-forget lets the flip on receipt (👀 remove → 🤖 add)
     /// overtake the add in flight, and 👀 lands afterwards and stays. Failures are swallowed (best-effort).
     async fn react(&self, channel: &str, ts: &str, emoji: &str, key: &ThreadKey) {
-        if let Err(e) = self.deps.slack.add_reaction(channel, ts, emoji).await {
-            LogCtx {
-                session_id: None,
-                thread_key: Some(key.clone()),
-            }
-            .debug("bridge", &format!("ack reaction '{emoji}' failed: {e}"));
+        let ctx = LogCtx {
+            session_id: None,
+            thread_key: Some(key.clone()),
+        };
+        match self.deps.slack.add_reaction(channel, ts, emoji).await {
+            // When a post was acknowledged, against its ts: how long a person waited for the 👀
+            Ok(()) => ctx.info("bridge", &format!("ack reaction '{emoji}' added to {channel}:{ts}")),
+            Err(e) => ctx.debug("bridge", &format!("ack reaction '{emoji}' failed: {e}")),
         }
     }
 
