@@ -377,6 +377,10 @@ pub struct Bridge {
     /// 👀 is not added again: one Slack call each held every post behind the hand-over at start-up
     /// (16 posts, 4.35s, 2026-12-07).
     acked_before: std::collections::HashSet<String>,
+    /// 👀 still on its way to Slack, by message ts. Adding it is not waited for in the loop (one Slack
+    /// call per post held every later post behind it: about one post a second, 2026-12-07); the
+    /// switch to 🤖 waits for it instead, so the 👀 never lands after the 🤖
+    acking: HashMap<String, tokio::sync::watch::Receiver<bool>>,
     /// Reset time of the usage limit (epoch ms). While now is below it, new deliveries are blocked.
     /// 0 = gate open. The periodic polling is what actually fills it.
     limited_until_ms: u64,
@@ -676,6 +680,7 @@ impl Bridge {
             restarting: false,
             step_down: Arc::new(tokio::sync::Notify::new()),
             acked_before: Default::default(),
+            acking: HashMap::new(),
             limited_until_ms: 0,
             accounts: Default::default(),
             usage_polled_at_ms: 0,
@@ -991,6 +996,8 @@ impl Bridge {
         if running > 0 {
             ctx.info("bridge", &format!("maintenance restart: {running} delivery(ies) still running after 5s — saving them as undelivered"));
         }
+        // The 👀 still on their way are waited for: the successor takes a post with our reaction as taken
+        self.await_acks(std::time::Duration::from_secs(3)).await;
         // Save changes since the last tick before going down — agents survive, so if the successor
         // can't pick up the unanswered messages, those threads fall outside the watch
         self.save_ledger();

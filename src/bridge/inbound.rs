@@ -840,13 +840,7 @@ impl Bridge {
         // Signal "seen" right away and record it as pending in the ledger (the switch to 🤖 is the user_prompt hook).
         // Not again for a post the process before already acknowledged and left to this one
         if !self.acked_before.remove(&msg.ts) {
-            self.react(
-                &msg.channel,
-                &msg.ts,
-                self.access.ack_emoji(),
-                &key,
-            )
-            .await;
+            self.ack(&msg.channel, &msg.ts, &key).await;
         }
         // **Stepping down for a restart: seen, and kept for the next process.** Until it goes, this
         // process still takes posts, so a post sent meanwhile gets its 👀 at once instead of waiting
@@ -1908,17 +1902,53 @@ impl Bridge {
 
     /// **Await** adding the ack. Fire-and-forget lets the flip on receipt (👀 remove → 🤖 add)
     /// overtake the add in flight, and 👀 lands afterwards and stays. Failures are swallowed (best-effort).
-    async fn react(&self, channel: &str, ts: &str, emoji: &str, key: &ThreadKey) {
-        let ctx = LogCtx {
-            session_id: None,
-            thread_key: Some(key.clone()),
-        };
-        match self.deps.slack.add_reaction(channel, ts, emoji).await {
-            // When a post was acknowledged, against its ts: how long a person waited for the 👀
-            Ok(()) => ctx.info("bridge", &format!("ack reaction '{emoji}' added to {channel}:{ts}")),
-            Err(e) => ctx.debug("bridge", &format!("ack reaction '{emoji}' failed: {e}")),
+    /// Add the 👀 without holding the loop: the call goes out in its own task, and the switch to 🤖
+    /// ([`Bridge::received`]) waits for it. Tests wait for it here, so what they see stays in order.
+    async fn ack(&mut self, channel: &str, ts: &str, key: &ThreadKey) {
+        let emoji = self.access.ack_emoji().to_string();
+        if cfg!(test) {
+            return self.react(channel, ts, &emoji, key).await;
         }
+        let (done, seen) = tokio::sync::watch::channel(false);
+        // Ones that landed long ago are dropped, so the map stays small
+        if self.acking.len() >= 256 {
+            self.acking.retain(|_, r| !*r.borrow());
+        }
+        self.acking.insert(ts.to_string(), seen);
+        let (api, channel, ts, key) = (self.deps.slack.clone(), channel.to_string(), ts.to_string(), key.clone());
+        tokio::spawn(async move {
+            react_with(api.as_ref(), &channel, &ts, &emoji, &key).await;
+            let _ = done.send(true);
+        });
     }
+
+    /// Wait (up to `cap`) for every 👀 still on its way.
+    pub(super) async fn await_acks(&mut self, cap: std::time::Duration) {
+        let waits: Vec<_> = self.acking.drain().map(|(_, r)| r).collect();
+        let all = futures_util::future::join_all(waits.into_iter().map(|mut r| async move {
+            let _ = r.wait_for(|d| *d).await;
+        }));
+        let _ = tokio::time::timeout(cap, all).await;
+    }
+
+    async fn react(&self, channel: &str, ts: &str, emoji: &str, key: &ThreadKey) {
+        react_with(self.deps.slack.as_ref(), channel, ts, emoji, key).await
+    }
+}
+
+async fn react_with(slack: &dyn crate::chat::Chat, channel: &str, ts: &str, emoji: &str, key: &ThreadKey) {
+    let ctx = LogCtx {
+        session_id: None,
+        thread_key: Some(key.clone()),
+    };
+    match slack.add_reaction(channel, ts, emoji).await {
+        // When a post was acknowledged, against its ts: how long a person waited for the 👀
+        Ok(()) => ctx.info("bridge", &format!("ack reaction '{emoji}' added to {channel}:{ts}")),
+        Err(e) => ctx.debug("bridge", &format!("ack reaction '{emoji}' failed: {e}")),
+    }
+}
+
+impl Bridge {
 
     /// There was activity: re-arm the silence timer and replace the status with `status`.
     /// Idempotent.
@@ -2013,7 +2043,12 @@ impl Bridge {
         let ack = self.access.ack_emoji().to_string();
         for id in ids {
             let (api, channel, ack) = (self.deps.slack.clone(), channel.clone(), ack.clone());
+            // The 👀 may still be on its way: removed before it lands, it would stay beside the 🤖
+            let acking = self.acking.remove(&id);
             tokio::spawn(async move {
+                if let Some(mut r) = acking {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), r.wait_for(|d| *d)).await;
+                }
                 api.flip_to_received(&channel, &id, &ack).await;
             });
         }
