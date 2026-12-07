@@ -3114,9 +3114,17 @@ impl Bridge {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn fold_stale_perm_prompts(&mut self, ctx: &LogCtx) {
-        let stale: Vec<(String, String, String)> = self
-            .threads
+        let stale = self.stale_perm_prompts();
+        self.fold_perm_prompts(stale, ctx).await;
+    }
+
+    /// The permission prompts the previous process left waiting, as (channel, prompt ts, thread ts).
+    /// **Taken before the first post is handled**: folding goes on after posts are taken in, and by
+    /// then a new prompt of this process may sit in the same list — it must not be folded.
+    pub(super) fn stale_perm_prompts(&self) -> Vec<(String, String, String)> {
+        self.threads
             .entries
             .iter()
             .flat_map(|(thread_ts, e)| {
@@ -3126,7 +3134,11 @@ impl Bridge {
                     .map(move |ts| (channel.clone(), ts.clone(), thread_ts.clone()))
             })
             .filter(|(channel, ..)| !channel.is_empty())
-            .collect();
+            .collect()
+    }
+
+    /// Folds the prompts [`Self::stale_perm_prompts`] found — their buttons answer nobody.
+    pub(super) async fn fold_perm_prompts(&mut self, stale: Vec<(String, String, String)>, ctx: &LogCtx) {
         for (channel, prompt_ts, thread_ts) in stale {
             ctx.info(
                 "bridge",

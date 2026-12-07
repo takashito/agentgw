@@ -173,6 +173,39 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 /// waited with it.
 const SLOW_STEP_MS: u64 = 500;
 
+/// How long each start-up step took, for one log line: `412ms (login_kill=3ms restore_pools=120ms …)`.
+/// Every step is listed, fast or not, so a slow start shows which step it was.
+struct StepTimes {
+    started: std::time::Instant,
+    last: std::time::Instant,
+    steps: Vec<(&'static str, u128)>,
+}
+
+impl StepTimes {
+    fn start() -> Self {
+        let now = std::time::Instant::now();
+        Self { started: now, last: now, steps: Vec::new() }
+    }
+
+    /// The step that just ended: the time since the previous lap.
+    fn lap(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        self.steps.push((name, now.duration_since(self.last).as_millis()));
+        self.last = now;
+    }
+
+    fn total_ms(&self) -> u128 {
+        self.last.duration_since(self.started).as_millis()
+    }
+}
+
+impl std::fmt::Display for StepTimes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let steps: Vec<String> = self.steps.iter().map(|(n, ms)| format!("{n}={ms}ms")).collect();
+        write!(f, "{}ms ({})", self.total_ms(), steps.join(" "))
+    }
+}
+
 /// The note left in threads with unanswered messages.
 ///
 /// **Deliberately differs from the original wording**, which said "the remaining work resumes automatically
@@ -650,6 +683,73 @@ impl Bridge {
 
     /// Posts one start / stop notice to home. **Failures are only logged**;
     /// they stop neither start-up nor restart. No DM fallback yet (but no silence either).
+    /// Start-up work that has to be done before the first post is handled. Returns the time each step
+    /// took, and the permission prompts the previous process left (folded later, see
+    /// [`Self::start_up_after_posts`]).
+    ///
+    /// **Posts wait for all of this** — they sit in the channel until the loop starts. Each step is here
+    /// because a post handled before it would go wrong: a new thread would start an agent next to a
+    /// pool agent not yet picked up, a request owed from before would be answered out of order, or a
+    /// record about to be forgotten would be used. Anything that only talks to Slack about the past
+    /// goes to `start_up_after_posts`.
+    async fn start_up_before_posts(&mut self) -> (StepTimes, Vec<(String, String, String)>) {
+        let ctx = LogCtx::default();
+        let mut t = StepTimes::start();
+        // Sweep login sessions the previous Bridge left before going down
+        self.deps.agent.login_kill();
+        t.lap("login_kill");
+        // The Owner stays in access.json across restarts. restart goes down without tearing down the pool,
+        // so first pick up survivors (restore_pools) and start only the missing slots. Slots with a nominated
+        // session come up with `--resume`, not a new ID
+        if !self.access.owner.is_empty() {
+            self.restore_pools(&ctx).await;
+            t.lap("restore_pools");
+            self.start_missing_pool_workers(&ctx);
+            t.lap("start_missing_pool_workers");
+        }
+        // Temp files a crashed predecessor left next to the state files
+        crate::state_dir::sweep_write_leftovers(self.deps.dir.path());
+        t.lap("sweep_write_leftovers");
+        // Threads whose agent's history is gone: nothing left to resume, so nothing to remember
+        self.forget_unresumable_threads(&ctx);
+        t.lap("forget_unresumable_threads");
+        let stale_prompts = self.stale_perm_prompts();
+        self.adopt_dialog_prompts(&ctx);
+        t.lap("adopt_dialog_prompts");
+        // Pick up threads the previous process was waiting to answer. Those whose agent's window was
+        // lost (a machine reboot) are woken once with what they were given, or told the work was cut off
+        self.restore_pending(&ctx);
+        t.lap("restore_pending");
+        // Re-deliver requests that never got handed over (start an agent to hand them to if there is none)
+        self.resume_pending_from_disk().await;
+        t.lap("resume_pending_from_disk");
+        // Conversations still running on another folder than their account's now (a switch or a
+        // first sign-in the previous process didn't finish) start again there once quiet
+        self.queue_moved_conversations(None, None);
+        self.retire_moved_pools().await;
+        t.lap("retire_moved_pools");
+        (t, stale_prompts)
+    }
+
+    /// The rest of start-up, run by the loop once it is taking posts: only Slack is told about the
+    /// past here, so a post never waits for it.
+    async fn start_up_after_posts(&mut self, stale_prompts: Vec<(String, String, String)>) -> StepTimes {
+        let ctx = LogCtx::default();
+        let mut t = StepTimes::start();
+        // Fold the permission prompts the previous process left waiting — their buttons answer nobody
+        self.fold_perm_prompts(stale_prompts, &ctx).await;
+        t.lap("fold_perm_prompts");
+        // Tell home once about the start — unless the predecessor went down for an `update` whose
+        // progress message already tells it (a warning about the shells is still worth a post)
+        if take_quiet_start(&self.deps.dir, self.deps.clock.now_ms()) && self.shells_problem.is_none() {
+            ctx.info("bridge", "started after an update — no online notice (update notices are quiet)");
+        } else {
+            self.announce_online().await;
+        }
+        t.lap("announce_online");
+        t
+    }
+
     /// Posts "online" to home. Used both **at start-up and when the link to the gateway is re-established**
     /// (for a machine this one line is the only way to tell a person "connected" — the gateway's presence only reports 🔴).
     async fn announce_online(&mut self) {
@@ -1731,41 +1831,13 @@ impl Bridge {
         if !up_is_linked {
             b.owner_todos = owner_todos_from_settings(&b.deps);
         }
-        // Sweep login sessions the previous Bridge left before going down
-        b.deps.agent.login_kill();
-        // The Owner stays in access.json across restarts. restart goes down without tearing down the pool,
-        // so first pick up survivors (restore_pools) and start only the missing slots. Slots with a nominated
-        // session come up with `--resume`, not a new ID
-        if !b.access.owner.is_empty() {
-            b.restore_pools(&LogCtx::default()).await;
-            b.start_missing_pool_workers(&LogCtx::default());
-        }
-        // Temp files a crashed predecessor left next to the state files
-        crate::state_dir::sweep_write_leftovers(b.deps.dir.path());
-        // Threads whose agent's history is gone: nothing left to resume, so nothing to remember
-        b.forget_unresumable_threads(&LogCtx::default());
-        // Fold the permission prompts the previous process left waiting — their buttons answer nobody
-        b.fold_stale_perm_prompts(&LogCtx::default()).await;
-        b.adopt_dialog_prompts(&LogCtx::default());
-        // Pick up threads the previous process was waiting to answer. Those whose agent's window was
-        // lost (a machine reboot) are woken once with what they were given, or told the work was cut off
-        b.restore_pending(&LogCtx::default());
-        // Re-deliver requests that never got handed over (start an agent to hand them to if there is none)
-        b.resume_pending_from_disk().await;
-        // Tell home once about the start — unless the predecessor went down for an `update` whose
-        // progress message already tells it (a warning about the shells is still worth a post)
-        if take_quiet_start(&b.deps.dir, b.deps.clock.now_ms()) && b.shells_problem.is_none() {
-            LogCtx::default().info("bridge", "started after an update — no online notice (update notices are quiet)");
-        } else {
-            b.announce_online().await;
-        }
+        let (times, stale_prompts) = b.start_up_before_posts().await;
+        LogCtx::default().info("bridge", &format!("start-up: taking posts after {times}"));
+        // What can wait runs once the loop below is taking posts (`start_up_after_posts`)
+        let mut after_posts = Some(stale_prompts);
         // tokio's signal is in features = ["full"] (no new dependency).
         // slack-morphism grabs TERM_SIGNALS first via signal-hook, but the registry
         // allows several receivers per signal, so both get it
-        // Conversations still running on another folder than their account's now (a switch or a
-        // first sign-in the previous process didn't finish) start again there once quiet
-        b.queue_moved_conversations(None, None);
-        b.retire_moved_pools().await;
         let mut signals = Signals::new()?;
         let mut flush = tokio::time::interval(FLUSH_INTERVAL);
         /// One step of the flush tick, timed. Over [`SLOW_STEP_MS`] it adds its name to `$slow`.
@@ -1785,6 +1857,13 @@ impl Bridge {
             tokio::select! {
                 // **Each step speaks the language of the thread it is about** (`thread_lang`)
                 Some(msg) = msg_rx.recv() => thread_lang::scoped_inbound(&msg, b.on_inbound(&msg)).await,
+                // The rest of start-up, once: after the posts that came in while starting are taken
+                // (a post waits for nothing that only talks to Slack about the past)
+                _ = std::future::ready(()), if after_posts.is_some() && msg_rx.is_empty() => {
+                    let stale = after_posts.take().unwrap_or_default();
+                    let times = b.start_up_after_posts(stale).await;
+                    LogCtx::default().info("bridge", &format!("start-up: the rest done after {times}"));
+                }
                 Some(ev) = hook_rx.recv() => {
                     let key = b.key_of_session(&ev.session_id);
                     thread_lang::scoped_key(key.as_ref(), b.on_hook(ev)).await
@@ -9400,5 +9479,32 @@ mod tests {
             "the code must not reach the agent"
         );
         assert!(agent.spawned.lock().unwrap().is_empty(), "no agent started for the code");
+    }
+
+    /// **Not a test of behaviour: a measurement.** Runs the start-up work on a copy of a real state
+    /// directory and prints how long each step took. Ignored unless `AGENTGW_STARTUP_PROBE_DIR` names
+    /// the copy; point `AGENTGW_TMUX_BIN` at a tmux of its own server first, so no window of a running
+    /// agentgw is looked at. Chat is the fake one: nothing is posted.
+    #[tokio::test]
+    #[ignore]
+    async fn start_up_times_on_a_copy_of_a_real_state_dir() {
+        let Ok(dir) = std::env::var("AGENTGW_STARTUP_PROBE_DIR") else { return };
+        assert!(
+            std::env::var("AGENTGW_TMUX_BIN").is_ok_and(|b| !b.is_empty()),
+            "AGENTGW_TMUX_BIN must point at a tmux of its own server"
+        );
+        let deps = Deps {
+            slack: Arc::new(FakeChat::default()),
+            agent: Arc::new(crate::agent::claude::Claude::real()),
+            clock: Arc::new(crate::clock::SystemClock),
+            dir: crate::state_dir::StateDir::at(dir),
+        };
+        let started = std::time::Instant::now();
+        let (mut b, _cmd_rx) = Bridge::for_test(deps);
+        println!("load: {}ms", started.elapsed().as_millis());
+        let (before, stale) = b.start_up_before_posts().await;
+        println!("before posts: {before}");
+        let after = b.start_up_after_posts(stale).await;
+        println!("after posts: {after}");
     }
 }

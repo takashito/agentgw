@@ -247,8 +247,12 @@ impl Bridge {
             })
             .collect();
         let mut queued = 0;
+        // **One window list, not one tmux call per record.** Most records are conversations long over
+        // (1,329 on a real gateway, a dozen running): asking tmux for each one's process cost 3.8s of
+        // every start-up. Only a conversation with a window has a process to ask about
+        let live = self.live_windows();
         for (root, channel, sid, has, account) in candidates {
-            if only_account.is_some_and(|a| a != account) {
+            if only_account.is_some_and(|a| a != account) || !live.contains_key(&sid) {
                 continue;
             }
             let Ok(wants) = self.account_dir(&account) else { continue };

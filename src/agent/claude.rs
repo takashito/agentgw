@@ -109,6 +109,12 @@ impl SessionMode {
 /// Session name that does not collide with the old `slack-login`.
 const LOGIN_SESSION: &str = "slack-login-rs";
 
+/// Every conversation file by session id, one list per `projects` folder (see [`Transcript::find`]).
+/// Keyed by the folder because tests each give a home of their own.
+static TRANSCRIPT_LISTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::collections::HashMap<String, std::path::PathBuf>>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// Orientation for a NEW thread. Verbatim copy — do not change a single character.
 const NEW_PENDING_PREFIX: &str = "This is a NEW Slack thread; the message(s) below are the first you have received — \
      treat them as one burst (a single reply may cover several; a later one may correct an \
@@ -2125,18 +2131,56 @@ impl Transcript {
         )
     }
 
-    /// Exhaustive search of `~/.claude/projects/<project>/<sid>.jsonl`.
-    /// Projects are only one level deep, so two readdirs are enough.
+    /// Finds `~/.claude/projects/<project>/<sid>.jsonl` by session id.
+    ///
+    /// **Through one list of every conversation, not a search per id.** Projects are only one level
+    /// deep, so the list is two readdirs. Looking in every project folder for each id cost a file check
+    /// per folder per id: on a real gateway, 1,329 ids × 8,316 folders (most of them empty folders
+    /// other tools leave) took 18–29 seconds of every start-up. Reading the folders once to make the
+    /// list took 76ms there.
+    ///
+    /// The list is made on the first call and kept. A hit is checked against the disk (a file can go).
+    /// An id not in the list is looked for folder by folder, as before — a conversation started since
+    /// the list was made — and added when found. That costs what one lookup always cost; reading
+    /// every folder again would cost several times more for each id that is really gone.
     fn find(sid: &str) -> Option<Self> {
         let root = std::path::Path::new(&crate::state_dir::home_env()?).join(".claude/projects");
-        for e in std::fs::read_dir(root).ok()? {
-            let Ok(e) = e else { continue };
-            let p = e.path().join(format!("{sid}.jsonl"));
-            if p.is_file() {
-                return Some(Self::at(p.to_string_lossy().into_owned()));
+        let mut lists = TRANSCRIPT_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        let list = lists.entry(root.clone()).or_insert_with(|| Self::list(&root));
+        if let Some(p) = list.get(sid)
+            && p.is_file()
+        {
+            return Some(Self::at(p.to_string_lossy().into_owned()));
+        }
+        let found = Self::search(&root, sid)?;
+        list.insert(sid.to_string(), found.clone());
+        Some(Self::at(found.to_string_lossy().into_owned()))
+    }
+
+    /// `<sid>.jsonl` in each project folder under `root`, one check per folder.
+    fn search(root: &std::path::Path, sid: &str) -> Option<std::path::PathBuf> {
+        let file = format!("{sid}.jsonl");
+        std::fs::read_dir(root)
+            .ok()?
+            .flatten()
+            .map(|e| e.path().join(&file))
+            .find(|p| p.is_file())
+    }
+
+    /// Every `<sid>.jsonl` one level under `root`, by session id.
+    fn list(root: &std::path::Path) -> std::collections::HashMap<String, std::path::PathBuf> {
+        let mut out = std::collections::HashMap::new();
+        let Ok(projects) = std::fs::read_dir(root) else { return out };
+        for project in projects.flatten() {
+            let Ok(files) = std::fs::read_dir(project.path()) else { continue };
+            for f in files.flatten() {
+                let name = f.file_name();
+                if let Some(sid) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")) {
+                    out.insert(sid.to_string(), f.path());
+                }
             }
         }
-        None
+        out
     }
 
     pub fn offset(&self) -> u64 {
