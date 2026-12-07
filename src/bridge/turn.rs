@@ -3115,9 +3115,9 @@ impl Bridge {
     }
 
     #[cfg(test)]
-    pub(super) async fn fold_stale_perm_prompts(&mut self, ctx: &LogCtx) {
+    pub(super) async fn fold_stale_perm_prompts(&mut self, _ctx: &LogCtx) {
         let stale = self.stale_perm_prompts();
-        self.fold_perm_prompts(stale, ctx).await;
+        self.fold_perm_prompts(stale).await;
     }
 
     /// The permission prompts the previous process left waiting, as (channel, prompt ts, thread ts).
@@ -3137,24 +3137,35 @@ impl Bridge {
             .collect()
     }
 
-    /// Folds the prompts [`Self::stale_perm_prompts`] found — their buttons answer nobody.
-    pub(super) async fn fold_perm_prompts(&mut self, stale: Vec<(String, String, String)>, ctx: &LogCtx) {
-        for (channel, prompt_ts, thread_ts) in stale {
-            ctx.info(
-                "bridge",
-                &format!("folding a permission prompt left waiting in {channel} ts={prompt_ts}"),
-            );
-            let lang = crate::bridge::thread_lang::of(&channel, &thread_ts, None).await;
-            let text = crate::i18n::with(lang, || {
-                crate::t!(
-                    "⚠️ The Bridge restarted while this was waiting, so nothing was approved. Ask again.",
-                    "⚠️ 待っている間に Bridge が再起動したので、何も許可されていません。もう一度依頼してください。"
-                )
-            });
-            if let Err(e) = self.deps.slack.update_message(&channel, &prompt_ts, &text).await {
-                ctx.debug("bridge", &format!("stale perm prompt {prompt_ts}: {e}"));
+    /// Folds the prompts [`Self::stale_perm_prompts`] found — their buttons answer nobody. The record
+    /// is dropped at once; the messages are rewritten by the future this returns, which holds nothing
+    /// of `self`, so start-up runs it off the loop and a post never waits for Slack here.
+    pub(super) fn fold_perm_prompts(
+        &mut self,
+        stale: Vec<(String, String, String)>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        for (_, prompt_ts, thread_ts) in &stale {
+            self.forget_perm_prompt(thread_ts, prompt_ts);
+        }
+        let slack = self.deps.slack.clone();
+        async move {
+            let ctx = LogCtx::default();
+            for (channel, prompt_ts, thread_ts) in stale {
+                ctx.info(
+                    "bridge",
+                    &format!("folding a permission prompt left waiting in {channel} ts={prompt_ts}"),
+                );
+                let lang = crate::bridge::thread_lang::of(&channel, &thread_ts, None).await;
+                let text = crate::i18n::with(lang, || {
+                    crate::t!(
+                        "⚠️ The Bridge restarted while this was waiting, so nothing was approved. Ask again.",
+                        "⚠️ 待っている間に Bridge が再起動したので、何も許可されていません。もう一度依頼してください。"
+                    )
+                });
+                if let Err(e) = slack.update_message(&channel, &prompt_ts, &text).await {
+                    ctx.debug("bridge", &format!("stale perm prompt {prompt_ts}: {e}"));
+                }
             }
-            self.forget_perm_prompt(&thread_ts, &prompt_ts);
         }
     }
 

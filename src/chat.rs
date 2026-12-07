@@ -663,6 +663,8 @@ pub mod fake {
         pub channels: Vec<(String, String)>,
         /// How long `channel_info` takes.
         pub info_delay_ms: u64,
+        /// How long `update_message` takes (it is recorded when it is done).
+        pub update_delay_ms: u64,
         /// Topics and purposes set through the fake: channel → (topic, purpose). `channel_info` answers these.
         pub set_info: Mutex<std::collections::HashMap<String, (Option<String>, Option<String>)>>,
         /// Channels `channel_gone` says are gone.
@@ -755,6 +757,9 @@ pub mod fake {
             Ok(self.ts())
         }
         async fn update_message(&self, c: &str, ts: &str, t: &str) -> Result<(), String> {
+            if self.update_delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(self.update_delay_ms)).await;
+            }
             self.record(format!("update {c} {ts} {t}"))
         }
         async fn update_markdown(&self, c: &str, ts: &str, t: &str) -> Result<(), String> {

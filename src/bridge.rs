@@ -206,6 +206,42 @@ impl std::fmt::Display for StepTimes {
     }
 }
 
+
+/// Posts a start / stop notice to `target`. **Failures are only logged**; they stop nothing.
+async fn post_notice_to(chat: &dyn crate::chat::Chat, target: &bridge::NoticeTarget, text: &str, ctx: &LogCtx) {
+    match target {
+        bridge::NoticeTarget::Home(ch) => {
+            slack::Api::brief_call(
+                &format!("home notice post failed for {ch}"),
+                chat.post_message_no_unfurl(&ch, text, None),
+                ctx,
+            )
+            .await;
+        }
+        // Without a home channel, fall back to the Owner's DM.
+        // Reopening a DM returns the same id, so open it on the spot and post
+        bridge::NoticeTarget::OwnerDm(owner) => match chat.open_dm(&owner).await {
+            Ok(ch) => {
+                slack::Api::brief_call(
+                    &format!("owner DM notice post failed for {owner}"),
+                    chat.post_message_no_unfurl(&ch, text, None),
+                    ctx,
+                )
+                .await;
+            }
+            Err(e) => ctx.error(
+                "bridge",
+                &format!("home notice skipped: could not open a DM with {owner}: {e}"),
+            ),
+        },
+        bridge::NoticeTarget::None_ => ctx.info(
+            "bridge",
+            "home notice skipped: no home_channel and no owner — nothing to notify",
+        ),
+    }
+}
+
+
 /// The note left in threads with unanswered messages.
 ///
 /// **Deliberately differs from the original wording**, which said "the remaining work resumes automatically
@@ -731,68 +767,46 @@ impl Bridge {
         (t, stale_prompts)
     }
 
-    /// The rest of start-up, run by the loop once it is taking posts: only Slack is told about the
-    /// past here, so a post never waits for it.
-    async fn start_up_after_posts(&mut self, stale_prompts: Vec<(String, String, String)>) -> StepTimes {
-        let ctx = LogCtx::default();
-        let mut t = StepTimes::start();
+    /// The rest of start-up, started by the loop once it is taking posts: only Slack is told about the
+    /// past here. The records change at once; the posts to Slack run **off the loop**, so a post that
+    /// comes in meanwhile is not held up by them. The returned task logs the time when done.
+    fn start_up_after_posts(&mut self, stale_prompts: Vec<(String, String, String)>) -> tokio::task::JoinHandle<()> {
         // Fold the permission prompts the previous process left waiting — their buttons answer nobody
-        self.fold_perm_prompts(stale_prompts, &ctx).await;
-        t.lap("fold_perm_prompts");
+        let fold = self.fold_perm_prompts(stale_prompts);
         // Tell home once about the start — unless the predecessor went down for an `update` whose
         // progress message already tells it (a warning about the shells is still worth a post)
-        if take_quiet_start(&self.deps.dir, self.deps.clock.now_ms()) && self.shells_problem.is_none() {
-            ctx.info("bridge", "started after an update — no online notice (update notices are quiet)");
-        } else {
-            self.announce_online().await;
-        }
-        t.lap("announce_online");
-        t
+        let quiet = take_quiet_start(&self.deps.dir, self.deps.clock.now_ms()) && self.shells_problem.is_none();
+        let notice = (!quiet).then(|| self.online_text());
+        let target = bridge::NoticeTarget::of(self.access.home_channel.as_deref(), &self.access.owner);
+        let slack = self.deps.slack.clone();
+        tokio::spawn(async move {
+            let ctx = LogCtx::default();
+            let mut t = StepTimes::start();
+            fold.await;
+            t.lap("fold_perm_prompts");
+            match notice {
+                None => ctx.info("bridge", "started after an update — no online notice (update notices are quiet)"),
+                Some(text) => post_notice_to(slack.as_ref(), &target, &text, &ctx).await,
+            }
+            t.lap("announce_online");
+            ctx.info("bridge", &format!("start-up: the rest done after {t}"));
+        })
     }
 
-    /// Posts "online" to home. Used both **at start-up and when the link to the gateway is re-established**
-    /// (for a machine this one line is the only way to tell a person "connected" — the gateway's presence only reports 🔴).
-    async fn announce_online(&mut self) {
+    /// The "online" notice: this machine, its build and its pools, and a shell problem if any.
+    fn online_text(&self) -> String {
         let pools: Vec<String> = self.access.pool_targets(&Host::home(), &self.machine_name);
         // The machine's own name — the one `route`, `status` and `pwd <machine>` all use
-        let mut text = online_notice(&self.machine_name, crate::build_label::LABEL, &pools, 0);
-        if let Some(problem) = &self.shells_problem {
-            text = format!("{text}\n⚠️ {problem}");
+        let text = online_notice(&self.machine_name, crate::build_label::LABEL, &pools, 0);
+        match &self.shells_problem {
+            Some(problem) => format!("{text}\n⚠️ {problem}"),
+            None => text,
         }
-        self.post_notice(&text, &LogCtx::default()).await;
     }
 
     async fn post_notice(&self, text: &str, ctx: &LogCtx) {
-        match bridge::NoticeTarget::of(self.access.home_channel.as_deref(), &self.access.owner) {
-            bridge::NoticeTarget::Home(ch) => {
-                slack::Api::brief_call(
-                    &format!("home notice post failed for {ch}"),
-                    self.deps.slack.post_message_no_unfurl(&ch, text, None),
-                    ctx,
-                )
-                .await;
-            }
-            // Without a home channel, fall back to the Owner's DM.
-            // Reopening a DM returns the same id, so open it on the spot and post
-            bridge::NoticeTarget::OwnerDm(owner) => match self.deps.slack.open_dm(&owner).await {
-                Ok(ch) => {
-                    slack::Api::brief_call(
-                        &format!("owner DM notice post failed for {owner}"),
-                        self.deps.slack.post_message_no_unfurl(&ch, text, None),
-                        ctx,
-                    )
-                    .await;
-                }
-                Err(e) => ctx.error(
-                    "bridge",
-                    &format!("home notice skipped: could not open a DM with {owner}: {e}"),
-                ),
-            },
-            bridge::NoticeTarget::None_ => ctx.info(
-                "bridge",
-                "home notice skipped: no home_channel and no owner — nothing to notify",
-            ),
-        }
+        let target = bridge::NoticeTarget::of(self.access.home_channel.as_deref(), &self.access.owner);
+        post_notice_to(self.deps.slack.as_ref(), &target, text, ctx).await;
     }
 
     /// `restart` (simplified). The job is to **take down** this
@@ -1857,12 +1871,12 @@ impl Bridge {
             tokio::select! {
                 // **Each step speaks the language of the thread it is about** (`thread_lang`)
                 Some(msg) = msg_rx.recv() => thread_lang::scoped_inbound(&msg, b.on_inbound(&msg)).await,
-                // The rest of start-up, once: after the posts that came in while starting are taken
-                // (a post waits for nothing that only talks to Slack about the past)
+                // The rest of start-up, once: after the posts that came in while starting are taken.
+                // It only talks to Slack about the past, off the loop, so no post waits for it
                 _ = std::future::ready(()), if after_posts.is_some() && msg_rx.is_empty() => {
                     let stale = after_posts.take().unwrap_or_default();
-                    let times = b.start_up_after_posts(stale).await;
-                    LogCtx::default().info("bridge", &format!("start-up: the rest done after {times}"));
+                    // Runs on its own and logs when done; the loop goes straight back to posts
+                    drop(b.start_up_after_posts(stale));
                 }
                 Some(ev) = hook_rx.recv() => {
                     let key = b.key_of_session(&ev.session_id);
@@ -5130,6 +5144,86 @@ mod tests {
     /// A permission prompt the previous Bridge left waiting has buttons that answer nobody: the way back
     /// to the agent's hook died with that process. **Say so in the message** rather than deleting it —
     /// deleting takes the question away too.
+    /// Start-up folds the old prompts only once posts are being taken. A post handled in between can
+    /// raise a prompt of this process in the same thread — that one is live and must stay.
+    #[tokio::test]
+    async fn a_prompt_raised_while_start_up_finishes_is_not_folded() {
+        let (d, slack, agent, _clock) = flow_deps("stale-perm-split");
+        std::fs::write(
+            d.dir.join("threads.json"),
+            r#"{"1.1":{"session_id":"s1","channel_id":"C1","permPrompts":["9.9"]}}"#,
+        )
+        .unwrap();
+        // Its conversation can be resumed, so start-up keeps the thread
+        agent.histories.lock().unwrap().push("s1".into());
+        let (mut b, _fx) = Bridge::for_test(d);
+
+        let (_times, stale) = b.start_up_before_posts().await;
+        assert!(slack.calls().iter().all(|c| !c.starts_with("update ")), "nothing folded before posts: {:?}", slack.calls());
+        // A post taken now asks for a permission: a prompt of this process
+        b.threads.entries.get_mut("1.1").unwrap().perm_prompts.push("10.1".into());
+        b.start_up_after_posts(stale).await.unwrap();
+
+        let calls = slack.calls();
+        assert!(calls.iter().any(|c| c.starts_with("update C1 9.9")), "the old one is folded: {calls:?}");
+        assert!(calls.iter().all(|c| !c.starts_with("update C1 10.1")), "the live one is left: {calls:?}");
+        assert_eq!(b.threads.entries["1.1"].perm_prompts, vec!["10.1".to_string()]);
+    }
+
+    /// The rest of start-up talks to Slack off the loop: with Slack slow to answer it, a post taken
+    /// meanwhile still gets its 👀 at once.
+    #[tokio::test]
+    async fn a_post_is_not_held_up_by_slow_start_up_posts_to_slack() {
+        let (mut d, _slack, agent, _clock) = flow_deps("start-up-slow-slack");
+        let mut fake = FakeChat::in_channels(&[("C1", "hub")]);
+        fake.update_delay_ms = 1_500;
+        let slack = Arc::new(fake);
+        d.slack = slack.clone();
+        std::fs::write(
+            d.dir.join("threads.json"),
+            r#"{"1.1":{"session_id":"s1","channel_id":"C1","permPrompts":["9.9"]}}"#,
+        )
+        .unwrap();
+        agent.histories.lock().unwrap().push("s1".into());
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (_times, stale) = b.start_up_before_posts().await;
+
+        let rest = b.start_up_after_posts(stale);
+        let started = std::time::Instant::now();
+        b.on_inbound(&channel_msg("6.6", "U_OWNER", "<@U_BOT> are you there")).await;
+        let took = started.elapsed();
+        println!("the post got its 👀 after {}ms", took.as_millis());
+
+        let calls = slack.calls();
+        assert!(calls.iter().any(|c| c.starts_with("react C1 6.6 eyes")), "{calls:?}");
+        assert!(calls.iter().all(|c| !c.starts_with("update C1 9.9")), "the fold is still waiting on Slack: {calls:?}");
+        assert!(took < Duration::from_millis(1_000), "the post waited {took:?}");
+        rest.await.unwrap();
+        assert!(slack.calls().iter().any(|c| c.starts_with("update C1 9.9")), "and the fold finishes");
+    }
+
+    /// A request the previous process never handed over is handed over before any post is taken, and
+    /// the same message coming again (Slack sends again what it saw unanswered) reaches the agent once.
+    #[tokio::test]
+    async fn a_request_left_undelivered_is_handed_over_before_posts_and_only_once() {
+        let (d, slack, agent, _clock) = flow_deps("start-up-pending");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let msg = channel_msg("5.5", "U_OWNER", "<@U_BOT> look at the logs");
+        b.threads.enqueue_pending("5.5", "C1", &msg);
+        b.threads.save().unwrap();
+
+        b.start_up_before_posts().await;
+        assert_eq!(agent.spawned.lock().unwrap().len(), 1, "handed over at start-up");
+        assert!(slack.calls().iter().any(|c| c.starts_with("react C1 5.5 eyes")), "{:?}", slack.calls());
+        // The same post arrives again once posts are taken
+        b.on_inbound(&msg).await;
+        b.start_up_after_posts(Vec::new()).await.unwrap();
+
+        assert_eq!(agent.spawned.lock().unwrap().len(), 1, "no second agent for the same post");
+        let eyes = slack.calls().iter().filter(|c| c.starts_with("react C1 5.5 eyes")).count();
+        assert_eq!(eyes, 1, "{:?}", slack.calls());
+    }
+
     #[tokio::test]
     async fn a_permission_prompt_left_by_the_previous_bridge_is_folded_at_startup() {
         let (d, slack, _agent, _clock) = flow_deps("stale-perm");
@@ -9504,7 +9598,8 @@ mod tests {
         println!("load: {}ms", started.elapsed().as_millis());
         let (before, stale) = b.start_up_before_posts().await;
         println!("before posts: {before}");
-        let after = b.start_up_after_posts(stale).await;
-        println!("after posts: {after}");
+        let started = std::time::Instant::now();
+        b.start_up_after_posts(stale).await.unwrap();
+        println!("after posts: {}ms", started.elapsed().as_millis());
     }
 }
