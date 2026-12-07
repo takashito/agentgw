@@ -1238,10 +1238,33 @@ impl Bridge {
     /// Without this, requests queued while an agent was starting vanish the moment we go down.
     ///
     /// Only the queue is saved (pending entries in the ledger were **already handed over** and the agent holds them).
+    ///
+    /// **A message whose delivery already went through is not saved**, even though it is still queued:
+    /// it leaves the queue only when the loop reads the delivery's report, and a restart stops reading
+    /// reports. Saved, the successor typed it in a second time and the agent answered it twice
+    /// (2026-12-07, four threads in one rollout). A delivery still running or one that failed is saved
+    /// as before, so nothing that never reached the agent is lost.
     pub(super) fn flush_pending_to_disk(&mut self, ctx: &LogCtx) {
+        let handed: std::collections::HashSet<String> = self
+            .delivering
+            .values()
+            .filter(|d| d.outcome.get() == Some(&true))
+            .map(|d| d.msg_ts.clone())
+            .collect();
         let queued: Vec<(String, Vec<InboundMsg>)> = self.pending.drain().collect();
         let mut n = 0usize;
-        for (root_ts, msgs) in queued {
+        for (root_ts, mut msgs) in queued {
+            let before = msgs.len();
+            msgs.retain(|m| !handed.contains(&m.ts));
+            if msgs.len() < before {
+                ctx.info(
+                    "bridge",
+                    &format!(
+                        "not saving {} message(s) already handed to the agent thread={root_ts}",
+                        before - msgs.len()
+                    ),
+                );
+            }
             for msg in &msgs {
                 self.threads.enqueue_pending(&root_ts, &msg.channel, msg);
                 n += 1;
@@ -1260,6 +1283,20 @@ impl Bridge {
             && let Err(e) = self.threads.save()
         {
             ctx.error("bridge", &format!("threads.json save failed: {e}"));
+        }
+    }
+
+    /// Before saving the queue on a restart, give the deliveries under way up to `cap` to finish, so a
+    /// message being typed in right now is known as handed over rather than saved to be typed in again.
+    /// Returns how many were still running when the wait ended (those are saved, as before).
+    pub(super) async fn await_deliveries(&self, cap: std::time::Duration) -> usize {
+        let started = std::time::Instant::now();
+        loop {
+            let running = self.delivering.values().filter(|d| d.outcome.get().is_none()).count();
+            if running == 0 || started.elapsed() >= cap {
+                return running;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 
@@ -2117,12 +2154,14 @@ impl Bridge {
             .unwrap_or_else(|| {
                 envelope(&msg, root_ts, self.thread_title(root_ts), self.deps.clock.now_ms())
             });
+        let outcome = std::sync::Arc::new(std::sync::OnceLock::new());
         self.delivering.insert(
             window.to_string(),
             crate::bridge::DeliveryInFlight {
                 key: key.clone(),
                 msg_ts: msg.ts.clone(),
                 since_ms: self.deps.clock.now_ms(),
+                outcome: outcome.clone(),
             },
         );
         ctx.debug(
@@ -2144,6 +2183,7 @@ impl Bridge {
             let result = tokio::task::spawn_blocking(move || agent.deliver(&w, &text))
                 .await
                 .unwrap_or_else(|e| Err(format!("delivery task died: {e}")));
+            let _ = outcome.set(result.is_ok());
             let _ = tx.send(crate::bridge::DeliveryDone { result, ..report }).await;
         });
     }

@@ -550,6 +550,10 @@ pub(crate) struct DeliveryInFlight {
     pub msg_ts: String,
     /// For the watchdog: a report that never comes must not silence the thread for good.
     pub since_ms: u64,
+    /// Set by the delivery task itself (`true` = typed in) **before** it reports to the loop. A restart
+    /// stops reading reports, so this is how it tells a message already handed to the agent from one
+    /// that never was: saved as undelivered, the first kind reached the agent twice (2026-12-07).
+    pub outcome: Arc<std::sync::OnceLock<bool>>,
 }
 
 /// How this machine reaches its gateway, for `status`.
@@ -941,6 +945,11 @@ impl Bridge {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         // Save changes since the last tick before going down — agents survive, so if the successor
         // can't pick up the unanswered messages, those threads fall outside the watch
+        // A message being typed in now is waited for, so it is not saved to be typed in again
+        let running = self.await_deliveries(std::time::Duration::from_secs(5)).await;
+        if running > 0 {
+            ctx.info("bridge", &format!("maintenance restart: {running} delivery(ies) still running after 5s — saving them as undelivered"));
+        }
         self.save_ledger();
         self.save_books();
         self.flush_pending_to_disk(ctx);
@@ -5347,6 +5356,77 @@ mod tests {
         assert!(delivered[0].1.contains("first"), "{delivered:?}");
         assert!(delivered[1].1.contains("second"), "order kept: {delivered:?}");
         assert!(b.pending.get(ROOT).is_none(), "confirmed messages leave the queue");
+    }
+
+    /// A restart stops reading delivery reports. A message whose delivery went through just before it
+    /// is still queued then, and **must not be saved as undelivered**: the successor typed it in again
+    /// and the agent answered the same post twice (2026-12-07, four threads in one rollout).
+    #[tokio::test]
+    async fn a_message_handed_over_just_before_a_restart_is_not_handed_over_again() {
+        let (d, _slack, agent, clock) = flow_deps("restart-handed");
+        let path = d.dir.path().to_path_buf();
+        let ((mut b, _fx), _deliv) = Bridge::for_test_with_deliveries(d);
+        running_thread(&mut b, &agent).await;
+
+        agent.hold_deliveries();
+        b.on_inbound(&in_thread("1782000000.000200", "first")).await;
+        // It goes through, but the loop is busy restarting and never reads the report
+        agent.release_delivery();
+        assert_eq!(b.await_deliveries(Duration::from_secs(2)).await, 0, "the delivery finished");
+        b.save_ledger();
+        b.flush_pending_to_disk(&LogCtx::default());
+        assert!(b.threads.threads_with_pending().is_empty(), "nothing left to hand over again");
+
+        // The successor starts on the same state and hands nothing over
+        let deps = Deps {
+            slack: Arc::new(FakeChat::in_channels(&[("C1", "hub")])),
+            agent: agent.clone(),
+            clock,
+            dir: crate::state_dir::StateDir::at(path),
+        };
+        let ((mut next, _fx2), mut deliv2) = Bridge::for_test_with_deliveries(deps);
+        next.start_up_before_posts().await;
+        settle_deliveries(&mut next, &mut deliv2).await;
+        let firsts = agent.delivered.lock().unwrap().iter().filter(|(_, t)| t.contains("first")).count();
+        assert_eq!(firsts, 1, "{:?}", agent.delivered.lock().unwrap());
+    }
+
+    /// What really did not reach the agent is still saved and handed over by the successor **once**:
+    /// a delivery still running when the restart stops waiting, and the message queued behind it.
+    #[tokio::test]
+    async fn a_message_not_handed_over_before_a_restart_is_handed_over_once_after_it() {
+        let (d, _slack, agent, clock) = flow_deps("restart-unhanded");
+        let path = d.dir.path().to_path_buf();
+        let ((mut b, _fx), _deliv) = Bridge::for_test_with_deliveries(d);
+        running_thread(&mut b, &agent).await;
+
+        agent.hold_deliveries();
+        b.on_inbound(&in_thread("1782000000.000200", "stuck")).await;
+        b.on_inbound(&in_thread("1782000000.000300", "behind")).await;
+        assert_eq!(b.await_deliveries(Duration::from_millis(50)).await, 1, "still being typed in");
+        b.save_ledger();
+        b.flush_pending_to_disk(&LogCtx::default());
+        assert_eq!(b.threads.threads_with_pending(), vec![ROOT.to_string()]);
+        // The old process is gone; the successor's deliveries pass straight through
+        for _ in 0..5 {
+            agent.release_delivery();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let deps = Deps {
+            slack: Arc::new(FakeChat::in_channels(&[("C1", "hub")])),
+            agent: agent.clone(),
+            clock,
+            dir: crate::state_dir::StateDir::at(path),
+        };
+        let ((mut next, _fx2), mut deliv2) = Bridge::for_test_with_deliveries(deps);
+        next.start_up_before_posts().await;
+        settle_deliveries(&mut next, &mut deliv2).await;
+        let delivered = agent.delivered.lock().unwrap().clone();
+        let count = |w: &str| delivered.iter().filter(|(_, t)| t.contains(w)).count();
+        // The fake notes the keys of the cut-off attempt as it starts, so that attempt counts once too
+        assert_eq!(count("stuck"), 2, "handed over once more after the restart: {delivered:?}");
+        assert_eq!(count("behind"), 1, "{delivered:?}");
     }
 
     /// A delivery that never reports must not silence its window for good. The watchdog gives up on it,
