@@ -8,6 +8,8 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+## [0.82.0] - 2026-12-09
+
 ### Added
 - Each channel can use its own Claude account (`login <name>`, `logout <name>`, `account`).
 - `channel` lists the channels with their machine, folder, account and running conversations.
