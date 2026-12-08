@@ -1644,6 +1644,7 @@ impl Bridge {
                 homes: Default::default(),
                 presence: tokio::sync::Mutex::new(crate::bridge::gateway::Presence::starting_at(crate::clock::now_ms())),
                 owner_sent: Default::default(),
+                prompt_watch: Default::default(),
                 bot_user_id: Default::default(),
                 msg_tx: msg_tx.clone(),
                 click_tx: click_tx.clone(),
@@ -2556,6 +2557,8 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
         }
         // The gateway's Owner: sent when a channel is put on this machine, and to every machine when the
         // Owner changes (`channel` is empty then). A machine never decides one itself
+        // The gateway's text changed while we stayed linked: agents started from now on take it
+        machine::FromRelay::SystemPrompt { text } => crate::system_prompt::adopt(dir, text),
         machine::FromRelay::Linked { owner_user_id, .. } => {
             if adopt_owner(dir, Some(owner_user_id)) {
                 let _ = reload.send(()).await;

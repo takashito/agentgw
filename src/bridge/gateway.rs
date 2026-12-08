@@ -112,6 +112,14 @@ pub mod link {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             system_prompt: Option<String>,
         },
+        /// The gateway's source for the system prompt text changed while machines stayed connected:
+        /// the new text (missing = there is none now, and the machine drops its copy). Agents started
+        /// after this take it; running ones keep what they started with. A machine too old to know
+        /// this frame drops it and catches up at its next handshake (`Ready`).
+        SystemPrompt {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            text: Option<String>,
+        },
         /// Forward one Slack event to the machine in charge of that channel.
         ///
         /// `event` is a slack-morphism type passed through `to_value`. The receiver turns it back into the
@@ -2937,6 +2945,8 @@ pub struct Fleet {
     pub presence: AsyncMutex<Presence>,
     /// The Owner last handed to the connected machines (`watch_presence` sends a change to all).
     pub owner_sent: std::sync::Mutex<Option<String>>,
+    /// Looks at the system prompt source for edits (`watch_presence` hands a change to all).
+    pub prompt_watch: std::sync::Mutex<crate::system_prompt::SourceWatch>,
     /// Our own Slack user id (for detecting `@mention`). Filled after auth.test.
     pub bot_user_id: AsyncMutex<Option<String>>,
     /// Local delivery. Flows into **the same two channels as direct mode**.
@@ -3677,6 +3687,7 @@ impl Fleet {
             n += 1;
             if n % 5 == 0 {
                 self.send_owner_if_changed();
+                self.send_system_prompt_if_changed();
             }
             if n % 30 == 0 && now_ms().saturating_sub(born) >= away::STARTUP_GRACE_MS {
                 self.tell_long_away(now_ms()).await;
@@ -3700,6 +3711,22 @@ impl Fleet {
         if !to.is_empty() {
             rlog("info", &format!("owner {owner} sent to {}", to.join(", ")));
         }
+    }
+
+    /// The system prompt source was edited: keep the new text as our own copy and hand it to every
+    /// connected machine, so agents started from now on read it. A machine that connects later gets it
+    /// in its `Ready`.
+    fn send_system_prompt_if_changed(&self) {
+        let changed = self.prompt_watch.lock().unwrap_or_else(|e| e.into_inner()).look(&self.dir);
+        let Some(text) = changed else { return };
+        let bytes = text.as_ref().map_or(0, |t| t.len());
+        crate::system_prompt::adopt(&self.dir, text.clone());
+        let frame = link::LinkFrame::SystemPrompt { text };
+        let to: Vec<String> = self.links.connected().into_iter().filter(|m| self.links.send_to(m, &frame)).collect();
+        rlog(
+            "info",
+            &format!("system prompt changed ({bytes} bytes) — sent to {}", if to.is_empty() { "no machine".to_string() } else { to.join(", ") }),
+        );
     }
 
     /// Take one raw Slack event. **Only the gateway goes through here.**
@@ -9988,6 +10015,36 @@ mod tests {
         assert!(sent[0].contains(r#""t":"linked""#) && sent[0].contains("U_NEW"), "{sent:?}");
     }
 
+    /// An edit to the system prompt source reaches every connected machine without a reconnect, and
+    /// the gateway's own copy follows.
+    #[test]
+    fn an_edited_system_prompt_is_sent_to_every_connected_machine() {
+        let dir = StateDir::at(std::env::temp_dir().join(format!("slack-relay-prompt-sent-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let src = dir.join("rules.md");
+        std::fs::write(&src, "old rules").unwrap();
+        std::fs::write(dir.join(".env"), format!("{}={}\n", crate::system_prompt::SOURCE_KEY, src.display())).unwrap();
+        let (fleet, _rx) = a_fleet_with(dir.clone(), Arc::new(crate::chat::fake::FakeChat::default()));
+        let (a, mut to_a) = conn();
+        let (b, mut to_b) = conn();
+        fleet.links.register("pve", a);
+        fleet.links.register("nucbox", b);
+        fleet.send_system_prompt_if_changed();
+        fleet.send_system_prompt_if_changed();
+        assert!(to_a.try_recv().is_err(), "unchanged: nothing sent");
+        std::fs::write(&src, "new rules").unwrap();
+        fleet.send_system_prompt_if_changed();
+        fleet.send_system_prompt_if_changed();
+        fleet.send_system_prompt_if_changed();
+        for frames in [&mut to_a, &mut to_b] {
+            let sent: Vec<String> = std::iter::from_fn(|| frames.try_recv().ok()).collect();
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(link::decode(&sent[0]), Some(link::LinkFrame::SystemPrompt { text: Some("new rules".into()) }));
+        }
+        assert_eq!(std::fs::read_to_string(dir.join(crate::system_prompt::FILE)).unwrap(), "new rules");
+    }
+
     #[tokio::test]
     async fn the_owners_pick_routes_the_channel_to_that_machine_in_its_home() {
         let (fleet, api) = joining_fleet("join-pick").await;
@@ -10167,6 +10224,7 @@ mod tests {
             cooldown: Default::default(),
             presence: Default::default(),
             owner_sent: Default::default(),
+            prompt_watch: Default::default(),
             bot_user_id: Default::default(),
             msg_tx,
             click_tx,
@@ -13046,6 +13104,7 @@ mod ask_tests {
             cooldown: Default::default(),
             presence: Default::default(),
             owner_sent: Default::default(),
+            prompt_watch: Default::default(),
             bot_user_id: Default::default(),
             msg_tx,
             click_tx: tokio::sync::mpsc::channel(4).0,

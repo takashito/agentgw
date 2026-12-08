@@ -116,6 +116,8 @@ pub enum FromRelay {
         /// The text for the end of every agent's system prompt (`None` = the gateway has none).
         system_prompt: Option<String>,
     },
+    /// The gateway's system prompt text changed while this machine stayed connected (`None` = none now).
+    SystemPrompt { text: Option<String> },
     /// One Slack event.
     Event {
         name: String,
@@ -382,6 +384,7 @@ impl FromRelay {
                 owner,
                 system_prompt,
             },
+            F::SystemPrompt { text } => FromRelay::SystemPrompt { text },
             F::Event { name, event } => FromRelay::Event { name, event },
             F::Action { action, body } => FromRelay::Action { action, body },
             F::Linked {
