@@ -2656,7 +2656,10 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
                             let _ = reload.send(()).await;
                             Ok(abs)
                         }
-                        Err(e) => Err(format!("could not save access.json: {e}")),
+                        Err(e) => Err(crate::t!(
+                            "Could not save the setting on this machine: {e}",
+                            "このマシンで設定を保存できませんでした: {e}"
+                        )),
                     },
                     Err(e) => Err(e),
                 }

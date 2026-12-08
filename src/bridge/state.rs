@@ -1357,7 +1357,7 @@ impl Access {
         let message = match op {
             AccessOp::BotAllow(id) => {
                 if !crate::chat::slack::SlackId::is_bot(&id) {
-                    return Err(format!("bot_allow expects a bot id (B…), got \"{id}\""));
+                    return Err(not_a_bot());
                 }
                 if !access.allowed_bots.contains(&id) {
                     access.allowed_bots.push(id.clone());
@@ -1366,7 +1366,7 @@ impl Access {
             }
             AccessOp::BotRemove(id) => {
                 if !crate::chat::slack::SlackId::is_bot(&id) {
-                    return Err(format!("bot_remove expects a bot id (B…), got \"{id}\""));
+                    return Err(not_a_bot());
                 }
                 let had = access.allowed_bots.contains(&id);
                 access.allowed_bots.retain(|x| *x != id);
@@ -1378,8 +1378,9 @@ impl Access {
             }
             AccessOp::SetRepo { channel, path } => {
                 if !crate::chat::slack::SlackId::is_channel(&channel) {
-                    return Err(format!(
-                        "set_repo expects a channel id (C…/G…), got \"{channel}\""
+                    return Err(crate::t!(
+                        "Only channels can be given a folder. Claude in a DM always works in the home folder.",
+                        "作業フォルダを割り当てられるのはチャンネルだけです。DM の Claude は、いつもホームのフォルダで動きます。"
                     ));
                 }
                 if !is_absolute_path(&path) {
@@ -1391,31 +1392,32 @@ impl Access {
                 access.routes.entry(channel.clone()).or_default().repo_path = Some(path.clone());
                 // `<#C…>` renders as a clickable `#channel-name` — the Owner sees the name they typed
                 // (not the raw internal id).
-                crate::t!("<#{channel}> now uses the project directory `{path}`.", "<#{channel}> をプロジェクト `{path}` に紐付けました。")
+                crate::t!("<#{channel}> now works in the folder `{path}`.", "<#{channel}> に作業フォルダ `{path}` を割り当てました。")
             }
             AccessOp::SetWarm { channel, on } => {
                 // Warm pool keys are cwds, so this only means something for channels with a repo
                 // (channels without one are served by the resident Home pool). Keep the flag, but say so.
                 if !crate::chat::slack::SlackId::is_channel(&channel) {
-                    return Err(format!(
-                        "set_warm expects a channel id (C…/G…), got \"{channel}\""
+                    return Err(crate::t!(
+                        "Only channels can have Claude started ahead of time. Name a channel: `warm on|off <#channel>`",
+                        "Claude を前もって起動しておけるのはチャンネルだけです。チャンネルを指定してください: `warm on|off <#channel>`"
                     ));
                 }
                 let route = access.routes.entry(channel.clone()).or_default();
                 let has_repo = !route.repo_path.as_deref().unwrap_or("").is_empty();
                 route.warm = Some(on);
                 if !has_repo {
-                    warnings.push(crate::t!("<#{channel}> has no project yet. This takes effect once you set one with `pwd <absolute path>` in that channel.", "<#{channel}> はまだプロジェクトに紐付いていません。そのチャンネルで `pwd ＜絶対パス＞` を設定すると効きます。"));
+                    warnings.push(crate::t!("<#{channel}> has no folder yet. This takes effect once you give it one with `route <folder>` in that channel.", "<#{channel}> には、まだ作業フォルダが割り当てられていません。そのチャンネルで `route <フォルダ>` を送って割り当てると効きます。"));
                 }
                 if on {
                     crate::t!(
-                        "An agent for <#{channel}> will be started ahead of time, so the first message gets a faster reply.",
-                        "<#{channel}> のエージェントを前もって起動しておきます。最初のメッセージへの返事が速くなります。"
+                        "Claude for <#{channel}> will be started ahead of time, so the first message gets a faster reply.",
+                        "<#{channel}> の Claude を前もって起動しておきます。最初のメッセージへの返事が速くなります。"
                     )
                 } else {
                     crate::t!(
-                        "Agents for <#{channel}> will no longer be started ahead of time. The first message waits for one to start.",
-                        "<#{channel}> のエージェントを前もって起動するのをやめました。最初のメッセージは起動を待つぶん遅くなります。"
+                        "Claude for <#{channel}> will no longer be started ahead of time. The first message waits for it to start.",
+                        "<#{channel}> の Claude を前もって起動するのをやめました。最初のメッセージは起動を待つぶん遅くなります。"
                     )
                 }
             }
@@ -1426,8 +1428,9 @@ impl Access {
                     crate::t!("The home channel is no longer set.", "Home チャンネルの設定を解除しました。")
                 } else {
                     if !crate::chat::slack::SlackId::is_channel(ch) {
-                        return Err(format!(
-                            "set_home_channel expects a channel id (C…/G…), got \"{ch}\""
+                        return Err(crate::t!(
+                            "Only a channel can receive notices. Send `set-home` in the channel you want them in.",
+                            "通知先にできるのはチャンネルだけです。通知を出したいチャンネルで `set-home` を送ってください。"
                         ));
                     }
                     access.home_channel = Some(ch.to_string());
@@ -2292,6 +2295,14 @@ impl Disposition {
 /// outward actions need confirmation). **Keep the wording verbatim.**
 pub const STOP_BLOCK_REASON: &str = "You ended your turn without delivering. Your prose streams to Slack live, but it is not the delivered answer — dispose the received message with `reply` (answer), `react` (emoji ack), or `no_reply` (nothing). A reply is your answer, not an outward action: do NOT ask whether to send it. Call reply/react/no_reply (with the message_id) now.";
 
+/// What `allow-bot` / `remove-bot` say when what they were given is not a bot.
+fn not_a_bot() -> String {
+    crate::t!(
+        "That is not a bot. Mention the bot: `allow-bot <@bot>` or `remove-bot <@bot>`",
+        "指定した相手はボットではありません。ボットをメンションしてください: `allow-bot <@bot>` または `remove-bot <@bot>`"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2923,7 +2934,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(a.routes["C1"].repo_path.as_deref(), Some("/repo"));
-        assert_eq!(msg, "<#C1> now uses the project directory `/repo`.");
+        assert_eq!(msg, "<#C1> now works in the folder `/repo`.");
         assert!(warns.is_empty());
         assert_eq!(prev.routes.len(), 0); // prev is unchanged
         // Relative paths are rejected
@@ -2950,6 +2961,20 @@ mod tests {
         assert_eq!(a4.allowed_bots, vec!["B9"]);
         let (_, msg5, _) = a4.apply(AccessOp::BotRemove("B0".into())).unwrap();
         assert_eq!(msg5, "B0 is not an allowed bot.");
+        // A DM given where a channel is needed: plain words, no internal names
+        let errs = [
+            prev.apply(AccessOp::SetRepo { channel: "D1".into(), path: "/repo".into() }),
+            prev.apply(AccessOp::SetWarm { channel: "D1".into(), on: true }),
+            prev.apply(AccessOp::SetHome("D1".into())),
+            prev.apply(AccessOp::BotAllow("U1".into())),
+        ];
+        for e in errs {
+            let e = e.unwrap_err();
+            assert!(e.contains("Only") || e.contains("not a bot"), "{e}");
+            for internal in ["set_repo", "set_warm", "set_home_channel", "bot_allow", "channel id", "C…/G…"] {
+                assert!(!e.contains(internal), "{e}");
+            }
+        }
     }
 
     #[test]

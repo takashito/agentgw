@@ -334,7 +334,7 @@ impl Bridge {
                     msg.ts
                 ),
             );
-            return Some(route_dm_refusal());
+            return Some(crate::bridge::command::route_dm_refusal(&typed));
         }
         // No shell ever sees this path (tmux gets it as is), so `~` and relative paths are
         // resolved here, on the machine that runs this channel's agents
@@ -514,8 +514,8 @@ impl Bridge {
                 let Some(channel) = ch else {
                     let usage = if dm && oc.args.len() < 2 {
                         crate::t!(
-                            "DMs use the agent of the home folder. Name a channel: `warm on|off <#channel>`",
-                            "DM はホームのフォルダのエージェントを使います。チャンネルを指定してください: `warm on|off <#channel>`"
+                            "Claude in a DM always works in the home folder and is already started ahead of time. Name a channel: `warm on|off <#channel>`",
+                            "DM の Claude は、いつもホームのフォルダで動き、前もって起動してあります。チャンネルを指定してください: `warm on|off <#channel>`"
                         )
                     } else {
                         crate::t!("Usage: `warm on|off [<#channel>]`", "使い方: `warm on|off [<#channel>]`")
@@ -1134,15 +1134,6 @@ fn route_usage() -> String {
          • `route ~/dev/app` — マシンはそのままで、フォルダだけ決める\n\
          決まるのは**これから立つ**スレッドの既定です。\
          動いているスレッドはそのまま — 移すには `cd` を使います。"
-    )
-}
-
-/// The answer when `route <path>` is typed in a DM. A DM's agent always runs in the default
-/// directory — there is nothing to set, so say so instead of silently doing nothing.
-fn route_dm_refusal() -> String {
-    crate::t!(
-        "Agents in DMs always work in the default directory; only channels can have their own.",
-        "DM のエージェントは常に既定のディレクトリで動きます。作業ディレクトリを決められるのはチャンネルだけです。"
     )
 }
 

@@ -1780,6 +1780,16 @@ impl CommandCtx<'_> {
         if let Some(reply) = ctx.refuse_if_not_owner(verb) {
             return RouteOutcome::Refused(reply);
         }
+        // A DM has no folder of its own, so `route` there has nothing to set. Say so here, before the
+        // machine is asked: otherwise its folder check passes and the write of the channel's folder
+        // fails with an internal validation message
+        if !for_thread && ctx.is_dm() {
+            let target = match &path {
+                Some(p) => format!("{bridge_id}:{p}"),
+                None => bridge_id.clone(),
+            };
+            return RouteOutcome::Refused(crate::bridge::command::route_dm_refusal(&target));
+        }
         let bridge_id = &bridge_id;
 
         // **Only a machine connected right now can be the target.** A typo and a machine not yet started
@@ -11618,6 +11628,23 @@ mod tests {
         assert!(!reply.contains("before")); // no note the first time
     }
 
+    /// `route <machine>:<path>` in a DM: a DM has no folder of its own, so it is refused in plain words
+    /// that point at `cd` — not handed on to fail with the internal check's text. `cd` still moves the thread.
+    #[test]
+    fn route_in_a_dm_points_at_cd() {
+        let got = CommandCtx::route(&ctx("D1", "route desktop:/srv/app", Some(OWNER)), &here());
+        let RouteOutcome::Refused(reply) = got else {
+            panic!("expected a refusal, got {got:?}")
+        };
+        assert!(reply.contains("`route` can't be used in a DM"), "{reply}");
+        assert!(reply.contains("send `cd desktop:/srv/app`"), "{reply}");
+        assert!(!reply.contains("set_repo") && !reply.contains("channel id"), "{reply}");
+        let got = CommandCtx::route(&ctx("D1", "cd desktop:/srv/app", Some(OWNER)), &here());
+        assert!(matches!(got, RouteOutcome::SetProject { for_thread: true, .. }), "{got:?}");
+        let got = CommandCtx::route(&ctx("D1", "route desktop", Some(OWNER)), &here());
+        assert!(matches!(&got, RouteOutcome::Refused(r) if r.contains("send `cd desktop`")), "{got:?}");
+    }
+
     /// **Changing** the machine is said honestly — the conversation can be reread, but the details of the work are gone.
     #[test]
     fn changing_the_owner_of_a_channel_says_what_is_lost() {
@@ -11730,11 +11757,13 @@ mod tests {
         }
     }
 
-    /// In a DM no mention is needed.
+    /// In a DM no mention is needed. (`route` itself is refused there — see `route_in_a_dm_points_at_cd`.)
     #[test]
     fn in_a_dm_route_needs_no_mention() {
-        let got = CommandCtx::route(&ctx("D1", "route desktop", Some(OWNER)), &here());
+        let got = CommandCtx::route(&ctx("D1", "cd desktop", Some(OWNER)), &here());
         assert!(matches!(got, RouteOutcome::SetProject { .. }), "{got:?}");
+        let got = CommandCtx::route(&ctx("D1", "route desktop", Some(OWNER)), &here());
+        assert!(matches!(got, RouteOutcome::Refused(_)), "{got:?}");
     }
 
     /// Every row says where the work happens: the channel's own folder, or the machine's home (which it
