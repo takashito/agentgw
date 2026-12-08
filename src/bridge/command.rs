@@ -204,8 +204,9 @@ pub enum Cmd {
     /// `machines` / `machine` — the gateway and every machine it knows, with where each can be reached.
     Machines,
     /// `channel` / `channels` — every channel with its machine, folder, account and running
-    /// conversations, the same as its topic's line. **The gateway answers it**.
-    Channels,
+    /// conversations, the same as its topic's line. **The gateway answers it**. `true` = `channel -a`:
+    /// archived channels too, marked as such (left out otherwise).
+    Channels(bool),
     /// `schedules` — the scheduled tasks, one line each. **The gateway answers it** (it keeps them).
     Schedules,
     /// `schedules <label>`: the tasks with that label.
@@ -261,7 +262,7 @@ impl Cmd {
         // parsed by shape further down — the words here only match a message that is the word alone
         ("route", &["route"], Cmd::Routes),
         ("machines", &["machines", "machine"], Cmd::Machines),
-        ("channel", &["channel", "channels"], Cmd::Channels),
+        ("channel", &["channel", "channels"], Cmd::Channels(false)),
         ("schedules", &["schedules"], Cmd::Schedules),
     ];
 
@@ -310,6 +311,15 @@ impl Cmd {
                 [] => return Some(Cmd::RenameMachine(None)),
                 [from, to] if shaped(from) && shaped(to) => return Some(Cmd::RenameMachine(Some((from.clone(), to.clone())))),
                 _ => {} // not two machine names: a sentence for the agent
+            }
+        }
+        // `channel -a`: archived channels too. Only that switch — any other word is a sentence
+        for verb in ["channel", "channels"] {
+            if let Some(args) = msg.verb_args(verb)
+                && let [a] = args.as_slice()
+                && matches!(a.trim_matches('`'), "-a" | "--all")
+            {
+                return Some(Cmd::Channels(true));
             }
         }
         // `schedules <label>`: one word (labels are one word)
@@ -363,7 +373,7 @@ impl Cmd {
             Cmd::Route(_) => "route",
             Cmd::Routes => "route",
             Cmd::Machines => "machines",
-            Cmd::Channels => "channel",
+            Cmd::Channels(_) => "channel",
             Cmd::Schedules | Cmd::SchedulesOf(_) => "schedules",
             Cmd::Update(_) => "update",
             Cmd::RenameMachine(_) => "rename-machine",
@@ -1074,12 +1084,13 @@ impl Bridge {
                 }
             }
             // Same: only the gateway knows every channel's machine and account
-            Cmd::Channels => {
+            Cmd::Channels(all) => {
                 ctx.info("bridge", &format!("slack-events: channel command msg={}", msg.ts));
                 if !self.ask_the_gateway(
                     crate::bridge::gateway::link::LinkFrame::ChannelList {
                         channel: msg.channel.clone(),
                         thread_ts: root_ts.to_string(),
+                        all,
                     },
                     &ctx,
                 ) {
@@ -1271,6 +1282,22 @@ mod tests {
         assert_eq!(parse("`stop`"), Some(Cmd::Stop));
         // Code further in is a sentence, as before
         assert_eq!(parse("look at `status` please"), None);
+    }
+
+    /// `channel` leaves archived channels out; `channel -a` asks for them too. Any other word after
+    /// it is a sentence for the agent.
+    #[test]
+    fn channel_takes_only_the_a_switch() {
+        let agent = crate::agent::fake::FakeAgent::default();
+        let parse = |t: &str| Cmd::parse(&Message::new(t, Some("UBOT")), &agent);
+        assert_eq!(parse("channel"), Some(Cmd::Channels(false)));
+        assert_eq!(parse("<@UBOT> channels"), Some(Cmd::Channels(false)));
+        for t in ["channel -a", "<@UBOT> channel -a", "channels -a", "`channel -a`", "channel --all"] {
+            assert_eq!(parse(t), Some(Cmd::Channels(true)), "{t:?}");
+        }
+        for t in ["channel -b", "channel -a please", "channel の一覧を見せて"] {
+            assert_eq!(parse(t), None, "{t:?}");
+        }
     }
 
     /// Threshold crossing, and choosing when to lift the gate.

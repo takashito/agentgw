@@ -277,6 +277,7 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 | 📂 | `pwd` · `cd <machine>:<path>` | Where this thread works · move **this thread** there |
 | 🧭 | `route` · `route <machine>:<path>` | Which machine handles each channel · set **this channel's** (or this DM's) machine and folder |
 | 🖥️ | `machines` · `rename-machine <old> <new>` | Every machine, its link and version · rename a connected machine |
+| 📋 | `channel` · `channel -a` | Every channel with its machine, folder, account and running sessions · archived channels too, marked as archived |
 | ⬆️ | `update [version]` | Install the latest release on the gateway, then each machine in turn |
 | ⏰ | `schedules [label]` | List the [scheduled tasks](#scheduled-tasks) |
 | 🔥 | `warm on\|off` | Keep an agent started ahead of time for this channel |

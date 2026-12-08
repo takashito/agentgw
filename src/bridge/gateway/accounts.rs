@@ -103,6 +103,8 @@ pub struct ChannelUse {
     pub topic: String,
     /// Its name in Slack, without `#`. Empty when not read.
     pub name: String,
+    /// Archived in Slack. Left out of `channel`, and marked in `channel -a`.
+    pub archived: bool,
 }
 
 /// The answer to `channel` (Slack mrkdwn, one post): every channel on a line of its own, under a
@@ -111,10 +113,13 @@ pub struct ChannelUse {
 /// it, `account: *personal* / *2* sessions` — the account only when it is not `default`, the
 /// sessions only when some run. An offline machine says so on its own line. `home` is the
 /// gateway's own home folder, shown as `~`.
+/// Archived channels are left out unless `all` (`channel -a`), which marks them `(Archived)`.
 /// No table: Slack's table block folds every row past the eighth, and a code block loses the links.
-pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>) -> String {
+pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>, all: bool) -> String {
+    let all_uses = uses.len();
+    let uses: Vec<&ChannelUse> = uses.iter().filter(|u| all || !u.archived).collect();
     let mut machines: Vec<&str> = Vec::new();
-    for u in uses {
+    for u in &uses {
         if !machines.contains(&u.machine.as_str()) {
             machines.push(&u.machine);
         }
@@ -123,7 +128,7 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>) -> 
     // No heading line ("Channels — 21 …"): the Owner had it taken out (2026-12-07)
     let mut out: Vec<String> = Vec::new();
     for machine in machines {
-        let mut here: Vec<&ChannelUse> = uses.iter().filter(|u| u.machine == machine).collect();
+        let mut here: Vec<&ChannelUse> = uses.iter().copied().filter(|u| u.machine == machine).collect();
         here.sort_by_key(|u| if u.name.is_empty() { u.channel.clone() } else { u.name.clone() });
         let count = here.len();
         let online = here.iter().all(|u| u.online);
@@ -157,7 +162,12 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>) -> 
                 Some(k) => tail.push(format!("*{k}* sessions")),
                 None => tail.push("sessions: *unknown*".to_string()),
             }
-            let mut line = format!("• {}　{folder}", super::place_name(&u.channel));
+            let mut line = format!("• {}", super::place_name(&u.channel));
+            if u.archived {
+                line.push(' ');
+                line.push_str(&crate::t!("(Archived)", "(アーカイブ済み)"));
+            }
+            line.push_str(&format!("　{folder}"));
             if !tail.is_empty() {
                 line.push_str("    ");
                 line.push_str(&tail.join(" / "));
@@ -167,7 +177,14 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>) -> 
     }
     if out.is_empty() {
         // Slack refuses an empty post
-        return crate::t!("No channels yet.", "チャンネルはまだありません。");
+        return if uses.len() < all_uses {
+            crate::t!(
+                "Every channel is archived. `channel -a` shows them.",
+                "どのチャンネルもアーカイブ済みです。`channel -a` で出せます。"
+            )
+        } else {
+            crate::t!("No channels yet.", "チャンネルはまだありません。")
+        };
     }
     out.join("\n")
 }
@@ -263,6 +280,7 @@ pub fn channel_uses(
                 purpose: String::new(),
                 topic: String::new(),
                 name: String::new(),
+                archived: false,
             }
         })
         .collect()
@@ -372,6 +390,19 @@ impl Fleet {
                 u.topic = r.topic.clone();
                 u.name = r.name.clone();
             }
+        }
+        // The bot's channel list leaves archived channels out, so a channel kept only by its route
+        // may be archived: ask Slack about each of those (a DM is never archived)
+        let mut asking = tokio::task::JoinSet::new();
+        for (i, u) in uses.iter().enumerate() {
+            if in_slack.contains(&u.channel) || crate::chat::slack::SlackId::is_dm(&u.channel) {
+                continue;
+            }
+            let (api, ch) = (self.api.clone(), u.channel.clone());
+            asking.spawn(async move { (i, api.channel_archived(&ch).await) });
+        }
+        while let Some(Ok((i, archived))) = asking.join_next().await {
+            uses[i].archived = archived == Some(true);
         }
         uses
     }
@@ -494,16 +525,47 @@ mod tests {
                     running_on: Default::default(),
                     purpose: String::new(),
                     topic: String::new(),
+                    archived: false,
                     channel: id,
                     machine,
                 }
             })
             .collect();
         for (lang, file) in [(crate::i18n::Lang::Ja, "channels-ja.txt"), (crate::i18n::Lang::En, "channels-en.txt")] {
-            let text = crate::i18n::with(lang, || channels_list(&uses, "dock", Some(&home)));
+            let text = crate::i18n::with(lang, || channels_list(&uses, "dock", Some(&home), false));
             std::fs::write(root.join(file), &text).unwrap();
             println!("{text}\n");
         }
+    }
+
+    /// An archived channel: out of `channel`, and marked in `channel -a` — in the thread's language.
+    #[test]
+    fn archived_channels_show_only_with_a_and_are_marked() {
+        let u = |ch: &str, name: &str, archived: bool| ChannelUse {
+            channel: ch.into(),
+            name: name.into(),
+            machine: "dock".into(),
+            online: true,
+            folder: Some(format!("/home/alice/{name}")),
+            account: "default".into(),
+            account_from: None,
+            active: Some(0),
+            running_on: Default::default(),
+            purpose: String::new(),
+            topic: String::new(),
+            archived,
+        };
+        let uses = vec![u("C1", "app", false), u("C2", "old", true)];
+        let ja = |all| crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock", Some("/home/alice"), all));
+        let en = |all| crate::i18n::with(crate::i18n::Lang::En, || channels_list(&uses, "dock", Some("/home/alice"), all));
+        assert_eq!(ja(false), "*dock*　1\n• <#C1>　`~/app`");
+        assert_eq!(en(false), ja(false));
+        assert_eq!(ja(true), "*dock*　2\n• <#C1>　`~/app`\n• <#C2> (アーカイブ済み)　`~/old`");
+        assert_eq!(en(true), "*dock*　2\n• <#C1>　`~/app`\n• <#C2> (Archived)　`~/old`");
+        // A machine whose channels are all archived drops out of the plain list
+        let only_old = vec![u("C2", "old", true)];
+        let plain = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&only_old, "dock", None, false));
+        assert_eq!(plain, "Every channel is archived. `channel -a` shows them.");
     }
 
     /// `channel`: under each machine (the gateway first), by channel name.
@@ -521,6 +583,7 @@ mod tests {
             running_on: Default::default(),
             purpose: String::new(),
             topic: String::new(),
+            archived: false,
         };
         let mut own = u("C5", "agentgw", "dock", true, Some(2), None);
         own.account = "personal".into();
@@ -534,7 +597,7 @@ mod tests {
             own,
             quiet,
         ];
-        let ja = crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock", Some("/home/alice")));
+        let ja = crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock", Some("/home/alice"), false));
         assert_eq!(
             ja,
             "*dock*　4\n\
@@ -552,7 +615,7 @@ mod tests {
         // The Owner's own line (23:53 JST), character for character
         assert!(ja.contains("• <#C5>　`~/agentgw`    account: *personal* / *2* sessions\n"), "{ja}");
         // An English thread: only the offline mark changes
-        let en = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&uses, "dock", Some("/home/alice")));
+        let en = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&uses, "dock", Some("/home/alice"), false));
         assert_eq!(en.replacen(":red_circle: offline", ":red_circle: オフライン", 1), ja);
         // No heading line above the first machine (the Owner, 2026-12-07)
         assert!(ja.starts_with("*dock*　4\n"), "{ja}");

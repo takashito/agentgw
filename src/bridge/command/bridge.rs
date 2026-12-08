@@ -1036,7 +1036,7 @@ pub(in crate::bridge) fn help(machines: bool, agent: &dyn crate::agent::Agent) -
         vec![
             ("status", crate::t!("version, memory, connected gateway, sessions running on this machine", "版・メモリ・つながっているゲートウェイ・このマシンの上で動いているセッション")),
             ("machines", crate::t!("the gateway and every machine, with where each can be reached", "ゲートウェイと各マシン、それぞれの居場所")),
-            ("channel", crate::t!("every channel with its machine, folder, account and running sessions", "全部のチャンネルと、それぞれのマシン・フォルダ・アカウント・動いているセッションの数")),
+            ("channel [-a]", crate::t!("every channel with its machine, folder, account and running sessions (`-a` adds archived channels)", "全部のチャンネルと、それぞれのマシン・フォルダ・アカウント・動いているセッションの数(`-a` でアーカイブしたチャンネルも出す)")),
             ("rename-machine <old> <new>", crate::t!("give a machine a new name (it has to be connected)", "マシンの名前を変える(つながっているマシンだけ)")),
             ("restart", crate::t!("restart agentgw (picks up a new version)", "agentgw を再起動する(新しい版を読み込む)")),
             ("update [version]", crate::t!("the latest release on the gateway, then on each machine in turn", "最新の release をゲートウェイに、次に各マシンへ1台ずつ入れる")),

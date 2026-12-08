@@ -530,6 +530,8 @@ pub trait Chat: Send + Sync + 'static {
     async fn channel_display_name(&self, channel: &str) -> Option<String>;
     /// A channel's (name, topic, purpose), for agents choosing where to ask.
     async fn channel_info(&self, channel: &str) -> Result<(String, String, String), String>;
+    /// Whether a channel is archived. `None` = could not tell (no such channel, or the read failed).
+    async fn channel_archived(&self, channel: &str) -> Option<bool>;
     /// Replace a channel's topic (`conversations.setTopic`). An empty string clears it.
     async fn set_channel_topic(&self, channel: &str, topic: &str) -> Result<(), String>;
     /// Replace a channel's purpose, Slack's "description" (`conversations.setPurpose`). An empty string clears it.
@@ -669,6 +671,8 @@ pub mod fake {
         pub set_info: Mutex<std::collections::HashMap<String, (Option<String>, Option<String>)>>,
         /// Channels `channel_gone` says are gone.
         pub gone: Vec<String>,
+        /// Channels `channel_archived` says are archived.
+        pub archived: Vec<String>,
         /// Thread roots `thread_root_gone` says were deleted.
         pub gone_roots: Vec<String>,
         /// The workspace's members, for `user_brief` and `find_users`.
@@ -877,6 +881,9 @@ pub mod fake {
                 topic.unwrap_or_else(|| format!("topic of {c}")),
                 purpose.unwrap_or_else(|| format!("purpose of {c}")),
             ))
+        }
+        async fn channel_archived(&self, c: &str) -> Option<bool> {
+            Some(self.archived.iter().any(|a| a == c))
         }
         async fn set_channel_topic(&self, c: &str, topic: &str) -> Result<(), String> {
             self.record(format!("set_topic {c} {topic}"))?;

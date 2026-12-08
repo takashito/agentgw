@@ -170,6 +170,9 @@ impl Chat for Quiet {
         }
         self.inner.channel_info(channel).await
     }
+    async fn channel_archived(&self, channel: &str) -> Option<bool> {
+        self.inner.channel_archived(channel).await
+    }
     async fn set_channel_topic(&self, channel: &str, topic: &str) -> Result<(), String> {
         self.inner.set_channel_topic(channel, topic).await
     }

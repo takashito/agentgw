@@ -301,7 +301,13 @@ pub mod link {
         /// `channel`, asked from a machine: the gateway posts every channel's line there. **Not named
         /// `channels`** — that is the old name of [`LinkFrame::Routes`], still read as it.
         #[serde(rename = "channel_list")]
-        ChannelList { channel: String, thread_ts: String },
+        ChannelList {
+            channel: String,
+            thread_ts: String,
+            /// `channel -a`: archived channels too, marked as such.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            all: bool,
+        },
         /// `schedules`, asked from a machine: the gateway posts the list there.
         Schedules {
             channel: String,
@@ -4629,7 +4635,7 @@ impl Fleet {
             F::ProjectSet { channel, thread_ts, .. }
             | F::Routes { channel, thread_ts }
             | F::Machines { channel, thread_ts }
-            | F::ChannelList { channel, thread_ts }
+            | F::ChannelList { channel, thread_ts, .. }
             | F::Schedules { channel, thread_ts, .. }
             | F::SetHome { channel, thread_ts }
             | F::PwdOn { channel, thread_ts, .. }
@@ -4701,10 +4707,10 @@ impl Fleet {
                     rlog("error", &format!("could not post to {channel}: {e}"));
                 }
             }
-            link::LinkFrame::ChannelList { channel, thread_ts } => {
+            link::LinkFrame::ChannelList { channel, thread_ts, all } => {
                 let uses = self.read_channel_uses().await;
                 let home = std::env::var("HOME").ok();
-                let text = accounts::channels_list(&uses, &self.self_id, home.as_deref());
+                let text = accounts::channels_list(&uses, &self.self_id, home.as_deref(), all);
                 // mrkdwn: `<#C…>` becomes the channel's link, and the many links don't unfurl
                 if let Err(e) = self.api.post_message_no_unfurl(&channel, &text, Some(&thread_ts)).await {
                     rlog("error", &format!("could not post the channel list to {channel}: {e}"));

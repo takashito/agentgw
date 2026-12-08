@@ -1460,6 +1460,10 @@ impl crate::chat::Chat for Api {
         let s = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
         Ok((s(&c["name"]), s(&c["topic"]["value"]), s(&c["purpose"]["value"])))
     }
+    async fn channel_archived(&self, channel: &str) -> Option<bool> {
+        let c = self.get_json("conversations.info", &[("channel", channel)]).await.ok()?;
+        c["channel"]["is_archived"].as_bool()
+    }
     async fn set_channel_topic(&self, channel: &str, topic: &str) -> Result<(), String> {
         let req = SlackApiConversationsSetTopicRequest::new(channel.into(), topic.to_string());
         self.client.open_session(&self.token).conversations_set_topic(&req).await.map(|_| ()).map_err(|e| e.to_string())
