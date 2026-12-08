@@ -316,7 +316,9 @@ impl<'a> Pane<'a> {
                 // **Not always last on its line.** A tool's permission screen goes on after it
                 // (`Esc to cancel · Tab to amend`): read as no modal, it sat unanswered on a real
                 // machine after its Slack prompt timed out, and nobody was told
-                (t.ends_with(CANCEL_HINT) || t.contains(&format!("{CANCEL_HINT} \u{b7} ")))
+                [CANCEL_HINT, EXIT_HINT]
+                    .iter()
+                    .any(|h| t.ends_with(h) || t.contains(&format!("{h} \u{b7} ")))
                     // **Our own notice quotes a footer** ("the agent is waiting on a dialog
                     // (… · Esc to cancel · …)"), and that notice is relayed to other agents. Typed
                     // into a worker's box it was read as a modal: the envelope's lines went to
@@ -937,6 +939,15 @@ fn parse_percent_line(line: &str) -> Option<u32> {
 /// The words every cancel hint ends with.
 const CANCEL_HINT: &str = "esc to cancel";
 
+/// The hint of a modal whose Esc ends Claude Code instead of backing out (the screen saying a
+/// conversation was started on another account). It is a modal all the same: read as none,
+/// a resumed agent sat in front of it with its messages queued and nobody told.
+const EXIT_HINT: &str = "esc to exit";
+
+/// How long a line of rule characters has to be to count as a modal's top edge. Short ones
+/// (`---`, `—`) are text.
+const MODAL_TOP_RULE_MIN: usize = 10;
+
 /// Words of our own "waiting on a dialog" notice (see `Claude::not_accepting_keys`), which
 /// quotes the footer it saw.
 const OWN_NOTICE: &str = "waiting on a dialog";
@@ -988,13 +999,16 @@ const DIALOG_TITLE_CAP: usize = 300;
 /// directories are blocked" says nothing of *which* folder (2026-12-06: the Owner could not judge
 /// one). Only the lines below the modal's top rule count: above it is the conversation.
 fn dialog_head(head: &[&str], footer: &str) -> (String, Vec<String>) {
-    let modal = head
+    let rule = head
         .iter()
+        // **Any long rule, not only `─`.** The account screens draw theirs with `▔`; read as
+        // no rule, the conversation above went into the thread as what the modal showed
         .rposition(|l| {
             let t = l.trim();
-            !t.is_empty() && t.chars().all(|c| c == '\u{2500}' || c == '\u{2501}')
-        })
-        .map_or(head, |i| &head[i + 1..]);
+            (!t.is_empty() && t.chars().all(|c| c == '\u{2500}' || c == '\u{2501}'))
+                || (is_rule(l) && t.chars().count() >= MODAL_TOP_RULE_MIN)
+        });
+    let modal = rule.map_or(head, |i| &head[i + 1..]);
     // **The title is looked for under the rule too.** A read block's screen asks no question,
     // and a `?` in the conversation above (a link's query) was taken for its title (2026-12-06)
     let paragraphs: Vec<Vec<String>> = modal
@@ -1021,7 +1035,18 @@ fn dialog_head(head: &[&str], footer: &str) -> (String, Vec<String>) {
         .enumerate()
         .rev()
         .find(|(i, p)| asks(*i, p))
-        .or_else(|| paragraphs.iter().enumerate().last())
+        // **A table of labels is not a heading.** With no question, the paragraph just above the
+        // rows stands in; on the account screen that is "Started as … / Logged in as …", which
+        // made the first of them the title (2026-12-08). The paragraph before it is the heading
+        .or_else(|| {
+            let mut it = paragraphs.iter().enumerate().rev();
+            let last = it.next()?;
+            if last.1.iter().all(|l| is_label_row(l)) {
+                it.next().or(Some(last))
+            } else {
+                Some(last)
+            }
+        })
         .map(|(i, p)| (asks(i, p), p));
     let title = match chosen {
         // **A question is joined, a heading is not.** The screen wraps a question over several
@@ -1067,6 +1092,11 @@ fn dialog_head(head: &[&str], footer: &str) -> (String, Vec<String>) {
     context.retain(|c| !c.is_empty() && *c != title);
     let context = context.into_iter().map(cap).collect();
     (cap(title), context)
+}
+
+/// `Logged in as  alice@example.com`: a label, two or more spaces, then its value.
+fn is_label_row(line: &str) -> bool {
+    line.trim().split_once("  ").is_some_and(|(label, value)| !label.is_empty() && !value.trim().is_empty())
 }
 
 /// A multi-choice row's box, ticked or not (`[ ] Alpha`, `[\u{2714}] Bravo`), is not part of its
@@ -1650,6 +1680,55 @@ the full history gets re-read on your next message.
         assert!(d.options.iter().all(|o| !o.contains("  ")), "{:?}", d.options);
         assert_eq!(d.selected, 5, "the cursor is on the sixth row");
         assert_eq!(d.footer, "Enter to set as default \u{b7} s to use this session only \u{b7} Esc to cancel");
+    }
+
+    /// A resumed conversation that was started on another account (Claude Code, 2026-12-08).
+    /// The conversation above the rule is made up; the screen is as captured.
+    pub const OTHER_ACCOUNT_SCREEN: &str = "\u{25cf} Nothing changed since the last list.\n  One task is left, due on 12/10.\n\
+        \u{273b} Baked for 9s \u{b7} done 1:33 AM\n\n\
+        \u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\n\
+        \x20 This session belongs to another account\n\n\
+        \x20 Started as    another account\n\
+        \x20 Logged in as  alice@example.com (Example Inc)\n\n\
+        \x20   Exit Claude Code\n\
+        \x20   Change login\n\
+        \x20 \u{276f} Copy to alice@example.com (Example Inc) and continue\n\n\n\
+        \x20 Enter to confirm \u{b7} Esc to exit\n\n\n\n";
+
+    /// The confirmation after "Copy to … and continue" (same day, same window).
+    pub const COPY_SESSION_SCREEN: &str = "\u{25cf} Nothing changed since the last list.\n  It is waiting for the Owner.\n\
+        \u{273b} Crunched for 7s \u{b7} done 1:27 AM\n\
+        \u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\u{2594}\n\
+        \x20 Copy this session to alice@example.com (Example Inc)?\n\n\
+        \x20 Continuing this conversation in a new account shares its history, including the files that Claude read, with that account. Its organization's\n\
+        \x20 admins may be able to read it.\n\n\
+        \x20   Continue\n\
+        \x20 \u{276f} Go Back\n\n\n\
+        \x20 Enter to confirm \u{b7} Esc to cancel\n";
+
+    #[test]
+    fn the_other_account_screen_is_a_modal_and_shows_only_its_own_lines() {
+        let d = Pane::new(OTHER_ACCOUNT_SCREEN).dialog().expect("a modal is up");
+        assert_eq!(d.title, "This session belongs to another account");
+        assert_eq!(
+            d.options,
+            ["Exit Claude Code", "Change login", "Copy to alice@example.com (Example Inc) and continue"]
+        );
+        assert_eq!(d.selected, 2);
+        assert_eq!(d.footer, "Enter to confirm \u{b7} Esc to exit");
+        // Nothing of the conversation above the rule
+        assert!(d.context.iter().all(|c| !c.contains("Nothing changed") && !c.contains("Baked")), "{:?}", d.context);
+        assert!(d.context.iter().any(|c| c.contains("Logged in as")), "{:?}", d.context);
+    }
+
+    #[test]
+    fn the_copy_session_screen_shows_only_its_own_lines() {
+        let d = Pane::new(COPY_SESSION_SCREEN).dialog().expect("a modal is up");
+        assert_eq!(d.title, "Copy this session to alice@example.com (Example Inc)?");
+        assert_eq!(d.options, ["Continue", "Go Back"]);
+        assert_eq!(d.selected, 1);
+        assert!(d.context.iter().all(|c| !c.contains("Nothing changed") && !c.contains("Crunched")), "{:?}", d.context);
+        assert_eq!(d.context.len(), 2, "{:?}", d.context);
     }
 
     #[test]

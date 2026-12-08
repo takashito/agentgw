@@ -351,11 +351,15 @@ impl Api {
                 b.into()
             })
             .collect();
-        buttons.push(
-            button(&crate::t!("Cancel (Esc)", "取り消す (Esc)"), "dlg-cancel")
-                .with_style(SlackBlockButtonStyle::Danger)
-                .into(),
-        );
+        // **No Esc button where Esc ends Claude Code** (the account screen's `Esc to exit`): it
+        // would read as backing out, and the screen already offers exiting as a row of its own
+        if !esc_exits(dialog) {
+            buttons.push(
+                button(&crate::t!("Cancel (Esc)", "取り消す (Esc)"), "dlg-cancel")
+                    .with_style(SlackBlockButtonStyle::Danger)
+                    .into(),
+            );
+        }
         let mut blocks: Vec<SlackBlock> = vec![
             // **A markdown block, not a section.** A section is for text with a control
             // beside it, and it folds behind "Show more" unless told otherwise -- useful where
@@ -2561,14 +2565,86 @@ pub(crate) fn perm_prompt_body(tool: &str, input: &serde_json::Value) -> String 
 ///
 /// **The rows stay after the answer.** Replacing the whole post with "\u{2705} <label>" left the
 /// thread unable to say later what the question had been, or what else had been on offer.
+/// Esc on this modal ends Claude Code rather than backing out of the modal.
+fn esc_exits(d: &crate::agent::Dialog) -> bool {
+    d.footer.to_ascii_lowercase().contains("esc to exit")
+}
+
+/// What the account screens are asking, said in plain words: a lead, and a line under each row
+/// saying what choosing it does.
+struct AccountNote {
+    lead: String,
+    rows: Vec<String>,
+}
+
+/// The two screens Claude Code shows when a conversation started on one account is resumed on
+/// another, said in plain words. Their own lines name neither what is being decided nor what
+/// copying does to the conversation, and the thread reading them is not looking at a terminal.
+/// `None` for any other screen.
+fn account_screen_note(d: &crate::agent::Dialog) -> Option<AccountNote> {
+    let row = |o: &str, pairs: &[(&str, String)]| {
+        pairs
+            .iter()
+            .find(|(start, _)| o.starts_with(start))
+            .map_or(String::new(), |(_, note)| note.clone())
+    };
+    if d.title.starts_with("This session belongs to another account") {
+        let account = d
+            .context
+            .iter()
+            .find_map(|c| c.strip_prefix("Logged in as"))
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty());
+        let lead = match &account {
+            Some(account) => crate::t!(
+                ":warning: This thread's conversation was started on another account, and Claude Code is signed in as {account} now. It stopped before reading the messages here. Choose how to go on:",
+                ":warning: このスレッドの会話は別のアカウントで始めた物で、今の Claude Code は {account} でサインインしています。そのため、ここのメッセージを読む前に止まっています。どうするかを選んでください:"
+            ),
+            None => crate::t!(
+                ":warning: This thread's conversation was started on another account than the one Claude Code is signed in to now. It stopped before reading the messages here. Choose how to go on:",
+                ":warning: このスレッドの会話は、今 Claude Code がサインインしているのとは別のアカウントで始めた物です。そのため、ここのメッセージを読む前に止まっています。どうするかを選んでください:"
+            ),
+        };
+        let pairs = [
+            ("Exit", crate::t!("Close Claude Code without continuing the conversation.", "会話を続けずに、Claude Code を閉じます。")),
+            (
+                "Change login",
+                crate::t!("Sign in again as the account that started the conversation.", "会話を始めたアカウントでサインインし直します。"),
+            ),
+            (
+                "Copy to",
+                crate::t!(
+                    "Copy the conversation to the account signed in now, and continue. One more confirmation follows.",
+                    "会話を今のアカウントに写して続けます。この後に、もう一度確認が出ます。"
+                ),
+            ),
+        ];
+        let rows = d.options.iter().map(|o| row(o, &pairs)).collect();
+        return Some(AccountNote { lead, rows });
+    }
+    let account = d.title.strip_prefix("Copy this session to ")?.trim_end_matches('?').trim();
+    let lead = crate::t!(
+        ":warning: The last check before copying this thread's conversation to {account}. Copying hands its history, including the files Claude read, to that account, and that organization's admins may be able to read it.",
+        ":warning: このスレッドの会話を {account} に写す前の、最後の確認です。写すと、これまでの会話(Claude が読んだファイルを含む)がそのアカウントに渡り、その組織の管理者が読めることがあります。"
+    );
+    let pairs = [
+        ("Continue", crate::t!("Copy it and continue. The waiting messages are then read.", "写して続けます。待っているメッセージが読まれます。")),
+        ("Go Back", crate::t!("Back to the previous choice, without copying.", "写さずに、前の選択に戻ります。")),
+    ];
+    let rows = d.options.iter().map(|o| row(o, &pairs)).collect();
+    Some(AccountNote { lead, rows })
+}
+
 fn dialog_body(d: &crate::agent::Dialog, open: bool) -> String {
+    let account_note = account_screen_note(d);
     let rows: Vec<String> = d
         .options
         .iter()
         .enumerate()
         .map(|(i, o)| {
             let head = format!("**{}.** {o}", i + 1);
-            match d.details.get(i).filter(|x| !x.is_empty()) {
+            let note = account_note.as_ref().and_then(|n| n.rows.get(i)).filter(|x| !x.is_empty());
+            match note.or(d.details.get(i)).filter(|x| !x.is_empty()) {
                 // NBSP, because Slack eats an ordinary indent
                 Some(detail) => format!("{head}\n{}{detail}", "\u{a0}".repeat(6)),
                 None => head,
@@ -2578,6 +2654,8 @@ fn dialog_body(d: &crate::agent::Dialog, open: bool) -> String {
     let lead = match (open, d.asked) {
         // Settled: the post says so in its first line, so it needs no invitation
         (false, _) => String::new(),
+        // The account screens say what is being decided in their own words, below
+        (true, false) if account_note.is_some() => account_note.as_ref().map(|n| n.lead.clone()).unwrap_or_default(),
         // A question spends no line on an invitation -- the marker rides on the title below
         (true, true) => String::new(),
         (true, false) => crate::t!(
@@ -2598,7 +2676,9 @@ fn dialog_body(d: &crate::agent::Dialog, open: bool) -> String {
     // **Which call, and what for.** A title such as "Reads outside the working directories are
     // blocked" names no folder; the screen shows the command or path above it (2026-12-06: the
     // Owner could not judge one without it). Settled posts keep it too: they are the record
-    if !d.context.is_empty() {
+    // The account screens' lines are said in the note; listed again under "what it wants to
+    // do" they read as a command it was about to run
+    if !d.context.is_empty() && account_note.is_none() {
         let list: String = d.context.iter().map(|c| format!("\u{25e6} `{}` \n", c.replace('`', "'"))).collect();
         body.push_str(&crate::t!(
             "What it wants to do (as Claude Code's screen shows it):\n{list}",
@@ -2607,7 +2687,8 @@ fn dialog_body(d: &crate::agent::Dialog, open: bool) -> String {
     }
     body.push_str(&rows.join("\n"));
     // The hint is the screen's own; a question taken from the hook has none to show
-    if !d.footer.is_empty() && open {
+    // Not on the account screens: their keys (`Esc to exit`) mean nothing to someone pressing buttons
+    if !d.footer.is_empty() && open && account_note.is_none() {
         body.push_str(&format!("\n_{}_", d.footer));
     }
     body
@@ -3413,6 +3494,35 @@ mod tests {
         );
         let en = with(Lang::En, || super::dialog_body(&d, false));
         assert!(en.contains("What it wants to do (as Claude Code's screen shows it):"), "{en}");
+    }
+
+    /// The two account screens of a resumed conversation, read off copies of the real screens,
+    /// say what is being decided and leave out the conversation above them.
+    #[test]
+    fn the_account_screens_say_what_is_being_decided() {
+        use crate::agent::screen::{tests::{COPY_SESSION_SCREEN, OTHER_ACCOUNT_SCREEN}, Pane};
+        use crate::i18n::{with, Lang};
+        let first = Pane::new(OTHER_ACCOUNT_SCREEN).dialog().unwrap();
+        let ja = with(Lang::Ja, || super::dialog_body(&first, true));
+        eprintln!("--- ja 1 ---\n{ja}");
+        assert!(ja.starts_with(":warning: このスレッドの会話は別のアカウントで始めた物で、今の Claude Code は alice@example.com (Example Inc) でサインイン"), "{ja}");
+        assert!(ja.contains("**3.** Copy to alice@example.com (Example Inc) and continue\n\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}会話を今のアカウントに写して続けます。"), "{ja}");
+        assert!(!ja.contains("Esc to exit"), "{ja}");
+        assert!(!ja.contains("しようとしていること") && !ja.contains("Nothing changed"), "{ja}");
+        assert!(ja.contains("**3.** Copy to alice@example.com (Example Inc) and continue"), "{ja}");
+        assert!(super::esc_exits(&first));
+        let en = with(Lang::En, || super::dialog_body(&first, true));
+        eprintln!("--- en 1 ---\n{en}");
+        assert!(en.starts_with(":warning: This thread's conversation was started on another account, and Claude Code is signed in as alice@example.com (Example Inc) now."), "{en}");
+
+        let second = Pane::new(COPY_SESSION_SCREEN).dialog().unwrap();
+        let ja = with(Lang::Ja, || super::dialog_body(&second, true));
+        eprintln!("--- ja 2 ---\n{ja}");
+        assert!(ja.starts_with(":warning: このスレッドの会話を alice@example.com (Example Inc) に写す前の、最後の確認です。"), "{ja}");
+        assert!(!ja.contains("しようとしていること") && !ja.contains("Crunched"), "{ja}");
+        assert!(!super::esc_exits(&second));
+        let en = with(Lang::En, || super::dialog_body(&second, true));
+        eprintln!("--- en 2 ---\n{en}");
     }
 
     #[test]

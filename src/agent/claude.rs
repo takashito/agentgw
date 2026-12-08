@@ -1090,6 +1090,7 @@ impl Claude {
         // (cleared when another screen shows) and a cap on the presses in case one does not go away
         let mut onboarding_answered: Option<&'static str> = None;
         let mut onboarding_presses = 0;
+        let mut unknown_modal_reads = 0;
         while std::time::Instant::now() < deadline {
             // **Do not watch a window we cannot read.** If the window is gone (the agent exited), no screen to answer
             // will appear. Reading on would pile up one error line per round
@@ -1191,7 +1192,22 @@ impl Claude {
                         ctx.info("spawn", &format!("{w}: onboarding screen ({which}) — Enter (keeps the default)"));
                     }
                 }
-                SpawnScreen::None_ => {}
+                // **A modal this watch does not know is handed over at once.** It cannot answer
+                // one, and while it watches, the screen watch that asks the thread keeps off the
+                // window: a resumed agent sat in front of an account screen with its messages
+                // queued and nobody told (2026-12-08). Seen on two reads in a row, so a screen
+                // still being drawn is not taken for one
+                SpawnScreen::None_ if Pane::new(&pane).dialog().is_some() => {
+                    unknown_modal_reads += 1;
+                    if unknown_modal_reads >= 2 {
+                        ctx.info(
+                            "spawn",
+                            &format!("{w}: a screen this watch does not answer is up — ending the watch so the thread is asked"),
+                        );
+                        return if answered { SpawnOutcome::Answered } else { SpawnOutcome::NoScreen };
+                    }
+                }
+                SpawnScreen::None_ => unknown_modal_reads = 0,
             }
             tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
         }
@@ -3753,6 +3769,20 @@ mod tests {
             .await;
         assert_eq!(out, SpawnOutcome::Exited, "the caller is told the window went away");
         assert_eq!(captures.load(std::sync::atomic::Ordering::SeqCst), 1, "one failed read is enough");
+    }
+
+    /// A modal the watch does not know (the account screen of a resumed conversation) ends the
+    /// watch early, with no key pressed, so the screen watch can ask the thread.
+    #[tokio::test]
+    async fn an_unknown_modal_ends_the_watch_early_without_pressing_anything() {
+        let (keys, c) = claude_showing(vec![crate::agent::screen::tests::OTHER_ACCOUNT_SCREEN]);
+        let started = std::time::Instant::now();
+        let out = c
+            .watch_spawn_screens(&Window::of("1-1"), 60_000, 1, &LogCtx::default())
+            .await;
+        assert_eq!(out, SpawnOutcome::NoScreen);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(keys.lock().unwrap().is_empty(), "{:?}", keys.lock().unwrap());
     }
 
     #[tokio::test]
