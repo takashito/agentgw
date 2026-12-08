@@ -272,19 +272,22 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 | ✅ | `done` | Mark the thread done and end its agent |
 | 🗜️ | `compact` | Compact the context |
 | 🧠 | `model` · `effort` · `mode` | Show or switch the model, effort level or permission mode (`manual`, `plan`, `edit`, `auto`) |
-| 📊 | `context` · `usage` · `status` | Context usage · subscription usage · version and active threads |
+| 📊 | `context` (`ctx`) · `usage` (`usg`) · `status` | Context usage · subscription usage · version, memory and running sessions |
 | 💻 | `resume` | The command to continue this session in your own terminal |
-| 📂 | `pwd` · `cd <machine>:<path>` | Where this thread works · move **this thread** there |
-| 🧭 | `route` · `route <machine>:<path>` | Which machine handles each channel · set **this channel's** (or this DM's) machine and folder |
+| 📂 | `pwd` · `cd <path>` · `cd <machine>[:<path>]` | Where this thread works · move **this thread** to that folder · to that machine, conversation and all |
+| 🧭 | `route` · `route <path>` · `route <machine>[:<path>]` | Which machine handles each channel · set **this channel's** (or this DM's) folder · its machine and folder |
 | 🖥️ | `machines` · `rename-machine <old> <new>` | Every machine, its link and version · rename a connected machine |
 | 📋 | `channel` · `channel -a` | Channels that are not archived, with each one's machine, folder, account and running sessions · the same list with archived channels added, marked as archived |
 | ⬆️ | `update [version]` | Install the latest release on the gateway, then each machine in turn |
 | ⏰ | `schedules [label]` | List the [scheduled tasks](#scheduled-tasks) |
-| 🔥 | `warm on\|off` | Keep an agent started ahead of time for this channel |
+| 🔥 | `warm on\|off [#channel]` | Keep an agent started ahead of time for this channel (or the one named) |
 | 🔔 | `set-home` | Send notices (online, offline, errors) to this channel |
 | 🤖 | `allow-bot @bot` · `remove-bot @bot` | Let another bot's messages start work |
-| 🔑 | `login` · `logout` | Sign this machine's Claude Code in · sign it out and stop its agents |
-| 🔁 | `account-change` · `account-change ask-once\|ask-every\|ask-never` | Show or change whether you are asked before a conversation started on another Claude account is copied to the account signed in now: once per channel and account (the default), every time, or never. Applies to every channel |
+| 🔑 | `login [name]` · `logout [name]` | Sign in to a Claude account (`default` if no name; a new name adds an account) · sign it out and stop the conversations running on it |
+| 👤 | `account` · `account <name>` | List the accounts: email, sign-in, channels using each, usage · use that account for new conversations in this channel |
+| 🔁 | `account-change [ask-once\|ask-every\|ask-never]` | Show or set whether to ask before moving a conversation to another account |
+| 🔄 | `restart` | Restart agentgw (picks up a new version); running agents keep going |
+| ❓ | `help` · `?` | List the commands |
 
 <details>
 <summary>Details: exit and done, cd and route, update, new channels, account-change</summary>

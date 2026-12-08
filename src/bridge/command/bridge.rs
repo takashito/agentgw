@@ -1029,6 +1029,7 @@ pub(in crate::bridge) fn help(machines: bool, agent: &dyn crate::agent::Agent) -
     channels.push(("allow-bot <@bot>", crate::t!("let a bot's messages start work", "そのボットの投稿で作業を始められるようにする")));
     channels.push(("remove-bot <@bot>", crate::t!("stop letting that bot's messages through", "そのボットの投稿を通さないようにする")));
     channels.push(("set-home", crate::t!("send notices to this channel", "通知をこのチャンネルに出す")));
+    channels.push(("schedules [label]", crate::t!("list the scheduled tasks (or the ones with that label)", "定期タスクの一覧(ラベルを付けると、そのラベルの物だけ)")));
     section(&mut lines, crate::t!("Channels", "チャンネル"), channels);
     section(
         &mut lines,
