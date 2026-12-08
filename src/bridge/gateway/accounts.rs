@@ -490,6 +490,58 @@ mod tests {
     /// `target/channel-list-input.json` holds each channel's machine and folder; the gateway's own
     /// counts are taken here the way it takes them (its threads and one tmux window listing).
     /// Writes `target/channels-{ja,en}.txt`.
+    /// `channel` and `channel -a` from this machine's real routes, through the same functions the
+    /// gateway uses. Slack's side (the bot's channels, names, which are archived) is read beforehand
+    /// into `target/channel-list-slack.json`. Session counts: this machine's only, others as none.
+    #[test]
+    #[ignore]
+    fn prints_the_channel_list_with_archived() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let slack: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("channel-list-slack.json")).unwrap()).unwrap();
+        let strs = |v: &serde_json::Value| -> Vec<String> {
+            v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect()
+        };
+        let in_slack = strs(&slack["in_slack"]);
+        let archived = strs(&slack["archived"]);
+        let home = std::env::var("HOME").unwrap();
+        let dir = crate::state_dir::StateDir::at(std::path::Path::new(&home).join(".local/state/agentgw"));
+        let access = crate::bridge::state::Access::load(&dir);
+        let self_id = "dock";
+        let connected: Vec<String> = access.machines.keys().cloned().collect();
+        let threads = crate::bridge::state::Threads::load(&dir);
+        let tmux = crate::agent::tmux::Tmux::real();
+        let names: std::collections::HashSet<String> = tmux.rows().into_iter().map(|w| w.name).collect();
+        let alive = |sid: &str| names.contains(&crate::agent::SessionId::from(sid.to_string()).window_name());
+        let mut live = std::collections::HashMap::new();
+        live.insert(self_id.to_string(), live_counts(&threads, &alive));
+        for m in &connected {
+            live.insert(m.clone(), serde_json::json!({"channels": {}}));
+        }
+        let mut homes = std::collections::HashMap::new();
+        homes.insert(self_id.to_string(), home.clone());
+        let chosen: BTreeMap<String, String> =
+            serde_json::from_value(dir.read_json_or(FILE, serde_json::json!({}))["channels"].clone()).unwrap_or_default();
+        let effective: serde_json::Map<String, serde_json::Value> =
+            chosen.iter().map(|(k, v)| (k.clone(), serde_json::json!({"name": v}))).collect();
+        let mut uses = channel_uses(&access, &connected, self_id, &homes, &in_slack, &effective, &live);
+        for u in &mut uses {
+            u.name = slack["names"][&u.channel].as_str().unwrap_or_default().to_string();
+            u.archived = archived.contains(&u.channel);
+        }
+        for (lang, tag) in [(crate::i18n::Lang::Ja, "ja"), (crate::i18n::Lang::En, "en")] {
+            for all in [false, true] {
+                let text = crate::i18n::with(lang, || channels_list(&uses, self_id, Some(&home), all));
+                let file = format!("channel-list-{tag}{}.txt", if all { "-a" } else { "" });
+                std::fs::write(root.join(&file), &text).unwrap();
+            }
+            let agent = crate::agent::fake::FakeAgent::default();
+            let help = crate::i18n::with(lang, || crate::bridge::command::bridge::help(true, &agent));
+            let line = help.lines().find(|l| l.contains("channel [-a]")).unwrap_or_default().to_string();
+            std::fs::write(root.join(format!("channel-help-{tag}.txt")), line).unwrap();
+        }
+    }
+
     #[test]
     #[ignore]
     fn prints_the_channel_list() {
