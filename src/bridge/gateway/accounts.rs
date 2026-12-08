@@ -105,6 +105,11 @@ pub struct ChannelUse {
     pub name: String,
     /// Archived in Slack. Left out of `channel`, and marked in `channel -a`.
     pub archived: bool,
+    /// Deleted in Slack (`channel_not_found`). Left out of both lists.
+    pub gone: bool,
+    /// A private channel the Owner is not in: Slack shows its link to them as "private channel",
+    /// so the line adds its name.
+    pub hidden: bool,
 }
 
 /// The answer to `channel` (Slack mrkdwn, one post): every channel on a line of its own, under a
@@ -114,10 +119,12 @@ pub struct ChannelUse {
 /// sessions only when some run. An offline machine says so on its own line. `home` is the
 /// gateway's own home folder, shown as `~`.
 /// Archived channels are left out unless `all` (`channel -a`), which marks them `(Archived)`.
+/// Deleted channels are left out of both.
 /// No table: Slack's table block folds every row past the eighth, and a code block loses the links.
 pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>, all: bool) -> String {
+    let uses: Vec<&ChannelUse> = uses.iter().filter(|u| !u.gone).collect();
     let all_uses = uses.len();
-    let uses: Vec<&ChannelUse> = uses.iter().filter(|u| all || !u.archived).collect();
+    let uses: Vec<&ChannelUse> = uses.into_iter().filter(|u| all || !u.archived).collect();
     let mut machines: Vec<&str> = Vec::new();
     for u in &uses {
         if !machines.contains(&u.machine.as_str()) {
@@ -149,6 +156,7 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>, all
             };
             let mut tail: Vec<String> = Vec::new();
             if u.account != crate::accounts::DEFAULT {
+                // The item names stay English in every thread: the Owner's answer (2026-12-06)
                 tail.push(match &u.account_from {
                     Some(f) => format!("account: *{}* (from #{f})", u.account),
                     None => format!("account: *{}*", u.account),
@@ -163,6 +171,9 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>, all
                 None => tail.push("sessions: *unknown*".to_string()),
             }
             let mut line = format!("• {}", super::place_name(&u.channel));
+            if u.hidden && !u.name.is_empty() {
+                line.push_str(&format!(" #{}", u.name));
+            }
             if u.archived {
                 line.push(' ');
                 line.push_str(&crate::t!("(Archived)", "(アーカイブ済み)"));
@@ -281,6 +292,8 @@ pub fn channel_uses(
                 topic: String::new(),
                 name: String::new(),
                 archived: false,
+                gone: false,
+                hidden: false,
             }
         })
         .collect()
@@ -391,18 +404,48 @@ impl Fleet {
                 u.name = r.name.clone();
             }
         }
-        // The bot's channel list leaves archived channels out, so a channel kept only by its route
-        // may be archived: ask Slack about each of those (a DM is never archived)
+        uses
+    }
+
+    /// [`Self::read_channel_uses`] with each channel's state asked of Slack now, for `channel`.
+    /// Not for the topic rounds: that is a read per channel, and they run every minute.
+    pub(crate) async fn read_channel_list(self: &std::sync::Arc<Self>) -> Vec<ChannelUse> {
+        let mut uses = self.read_channel_uses().await;
+        // Ask Slack about every channel now: the bot's list leaves archived channels out, a channel
+        // kept only by its route may be archived or deleted, and the list above can be 10 minutes
+        // old. A private channel is also asked whether the Owner is in it (a DM is none of these)
+        let owner = self.owner();
         let mut asking = tokio::task::JoinSet::new();
         for (i, u) in uses.iter().enumerate() {
-            if in_slack.contains(&u.channel) || crate::chat::slack::SlackId::is_dm(&u.channel) {
+            if crate::chat::slack::SlackId::is_dm(&u.channel) {
                 continue;
             }
-            let (api, ch) = (self.api.clone(), u.channel.clone());
-            asking.spawn(async move { (i, api.channel_archived(&ch).await) });
+            let (api, ch, owner) = (self.api.clone(), u.channel.clone(), owner.clone());
+            asking.spawn(async move {
+                let state = api.channel_state(&ch).await;
+                let hidden = match (state, owner) {
+                    (crate::chat::ChannelState::Open { private: true }, Some(o)) => {
+                        api.channel_has_member(&ch, &o).await == Some(false)
+                    }
+                    _ => false,
+                };
+                (i, state, hidden)
+            });
         }
-        while let Some(Ok((i, archived))) = asking.join_next().await {
-            uses[i].archived = archived == Some(true);
+        let mut gone = 0;
+        while let Some(Ok((i, state, hidden))) = asking.join_next().await {
+            use crate::chat::ChannelState as S;
+            uses[i].archived = state == S::Archived;
+            uses[i].gone = state == S::Gone;
+            uses[i].hidden = hidden;
+            gone += usize::from(state == S::Gone);
+        }
+        // A deleted channel's route is dropped by the daily sweep; seen here, drop it now
+        if gone > 0 {
+            let fleet = self.clone();
+            tokio::spawn(async move {
+                fleet.drop_gone_channels().await;
+            });
         }
         uses
     }
@@ -492,7 +535,7 @@ mod tests {
     /// Writes `target/channels-{ja,en}.txt`.
     /// `channel` and `channel -a` from this machine's real routes, through the same functions the
     /// gateway uses. Slack's side (the bot's channels, names, which are archived) is read beforehand
-    /// into `target/channel-list-slack.json`. Session counts: this machine's only, others as none.
+    /// into `target/channel-list-slack.json` (`in_slack`, `names`, `archived`, `gone`, `hidden`). Session counts: this machine's only, others as none.
     #[test]
     #[ignore]
     fn prints_the_channel_list_with_archived() {
@@ -504,6 +547,8 @@ mod tests {
         };
         let in_slack = strs(&slack["in_slack"]);
         let archived = strs(&slack["archived"]);
+        let gone = strs(&slack["gone"]);
+        let hidden = strs(&slack["hidden"]);
         let home = std::env::var("HOME").unwrap();
         let dir = crate::state_dir::StateDir::at(std::path::Path::new(&home).join(".local/state/agentgw"));
         let access = crate::bridge::state::Access::load(&dir);
@@ -528,6 +573,8 @@ mod tests {
         for u in &mut uses {
             u.name = slack["names"][&u.channel].as_str().unwrap_or_default().to_string();
             u.archived = archived.contains(&u.channel);
+            u.gone = gone.contains(&u.channel);
+            u.hidden = hidden.contains(&u.channel);
         }
         for (lang, tag) in [(crate::i18n::Lang::Ja, "ja"), (crate::i18n::Lang::En, "en")] {
             for all in [false, true] {
@@ -578,6 +625,8 @@ mod tests {
                     purpose: String::new(),
                     topic: String::new(),
                     archived: false,
+                gone: false,
+                hidden: false,
                     channel: id,
                     machine,
                 }
@@ -606,6 +655,8 @@ mod tests {
             purpose: String::new(),
             topic: String::new(),
             archived,
+            gone: false,
+            hidden: false,
         };
         let uses = vec![u("C1", "app", false), u("C2", "old", true)];
         let ja = |all| crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock", Some("/home/alice"), all));
@@ -618,6 +669,36 @@ mod tests {
         let only_old = vec![u("C2", "old", true)];
         let plain = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&only_old, "dock", None, false));
         assert_eq!(plain, "Every channel is archived. `channel -a` shows them.");
+    }
+
+    /// A deleted channel is in neither list; a private channel the Owner is not in shows its name.
+    #[test]
+    fn deleted_channels_are_left_out_and_hidden_ones_named() {
+        let u = |ch: &str, name: &str| ChannelUse {
+            channel: ch.into(),
+            name: name.into(),
+            machine: "dock".into(),
+            online: true,
+            folder: Some(format!("/home/alice/{name}")),
+            account: "default".into(),
+            account_from: None,
+            active: Some(0),
+            running_on: Default::default(),
+            purpose: String::new(),
+            topic: String::new(),
+            archived: false,
+            gone: false,
+            hidden: false,
+        };
+        let mut gone = u("C2", "old-test");
+        gone.gone = true;
+        let mut hidden = u("C3", "secret");
+        hidden.hidden = true;
+        let uses = vec![u("C1", "app"), gone, hidden];
+        for all in [false, true] {
+            let text = crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock", Some("/home/alice"), all));
+            assert_eq!(text, "*dock*　2\n• <#C1>　`~/app`\n• <#C3> #secret　`~/secret`", "all={all}");
+        }
     }
 
     /// `channel`: under each machine (the gateway first), by channel name.
@@ -636,6 +717,8 @@ mod tests {
             purpose: String::new(),
             topic: String::new(),
             archived: false,
+                gone: false,
+                hidden: false,
         };
         let mut own = u("C5", "agentgw", "dock", true, Some(2), None);
         own.account = "personal".into();

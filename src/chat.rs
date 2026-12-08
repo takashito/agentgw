@@ -440,6 +440,17 @@ impl Presence {
     }
 }
 
+/// What Slack says a channel is now ([`Chat::channel_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelState {
+    Open { private: bool },
+    Archived,
+    /// Deleted: Slack answers `channel_not_found`.
+    Gone,
+    /// The read failed (network, token): says nothing about the channel.
+    Unknown,
+}
+
 #[async_trait]
 pub trait Chat: Send + Sync + 'static {
     async fn post_message(
@@ -530,8 +541,10 @@ pub trait Chat: Send + Sync + 'static {
     async fn channel_display_name(&self, channel: &str) -> Option<String>;
     /// A channel's (name, topic, purpose), for agents choosing where to ask.
     async fn channel_info(&self, channel: &str) -> Result<(String, String, String), String>;
-    /// Whether a channel is archived. `None` = could not tell (no such channel, or the read failed).
-    async fn channel_archived(&self, channel: &str) -> Option<bool>;
+    /// What Slack says a channel is now: open (and whether private), archived, or gone (deleted).
+    async fn channel_state(&self, channel: &str) -> ChannelState;
+    /// Whether `user` is in the channel. `None` = could not tell.
+    async fn channel_has_member(&self, channel: &str, user: &str) -> Option<bool>;
     /// Replace a channel's topic (`conversations.setTopic`). An empty string clears it.
     async fn set_channel_topic(&self, channel: &str, topic: &str) -> Result<(), String>;
     /// Replace a channel's purpose, Slack's "description" (`conversations.setPurpose`). An empty string clears it.
@@ -671,8 +684,12 @@ pub mod fake {
         pub set_info: Mutex<std::collections::HashMap<String, (Option<String>, Option<String>)>>,
         /// Channels `channel_gone` says are gone.
         pub gone: Vec<String>,
-        /// Channels `channel_archived` says are archived.
+        /// Channels `channel_state` says are archived.
         pub archived: Vec<String>,
+        /// Channels `channel_state` says are private.
+        pub private: Vec<String>,
+        /// Channels `channel_has_member` says nobody but the bot is in.
+        pub no_members: Vec<String>,
         /// Thread roots `thread_root_gone` says were deleted.
         pub gone_roots: Vec<String>,
         /// The workspace's members, for `user_brief` and `find_users`.
@@ -882,8 +899,17 @@ pub mod fake {
                 purpose.unwrap_or_else(|| format!("purpose of {c}")),
             ))
         }
-        async fn channel_archived(&self, c: &str) -> Option<bool> {
-            Some(self.archived.iter().any(|a| a == c))
+        async fn channel_state(&self, c: &str) -> super::ChannelState {
+            if self.gone.iter().any(|g| g == c) {
+                super::ChannelState::Gone
+            } else if self.archived.iter().any(|a| a == c) {
+                super::ChannelState::Archived
+            } else {
+                super::ChannelState::Open { private: self.private.iter().any(|p| p == c) }
+            }
+        }
+        async fn channel_has_member(&self, c: &str, _user: &str) -> Option<bool> {
+            Some(!self.no_members.iter().any(|n| n == c))
         }
         async fn set_channel_topic(&self, c: &str, topic: &str) -> Result<(), String> {
             self.record(format!("set_topic {c} {topic}"))?;

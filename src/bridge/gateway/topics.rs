@@ -312,8 +312,8 @@ impl Fleet {
             return;
         }
         let mut changed = false;
-        // An archived channel's topic can't be written
-        for u in self.read_channel_uses().await.iter().filter(|u| !u.archived && which.wants(&u.channel)) {
+        // An archived or deleted channel's topic can't be written
+        for u in self.read_channel_uses().await.iter().filter(|u| !u.archived && !u.gone && which.wants(&u.channel)) {
             let channel = u.channel.as_str();
             let e = book.channels.entry(channel.to_string()).or_default();
             // First sight: what is there now. Our own line from before a restart counts as written
@@ -409,6 +409,8 @@ mod tests {
             topic: String::new(),
             name: String::new(),
             archived: false,
+            gone: false,
+            hidden: false,
             active,
             running_on: Default::default(),
         }

@@ -4708,7 +4708,7 @@ impl Fleet {
                 }
             }
             link::LinkFrame::ChannelList { channel, thread_ts, all } => {
-                let uses = self.read_channel_uses().await;
+                let uses = self.read_channel_list().await;
                 let home = std::env::var("HOME").ok();
                 let text = accounts::channels_list(&uses, &self.self_id, home.as_deref(), all);
                 // mrkdwn: `<#C…>` becomes the channel's link, and the many links don't unfurl
@@ -10245,7 +10245,7 @@ mod tests {
         a_fleet_with(dir, Arc::new(crate::chat::fake::FakeChat::default()))
     }
 
-    fn a_fleet_with(
+    pub(super) fn a_fleet_with(
         dir: StateDir,
         api: Arc<crate::chat::fake::FakeChat>,
     ) -> (Arc<Fleet>, tokio::sync::mpsc::Receiver<InboundMsg>) {
@@ -15269,6 +15269,41 @@ mod ask_tests {
         r.fleet.set_account("C1", "acc-jp").await.unwrap();
         let got = r.fleet.read_accounts().await.unwrap();
         assert_eq!((got["channels"]["C2"]["name"].as_str(), got["channels"]["C2"]["from"].as_str()), (Some("acc-jp"), Some("C1")), "{got}");
+    }
+
+    /// `channel`: the state of each channel is asked of Slack now; a deleted one's route is dropped,
+    /// an archived one's kept, and a private channel the Owner is not in is marked to be named.
+    #[tokio::test]
+    async fn the_channel_list_asks_slack_and_drops_a_deleted_route() {
+        let dir = StateDir::at(std::env::temp_dir().join(format!("relay-chlist-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        let mut access = Access::load(&dir);
+        access.owner = "U_OWNER".into();
+        for ch in ["CGONE", "COLD", "CPRIV", "COK"] {
+            access.routes.entry(ch.into()).or_default();
+        }
+        access.save(&dir).unwrap();
+        let mut api = crate::chat::fake::FakeChat::default();
+        api.gone = vec!["CGONE".into()];
+        api.archived = vec!["COLD".into()];
+        api.private = vec!["CPRIV".into()];
+        api.no_members = vec!["CPRIV".into()];
+        let api = Arc::new(api);
+        let (fleet, _rx) = super::tests::a_fleet_with(dir, api);
+        let uses = fleet.read_channel_list().await;
+        let of = |ch: &str| uses.iter().find(|u| u.channel == ch).unwrap_or_else(|| panic!("{ch} listed"));
+        assert!(of("CGONE").gone && !of("CGONE").archived);
+        assert!(of("COLD").archived && !of("COLD").gone);
+        assert!(of("CPRIV").hidden);
+        assert!(!of("COK").gone && !of("COK").archived && !of("COK").hidden);
+        for _ in 0..100 {
+            if !fleet.access().routes.contains_key("CGONE") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!fleet.access().routes.contains_key("CGONE"), "the deleted channel's route is dropped");
+        assert!(fleet.access().routes.contains_key("COLD"), "an archived channel keeps its route");
     }
 
     /// The list of which account each channel uses asks every connected machine what runs there.

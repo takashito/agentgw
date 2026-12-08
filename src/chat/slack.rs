@@ -1460,9 +1460,32 @@ impl crate::chat::Chat for Api {
         let s = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
         Ok((s(&c["name"]), s(&c["topic"]["value"]), s(&c["purpose"]["value"])))
     }
-    async fn channel_archived(&self, channel: &str) -> Option<bool> {
-        let c = self.get_json("conversations.info", &[("channel", channel)]).await.ok()?;
-        c["channel"]["is_archived"].as_bool()
+    async fn channel_state(&self, channel: &str) -> crate::chat::ChannelState {
+        use crate::chat::ChannelState as S;
+        match self.get_json("conversations.info", &[("channel", channel)]).await {
+            Ok(c) if c["channel"]["is_archived"].as_bool() == Some(true) => S::Archived,
+            Ok(c) => S::Open { private: c["channel"]["is_private"].as_bool() == Some(true) },
+            // Only this answer means deleted: any other error says nothing about the channel
+            Err(e) if e.contains("channel_not_found") => S::Gone,
+            Err(_) => S::Unknown,
+        }
+    }
+    async fn channel_has_member(&self, channel: &str, user: &str) -> Option<bool> {
+        let mut cursor = String::new();
+        loop {
+            let mut q = vec![("channel", channel), ("limit", "1000")];
+            if !cursor.is_empty() {
+                q.push(("cursor", cursor.as_str()));
+            }
+            let page = self.get_json("conversations.members", &q).await.ok()?;
+            if page["members"].as_array()?.iter().any(|m| m.as_str() == Some(user)) {
+                return Some(true);
+            }
+            cursor = page["response_metadata"]["next_cursor"].as_str().unwrap_or_default().to_string();
+            if cursor.is_empty() {
+                return Some(false);
+            }
+        }
     }
     async fn set_channel_topic(&self, channel: &str, topic: &str) -> Result<(), String> {
         let req = SlackApiConversationsSetTopicRequest::new(channel.into(), topic.to_string());
