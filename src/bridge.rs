@@ -5812,7 +5812,7 @@ mod tests {
         }
     }
 
-    /// `account-copy ask-once` (the default): the first copy in a channel is asked, with a line
+    /// `account-change ask-once` (the default): the first copy in a channel is asked, with a line
     /// saying what yes covers; the Owner's Continue is written down for that channel and account,
     /// and the next conversation going to the same account goes on without asking. One going to
     /// another account is asked again.
@@ -5893,7 +5893,7 @@ mod tests {
         assert!(taken.contains("went on without asking"), "{taken}");
     }
 
-    /// `account-copy ask-never`: nothing is asked, and the thread is told what happened.
+    /// `account-change ask-never`: nothing is asked, and the thread is told what happened.
     #[tokio::test]
     async fn the_account_copy_is_never_asked_when_set_so() {
         let (d, slack, agent, clock) = flow_deps("copy-never");
@@ -5912,7 +5912,7 @@ mod tests {
         eprintln!("--- never ---\n{line}");
     }
 
-    /// `account-copy ask-every`: asked every time, and the Owner's Continue is not written down.
+    /// `account-change ask-every`: asked every time, and the Owner's Continue is not written down.
     #[tokio::test]
     async fn the_account_copy_is_asked_every_time_when_set_so() {
         let (d, slack, agent, clock) = flow_deps("copy-every");

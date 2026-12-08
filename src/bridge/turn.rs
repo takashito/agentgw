@@ -1877,7 +1877,7 @@ impl Bridge {
             let window = self.workers.window_for(&session);
             let on_screen = screens.get(&session).cloned().flatten();
             // **The account screens of a resumed conversation are answered here when the setting
-            // lets them be** (`account-copy`): never asking, or asking once for a channel and account and
+            // lets them be** (`account-change`): never asking, or asking once for a channel and account and
             // the Owner has said yes in this one. A prompt already up in the thread is taken down,
             // so a channel's other threads go on the moment the Owner allows one (2026-12-08)
             if let Some(d) = on_screen.as_ref()
@@ -2730,7 +2730,7 @@ impl Bridge {
                     ),
                 );
                 // **The Owner said yes to copying: the channel's other threads go on without
-                // asking** (`account-copy ask-once`). Only the confirmation counts, and only
+                // asking** (`account-change ask-once`). Only the confirmation counts, and only
                 // the Owner's own press -- not an answer passed on by another Claude
                 if let Some((crate::agent::AccountScreen::CopyConfirm, row)) = p.dialog.account_copy_row()
                     && choice == Some(row)

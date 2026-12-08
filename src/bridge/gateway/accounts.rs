@@ -390,7 +390,7 @@ impl Fleet {
         self.write_copy_file(&v)
     }
 
-    /// `account-copy <setting>`.
+    /// `account-change <setting>`.
     pub(crate) async fn set_copy_mode(&self, mode: &str) -> Result<serde_json::Value, String> {
         let mode = crate::accounts::CopyMode::parse(mode).ok_or_else(|| format!("not a setting: {mode}"))?;
         let mut v = self.copy_file();
@@ -398,7 +398,7 @@ impl Fleet {
             v = serde_json::json!({});
         }
         v["mode"] = mode.as_str().into();
-        rlog("info", &format!("accounts: account-copy is now {}", mode.as_str()));
+        rlog("info", &format!("accounts: account-change is now {}", mode.as_str()));
         self.write_copy_file(&v)
     }
 

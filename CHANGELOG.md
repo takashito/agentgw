@@ -12,7 +12,7 @@ in [README.md](README.md#release-notes).
 - Each channel can use its own Claude account (`login <name>`, `logout <name>`, `account`).
 - `channel` lists the channels with their machine, folder, account and running conversations.
 - `route` can give a direct message conversation its own folder.
-- `account-copy` sets whether you are asked before a conversation moves to another Claude account.
+- `account-change` sets whether you are asked before a conversation moves to another Claude account.
 
 ### Changed
 - Permission prompts go to the Claude that made the request first; you are asked only for risky commands.

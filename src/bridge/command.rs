@@ -171,7 +171,7 @@ pub enum Cmd {
     /// `account` (list this machine's accounts) / `account <name>` (this channel's new
     /// conversations use it).
     Account(Option<String>),
-    /// `account-copy` / `account-copy <setting>`: whether a conversation started on another account
+    /// `account-change` / `account-change <setting>`: whether a conversation started on another account
     /// is copied to the one signed in now without asking
     AccountCopy(Option<crate::accounts::CopyMode>),
     Stop,
@@ -340,7 +340,7 @@ impl Cmd {
                 return Some(make(name.clone()));
             }
         }
-        if let Some(args) = msg.verb_names("account-copy") {
+        if let Some(args) = msg.verb_names("account-change") {
             match args.as_slice() {
                 [] => return Some(Cmd::AccountCopy(None)),
                 [v] if let Some(mode) = crate::accounts::CopyMode::parse(v) => return Some(Cmd::AccountCopy(Some(mode))),
@@ -375,7 +375,7 @@ impl Cmd {
             Cmd::Logout | Cmd::LogoutAs(_) => "logout",
             Cmd::LoginAs(_) => "login",
             Cmd::Account(_) => "account",
-            Cmd::AccountCopy(_) => "account-copy",
+            Cmd::AccountCopy(_) => "account-change",
             Cmd::Model(_) => "model",
             Cmd::Effort(_) => "effort",
             Cmd::Mode(_) => "mode",
@@ -972,7 +972,7 @@ impl Bridge {
             Cmd::AccountCopy(mode) => {
                 ctx.info(
                     "bridge",
-                    &format!("slack-events: account-copy {} command msg={} channel={} dm={dm}", mode.map_or("(show)", |m| m.as_str()), msg.ts, msg.channel),
+                    &format!("slack-events: account-change {} command msg={} channel={} dm={dm}", mode.map_or("(show)", |m| m.as_str()), msg.ts, msg.channel),
                 );
                 self.account_copy(&msg.channel, root_ts, mode).await;
             }
@@ -1271,10 +1271,10 @@ mod tests {
         assert_eq!(parse("logout"), Some(Cmd::Logout));
         assert_eq!(parse("account"), Some(Cmd::Account(None)));
         assert_eq!(parse("accounts"), Some(Cmd::Account(None)));
-        assert_eq!(parse("account-copy"), Some(Cmd::AccountCopy(None)));
-        assert_eq!(parse("account-copy ask-never"), Some(Cmd::AccountCopy(Some(crate::accounts::CopyMode::AskNever))));
-        assert_eq!(parse("account-copy ASK-EVERY"), Some(Cmd::AccountCopy(Some(crate::accounts::CopyMode::AskEvery))));
-        assert_ne!(parse("account-copy maybe"), Some(Cmd::AccountCopy(None)), "a value it does not know is not the command");
+        assert_eq!(parse("account-change"), Some(Cmd::AccountCopy(None)));
+        assert_eq!(parse("account-change ask-never"), Some(Cmd::AccountCopy(Some(crate::accounts::CopyMode::AskNever))));
+        assert_eq!(parse("account-change ASK-EVERY"), Some(Cmd::AccountCopy(Some(crate::accounts::CopyMode::AskEvery))));
+        assert_ne!(parse("account-change maybe"), Some(Cmd::AccountCopy(None)), "a value it does not know is not the command");
         assert_eq!(parse("account acc-jp"), Some(Cmd::Account(Some("acc-jp".into()))));
         assert_eq!(parse("account for the new project please"), None, "a sentence is not a command");
         assert_eq!(parse("login to the dashboard"), None);

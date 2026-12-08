@@ -60,7 +60,7 @@ pub struct AccountState {
     /// kept so that, if that account is at its limit, they can be handed again on the new one.
     pub switch_sent: HashMap<ThreadKey, Vec<crate::chat::InboundMsg>>,
     /// When a conversation started on another account is copied to the one signed in now without
-    /// asking (the gateway's `account-copy`, read with its choices).
+    /// asking (the gateway's `account-change`, read with its choices).
     pub copy_mode: accounts::CopyMode,
     /// What the Owner allowed for `ask-once`: channel → accounts copied to.
     pub copy_ok: HashMap<String, HashSet<String>>,
@@ -112,7 +112,7 @@ impl Bridge {
                 let mode = accounts::CopyMode::of(v["copy"].as_str());
                 let ok = accounts::copy_allowed(&v["copy_ok"]);
                 if mode != self.accounts.copy_mode || ok != self.accounts.copy_ok {
-                    LogCtx::default().info("bridge", &format!("accounts: account-copy {} (allowed: {ok:?})", mode.as_str()));
+                    LogCtx::default().info("bridge", &format!("accounts: account-change {} (allowed: {ok:?})", mode.as_str()));
                 }
                 self.accounts.copy_mode = mode;
                 self.accounts.copy_ok = ok;
@@ -165,7 +165,7 @@ impl Bridge {
         }
     }
 
-    /// `account-copy`: show the setting, or change it.
+    /// `account-change`: show the setting, or change it.
     pub(super) async fn account_copy(&mut self, channel: &str, root_ts: &str, mode: Option<accounts::CopyMode>) {
         let key = ThreadKey::new(channel, root_ts);
         let Some(mode) = mode else {
@@ -197,12 +197,12 @@ impl Bridge {
         let text = match out {
             Ok(()) => {
                 self.accounts.copy_mode = mode;
-                LogCtx::default().info("bridge", &format!("account-copy: now {}", mode.as_str()));
+                LogCtx::default().info("bridge", &format!("account-change: now {}", mode.as_str()));
                 let words = copy_mode_words(mode);
                 crate::t!("Changed. From now on, {words}", "変えました。これからは、{words}")
             }
             Err(e) => {
-                LogCtx::default().error("bridge", &format!("account-copy: could not change it: {e}"));
+                LogCtx::default().error("bridge", &format!("account-change: could not change it: {e}"));
                 crate::t!(
                     "Couldn't change the setting (the gateway didn't answer, or it couldn't be saved). Send it again in a moment.",
                     "設定を変えられませんでした(ゲートウェイが答えなかったか、記録に書けませんでした)。少し待ってから、もう一度送ってください。"
@@ -796,7 +796,7 @@ impl Bridge {
 
 }
 
-/// What each `account-copy` setting does, as a sentence's end.
+/// What each `account-change` setting does, as a sentence's end.
 fn copy_mode_words(mode: accounts::CopyMode) -> String {
     match mode {
         accounts::CopyMode::AskOnce => crate::t!(
@@ -814,7 +814,7 @@ fn copy_mode_words(mode: accounts::CopyMode) -> String {
     }
 }
 
-/// `account-copy` with no value: the setting, what was allowed in this channel, and how to change it.
+/// `account-change` with no value: the setting, what was allowed in this channel, and how to change it.
 fn account_copy_text(mode: accounts::CopyMode, allowed: Option<&HashSet<String>>) -> String {
     let name = mode.as_str();
     let words = copy_mode_words(mode);
@@ -834,8 +834,8 @@ fn account_copy_text(mode: accounts::CopyMode, allowed: Option<&HashSet<String>>
         }
     }
     text.push_str(&crate::t!(
-        "\nTo change it: `account-copy ask-once` (the default) · `account-copy ask-every` · `account-copy ask-never`",
-        "\n変えるには: `account-copy ask-once`(既定)・`account-copy ask-every`(毎回聞く)・`account-copy ask-never`(聞かない)"
+        "\nTo change it: `account-change ask-once` (the default) · `account-change ask-every` · `account-change ask-never`",
+        "\n変えるには: `account-change ask-once`(既定)・`account-change ask-every`(毎回聞く)・`account-change ask-never`(聞かない)"
     ));
     text
 }
@@ -1104,7 +1104,7 @@ pub(crate) fn sample_texts() -> Vec<(&'static str, String)> {
 mod tests {
     use super::*;
 
-    /// The `account-copy` answers, in both languages, as the thread sees them.
+    /// The `account-change` answers, in both languages, as the thread sees them.
     #[test]
     fn account_copy_says_the_setting_and_how_to_change_it() {
         use crate::i18n::{with, Lang};
@@ -1114,7 +1114,7 @@ mod tests {
                 let shown = with(lang, || account_copy_text(mode, Some(&allowed)));
                 eprintln!("--- {lang:?} {} ---\n{shown}", mode.as_str());
                 assert!(shown.contains(&format!("`{}`", mode.as_str())), "{shown}");
-                assert!(shown.contains("account-copy ask-never"), "{shown}");
+                assert!(shown.contains("account-change ask-never"), "{shown}");
             }
             let none = with(lang, || account_copy_text(accounts::CopyMode::AskOnce, None));
             eprintln!("--- {lang:?} none ---\n{none}");

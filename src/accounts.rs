@@ -30,7 +30,7 @@ const OPTIONAL_DIRS: &[&str] = &["skills", "plugins", "hooks", "agents", "comman
 const SHARED_FILES: &[&str] = &["CLAUDE.md", "settings.json", "settings.local.json", "history.jsonl"];
 
 /// Where the gateway (or a Bridge on its own) keeps when a conversation started on another
-/// account is copied to the one signed in now without asking (`account-copy`), and what the Owner
+/// account is copied to the one signed in now without asking (`account-change`), and what the Owner
 /// allowed: `{"mode": "ask-once", "allowed": {<channel>: {<account copied to>: <when>}}}`.
 pub const COPY_FILE: &str = "account-copy.json";
 

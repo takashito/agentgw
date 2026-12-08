@@ -392,10 +392,10 @@ pub mod link {
         /// the channel's name, role and team.
         SetAccount { req_id: String, channel: String, name: String },
         /// machine → gateway: the Owner allowed copying conversations in `channel` started on
-        /// another account to `target`, the account signed in now (`account-copy ask-once`).
+        /// another account to `target`, the account signed in now (`account-change ask-once`).
         /// Answered with [`LinkFrame::AskAnswer`].
         AllowCopy { req_id: String, channel: String, target: String },
-        /// machine → gateway: `account-copy <mode>`. Answered with [`LinkFrame::AskAnswer`].
+        /// machine → gateway: `account-change <mode>`. Answered with [`LinkFrame::AskAnswer`].
         SetCopyMode { req_id: String, mode: String },
         /// machine → gateway: the channels an agent may ask (`list_channels`). Answered with [`LinkFrame::AskAnswer`].
         ListChannels {
