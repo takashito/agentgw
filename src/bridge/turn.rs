@@ -614,7 +614,9 @@ impl Bridge {
         // **Claude Code's own id for the conversation**, when it differs from the one the agent
         // answers to: a conversation copied to another account goes on as a new conversation. Kept
         // so the next waking continues the copy instead of asking about the account again
+        // (Not from session_end: a window being closed reports the conversation it is leaving)
         if let (Some(ts), Some(claude_id)) = (owning.as_ref(), ev.payload["session_id"].as_str())
+            && ev.kind != "session_end"
             && !claude_id.is_empty()
             && let Some(e) = self.threads.get(ts)
         {

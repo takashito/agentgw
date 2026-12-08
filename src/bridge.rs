@@ -7031,6 +7031,17 @@ mod tests {
         assert_eq!(spawned.len(), 1);
         assert_eq!(spawned[0].resume_from.as_ref().map(|s| s.as_str()), Some("copy-1"), "the copy is continued");
         assert_eq!(spawned[0].session_id.as_str(), sid, "the agent still answers to the thread's id");
+        drop(spawned);
+
+        // A window being closed reports the conversation it leaves: not kept
+        b.on_hook(crate::agent::HookEvent {
+            kind: "session_end".into(),
+            session_id: sid.clone(),
+            payload: serde_json::json!({"session_id": "old-copy"}),
+            respond: None,
+        })
+        .await;
+        assert_eq!(b.threads.get(ROOT).and_then(|e| e.claude_session.clone()).as_deref(), Some("copy-1"));
 
         // A hook saying the same id again: nothing kept
         b.on_hook(crate::agent::HookEvent {

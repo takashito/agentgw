@@ -2516,7 +2516,8 @@ impl HookIntake {
             "timeout": 10,
             "command": format!(
                 "{CURL} -sS --max-time 5 -X POST -H 'content-type: application/json' \
-                 -H 'x-agentgw-token: {token}' --data-binary @- {base}/session_start || true"
+                 -H 'x-agentgw-token: {token}' -H \"x-agentgw-session: $AGENTGW_SESSION_ID\" \
+                 --data-binary @- {base}/session_start || true"
             ),
         });
         let mut settings = serde_json::json!({
@@ -2557,7 +2558,7 @@ impl HookIntake {
                             "[Console]::InputEncoding = [Text.Encoding]::UTF8; try {{ \
                              $b = [Text.Encoding]::UTF8.GetBytes([Console]::In.ReadToEnd()); \
                              Invoke-RestMethod -Method Post -Uri '{base}/session_start' \
-                             -Headers @{{ 'x-agentgw-token' = '{token}' }} -ContentType 'application/json' \
+                             -Headers @{{ 'x-agentgw-token' = '{token}'; 'x-agentgw-session' = \"$env:AGENTGW_SESSION_ID\" }} -ContentType 'application/json' \
                              -Body $b -TimeoutSec 5 | Out-Null }} catch {{ }}"
                         ),
                     }),
@@ -2635,10 +2636,12 @@ impl HookIntake {
         }
         let payload: serde_json::Value =
             serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
-        // SessionStart uses curl and carries no headers — use session_id from the body (measured in the spike)
+        // SessionStart goes by curl, which names the agent itself; a conversation started outside
+        // an agent (or an older hooks file) has none, and the body's session_id is used
         let session_id = headers
             .get("x-agentgw-session")
             .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
             .map(str::to_string)
             .or_else(|| payload["session_id"].as_str().map(str::to_string))
             .unwrap_or_default();
