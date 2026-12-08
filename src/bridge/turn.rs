@@ -611,6 +611,27 @@ impl Bridge {
                 h.transcript_offset = 0; // a different file (resume etc.) means read from the start
             }
         }
+        // **Claude Code's own id for the conversation**, when it differs from the one the agent
+        // answers to: a conversation copied to another account goes on as a new conversation. Kept
+        // so the next waking continues the copy instead of asking about the account again
+        if let (Some(ts), Some(claude_id)) = (owning.as_ref(), ev.payload["session_id"].as_str())
+            && !claude_id.is_empty()
+            && let Some(e) = self.threads.get(ts)
+        {
+            let wanted = (claude_id != ev.session_id).then(|| claude_id.to_string());
+            if e.claude_session != wanted {
+                let mut e = e.clone();
+                ctx.info(
+                    "bridge",
+                    &format!("claude session for {ts}: {} (agent {})", wanted.as_deref().unwrap_or("the same"), ev.session_id),
+                );
+                e.claude_session = wanted;
+                self.threads.upsert(ts, e);
+                if let Err(err) = self.threads.save() {
+                    ctx.error("bridge", &format!("threads.json save failed: {err}"));
+                }
+            }
+        }
         match ev.kind.as_str() {
             "session_start" => {
                 // **Don't touch the latch.** This signal fires not only on start-up but also on compact / clear,

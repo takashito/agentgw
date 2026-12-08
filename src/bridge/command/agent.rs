@@ -312,7 +312,8 @@ impl Bridge {
             cwd: Some(history_cwd.or(entry.repo_path).unwrap_or_else(Host::home)),
             transcript_missing: !history_exists,
             worker_running,
-            session_id: Some(sid.clone()),
+            // The conversation to continue: the copy, when it went on under another account
+            session_id: Some(self.resume_id(root_ts, &sid)),
         };
         // First 8 characters by char, as in the other six places (a byte index panics on a non-ASCII id —
         // and this is inside the select loop). The transcript is a yes/no, not a location
@@ -365,7 +366,7 @@ impl Bridge {
             "bridge",
             &format!("context: probing /context tts={root_ts} session={short} cwd={cwd}"),
         );
-        let argv = self.deps.agent.context_argv(&sid);
+        let argv = self.deps.agent.context_argv(&self.resume_id(root_ts, &sid));
         let (api, channel, root, key) = (
             self.deps.slack.clone(),
             msg.channel.clone(),

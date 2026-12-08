@@ -381,6 +381,16 @@ pub(super) fn foreign_reaction(
 // ── handling inbound messages ──
 
 impl Bridge {
+    /// The conversation a thread's agent `sid` continues from: Claude Code's own id for it when the
+    /// conversation went on under another (copied to another account), else `sid` itself.
+    pub(super) fn resume_id(&self, root_ts: &str, sid: &str) -> String {
+        self.threads
+            .get(root_ts)
+            .filter(|e| e.agent_id.as_deref() == Some(sid))
+            .and_then(|e| e.claude_session.clone())
+            .unwrap_or_else(|| sid.to_string())
+    }
+
     /// Download the incoming message's attachments up front and write the result back to msg.
     /// **Never fails**: each file's failure is swallowed into a degraded note, so one broken or
     /// oversized file doesn't take the user's text or other attachments down with it.
@@ -1057,6 +1067,7 @@ impl Bridge {
                 let sid = SessionId::new().as_str().to_string();
                 let mut e = entry.unwrap_or_default();
                 e.agent_id = Some(sid.clone());
+                e.claude_session = None;
                 e.channel_id = Some(msg.channel.clone());
                 e.repo_path = Some(cwd.clone());
                 e.account = account_name.clone().filter(|n| n != crate::accounts::DEFAULT);
@@ -1100,8 +1111,9 @@ impl Bridge {
                     session_id: sid.clone().into(),
                     cwd: cwd.clone(),
                     prompt: Some(envelope.clone()),
-                    // To continue, reopen the same session_id with `--resume`
-                    resume_from: Some(sid.clone().into()),
+                    // To continue, reopen the same session_id with `--resume` (or the copy it
+                    // went on as under another account)
+                    resume_from: Some(self.resume_id(&root_ts, &sid).into()),
                     fork: false,
                     window: SessionId::from(sid.clone()).window_name(),
                     state,
@@ -1767,7 +1779,7 @@ impl Bridge {
             session_id: sid.clone().into(),
             cwd,
             prompt: Some(prompt),
-            resume_from: Some(sid.clone().into()),
+            resume_from: Some(self.resume_id(&root_ts, &sid).into()),
             fork: false,
             window: SessionId::from(sid.clone()).window_name(),
             state: WorkerState::Absent,

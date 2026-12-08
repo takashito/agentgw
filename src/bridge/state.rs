@@ -152,6 +152,12 @@ pub struct ThreadEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub agent_id: Option<String>,
+    /// The id Claude Code itself gives the conversation, when it is not `agent_id`: a conversation
+    /// copied to another account goes on as a new conversation with an id of its own, while the agent
+    /// keeps answering to `agent_id`. The next waking continues this one, not the original (which
+    /// would ask about the account again and make one more copy).
+    #[serde(rename = "claudeSessionId", skip_serializing_if = "Option::is_none")]
+    pub claude_session: Option<String>,
     /// Tool names **a person clicked** "don't ask again" for in this thread.
     /// There is no path for a session to write this itself (a structural guard against prompt injection).
     #[serde(rename = "allowedTools", skip_serializing_if = "Option::is_none")]

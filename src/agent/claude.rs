@@ -83,7 +83,9 @@ fn excerpt_of(jsonl: &str) -> Vec<serde_json::Value> {
 /// A fresh ID per spawn. claude refuses to start with an ID that was already used (measured in the spike).
 pub enum SessionMode {
     New(String),
-    Resume(String),
+    /// Continue the conversation `from`, the agent answering to `id` (the same, unless the
+    /// conversation was copied to another account and goes on under an id of its own)
+    Resume { from: String, id: String },
     /// A copy of the conversation `from`, under the new ID `new` (`--fork-session`): the copy knows the
     /// conversation so far, and nothing it does goes into the original.
     Fork { from: String, new: String },
@@ -92,7 +94,7 @@ pub enum SessionMode {
 impl SessionMode {
     fn session_id(&self) -> &str {
         match self {
-            SessionMode::New(s) | SessionMode::Resume(s) => s,
+            SessionMode::New(s) | SessionMode::Resume { id: s, .. } => s,
             SessionMode::Fork { new, .. } => new,
         }
     }
@@ -100,7 +102,7 @@ impl SessionMode {
     fn flag(&self) -> String {
         match self {
             SessionMode::New(s) => format!("--session-id {s}"),
-            SessionMode::Resume(s) => format!("--resume {s}"),
+            SessionMode::Resume { from, .. } => format!("--resume {from}"),
             SessionMode::Fork { from, new } => format!("--resume {from} --fork-session --session-id {new}"),
         }
     }
@@ -368,7 +370,7 @@ impl Claude {
     fn spawn_prompt(&self, envelope: &str, mode: &SessionMode) -> String {
         let prefix = match mode {
             SessionMode::New(_) => NEW_PENDING_PREFIX,
-            SessionMode::Resume(_) | SessionMode::Fork { .. } => RESUME_PENDING_PREFIX,
+            SessionMode::Resume { .. } | SessionMode::Fork { .. } => RESUME_PENDING_PREFIX,
         };
         format!("{prefix}\n\n{envelope}")
     }
@@ -406,7 +408,7 @@ impl Claude {
         }
         let mode = match &req.resume_from {
             Some(id) if req.fork => SessionMode::Fork { from: id.as_str().to_string(), new: req.session_id.as_str().to_string() },
-            Some(id) => SessionMode::Resume(id.as_str().to_string()),
+            Some(id) => SessionMode::Resume { from: id.as_str().to_string(), id: req.session_id.as_str().to_string() },
             None => SessionMode::New(req.session_id.as_str().to_string()),
         };
         // No body (= warming a pool agent) uses the idle prompt; otherwise an envelope with the orientation prepended
@@ -2804,7 +2806,7 @@ mod tests {
         assert!(!line.contains("--strict-mcp-config"), "{line}");
         // With the rules for the system prompt: before the session flag, quoted
         let line = quiet().launch_line(
-            &SessionMode::Resume("sid-1".into()),
+            &SessionMode::Resume { from: "sid-1".into(), id: "sid-1".into() },
             "/st/h.json",
             "/st/m.json",
             Some("/st/system-prompt.md"),
@@ -2815,6 +2817,9 @@ mod tests {
             "AGENTGW_SESSION_ID=sid-1 claude --settings /st/h.json --mcp-config /st/m.json \
              --append-system-prompt-file '/st/system-prompt.md' --resume sid-1 'x'"
         );
+        // A conversation copied to another account: the copy is resumed, the agent keeps its id
+        let line = quiet().launch_line(&SessionMode::Resume { from: "copy-1".into(), id: "sid-1".into() }, "/st/h.json", "/st/m.json", None, "x");
+        assert_eq!(line, "AGENTGW_SESSION_ID=sid-1 claude --settings /st/h.json --mcp-config /st/m.json --resume copy-1 'x'");
     }
 
     /// The launch line built from `SpawnReq` has the same shape as the string the old `src/worker.rs`
@@ -2835,7 +2840,7 @@ mod tests {
             line,
             r"$env:AGENTGW_SESSION_ID='sid-1'; & 'C:\Users\o''neil\.local\bin\claude.exe' --settings 'C:\rt\worker-hooks.json' --mcp-config 'C:\rt\mcp\sid-1.json' --session-id sid-1 (Get-Content -Raw -Encoding UTF8 -LiteralPath 'C:\rt\prompts\sid-1.txt')"
         );
-        let resume = Claude::launch_line_pwsh("claude.exe", &SessionMode::Resume("old".into()), "h", "m", None, "p");
+        let resume = Claude::launch_line_pwsh("claude.exe", &SessionMode::Resume { from: "old".into(), id: "old".into() }, "h", "m", None, "p");
         assert!(resume.contains(" --resume old "), "{resume}");
         // The rules for the system prompt go before the session flag, quoted like every path
         let with = Claude::launch_line_pwsh(
@@ -3954,7 +3959,7 @@ mod tests {
         });
         // The notice has to be in the launch line, ahead of the message
         let line = claude.launch_line(
-            &SessionMode::Resume("sid-2".into()),
+            &SessionMode::Resume { from: "sid-2".into(), id: "sid-2".into() },
             &r.hooks_file,
             &r.mcp_config,
             None,

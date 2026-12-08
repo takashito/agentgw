@@ -7007,6 +7007,42 @@ mod tests {
         (b, slack, agent, clock, rx, sid)
     }
 
+    /// **A conversation copied to another account goes on as the copy.** Claude Code gives the copy
+    /// an id of its own and says it in every hook, while the agent keeps answering to the thread's id.
+    /// Waking with the original asked about the account again and copied it once more, leaving out
+    /// what was said in the first copy (real machine, 2026-12-08).
+    #[tokio::test]
+    async fn a_conversation_copied_to_another_account_is_continued_as_the_copy() {
+        let (mut b, _slack, agent, _clock, _up, sid) = rebooted("copied-resume", None, true).await;
+        b.on_hook(crate::agent::HookEvent {
+            kind: "progress".into(),
+            session_id: sid.clone(),
+            payload: serde_json::json!({"session_id": "copy-1"}),
+            respond: None,
+        })
+        .await;
+        assert_eq!(b.threads.get(ROOT).and_then(|e| e.claude_session.clone()).as_deref(), Some("copy-1"));
+        let saved = std::fs::read_to_string(b.deps.dir.path().join("threads.json")).unwrap();
+        assert!(saved.contains("\"claudeSessionId\": \"copy-1\""), "{saved}");
+
+        b.restore_pending(&LogCtx::default());
+        settle().await;
+        let spawned = agent.spawned.lock().unwrap().clone();
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0].resume_from.as_ref().map(|s| s.as_str()), Some("copy-1"), "the copy is continued");
+        assert_eq!(spawned[0].session_id.as_str(), sid, "the agent still answers to the thread's id");
+
+        // A hook saying the same id again: nothing kept
+        b.on_hook(crate::agent::HookEvent {
+            kind: "progress".into(),
+            session_id: sid.clone(),
+            payload: serde_json::json!({"session_id": sid.clone()}),
+            respond: None,
+        })
+        .await;
+        assert_eq!(b.threads.get(ROOT).and_then(|e| e.claude_session.clone()), None);
+    }
+
     /// **A request cut off by a machine reboot is picked up again.** The window is gone (a plain restart
     /// keeps it), so the previous version dropped the request silently and the asker waited forever.
     #[tokio::test]
