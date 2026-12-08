@@ -1883,8 +1883,8 @@ fn handover_reply(channel: &str, routes: &Routes, bridge_id: &str) -> String {
 /// After `route` in a DM: how to put it back to where a DM works by default (the gateway's home folder).
 fn dm_route_back(gateway: &str) -> String {
     crate::t!(
-        "New threads in this DM start there. To go back to the home folder, send `route {gateway}`.",
-        "この DM の新しいスレッドは、ここで動きます。ホームのフォルダに戻すには `route {gateway}` を送ってください。"
+        "New threads in this DM start in this folder. To go back to the home folder, send `route {gateway}`.",
+        "この DM の新しいスレッドは、このフォルダで動きます。ホームのフォルダに戻すには `route {gateway}` を送ってください。"
     )
 }
 
@@ -4319,7 +4319,7 @@ impl Fleet {
                 .await;
                 self.unrelease(channel).await;
                 reply.push('\n');
-                reply.push_str(&crate::t!("Project folder: `{abs}`", "作業ディレクトリ: `{abs}`"));
+                reply.push_str(&crate::t!("Folder: `{abs}`", "作業フォルダ: `{abs}`"));
                 if crate::chat::slack::SlackId::is_dm(channel) {
                     reply.push('\n');
                     reply.push_str(&dm_route_back(&self.self_id));
