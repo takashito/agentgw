@@ -9,39 +9,20 @@ in [README.md](README.md#release-notes).
 ## [Unreleased]
 
 ### Added
-- Each channel can run on its own Claude account. `login <name>` signs in another account, `logout <name>` signs it out, and `account` lists the accounts and which one the channel uses. When a channel switches account, its conversations go on under the new one.
-- `account` shows every limit of each account with a usage bar and the time it resets, in the thread's language. When an account reaches a limit, requests wait until it resets, or go to the channel's new account at once if the channel has switched.
-- `channel` lists the channels that are not archived under the machine each runs on, with its folder, account and running conversations. `channel -a` adds the archived ones, marked as archived. Deleted channels are left out.
-- `route` can give a direct message conversation a folder of its own. The lists name it as a direct message and say how to put it back.
-- `account-copy` sets whether you are asked before a conversation started on another Claude account is copied to the account signed in now: once for each channel and account (the default), every time, or never.
-- Each channel's topic shows what the channel is for, followed by its machine, folder, account and running conversations.
-- `status` shows the machine's memory and answers in about a second. Channels with nothing running are left out.
-- A machine whose agentgw stops responding is noticed, and agentgw is started again on it.
-- Files posted with the answer to a request between channels are passed on to the channel that asked.
+- Each channel can use its own Claude account (`login <name>`, `logout <name>`, `account`).
+- `channel` lists the channels with their machine, folder, account and running conversations.
+- `route` can give a direct message conversation its own folder.
+- `account-copy` sets whether you are asked before a conversation moves to another Claude account.
 
 ### Changed
-- A permission prompt now goes first to the Claude that made the request. You are asked only for commands that could do harm, after each Claude above in the request has seen it. Prompts say which file, folder or command they are about and what it is for, and the buttons are in the thread's language.
-- Confirmations that Claude Code shows on its screen are described in plain words: what is being decided and what each choice does.
-- After a restart, posts sent while agentgw was restarting are read and handled, and Claude's tool calls that were under way finish first. The restart notice is written in each thread's language.
-- A machine is given time to settle before it is updated, posts to it wait while it restarts, and you are told when a machine has been offline for a long time.
-- An edited system prompt file reaches every connected machine without a reconnect.
-- `context` and the usage messages answer in the thread's language.
-- A message that looks like a command but does not fit its form goes to Claude instead of getting the command's usage.
-- A thread keeps its language when someone pastes a long text in another language.
+- Permission prompts go to the Claude that made the request first; you are asked only for risky commands.
+- Prompts and on-screen confirmations are described in plain words, in the thread's language.
+- Posts sent during a restart or an update are no longer lost.
 
 ### Fixed
-- A conversation started on another Claude account no longer stops silently at Claude Code's question about that account. The question is posted in the thread with buttons, and once a conversation is copied it goes on from the copy without asking again.
-- Posts that Slack stores only as formatted blocks are read correctly.
-- A message link whose thread time is written without its dot now finds the linked post.
-- Claude's progress reports are no longer lost when agentgw is busy.
-- A message is no longer delivered twice after a restart, and the eyes reaction appears sooner.
-- When Slack limits how fast threads can be read back, agentgw tries again instead of skipping them.
-- A terminal session that stops responding no longer stops the rest of agentgw.
-- Moving a conversation, or writing a long log line, no longer fails on text with non-ASCII characters.
-- Links in `status` keep working when a thread's newest message is a notice.
-- agentgw no longer hangs when it reads a new thread's language twice at once.
-- agentgw starts even when Slack cannot be reached for a moment at start-up.
-- A machine that connects while the gateway is starting is registered at once.
+- Conversations no longer stop silently when Claude Code asks about another account.
+- A machine whose agentgw stops responding is restarted automatically.
+- Many smaller fixes to reading Slack posts and keeping agentgw responsive.
 
 ## [0.81.0] - 2026-12-05
 
