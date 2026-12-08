@@ -198,8 +198,7 @@ impl Bridge {
             Ok(()) => {
                 self.accounts.copy_mode = mode;
                 LogCtx::default().info("bridge", &format!("account-change: now {}", mode.as_str()));
-                let words = copy_mode_words(mode);
-                crate::t!("Changed. From now on, {words}", "変えました。これからは、{words}")
+                account_copy_changed_text(mode)
             }
             Err(e) => {
                 LogCtx::default().error("bridge", &format!("account-change: could not change it: {e}"));
@@ -796,48 +795,39 @@ impl Bridge {
 
 }
 
-/// What each `account-change` setting does, as a sentence's end.
+/// What each `account-change` setting does, in a few words.
 fn copy_mode_words(mode: accounts::CopyMode) -> String {
     match mode {
-        accounts::CopyMode::AskOnce => crate::t!(
-            "Claude asks once for each channel and account the conversation is copied to. Once you allow it, the channel's other conversations going to the same account are copied without asking.",
-            "チャンネルと写す先のアカウントの組ごとに、1回だけ聞きます。認めると、そのチャンネルでほかの会話を同じアカウントに写す時は、聞かずに写して続けます。"
-        ),
-        accounts::CopyMode::AskEvery => crate::t!(
-            "Claude asks every time a conversation would be copied.",
-            "会話を写す前に、毎回聞きます。"
-        ),
-        accounts::CopyMode::AskNever => crate::t!(
-            "conversations are copied and continued without asking.",
-            "聞かずに写して続けます。"
-        ),
+        accounts::CopyMode::AskOnce => crate::t!("ask once per channel and account", "チャンネルとアカウントごとに1回聞く"),
+        accounts::CopyMode::AskEvery => crate::t!("ask every time", "毎回聞く"),
+        accounts::CopyMode::AskNever => crate::t!("never ask", "聞かない"),
     }
 }
 
-/// `account-change` with no value: the setting, what was allowed in this channel, and how to change it.
-fn account_copy_text(mode: accounts::CopyMode, allowed: Option<&HashSet<String>>) -> String {
+/// `account-change` with no value: the setting now, and the three to choose from (in the shape
+/// of `effort` and `mode`).
+fn account_copy_text(mode: accounts::CopyMode, _allowed: Option<&HashSet<String>>) -> String {
     let name = mode.as_str();
     let words = copy_mode_words(mode);
-    let mut text = crate::t!(
-        "**Whether you are asked before a conversation started on another Claude account is copied to the account signed in now** (one setting for every channel)\nNow: `{name}` — {words}",
-        "**別の Claude のアカウントで始めた会話を、今のアカウントに写して続ける前に、Owner に聞くか**(全部のチャンネルに効く設定です)\n今の設定: `{name}` — {words}"
-    );
-    let mut list: Vec<&String> = allowed.map(|a| a.iter().collect()).unwrap_or_default();
-    list.sort();
-    if mode == accounts::CopyMode::AskOnce {
-        text.push('\n');
-        if list.is_empty() {
-            text.push_str(&crate::t!("Allowed in this channel: none yet", "このチャンネルで認めた写す先: まだ無し"));
-        } else {
-            let names = list.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(&crate::t!(", ", "、"));
-            text.push_str(&crate::t!("Allowed in this channel: {names}", "このチャンネルで認めた写す先: {names}"));
-        }
-    }
-    text.push_str(&crate::t!(
-        "\nTo change it: `account-change ask-once` (the default) · `account-change ask-every` · `account-change ask-never`",
-        "\n変えるには: `account-change ask-once`(既定)・`account-change ask-every`(毎回聞く)・`account-change ask-never`(聞かない)"
-    ));
-    text
+    let choices = accounts::CopyMode::ALL
+        .iter()
+        .map(|m| {
+            let default = if *m == accounts::CopyMode::AskOnce { crate::t!(" (default)", "(既定)") } else { String::new() };
+            format!("`{}`{default}", m.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(&crate::t!(" · ", "・"));
+    crate::t!(
+        "Account change: *{name}* ({words})\nChoices: {choices}",
+        "アカウントを移す時の確認: *{name}*({words})\n選べる値: {choices}"
+    )
+}
+
+/// `account-change <setting>` went through.
+fn account_copy_changed_text(mode: accounts::CopyMode) -> String {
+    let name = mode.as_str();
+    let words = copy_mode_words(mode);
+    crate::t!("✅ Set account change to *{name}* ({words}).", "✅ アカウントを移す時の確認を *{name}*({words})にしました。")
 }
 
 fn already_signed_in_text(machine: &str, name: &str, email: &str) -> String {
@@ -1113,15 +1103,12 @@ mod tests {
             for mode in accounts::CopyMode::ALL {
                 let shown = with(lang, || account_copy_text(mode, Some(&allowed)));
                 eprintln!("--- {lang:?} {} ---\n{shown}", mode.as_str());
-                assert!(shown.contains(&format!("`{}`", mode.as_str())), "{shown}");
-                assert!(shown.contains("account-change ask-never"), "{shown}");
+                assert!(shown.contains(&format!("*{}*", mode.as_str())), "{shown}");
+                assert!(shown.lines().count() == 2 && shown.contains("`ask-never`"), "{shown}");
             }
             let none = with(lang, || account_copy_text(accounts::CopyMode::AskOnce, None));
             eprintln!("--- {lang:?} none ---\n{none}");
-            let changed = with(lang, || {
-                let words = copy_mode_words(accounts::CopyMode::AskNever);
-                crate::t!("Changed. From now on, {words}", "変えました。これからは、{words}")
-            });
+            let changed = with(lang, || account_copy_changed_text(accounts::CopyMode::AskNever));
             eprintln!("--- {lang:?} changed ---\n{changed}");
         }
     }
