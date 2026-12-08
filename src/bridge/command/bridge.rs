@@ -307,7 +307,6 @@ impl Bridge {
         msg: &InboundMsg,
         target: Target,
         for_thread: bool,
-        dm: bool,
         key: &ThreadKey,
         root_ts: &str,
         ctx: &LogCtx,
@@ -324,18 +323,6 @@ impl Bridge {
             }
             Target::Path(typed) => typed,
         };
-        // A DM has no route (its agent always starts at Home), so say so instead of silently
-        // recording it. **Before the folder check**, or a DM would be offered a folder it can't use
-        if !for_thread && (dm || !crate::chat::slack::SlackId::is_channel(&msg.channel)) {
-            ctx.info(
-                "bridge",
-                &format!(
-                    "slack-events: route refused — not a channel (dm={dm}) msg={}",
-                    msg.ts
-                ),
-            );
-            return Some(crate::bridge::command::route_dm_refusal(&typed));
-        }
         // No shell ever sees this path (tmux gets it as is), so `~` and relative paths are
         // resolved here, on the machine that runs this channel's agents
         let path = &bridge::absolute_project_path(&typed, &Host::home());

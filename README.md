@@ -275,7 +275,7 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 | 📊 | `context` · `usage` · `status` | Context usage · subscription usage · version and active threads |
 | 💻 | `resume` | The command to continue this session in your own terminal |
 | 📂 | `pwd` · `cd <machine>:<path>` | Where this thread works · move **this thread** there |
-| 🧭 | `route` · `route <machine>:<path>` | Which machine handles each channel · set **this channel's** machine and folder |
+| 🧭 | `route` · `route <machine>:<path>` | Which machine handles each channel · set **this channel's** (or this DM's) machine and folder |
 | 🖥️ | `machines` · `rename-machine <old> <new>` | Every machine, its link and version · rename a connected machine |
 | ⬆️ | `update [version]` | Install the latest release on the gateway, then each machine in turn |
 | ⏰ | `schedules [label]` | List the [scheduled tasks](#scheduled-tasks) |
@@ -288,7 +288,7 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 <summary>Details: exit and done, cd and route, update, new channels</summary>
 
 - **`exit` and `done`** also close the requests this thread sent to other channels; a line in the thread lists them. While the agent is running, `done` goes to it first: if it had asked you to do something, it takes `done` as "I did it" and carries on.
-- **`cd` and `route`:** if the folder doesn't exist, buttons offer to create it. A Yes to `route` also moves the session running in this thread.
+- **`cd` and `route`:** if the folder doesn't exist, buttons offer to create it. A Yes to `route` also moves the session running in this thread. A DM works in the gateway's home folder until `route` gives it one; `route <gateway>` puts it back.
 - **`update`:** `agentgw update` from the gateway's terminal does the same. To try a build without releasing it, run `agentgw update local` in the repository folder after `cargo dist`.
 - **A new channel:** when the bot joins a channel with no machine, it asks the Owner there which machine should handle it, with one button per machine and **Later**. With only the gateway connected, the gateway takes it. A channel an agent creates or joins goes to that agent's machine.
 

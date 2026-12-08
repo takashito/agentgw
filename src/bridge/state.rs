@@ -1377,10 +1377,12 @@ impl Access {
                 }
             }
             AccessOp::SetRepo { channel, path } => {
-                if !crate::chat::slack::SlackId::is_channel(&channel) {
+                // A DM can have a folder too (Owner's decision, 2026-12-08)
+                let dm = crate::chat::slack::SlackId::is_dm(&channel);
+                if !dm && !crate::chat::slack::SlackId::is_channel(&channel) {
                     return Err(crate::t!(
-                        "Only channels can be given a folder. Claude in a DM always works in the home folder.",
-                        "作業フォルダを割り当てられるのはチャンネルだけです。DM の Claude は、いつもホームのフォルダで動きます。"
+                        "Only a channel or a DM can be given a folder, and `{channel}` is neither.",
+                        "作業フォルダを割り当てられるのはチャンネルと DM だけで、`{channel}` はどちらでもありません。"
                     ));
                 }
                 if !is_absolute_path(&path) {
@@ -1392,7 +1394,11 @@ impl Access {
                 access.routes.entry(channel.clone()).or_default().repo_path = Some(path.clone());
                 // `<#C…>` renders as a clickable `#channel-name` — the Owner sees the name they typed
                 // (not the raw internal id).
-                crate::t!("<#{channel}> now works in the folder `{path}`.", "<#{channel}> に作業フォルダ `{path}` を割り当てました。")
+                if dm {
+                    crate::t!("This DM now works in the folder `{path}`.", "この DM に作業フォルダ `{path}` を割り当てました。")
+                } else {
+                    crate::t!("<#{channel}> now works in the folder `{path}`.", "<#{channel}> に作業フォルダ `{path}` を割り当てました。")
+                }
             }
             AccessOp::SetWarm { channel, on } => {
                 // Warm pool keys are cwds, so this only means something for channels with a repo
@@ -2937,6 +2943,11 @@ mod tests {
         assert_eq!(msg, "<#C1> now works in the folder `/repo`.");
         assert!(warns.is_empty());
         assert_eq!(prev.routes.len(), 0); // prev is unchanged
+        // A DM can have a folder too
+        let (d, msg_d, _) = prev.apply(AccessOp::SetRepo { channel: "D1".into(), path: "/repo".into() }).unwrap();
+        assert_eq!(d.repo_path("D1", "/home"), ("/repo".into(), false));
+        assert_eq!(msg_d, "This DM now works in the folder `/repo`.");
+        assert!(prev.apply(AccessOp::SetRepo { channel: "U1".into(), path: "/repo".into() }).is_err());
         // Relative paths are rejected
         assert!(
             prev.apply(AccessOp::SetRepo {
@@ -2963,7 +2974,6 @@ mod tests {
         assert_eq!(msg5, "B0 is not an allowed bot.");
         // A DM given where a channel is needed: plain words, no internal names
         let errs = [
-            prev.apply(AccessOp::SetRepo { channel: "D1".into(), path: "/repo".into() }),
             prev.apply(AccessOp::SetWarm { channel: "D1".into(), on: true }),
             prev.apply(AccessOp::SetHome("D1".into())),
             prev.apply(AccessOp::BotAllow("U1".into())),

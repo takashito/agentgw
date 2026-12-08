@@ -1780,16 +1780,6 @@ impl CommandCtx<'_> {
         if let Some(reply) = ctx.refuse_if_not_owner(verb) {
             return RouteOutcome::Refused(reply);
         }
-        // A DM has no folder of its own, so `route` there has nothing to set. Say so here, before the
-        // machine is asked: otherwise its folder check passes and the write of the channel's folder
-        // fails with an internal validation message
-        if !for_thread && ctx.is_dm() {
-            let target = match &path {
-                Some(p) => format!("{bridge_id}:{p}"),
-                None => bridge_id.clone(),
-            };
-            return RouteOutcome::Refused(crate::bridge::command::route_dm_refusal(&target));
-        }
         let bridge_id = &bridge_id;
 
         // **Only a machine connected right now can be the target.** A typo and a machine not yet started
@@ -1852,13 +1842,30 @@ fn unknown_machine(bridge_id: &str, connected: &[String]) -> String {
     )
 }
 
+/// How a place is named in a list: a channel as its link (`#name`), a DM as "DM" — Slack has no
+/// link for a DM, and `<#D…>` shows as a broken name.
+pub fn place_name(id: &str) -> String {
+    if crate::chat::slack::SlackId::is_dm(id) {
+        crate::t!("DM", "DM")
+    } else {
+        format!("<#{id}>")
+    }
+}
+
 /// What `pwd <machine>` says once the channel is handed over — including, when it moves between machines,
 /// what the new machine can't know.
 fn handover_reply(channel: &str, routes: &Routes, bridge_id: &str) -> String {
-    let mut lines = vec![crate::t!(
-        "This channel is now handled by *{bridge_id}*.",
-        "このチャンネルは *{bridge_id}* が受け持つようになりました。"
-    )];
+    let mut lines = vec![if crate::chat::slack::SlackId::is_dm(channel) {
+        crate::t!(
+            "This DM is now handled by *{bridge_id}*.",
+            "この DM は *{bridge_id}* が受け持つようになりました。"
+        )
+    } else {
+        crate::t!(
+            "This channel is now handled by *{bridge_id}*.",
+            "このチャンネルは *{bridge_id}* が受け持つようになりました。"
+        )
+    }];
     if let Some(before) = routes.get(channel).filter(|b| *b != bridge_id) {
         // The honest part: the new machine can reread the Slack thread, but it can't know **what the
         // previous machine did** (which files it read, what it tried, what it changed). Saying so lets
@@ -1871,6 +1878,14 @@ fn handover_reply(channel: &str, routes: &Routes, bridge_id: &str) -> String {
         ));
     }
     lines.join("\n")
+}
+
+/// After `route` in a DM: how to put it back to where a DM works by default (the gateway's home folder).
+fn dm_route_back(gateway: &str) -> String {
+    crate::t!(
+        "New threads in this DM start there. To go back to the home folder, send `route {gateway}`.",
+        "この DM の新しいスレッドは、ここで動きます。ホームのフォルダに戻すには `route {gateway}` を送ってください。"
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1944,8 +1959,12 @@ pub fn route_table(
     };
 
     let mut out = vec![
-        crate::t!("*This channel is mapped to*", "*このチャンネルの割り当て*"),
-        format!("<#{here}> → {}", dest(here)),
+        if crate::chat::slack::SlackId::is_dm(here) {
+            crate::t!("*This DM is mapped to*", "*この DM の割り当て*")
+        } else {
+            crate::t!("*This channel is mapped to*", "*このチャンネルの割り当て*")
+        },
+        format!("{} → {}", place_name(here), dest(here)),
     ];
 
     let mut ids: Vec<&str> = access.routes.keys().map(String::as_str).collect();
@@ -1958,7 +1977,7 @@ pub fn route_table(
     let others: Vec<String> = ids
         .into_iter()
         .filter(|ch| *ch != here)
-        .map(|ch| format!("- <#{ch}> → {}", dest(ch)))
+        .map(|ch| format!("- {} → {}", place_name(ch), dest(ch)))
         .collect();
     out.push(String::new());
     out.push(crate::t!("*Other channels*", "*ほかのチャンネル*"));
@@ -4301,6 +4320,10 @@ impl Fleet {
                 self.unrelease(channel).await;
                 reply.push('\n');
                 reply.push_str(&crate::t!("Project folder: `{abs}`", "作業ディレクトリ: `{abs}`"));
+                if crate::chat::slack::SlackId::is_dm(channel) {
+                    reply.push('\n');
+                    reply.push_str(&dm_route_back(&self.self_id));
+                }
                 self.bind_and_link(bridge_id, channel, thread_ts).await;
                 self.post(channel, Some(thread_ts), &reply).await;
                 // The Owner made a new folder for this: a conversation already in this thread goes
@@ -11628,21 +11651,28 @@ mod tests {
         assert!(!reply.contains("before")); // no note the first time
     }
 
-    /// `route <machine>:<path>` in a DM: a DM has no folder of its own, so it is refused in plain words
-    /// that point at `cd` — not handed on to fail with the internal check's text. `cd` still moves the thread.
+    /// `route <machine>:<path>` in a DM gives the DM a folder, the way it does a channel (Owner's
+    /// decision, 2026-12-08). `cd` there still moves only the thread.
     #[test]
-    fn route_in_a_dm_points_at_cd() {
+    fn route_in_a_dm_sets_the_dms_folder() {
         let got = CommandCtx::route(&ctx("D1", "route desktop:/srv/app", Some(OWNER)), &here());
-        let RouteOutcome::Refused(reply) = got else {
-            panic!("expected a refusal, got {got:?}")
-        };
-        assert!(reply.contains("`route` can't be used in a DM"), "{reply}");
-        assert!(reply.contains("send `cd desktop:/srv/app`"), "{reply}");
-        assert!(!reply.contains("set_repo") && !reply.contains("channel id"), "{reply}");
+        assert_eq!(got, RouteOutcome::SetProject { bridge_id: "desktop".into(), path: "/srv/app".into(), for_thread: false });
         let got = CommandCtx::route(&ctx("D1", "cd desktop:/srv/app", Some(OWNER)), &here());
         assert!(matches!(got, RouteOutcome::SetProject { for_thread: true, .. }), "{got:?}");
-        let got = CommandCtx::route(&ctx("D1", "route desktop", Some(OWNER)), &here());
-        assert!(matches!(&got, RouteOutcome::Refused(r) if r.contains("send `cd desktop`")), "{got:?}");
+        let reply = handover_reply("D1", &routes(&[]), "desktop");
+        assert!(reply.contains("This DM is now handled by *desktop*."), "{reply}");
+        assert!(dm_route_back("gw").contains("send `route gw`"));
+    }
+
+    /// A DM in the list is named "DM": Slack has no link for one.
+    #[test]
+    fn the_table_names_a_dm_as_dm() {
+        let mut access = Access::default();
+        access.routes.insert("D1".into(), crate::bridge::state::Route { bridge: Some("desktop".into()), repo_path: Some("/srv/app".into()), ..Default::default() });
+        let table = route_table("D1", &access, &here(), "gw", &HashMap::new(), &[]);
+        assert!(table.starts_with("*This DM is mapped to*\nDM → `desktop:/srv/app`"), "{table}");
+        let table = route_table("C1", &access, &here(), "gw", &HashMap::new(), &[]);
+        assert!(table.contains("- DM → `desktop:/srv/app`") && !table.contains("<#D1>"), "{table}");
     }
 
     /// **Changing** the machine is said honestly — the conversation can be reread, but the details of the work are gone.
@@ -11763,7 +11793,7 @@ mod tests {
         let got = CommandCtx::route(&ctx("D1", "cd desktop", Some(OWNER)), &here());
         assert!(matches!(got, RouteOutcome::SetProject { .. }), "{got:?}");
         let got = CommandCtx::route(&ctx("D1", "route desktop", Some(OWNER)), &here());
-        assert!(matches!(got, RouteOutcome::Refused(_)), "{got:?}");
+        assert!(matches!(got, RouteOutcome::SetProject { for_thread: false, .. }), "{got:?}");
     }
 
     /// Every row says where the work happens: the channel's own folder, or the machine's home (which it

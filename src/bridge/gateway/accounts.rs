@@ -157,7 +157,7 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>) -> 
                 Some(k) => tail.push(format!("*{k}* sessions")),
                 None => tail.push("sessions: *unknown*".to_string()),
             }
-            let mut line = format!("• <#{}>　{folder}", u.channel);
+            let mut line = format!("• {}　{folder}", super::place_name(&u.channel));
             if !tail.is_empty() {
                 line.push_str("    ");
                 line.push_str(&tail.join(" / "));

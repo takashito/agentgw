@@ -501,17 +501,6 @@ pub enum Target {
     Usage,
 }
 
-/// The answer when `route` is typed in a DM, whether it names a machine (answered by the gateway)
-/// or only a folder (answered by the machine). A DM has no folder of its own — its agent always
-/// starts in the home folder — so point at `cd`, which moves just this thread. `target` is what
-/// followed `route`, echoed back so the suggestion can be pasted as is.
-pub fn route_dm_refusal(target: &str) -> String {
-    crate::t!(
-        "`route` can't be used in a DM. Claude in a DM always works in the home folder; only channels can be given a folder.\nTo move just this thread, send `cd {target}`.",
-        "DM では `route` を使えません。DM の Claude は、いつもホームのフォルダで動きます。作業フォルダを割り当てられるのはチャンネルだけです。\nこのスレッドだけを移すなら、`cd {target}` を送ってください。"
-    )
-}
-
 // Access management is not an MCP tool: the Owner sends a plain message and the Bridge parses it here and
 // runs it **before delivery** (it never reaches the agent = zero prompt-injection surface).
 
@@ -1061,7 +1050,7 @@ impl Bridge {
                     return true;
                 }
                 if let Some(out) = self
-                    .set_target(msg, target, for_thread, dm, key, root_ts, &ctx)
+                    .set_target(msg, target, for_thread, key, root_ts, &ctx)
                     .await
                 {
                     self.post(&msg.channel, root_ts, out, key);

@@ -59,6 +59,10 @@ impl Which {
     }
 
     pub fn wants(&self, channel: &str) -> bool {
+        // A DM has no topic to write
+        if crate::chat::slack::SlackId::is_dm(channel) {
+            return false;
+        }
         match self {
             Which::Off => false,
             Which::All => true,

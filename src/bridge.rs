@@ -8839,9 +8839,9 @@ mod tests {
         assert!(b.access.repo_path("C1", "/home").1, "nothing registered");
     }
 
-    /// A DM has no route, so it mustn't be offered a folder it couldn't use.
+    /// A DM can have a folder of its own, so `route` there works as in a channel: a missing folder is offered.
     #[tokio::test]
-    async fn route_in_a_dm_is_refused_before_any_offer() {
+    async fn route_in_a_dm_offers_a_missing_folder_like_a_channel() {
         let (d, slack, agent, _clock) = flow_deps("offer-dm");
         agent.missing_dirs.lock().unwrap().push("/nope/proj".into());
         let (mut b, _fx) = Bridge::for_test(d);
@@ -8850,7 +8850,20 @@ mod tests {
         msg.channel_kind = crate::chat::ChannelKind::Dm;
         b.on_inbound(&msg).await;
         settle().await;
-        assert!(!slack.calls().iter().any(|c| c.contains("mkdir-yes")), "{:?}", slack.calls());
+        assert!(slack.calls().iter().any(|c| c.contains("mkdir-yes")), "{:?}", slack.calls());
+    }
+
+    /// `route <folder>` in a DM gives the DM that folder: its next thread's Claude starts there.
+    #[tokio::test]
+    async fn route_in_a_dm_sets_the_dms_folder() {
+        let (d, _slack, _agent, _clock) = flow_deps("route-dm");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let mut msg = channel_msg("1782000001.000100", "U_OWNER", "route /srv/app");
+        msg.channel = "D1".into();
+        msg.channel_kind = crate::chat::ChannelKind::Dm;
+        b.on_inbound(&msg).await;
+        settle().await;
+        assert_eq!(b.access.repo_path("D1", "/home"), ("/srv/app".to_string(), false));
     }
 
     #[tokio::test]
