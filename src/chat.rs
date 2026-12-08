@@ -836,7 +836,10 @@ pub mod fake {
             id: &str,
             d: &crate::agent::Dialog,
         ) -> Result<String, String> {
-            self.record(format!("dialog {c} {th} {id} {} [{}]", d.title, d.options.join(" | ")))?;
+            // What the rows say under them, when anything (a test reads the account note here)
+            let notes: Vec<&str> = d.details.iter().map(String::as_str).filter(|x| !x.is_empty()).collect();
+            let notes = if notes.is_empty() { String::new() } else { format!(" notes: {}", notes.join(" | ")) };
+            self.record(format!("dialog {c} {th} {id} {} [{}]{notes}", d.title, d.options.join(" | ")))?;
             Ok(self.ts())
         }
         async fn open_dm(&self, u: &str) -> Result<String, String> {

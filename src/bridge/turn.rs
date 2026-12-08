@@ -28,6 +28,9 @@ const DIALOG_WATCH_QUIET_MS: u64 = 10_000;
 /// How long a screen dialog may wait for a person before the agent is closed
 /// ([`Bridge::give_up_dialog`]). Long enough to come back from a meeting, short of "hours".
 const DIALOG_GIVE_UP_MS: u64 = 30 * 60_000;
+/// How many times one window's account screen is answered without asking before giving up on it
+/// (a screen that does not move on is left to the prompt).
+const COPY_PRESS_CAP: u32 = 3;
 
 /// A Slack ts (`"1794749149.290569"`) as epoch milliseconds.
 fn slack_ts_ms(ts: &str) -> Option<u64> {
@@ -1850,6 +1853,25 @@ impl Bridge {
             }
             let window = self.workers.window_for(&session);
             let on_screen = screens.get(&session).cloned().flatten();
+            // **The account screens of a resumed conversation are answered here when the setting
+            // lets them be** (`account-copy`): never asking, or asking once for a channel and account and
+            // the Owner has said yes in this one. A prompt already up in the thread is taken down,
+            // so a channel's other threads go on the moment the Owner allows one (2026-12-08)
+            if let Some(d) = on_screen.as_ref()
+                && let Some((screen, row)) = d.account_copy_row()
+            {
+                let (mode, ok) = self.copy_policy();
+                if mode.copies_without_asking(&channel, d.copy_target().as_deref(), &ok) {
+                    let pressed = self.accounts.copy_pressed.entry(window.clone()).or_default();
+                    if *pressed < COPY_PRESS_CAP {
+                        *pressed += 1;
+                        let d = d.clone();
+                        let copy = self.copy_without_asking(&window, &d, screen, row, mode, &key, &ctx);
+                        crate::bridge::thread_lang::scoped(&channel, &thread_ts, copy).await;
+                    }
+                    continue;
+                }
+            }
             // A prompt already up for this window holds the place **only while it still matches
             // the screen**. Skipping on its mere existence meant one nobody ever clicked blocked
             // the window for good: the dialog it named was long gone, and the next one -- and
@@ -2036,6 +2058,70 @@ impl Bridge {
     /// Takes down a prompt whose dialog the screen has moved on from: says so in the post, and
     /// forgets it, here and in the record. **Not an answer** — nothing is pressed on the agent.
     async fn retire_dialog_prompt(&mut self, req_id: &str, ctx: &LogCtx) {
+        let why = crate::t!(
+            "This is no longer what the agent's screen is showing, so these buttons do nothing.",
+            "エージェントの画面はもう別のものになっているので、このボタンは効きません。"
+        );
+        self.retire_dialog_prompt_saying(req_id, &why, ctx).await;
+    }
+
+    /// Copies a conversation started on another account to the one signed in now, without asking:
+    /// presses the row Claude Code's account screen offers for it. After the confirmation, the
+    /// thread is told in one line, so nobody wonders whose account it now runs on.
+    #[allow(clippy::too_many_arguments)]
+    async fn copy_without_asking(
+        &mut self,
+        window: &str,
+        d: &Dialog,
+        screen: crate::agent::AccountScreen,
+        row: usize,
+        mode: crate::accounts::CopyMode,
+        key: &ThreadKey,
+        ctx: &LogCtx,
+    ) {
+        let (channel, Some(thread_ts)) = key.split() else {
+            return;
+        };
+        let up: Vec<String> = self
+            .dialog_pending
+            .iter()
+            .filter(|(_, p)| p.thread_ts == thread_ts)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let why = crate::t!(
+            "Copying this channel's conversations to this account was allowed, so this went on without asking.",
+            "このチャンネルの会話をこのアカウントに写すことが認められたので、聞かずに続けました。"
+        );
+        for id in up {
+            self.retire_dialog_prompt_saying(&id, &why, ctx).await;
+        }
+        match self.deps.agent.answer_dialog(&Window::of(window), Some(row), ctx).await {
+            Ok(()) => {
+                self.delivery_trouble.remove(window);
+                ctx.info(
+                    "bridge",
+                    &format!("account copy: window={window} {screen:?} -> \"{}\" without asking ({})", d.options[row], mode.as_str()),
+                );
+                if screen == crate::agent::AccountScreen::CopyConfirm {
+                    let to = d.copy_target().unwrap_or_default();
+                    let text = match mode {
+                        crate::accounts::CopyMode::AskNever => crate::t!(
+                            "Copied this thread's conversation to {to} and continued. The setting is to do so without asking.",
+                            "このスレッドの会話を {to} に写して続けました。設定で、聞かずに続けることになっています。"
+                        ),
+                        _ => crate::t!(
+                            "Copied this thread's conversation to {to} and continued, without asking: copying this channel's conversations to {to} was allowed before.",
+                            "このスレッドの会話を {to} に写して続けました。このチャンネルの会話を {to} に写すことは前に認められているため、聞いていません。"
+                        ),
+                    };
+                    self.post(&channel, &thread_ts, text, key);
+                }
+            }
+            Err(e) => ctx.error("bridge", &format!("account copy: window={window}: could not press \"{}\": {e}", d.options[row])),
+        }
+    }
+
+    async fn retire_dialog_prompt_saying(&mut self, req_id: &str, why: &str, ctx: &LogCtx) {
         let Some(p) = self.dialog_pending.remove(req_id) else {
             return;
         };
@@ -2056,13 +2142,7 @@ impl Bridge {
                 ctx.error("bridge", &format!("threads.json save failed: {e}"));
             }
         }
-        let text = slack::unanswered_dialog(
-            &p.dialog,
-            &crate::t!(
-                "This is no longer what the agent's screen is showing, so these buttons do nothing.",
-                "エージェントの画面はもう別のものになっているので、このボタンは効きません。"
-            ),
-        );
+        let text = slack::unanswered_dialog(&p.dialog, why);
         if let Err(e) = self
             .deps
             .slack
@@ -2513,7 +2593,26 @@ impl Bridge {
         let req_id = format!("d{:x}-{n}", self.deps.clock.now_ms());
         let posted = if questions.is_empty() {
             // What the screen shows besides its title goes out with secrets masked
-            let masked = Dialog { context: d.context.iter().map(|c| notice_snippet(c)).collect(), ..d.clone() };
+            let mut masked = Dialog { context: d.context.iter().map(|c| notice_snippet(c)).collect(), ..d.clone() };
+            // **Asked once: the row that copies says what saying yes covers** -- the channel's other
+            // conversations going to the same account then go on without asking
+            if let Some((screen, row)) = d.account_copy_row()
+                && self.copy_policy().0 == crate::accounts::CopyMode::AskOnce
+            {
+                let to = d.copy_target().unwrap_or_default();
+                let note = match screen {
+                    crate::agent::AccountScreen::OtherAccount => crate::t!(
+                        "Copy the conversation to the account signed in now, and continue. One more confirmation follows. If you allow it there, this channel's other conversations are copied to {to} without asking from then on.",
+                        "会話を今のアカウントに写して続けます。この後に、もう一度確認が出ます。そこで認めると、このチャンネルのほかの会話も、これからは聞かずに {to} に写して続けます。"
+                    ),
+                    crate::agent::AccountScreen::CopyConfirm => crate::t!(
+                        "Copy it and continue. The waiting messages are then read. Pressing this also lets this channel's other conversations be copied to {to} without asking from then on.",
+                        "写して続けます。待っているメッセージが読まれます。これを押すと、このチャンネルのほかの会話も、これからは聞かずに {to} に写して続けます。"
+                    ),
+                };
+                masked.details.resize(masked.options.len(), String::new());
+                masked.details[row] = note;
+            }
             self.deps
                 .slack
                 .post_dialog_prompt(channel, thread_ts, &req_id, &masked)
@@ -2607,6 +2706,18 @@ impl Bridge {
                         click.req_id, p.window, click.action, click.by
                     ),
                 );
+                // **The Owner said yes to copying: the channel's other threads go on without
+                // asking** (`account-copy ask-once`). Only the confirmation counts, and only
+                // the Owner's own press -- not an answer passed on by another Claude
+                if let Some((crate::agent::AccountScreen::CopyConfirm, row)) = p.dialog.account_copy_row()
+                    && choice == Some(row)
+                    && self.copy_policy().0 == crate::accounts::CopyMode::AskOnce
+                    && !self.access.owner.is_empty()
+                    && click.by == self.access.owner
+                    && let Some(target) = p.dialog.copy_target()
+                {
+                    self.allow_copy(&p.channel, &target);
+                }
                 // **What was asked, not just what was picked.** The rows the thread saw come
                 // from the record, not from the screen, which has moved on by now
                 slack::answered_dialog(&p.dialog, choice, &click.by)

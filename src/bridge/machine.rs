@@ -482,6 +482,8 @@ impl FromRelay {
             | F::ListChannels { .. }
             | F::ReadAccounts { .. }
             | F::SetAccount { .. }
+            | F::AllowCopy { .. }
+            | F::SetCopyMode { .. }
             | F::Schedule { .. }
             | F::Schedules { .. }
             | F::ScheduleEvent { .. }

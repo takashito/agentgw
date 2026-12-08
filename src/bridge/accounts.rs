@@ -59,6 +59,14 @@ pub struct AccountState {
     /// The messages handed to a conversation in [`Self::switching`] (still on its old account):
     /// kept so that, if that account is at its limit, they can be handed again on the new one.
     pub switch_sent: HashMap<ThreadKey, Vec<crate::chat::InboundMsg>>,
+    /// When a conversation started on another account is copied to the one signed in now without
+    /// asking (the gateway's `account-copy`, read with its choices).
+    pub copy_mode: accounts::CopyMode,
+    /// What the Owner allowed for `ask-once`: channel → accounts copied to.
+    pub copy_ok: HashMap<String, HashSet<String>>,
+    /// How many times each window's account screen was answered without asking — a cap, so a
+    /// screen that does not move on is not pressed for ever.
+    pub copy_pressed: HashMap<String, u32>,
 }
 
 impl Bridge {
@@ -101,9 +109,107 @@ impl Bridge {
                     );
                 }
                 self.accounts.map = map;
+                let mode = accounts::CopyMode::of(v["copy"].as_str());
+                let ok = accounts::copy_allowed(&v["copy_ok"]);
+                if mode != self.accounts.copy_mode || ok != self.accounts.copy_ok {
+                    LogCtx::default().info("bridge", &format!("accounts: account-copy {} (allowed: {ok:?})", mode.as_str()));
+                }
+                self.accounts.copy_mode = mode;
+                self.accounts.copy_ok = ok;
             }
             Err(e) => LogCtx::default().info("bridge", &format!("accounts: could not read the choices from the gateway: {e}")),
         }
+    }
+
+    /// The copying setting in effect and what the Owner allowed. A Bridge on its own reads its own
+    /// file; one with a gateway, the gateway's (read with the account choices).
+    pub(super) fn copy_policy(&self) -> (accounts::CopyMode, HashMap<String, HashSet<String>>) {
+        if self.accounts.ask.is_some() {
+            return (self.accounts.copy_mode, self.accounts.copy_ok.clone());
+        }
+        let v = self.deps.dir.read_json_or(accounts::COPY_FILE, serde_json::json!({}));
+        (accounts::CopyMode::of(v["mode"].as_str()), accounts::copy_allowed(&v["allowed"]))
+    }
+
+    /// The Owner allowed copying conversations in `channel` to `target`: known here at once, and
+    /// written down where the setting lives (the gateway, or this state directory on its own).
+    pub(super) fn allow_copy(&mut self, channel: &str, target: &str) {
+        self.accounts.copy_ok.entry(channel.to_string()).or_default().insert(target.to_string());
+        let ctx = LogCtx::default();
+        ctx.info("bridge", &format!("account copy: the Owner allowed copying in {channel} to {target}"));
+        match self.accounts.ask.clone() {
+            Some(ask) => {
+                let (channel, target) = (channel.to_string(), target.to_string());
+                tokio::spawn(async move {
+                    let out = ask
+                        .ask(|req_id| crate::bridge::gateway::link::LinkFrame::AllowCopy { req_id, channel: channel.clone(), target })
+                        .await;
+                    if let Err(e) = out {
+                        LogCtx::default().error("bridge", &format!("account copy: could not record {channel} at the gateway: {e}"));
+                    }
+                });
+            }
+            None => {
+                let mut v = self.deps.dir.read_json_or(accounts::COPY_FILE, serde_json::json!({}));
+                if !v["allowed"].is_object() {
+                    v["allowed"] = serde_json::json!({});
+                }
+                if !v["allowed"][channel].is_object() {
+                    v["allowed"][channel] = serde_json::json!({});
+                }
+                v["allowed"][channel][target] = crate::clock::iso8601(self.deps.clock.now_ms()).into();
+                if let Err(e) = self.deps.dir.write_json_atomic(accounts::COPY_FILE, &v) {
+                    ctx.error("bridge", &format!("account copy: {}: {e}", accounts::COPY_FILE));
+                }
+            }
+        }
+    }
+
+    /// `account-copy`: show the setting, or change it.
+    pub(super) async fn account_copy(&mut self, channel: &str, root_ts: &str, mode: Option<accounts::CopyMode>) {
+        let key = ThreadKey::new(channel, root_ts);
+        let Some(mode) = mode else {
+            if let Some(ask) = self.accounts.ask.clone() {
+                // Read now, not the copy from up to two minutes ago
+                if let Ok(v) = ask.ask(|req_id| crate::bridge::gateway::link::LinkFrame::ReadAccounts { req_id }).await {
+                    self.on_accounts_read(Ok(v));
+                }
+            }
+            let (mode, allowed) = self.copy_policy();
+            let text = account_copy_text(mode, allowed.get(channel));
+            self.post(channel, root_ts, text, &key);
+            return;
+        };
+        let out = match self.accounts.ask.clone() {
+            Some(ask) => {
+                let m = mode.as_str().to_string();
+                ask.ask(|req_id| crate::bridge::gateway::link::LinkFrame::SetCopyMode { req_id, mode: m }).await.map(|_| ())
+            }
+            None => {
+                let mut v = self.deps.dir.read_json_or(accounts::COPY_FILE, serde_json::json!({}));
+                if !v.is_object() {
+                    v = serde_json::json!({});
+                }
+                v["mode"] = mode.as_str().into();
+                self.deps.dir.write_json_atomic(accounts::COPY_FILE, &v).map_err(|e| e.to_string())
+            }
+        };
+        let text = match out {
+            Ok(()) => {
+                self.accounts.copy_mode = mode;
+                LogCtx::default().info("bridge", &format!("account-copy: now {}", mode.as_str()));
+                let words = copy_mode_words(mode);
+                crate::t!("Changed. From now on, {words}", "変えました。これからは、{words}")
+            }
+            Err(e) => {
+                LogCtx::default().error("bridge", &format!("account-copy: could not change it: {e}"));
+                crate::t!(
+                    "Couldn't change the setting (the gateway didn't answer, or it couldn't be saved). Send it again in a moment.",
+                    "設定を変えられませんでした(ゲートウェイが答えなかったか、記録に書けませんでした)。少し待ってから、もう一度送ってください。"
+                )
+            }
+        };
+        self.post(channel, root_ts, text, &key);
     }
 
     /// The account `channel` chose (its own, or its Lead's), `default` if none.
@@ -690,6 +796,50 @@ impl Bridge {
 
 }
 
+/// What each `account-copy` setting does, as a sentence's end.
+fn copy_mode_words(mode: accounts::CopyMode) -> String {
+    match mode {
+        accounts::CopyMode::AskOnce => crate::t!(
+            "Claude asks once for each channel and account the conversation is copied to. Once you allow it, the channel's other conversations going to the same account are copied without asking.",
+            "チャンネルと写す先のアカウントの組ごとに、1回だけ聞きます。認めると、そのチャンネルでほかの会話を同じアカウントに写す時は、聞かずに写して続けます。"
+        ),
+        accounts::CopyMode::AskEvery => crate::t!(
+            "Claude asks every time a conversation would be copied.",
+            "会話を写す前に、毎回聞きます。"
+        ),
+        accounts::CopyMode::AskNever => crate::t!(
+            "conversations are copied and continued without asking.",
+            "聞かずに写して続けます。"
+        ),
+    }
+}
+
+/// `account-copy` with no value: the setting, what was allowed in this channel, and how to change it.
+fn account_copy_text(mode: accounts::CopyMode, allowed: Option<&HashSet<String>>) -> String {
+    let name = mode.as_str();
+    let words = copy_mode_words(mode);
+    let mut text = crate::t!(
+        "**Whether you are asked before a conversation started on another Claude account is copied to the account signed in now** (one setting for every channel)\nNow: `{name}` — {words}",
+        "**別の Claude のアカウントで始めた会話を、今のアカウントに写して続ける前に、Owner に聞くか**(全部のチャンネルに効く設定です)\n今の設定: `{name}` — {words}"
+    );
+    let mut list: Vec<&String> = allowed.map(|a| a.iter().collect()).unwrap_or_default();
+    list.sort();
+    if mode == accounts::CopyMode::AskOnce {
+        text.push('\n');
+        if list.is_empty() {
+            text.push_str(&crate::t!("Allowed in this channel: none yet", "このチャンネルで認めた写す先: まだ無し"));
+        } else {
+            let names = list.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(&crate::t!(", ", "、"));
+            text.push_str(&crate::t!("Allowed in this channel: {names}", "このチャンネルで認めた写す先: {names}"));
+        }
+    }
+    text.push_str(&crate::t!(
+        "\nTo change it: `account-copy ask-once` (the default) · `account-copy ask-every` · `account-copy ask-never`",
+        "\n変えるには: `account-copy ask-once`(既定)・`account-copy ask-every`(毎回聞く)・`account-copy ask-never`(聞かない)"
+    ));
+    text
+}
+
 fn already_signed_in_text(machine: &str, name: &str, email: &str) -> String {
     let who = if email.is_empty() { String::new() } else { crate::t!(" as {email}", " {email} で") };
     crate::t!(
@@ -948,4 +1098,31 @@ pub(crate) fn sample_texts() -> Vec<(&'static str, String)> {
         ("T14 sign-in expired (Owner's DM)", l::signed_out_dm_text("dock", "acc-jp", "alice@example.org")),
         ("T16 laptop Mac, login <name> (thread)", one_account_text("laptop")),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `account-copy` answers, in both languages, as the thread sees them.
+    #[test]
+    fn account_copy_says_the_setting_and_how_to_change_it() {
+        use crate::i18n::{with, Lang};
+        let allowed: HashSet<String> = ["alice@example.com (Example Inc)".to_string()].into();
+        for lang in [Lang::Ja, Lang::En] {
+            for mode in accounts::CopyMode::ALL {
+                let shown = with(lang, || account_copy_text(mode, Some(&allowed)));
+                eprintln!("--- {lang:?} {} ---\n{shown}", mode.as_str());
+                assert!(shown.contains(&format!("`{}`", mode.as_str())), "{shown}");
+                assert!(shown.contains("account-copy ask-never"), "{shown}");
+            }
+            let none = with(lang, || account_copy_text(accounts::CopyMode::AskOnce, None));
+            eprintln!("--- {lang:?} none ---\n{none}");
+            let changed = with(lang, || {
+                let words = copy_mode_words(accounts::CopyMode::AskNever);
+                crate::t!("Changed. From now on, {words}", "変えました。これからは、{words}")
+            });
+            eprintln!("--- {lang:?} changed ---\n{changed}");
+        }
+    }
 }

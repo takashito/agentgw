@@ -711,6 +711,40 @@ pub struct Dialog {
     pub context: Vec<String>,
 }
 
+impl Dialog {
+    /// Which of Claude Code's two account screens this is, and the row that copies the
+    /// conversation to the account signed in now and continues: "Copy to … and continue" on the
+    /// first ("This session belongs to another account"), "Continue" on the confirmation after it.
+    pub fn account_copy_row(&self) -> Option<(AccountScreen, usize)> {
+        if self.title.starts_with("This session belongs to another account") {
+            let row = self.options.iter().position(|o| o.starts_with("Copy to "))?;
+            return Some((AccountScreen::OtherAccount, row));
+        }
+        if self.title.starts_with("Copy this session to ") {
+            let row = self.options.iter().position(|o| o == "Continue")?;
+            return Some((AccountScreen::CopyConfirm, row));
+        }
+        None
+    }
+
+    /// The account the conversation would be copied to, as the screen names it.
+    pub fn copy_target(&self) -> Option<String> {
+        let from_title = self.title.strip_prefix("Copy this session to ").map(|t| t.trim_end_matches('?').trim().to_string());
+        from_title
+            .or_else(|| self.context.iter().find_map(|c| c.strip_prefix("Logged in as")).map(|a| a.trim().to_string()))
+            .filter(|a| !a.is_empty())
+    }
+}
+
+/// The two screens Claude Code shows when a conversation started on another account is resumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountScreen {
+    /// "This session belongs to another account": exit, sign in again, or copy and continue
+    OtherAccount,
+    /// "Copy this session to …?": the confirmation before copying
+    CopyConfirm,
+}
+
 /// One question of the question tool, as its hook hands it over.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Question {

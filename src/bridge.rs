@@ -5800,6 +5800,147 @@ mod tests {
         );
     }
 
+    fn copy_confirm(to: &str) -> crate::agent::Dialog {
+        crate::agent::Dialog {
+            title: format!("Copy this session to {to}?"),
+            footer: "Enter to confirm \u{b7} Esc to cancel".into(),
+            options: vec!["Continue".into(), "Go Back".into()],
+            details: vec![String::new(), String::new()],
+            selected: 1,
+            asked: false,
+            context: vec!["Continuing this conversation in a new account shares its history.".into()],
+        }
+    }
+
+    /// `account-copy ask-once` (the default): the first copy in a channel is asked, with a line
+    /// saying what yes covers; the Owner's Continue is written down for that channel and account,
+    /// and the next conversation going to the same account goes on without asking. One going to
+    /// another account is asked again.
+    #[tokio::test]
+    async fn the_account_copy_is_asked_once_per_channel_and_account() {
+        let (d, slack, agent, clock) = flow_deps("copy-once");
+        let dir = d.dir.clone();
+        let (mut b, _fx) = Bridge::for_test(d);
+        running_thread(&mut b, &agent).await;
+        settle().await;
+        b.stall.clear();
+        *agent.dialog.lock().unwrap() = Some(copy_confirm("alice@example.com (Example Inc)"));
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        let post = slack.calls().into_iter().find(|c| c.starts_with("dialog C1")).expect("asked");
+        eprintln!("--- asked ---\n{post}");
+        assert!(post.contains("without asking from then on") || post.contains("これからは聞かずに"), "{post}");
+        assert!(agent.answered.lock().unwrap().is_empty(), "nothing pressed before the Owner");
+
+        // The Owner presses Continue: written down for C1 and that account
+        let req_id = b.dialog_pending.keys().next().unwrap().clone();
+        b.on_perm_click(slack::PermClick {
+            req_id,
+            action: "dlg-0".into(),
+            by: "U_OWNER".into(),
+            state: serde_json::Value::Null,
+            value: String::new(),
+            message_ts: String::new(),
+        })
+        .await;
+        settle().await;
+        let file = dir.read_json_or(crate::accounts::COPY_FILE, serde_json::json!({}));
+        assert!(file["allowed"]["C1"]["alice@example.com (Example Inc)"].is_string(), "{file}");
+
+        // The next conversation in C1 going to the same account: pressed, not asked
+        let before = slack.calls().iter().filter(|c| c.starts_with("dialog C1")).count();
+        *agent.dialog.lock().unwrap() = Some(copy_confirm("alice@example.com (Example Inc)"));
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        settle().await;
+        assert_eq!(slack.calls().iter().filter(|c| c.starts_with("dialog C1")).count(), before, "{:?}", slack.calls());
+        assert_eq!(agent.answered.lock().unwrap().last(), Some(&Some(0)), "Continue was pressed");
+        let line = slack.calls().into_iter().rev().find(|c| c.contains("alice@example.com") && !c.starts_with("dialog")).expect("told");
+        eprintln!("--- told ---\n{line}");
+
+        // Another account (another organisation): asked again
+        b.accounts.copy_pressed.clear();
+        *agent.dialog.lock().unwrap() = Some(copy_confirm("bob@example.org (Other Org)"));
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        assert!(slack.calls().iter().any(|c| c.starts_with("dialog C1") && c.contains("bob@example.org")), "{:?}", slack.calls());
+    }
+
+    /// A prompt already up when the Owner allows the same copy in another thread of the channel
+    /// is taken down, saying why, and the screen under it is answered.
+    #[tokio::test]
+    async fn a_copy_prompt_already_up_goes_on_once_the_channel_allows_it() {
+        let (d, slack, agent, clock) = flow_deps("copy-up");
+        let dir = d.dir.clone();
+        let (mut b, _fx) = Bridge::for_test(d);
+        running_thread(&mut b, &agent).await;
+        settle().await;
+        b.stall.clear();
+        *agent.dialog.lock().unwrap() = Some(copy_confirm("alice@example.com (Example Inc)"));
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        assert_eq!(b.dialog_pending.len(), 1);
+        // Allowed in another thread of C1 meanwhile
+        dir.write_json_atomic(crate::accounts::COPY_FILE, &serde_json::json!({"allowed": {"C1": {"alice@example.com (Example Inc)": "2026-12-08T14:00:00Z"}}}))
+            .unwrap();
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        settle().await;
+        assert!(b.dialog_pending.is_empty(), "the prompt came down");
+        assert_eq!(agent.answered.lock().unwrap().as_slice(), &[Some(0)]);
+        let taken = slack.calls().into_iter().find(|c| c.starts_with("update_md C1")).expect("rewritten");
+        eprintln!("--- taken down ---\n{taken}");
+        assert!(taken.contains("went on without asking"), "{taken}");
+    }
+
+    /// `account-copy ask-never`: nothing is asked, and the thread is told what happened.
+    #[tokio::test]
+    async fn the_account_copy_is_never_asked_when_set_so() {
+        let (d, slack, agent, clock) = flow_deps("copy-never");
+        d.dir.write_json_atomic(crate::accounts::COPY_FILE, &serde_json::json!({"mode": "ask-never"})).unwrap();
+        let (mut b, _fx) = Bridge::for_test(d);
+        running_thread(&mut b, &agent).await;
+        settle().await;
+        b.stall.clear();
+        *agent.dialog.lock().unwrap() = Some(copy_confirm("alice@example.com (Example Inc)"));
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        settle().await;
+        assert!(!slack.calls().iter().any(|c| c.starts_with("dialog C1")), "{:?}", slack.calls());
+        assert_eq!(agent.answered.lock().unwrap().as_slice(), &[Some(0)]);
+        let line = slack.calls().into_iter().rev().find(|c| c.contains("alice@example.com")).expect("told");
+        eprintln!("--- never ---\n{line}");
+    }
+
+    /// `account-copy ask-every`: asked every time, and the Owner's Continue is not written down.
+    #[tokio::test]
+    async fn the_account_copy_is_asked_every_time_when_set_so() {
+        let (d, slack, agent, clock) = flow_deps("copy-every");
+        d.dir.write_json_atomic(crate::accounts::COPY_FILE, &serde_json::json!({"mode": "ask-every"})).unwrap();
+        let dir = d.dir.clone();
+        let (mut b, _fx) = Bridge::for_test(d);
+        running_thread(&mut b, &agent).await;
+        settle().await;
+        b.stall.clear();
+        *agent.dialog.lock().unwrap() = Some(copy_confirm("alice@example.com (Example Inc)"));
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        let post = slack.calls().into_iter().find(|c| c.starts_with("dialog C1")).expect("asked");
+        assert!(!post.contains("from then on") && !post.contains("これからは"), "{post}");
+        let req_id = b.dialog_pending.keys().next().unwrap().clone();
+        b.on_perm_click(slack::PermClick {
+            req_id,
+            action: "dlg-0".into(),
+            by: "U_OWNER".into(),
+            state: serde_json::Value::Null,
+            value: String::new(),
+            message_ts: String::new(),
+        })
+        .await;
+        let file = dir.read_json_or(crate::accounts::COPY_FILE, serde_json::json!({}));
+        assert!(file["allowed"].is_null(), "{file}");
+    }
+
     /// **Nobody has to speak first.** A modal that is not a tool call fires no hook, so it used
     /// to be noticed only when someone happened to send a message and the delivery was refused
     /// — a thread nobody was talking to just stopped. The quiet screens are looked at instead.

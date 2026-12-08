@@ -2644,7 +2644,8 @@ fn dialog_body(d: &crate::agent::Dialog, open: bool) -> String {
         .map(|(i, o)| {
             let head = format!("**{}.** {o}", i + 1);
             let note = account_note.as_ref().and_then(|n| n.rows.get(i)).filter(|x| !x.is_empty());
-            match note.or(d.details.get(i)).filter(|x| !x.is_empty()) {
+            // The screen's own word for a row (or the caller's) wins over the account note
+            match d.details.get(i).filter(|x| !x.is_empty()).or(note).filter(|x| !x.is_empty()) {
                 // NBSP, because Slack eats an ordinary indent
                 Some(detail) => format!("{head}\n{}{detail}", "\u{a0}".repeat(6)),
                 None => head,

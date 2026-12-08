@@ -284,14 +284,16 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 | 🔔 | `set-home` | Send notices (online, offline, errors) to this channel |
 | 🤖 | `allow-bot @bot` · `remove-bot @bot` | Let another bot's messages start work |
 | 🔑 | `login` · `logout` | Sign this machine's Claude Code in · sign it out and stop its agents |
+| 🔁 | `account-copy` · `account-copy ask-once\|ask-every\|ask-never` | Show or change whether you are asked before a conversation started on another Claude account is copied to the account signed in now: once per channel and account (the default), every time, or never. Applies to every channel |
 
 <details>
-<summary>Details: exit and done, cd and route, update, new channels</summary>
+<summary>Details: exit and done, cd and route, update, new channels, account-copy</summary>
 
 - **`exit` and `done`** also close the requests this thread sent to other channels; a line in the thread lists them. While the agent is running, `done` goes to it first: if it had asked you to do something, it takes `done` as "I did it" and carries on.
 - **`cd` and `route`:** if the folder doesn't exist, buttons offer to create it. A Yes to `route` also moves the session running in this thread. A DM works in the gateway's home folder until `route` gives it one; `route <gateway>` puts it back.
 - **`update`:** `agentgw update` from the gateway's terminal does the same. To try a build without releasing it, run `agentgw update local` in the repository folder after `cargo dist`.
 - **A new channel:** when the bot joins a channel with no machine, it asks the Owner there which machine should handle it, with one button per machine and **Later**. With only the gateway connected, the gateway takes it. A channel an agent creates or joins goes to that agent's machine.
+- **`account-copy`:** when a channel switches Claude accounts, its older conversations were started on the previous account. Claude Code asks before copying such a conversation to the account signed in now, because the copy hands its history, including the files Claude read, to that account's organization. agentgw posts that question in the thread with buttons. With `ask-once`, pressing **Continue** in a channel lets that channel's other conversations going to the same account be copied without asking, including ones whose buttons are already up. A different account is asked again.
 
 </details>
 

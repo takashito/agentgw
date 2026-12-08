@@ -391,6 +391,12 @@ pub mod link {
         /// machine → gateway: `account <name>` in `channel`. Answered with [`LinkFrame::AskAnswer`]:
         /// the channel's name, role and team.
         SetAccount { req_id: String, channel: String, name: String },
+        /// machine → gateway: the Owner allowed copying conversations in `channel` started on
+        /// another account to `target`, the account signed in now (`account-copy ask-once`).
+        /// Answered with [`LinkFrame::AskAnswer`].
+        AllowCopy { req_id: String, channel: String, target: String },
+        /// machine → gateway: `account-copy <mode>`. Answered with [`LinkFrame::AskAnswer`].
+        SetCopyMode { req_id: String, mode: String },
         /// machine → gateway: the channels an agent may ask (`list_channels`). Answered with [`LinkFrame::AskAnswer`].
         ListChannels {
             req_id: String,
@@ -4864,7 +4870,7 @@ impl Fleet {
                     }
                 });
             }
-            f @ (link::LinkFrame::ReadAccounts { .. } | link::LinkFrame::SetAccount { .. }) => {
+            f @ (link::LinkFrame::ReadAccounts { .. } | link::LinkFrame::SetAccount { .. } | link::LinkFrame::AllowCopy { .. } | link::LinkFrame::SetCopyMode { .. }) => {
                 self.on_account_frame(bridge_id, f);
             }
             link::LinkFrame::ListChannels { req_id, channel_id } => {

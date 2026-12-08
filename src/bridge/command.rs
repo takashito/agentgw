@@ -171,6 +171,9 @@ pub enum Cmd {
     /// `account` (list this machine's accounts) / `account <name>` (this channel's new
     /// conversations use it).
     Account(Option<String>),
+    /// `account-copy` / `account-copy <setting>`: whether a conversation started on another account
+    /// is copied to the one signed in now without asking
+    AccountCopy(Option<crate::accounts::CopyMode>),
     Stop,
     Exit,
     /// `done`: ends the agent like `exit` and marks the thread finished (✅ on its first post).
@@ -337,6 +340,13 @@ impl Cmd {
                 return Some(make(name.clone()));
             }
         }
+        if let Some(args) = msg.verb_names("account-copy") {
+            match args.as_slice() {
+                [] => return Some(Cmd::AccountCopy(None)),
+                [v] if let Some(mode) = crate::accounts::CopyMode::parse(v) => return Some(Cmd::AccountCopy(Some(mode))),
+                _ => {}
+            }
+        }
         if let Some(args) = msg.verb_names("account").or_else(|| msg.verb_names("accounts")) {
             match args.as_slice() {
                 [] => return Some(Cmd::Account(None)),
@@ -365,6 +375,7 @@ impl Cmd {
             Cmd::Logout | Cmd::LogoutAs(_) => "logout",
             Cmd::LoginAs(_) => "login",
             Cmd::Account(_) => "account",
+            Cmd::AccountCopy(_) => "account-copy",
             Cmd::Model(_) => "model",
             Cmd::Effort(_) => "effort",
             Cmd::Mode(_) => "mode",
@@ -958,6 +969,13 @@ impl Bridge {
                     Some(n) => self.account_set(&msg.channel, root_ts, &n).await,
                 }
             }
+            Cmd::AccountCopy(mode) => {
+                ctx.info(
+                    "bridge",
+                    &format!("slack-events: account-copy {} command msg={} channel={} dm={dm}", mode.map_or("(show)", |m| m.as_str()), msg.ts, msg.channel),
+                );
+                self.account_copy(&msg.channel, root_ts, mode).await;
+            }
             Cmd::Logout => {
                 ctx.info(
                     "bridge",
@@ -1253,6 +1271,10 @@ mod tests {
         assert_eq!(parse("logout"), Some(Cmd::Logout));
         assert_eq!(parse("account"), Some(Cmd::Account(None)));
         assert_eq!(parse("accounts"), Some(Cmd::Account(None)));
+        assert_eq!(parse("account-copy"), Some(Cmd::AccountCopy(None)));
+        assert_eq!(parse("account-copy ask-never"), Some(Cmd::AccountCopy(Some(crate::accounts::CopyMode::AskNever))));
+        assert_eq!(parse("account-copy ASK-EVERY"), Some(Cmd::AccountCopy(Some(crate::accounts::CopyMode::AskEvery))));
+        assert_ne!(parse("account-copy maybe"), Some(Cmd::AccountCopy(None)), "a value it does not know is not the command");
         assert_eq!(parse("account acc-jp"), Some(Cmd::Account(Some("acc-jp".into()))));
         assert_eq!(parse("account for the new project please"), None, "a sentence is not a command");
         assert_eq!(parse("login to the dashboard"), None);

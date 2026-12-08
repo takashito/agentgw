@@ -29,6 +29,73 @@ const OPTIONAL_DIRS: &[&str] = &["skills", "plugins", "hooks", "agents", "comman
 /// Files shared with the ordinary config folder, linked when it has them.
 const SHARED_FILES: &[&str] = &["CLAUDE.md", "settings.json", "settings.local.json", "history.jsonl"];
 
+/// Where the gateway (or a Bridge on its own) keeps when a conversation started on another
+/// account is copied to the one signed in now without asking (`account-copy`), and what the Owner
+/// allowed: `{"mode": "ask-once", "allowed": {<channel>: {<account copied to>: <when>}}}`.
+pub const COPY_FILE: &str = "account-copy.json";
+
+/// When to copy a conversation started on another account to the one signed in now and continue,
+/// without asking (Claude Code asks before it copies). The names are what the Owner types.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CopyMode {
+    /// Ask once for each channel and account copied to; once the Owner allowed it, the channel's
+    /// other conversations going to the same account are copied without asking (the default)
+    #[default]
+    AskOnce,
+    /// Ask every time
+    AskEvery,
+    /// Never ask
+    AskNever,
+}
+
+impl CopyMode {
+    pub const ALL: [CopyMode; 3] = [Self::AskOnce, Self::AskEvery, Self::AskNever];
+
+    /// The value as typed (`ask-once`), `None` for anything else.
+    pub fn parse(v: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str().eq_ignore_ascii_case(v.trim()))
+    }
+
+    /// The value written down; anything else (or nothing) is the default.
+    pub fn of(v: Option<&str>) -> Self {
+        v.and_then(Self::parse).unwrap_or_default()
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AskOnce => "ask-once",
+            Self::AskEvery => "ask-every",
+            Self::AskNever => "ask-never",
+        }
+    }
+
+    /// Whether a conversation in `channel` is copied to `target` without asking, given what the
+    /// Owner allowed (channel → accounts copied to).
+    pub fn copies_without_asking(
+        self,
+        channel: &str,
+        target: Option<&str>,
+        allowed: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+    ) -> bool {
+        match self {
+            Self::AskNever => true,
+            Self::AskEvery => false,
+            Self::AskOnce => target.is_some_and(|t| allowed.get(channel).is_some_and(|a| a.contains(t))),
+        }
+    }
+}
+
+/// What the Owner allowed, read from [`COPY_FILE`]'s `allowed`: channel → accounts copied to.
+pub fn copy_allowed(v: &serde_json::Value) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
+    v.as_object()
+        .map(|o| {
+            o.iter()
+                .map(|(c, a)| (c.clone(), a.as_object().map(|a| a.keys().cloned().collect()).unwrap_or_default()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Whether `name` can name an account: lowercase ASCII letters, digits and `-`, 1 to 32 long, not
 /// starting or ending with `-` (it becomes part of a folder name).
 pub fn valid_name(name: &str) -> bool {
@@ -313,6 +380,22 @@ pub fn refresh(dir: &Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_copy_setting_reads_its_three_values_and_keeps_allowed_accounts_apart() {
+        use std::collections::{HashMap, HashSet};
+        assert_eq!(CopyMode::of(None), CopyMode::AskOnce);
+        assert_eq!(CopyMode::of(Some("ask-never")), CopyMode::AskNever);
+        assert_eq!(CopyMode::of(Some("nonsense")), CopyMode::AskOnce);
+        let allowed: HashMap<String, HashSet<String>> = [("C1".to_string(), ["a@x".to_string()].into())].into();
+        assert!(CopyMode::AskOnce.copies_without_asking("C1", Some("a@x"), &allowed));
+        assert!(!CopyMode::AskOnce.copies_without_asking("C1", Some("b@y"), &allowed), "another account is asked again");
+        assert!(!CopyMode::AskOnce.copies_without_asking("C2", Some("a@x"), &allowed), "another channel is asked again");
+        assert!(!CopyMode::AskOnce.copies_without_asking("C1", None, &allowed));
+        assert!(!CopyMode::AskEvery.copies_without_asking("C1", Some("a@x"), &allowed));
+        assert!(CopyMode::AskNever.copies_without_asking("C9", None, &allowed));
+    }
+
     use super::*;
 
     fn temp(tag: &str) -> PathBuf {

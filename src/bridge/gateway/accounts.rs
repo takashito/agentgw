@@ -352,7 +352,54 @@ impl Fleet {
     pub(crate) async fn read_accounts(&self) -> Result<serde_json::Value, String> {
         let rows = self.channel_rows(false).await;
         let machine_of = self.machine_of_channel();
-        Ok(serde_json::json!({"channels": effective(&rows, &self.chosen_accounts(), &machine_of)}))
+        let copy = self.copy_file();
+        Ok(serde_json::json!({
+            "channels": effective(&rows, &self.chosen_accounts(), &machine_of),
+            // When a conversation started on another account is copied without asking
+            "copy": copy["mode"].clone(),
+            "copy_ok": copy["allowed"].clone(),
+        }))
+    }
+
+    /// `account-copy.json`: its own file, so `account` does not write over it.
+    fn copy_file(&self) -> serde_json::Value {
+        self.dir.read_json_or(crate::accounts::COPY_FILE, serde_json::json!({}))
+    }
+
+    fn write_copy_file(&self, v: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let file = crate::accounts::COPY_FILE;
+        self.dir.write_json_atomic(file, v).map_err(|e| format!("{file}: {e}"))?;
+        Ok(serde_json::json!({}))
+    }
+
+    /// The Owner allowed copying conversations in `channel` to `target` (pressed Continue on
+    /// Claude Code's question).
+    pub(crate) async fn allow_copy(&self, channel: &str, target: &str) -> Result<serde_json::Value, String> {
+        let mut v = self.copy_file();
+        if !v.is_object() {
+            v = serde_json::json!({});
+        }
+        if !v["allowed"].is_object() {
+            v["allowed"] = serde_json::json!({});
+        }
+        if !v["allowed"][channel].is_object() {
+            v["allowed"][channel] = serde_json::json!({});
+        }
+        v["allowed"][channel][target] = crate::clock::iso8601(crate::clock::now_ms()).into();
+        rlog("info", &format!("accounts: copying conversations in {channel} to {target} is allowed"));
+        self.write_copy_file(&v)
+    }
+
+    /// `account-copy <setting>`.
+    pub(crate) async fn set_copy_mode(&self, mode: &str) -> Result<serde_json::Value, String> {
+        let mode = crate::accounts::CopyMode::parse(mode).ok_or_else(|| format!("not a setting: {mode}"))?;
+        let mut v = self.copy_file();
+        if !v.is_object() {
+            v = serde_json::json!({});
+        }
+        v["mode"] = mode.as_str().into();
+        rlog("info", &format!("accounts: account-copy is now {}", mode.as_str()));
+        self.write_copy_file(&v)
     }
 
     /// [`channel_uses`] with what only the gateway can gather: the channels and their accounts,
@@ -478,6 +525,8 @@ impl Fleet {
             let (req_id, result) = match frame {
                 link::LinkFrame::ReadAccounts { req_id } => (req_id, fleet.read_accounts().await),
                 link::LinkFrame::SetAccount { req_id, channel, name } => (req_id, fleet.set_account(&channel, &name).await),
+                link::LinkFrame::AllowCopy { req_id, channel, target } => (req_id, fleet.allow_copy(&channel, &target).await),
+                link::LinkFrame::SetCopyMode { req_id, mode } => (req_id, fleet.set_copy_mode(&mode).await),
                 _ => return,
             };
             if !fleet.send_frame(&machine, &link::LinkFrame::AskAnswer { req_id, result }).await {

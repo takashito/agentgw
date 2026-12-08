@@ -1037,6 +1037,7 @@ pub(in crate::bridge) fn help(machines: bool, agent: &dyn crate::agent::Agent) -
             ("status", crate::t!("version, memory, connected gateway, sessions running on this machine", "版・メモリ・つながっているゲートウェイ・このマシンの上で動いているセッション")),
             ("machines", crate::t!("the gateway and every machine, with where each can be reached", "ゲートウェイと各マシン、それぞれの居場所")),
             ("channel [-a]", crate::t!("channels that are not archived, with each one's machine, folder, account and running sessions (`-a` adds the archived ones, marked as archived)", "アーカイブしていないチャンネルと、それぞれのマシン・フォルダ・アカウント・動いているセッションの数(`-a` を付けると、アーカイブしたチャンネルも「アーカイブ済み」と付けて出す)")),
+            ("account-copy [ask-once|ask-every|ask-never]", crate::t!("show or change when a conversation started on another Claude account is copied to the account signed in now without asking: once per channel and account (the default), every time, or never", "別の Claude のアカウントで始めた会話を今のアカウントに写す時に、聞くかを見る・変える。チャンネルと写す先ごとに1回(既定)・毎回・聞かない")),
             ("rename-machine <old> <new>", crate::t!("give a machine a new name (it has to be connected)", "マシンの名前を変える(つながっているマシンだけ)")),
             ("restart", crate::t!("restart agentgw (picks up a new version)", "agentgw を再起動する(新しい版を読み込む)")),
             ("update [version]", crate::t!("the latest release on the gateway, then on each machine in turn", "最新の release をゲートウェイに、次に各マシンへ1台ずつ入れる")),
