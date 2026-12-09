@@ -71,12 +71,9 @@ fn one_line(screen: &str) -> String {
     joined.chars().take(800).collect()
 }
 
-/// A time of day for a notice to another agent, in UTC (`05:53 UTC`).
-fn utc_clock(ms: u64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms as i64)
-        .map(|t| t.format("%H:%M UTC").to_string())
-        .unwrap_or_default()
-}
+// A time of day for a notice to another agent, in the Owner's zone (`14:53 JST`): the agent copies it
+// into what it writes for the Owner.
+use crate::clock::clock_time as owner_clock;
 
 /// `title` is the thread's current name (`None` = it has none yet, sent as an empty `thread_title`).
 pub fn envelope(msg: &InboundMsg, root_ts: &str, title: Option<&str>, now_ms: u64) -> String {
@@ -2369,7 +2366,7 @@ impl Bridge {
                 // already told that thread a person is needed
                 if !trouble.asker_told && !trouble.dialog && now.saturating_sub(trouble.since_ms) >= ASKER_UNDELIVERED_MS {
                     trouble.asker_told = true;
-                    let since = utc_clock(trouble.since_ms);
+                    let since = owner_clock(trouble.since_ms);
                     self.warn_asker(
                         &done.key,
                         format!(
@@ -2491,7 +2488,7 @@ impl Bridge {
             // is not sent either. Stop clears the box (it sends Escape); after that a resend goes in
             let stuck = self.deps.agent.input_left(&Window::of(&window));
             // The agent that asked hears what happened, not "its turn failed": nothing was done with it
-            let typed = utc_clock(now.saturating_sub(RECEIPT_GRACE_MS));
+            let typed = owner_clock(now.saturating_sub(RECEIPT_GRACE_MS));
             self.tell_asker(
                 &key,
                 "undelivered",

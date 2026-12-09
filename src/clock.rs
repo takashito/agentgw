@@ -157,6 +157,12 @@ pub(crate) fn shown_offset_ms(at: u64) -> i64 {
     offset_ms_in(&shown_zone().1, at)
 }
 
+/// `21:35 JST` — a time of day in the shown zone, as the Owner reads it.
+pub fn clock_time(ms: u64) -> String {
+    let t = chrono::DateTime::from_timestamp_millis(ms as i64 + shown_offset_ms(ms)).unwrap_or_default();
+    format!("{} {}", t.format("%H:%M"), zone_abbrev_at(ms))
+}
+
 /// A reset clause as Claude Code wrote it (`Nov 29, 9:40am (UTC)`), in the shown zone
 /// (`Nov 29, 6:40pm (Asia/Tokyo)`). Claude Code writes the zone of the machine it runs on: on Windows
 /// it does not follow `TZ`, and an agent started before the zone changed keeps the old one. Left as

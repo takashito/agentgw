@@ -7905,10 +7905,16 @@ mod tests {
 
         agent.input_left.store(true, SeqCst);
         clock.advance(200_000);
-        b.warn_unreceived(&LogCtx::default());
+        {
+            // The time is written in the Owner's zone, the way the agent will quote it to the Owner
+            let _zone = crate::clock::OWNER_ZONE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            crate::clock::set_owner_zone("Asia/Tokyo");
+            b.warn_unreceived(&LogCtx::default());
+        }
         let said = replies_up(&mut up);
         assert_eq!(said.iter().map(|(o, _)| o.as_str()).collect::<Vec<_>>(), vec!["undelivered"], "{said:?}");
-        assert!(said[0].1.contains("still sitting there unsent") && said[0].1.contains("UTC"), "{said:?}");
+        assert!(said[0].1.contains("still sitting there unsent") && said[0].1.contains(" JST"), "{said:?}");
+        assert!(!said[0].1.contains("UTC"), "{said:?}");
     }
 
     #[tokio::test]

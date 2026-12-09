@@ -173,7 +173,7 @@ fn ensure_config(state_dir: &StateDir) -> Result<(), String> {
              1) Gateway — connects to Slack (one per Slack app)\n  \
              2) Machine — works for a gateway on another machine",
             "\nこのマシンの役割を選んでください。\n  \
-             1) ゲートウェイ — Slack につなぐ(Slack アプリ1つにつき1台)\n  \
+             1) ゲートウェイ — Slack につなぐ(Slack アプリ1つにつき1つ)\n  \
              2) マシン — 別のマシンのゲートウェイの下で動く"
         )
     );

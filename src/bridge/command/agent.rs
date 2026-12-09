@@ -1195,7 +1195,7 @@ impl Bridge {
                     } else {
                         crate::t!(
                             "Signed in ✅ — you're now the owner of this bot.",
-                            "サインインしました ✅ — あなたがこのボットの Owner になりました。"
+                            "サインインしました ✅ — このボットの Owner になりました。"
                         )
                     },
                     Some(user),

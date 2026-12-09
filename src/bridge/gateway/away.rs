@@ -88,12 +88,7 @@ pub fn due(machines: &[Seen], book: &mut AwayBook, listed: Option<&str>, now: u6
     out
 }
 
-/// `21:35 JST` — a time as the Owner reads it.
-fn clock_time(ms: u64) -> String {
-    let offset = crate::clock::shown_offset_ms(ms);
-    let t = chrono::DateTime::from_timestamp_millis(ms as i64 + offset).unwrap_or_default();
-    format!("{} {}", t.format("%H:%M"), crate::clock::zone_abbrev_at(ms))
-}
+use crate::clock::clock_time;
 
 /// `4 h 55 min` / `17 min`.
 fn span(ms: u64) -> String {

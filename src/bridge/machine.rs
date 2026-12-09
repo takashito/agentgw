@@ -783,7 +783,7 @@ impl Mode {
                 let Some(bridge_id) = id else {
                     return Err(crate::t!(
                         "This machine has no name. Set AGENTGW_BRIDGE_ID in .env. It isn't chosen                          automatically: two machines with the same name would take each other's messages.",
-                        "このマシンに名前がありません。.env に AGENTGW_BRIDGE_ID を書いてください。                         名前は自動では決めません。同じ名前のマシンが2台あると、互いのメッセージを取り合うためです。"
+                        "このマシンに名前がありません。.env に AGENTGW_BRIDGE_ID を書いてください。                         名前は自動では決めません。同じ名前のマシンが2つあると、互いのメッセージを取り合うためです。"
                     ));
                 };
                 Ok(Mode::Relay {

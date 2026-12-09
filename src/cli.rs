@@ -86,7 +86,7 @@ fn usage(cmd: &str) -> String {
              --only      with local: the gateway and these machines only (comma-separated), to try a build.\n              \
              Machines that reconnect later still get the fleet's build, not this one",
             "使い方: agentgw update [<版> | local [--only <マシン>]]\n  \
-             ゲートウェイ、次に各マシンを1台ずつ上げます。\n  \
+             ゲートウェイ、次に各マシンを1つずつ上げます。\n  \
              <版>    v0.75.0 のように名指しした release(下げられるのはこのときだけ)\n  \
              local   release の代わりに、このフォルダで cargo dist した物\n  \
              --only  local と一緒に: ゲートウェイと、ここに並べたマシン(カンマ区切り)だけに入れる(試すため)。\n          \

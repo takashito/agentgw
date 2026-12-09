@@ -951,7 +951,7 @@ impl Fleet {
             task_id: task.id.clone(),
             run_id: run.run_id.clone(),
             name: task.name.clone(),
-            due: crate::clock::iso8601(run.due_ms),
+            due: crate::clock::iso8601_shown(run.due_ms),
             resume_only: false,
             folder: None,
             fork_from: None,

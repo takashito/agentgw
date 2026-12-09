@@ -326,7 +326,7 @@ pub fn install(task: &str, dir: &StateDir) -> i32 {
         "{}",
         crate::t!(
             "Registering the scheduled task {task} (starts at boot, runs as you, logged in or not).",
-            "タスク {task} を登録します(PC の起動時に、あなたとして、ログインしていなくても動きます)。"
+            "タスク {task} を登録します(PC の起動時に、いまの Windows のユーザーとして、ログインしていなくても動きます)。"
         )
     );
     if powershell(&register_script(task, &exe, dir.path(), &home)) != 0 {

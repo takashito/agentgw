@@ -87,7 +87,7 @@ pub fn status_line(
 pub fn ask_text() -> String {
     crate::t!(
         "This bot has no owner yet. Send the setup code `agentgw install` showed on the gateway (`agentgw status` there shows it again). You then sign Claude Code in, and become the owner.",
-        "このボットにはまだ Owner がいません。ゲートウェイの `agentgw install` が表示したセットアップコードを送ってください(ゲートウェイで `agentgw status` を実行するともう一度見られます)。続けて Claude Code にサインインすると、あなたが Owner になります。"
+        "このボットにはまだ Owner がいません。ゲートウェイの `agentgw install` が表示したセットアップコードを送ってください(ゲートウェイで `agentgw status` を実行するともう一度見られます)。続けて Claude Code にサインインした人が Owner になります。"
     )
 }
 

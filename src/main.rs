@@ -163,7 +163,7 @@ async fn main() {
                      \n\
                      まず:   install            このマシンを設定して起動する(ゲートウェイかマシンかを訊きます)\n\
                      ふだん: status | restart | shutdown | start | uninstall\n\
-                     上げる: update [版]         ゲートウェイ、次に各マシンを1台ずつ\n\
+                     上げる: update [版]         ゲートウェイ、次に各マシンを1つずつ\n\
                      \n\
                      マシンとチャンネル(ゲートウェイで):\n  \
                      add-machine user@host   ほかのマシンに agentgw を入れて、ここにつなぐ\n  \
