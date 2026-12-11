@@ -9443,7 +9443,7 @@ mod tests {
             let (mut b, _fx) = Bridge::for_test(d);
             b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> login")).await;
             settle().await;
-            let said = slack.calls().iter().any(|c| c.contains("is already signed in") && c.contains("already had"));
+            let said = slack.calls().iter().any(|c| c.contains("is already signed in") && c.contains("already had there"));
             assert_eq!(said, signed_in, "signed_in={signed_in}: {:?}", slack.calls());
         }
     }

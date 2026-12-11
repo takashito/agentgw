@@ -917,8 +917,8 @@ fn already_signed_in_text(machine: &str, name: &str, email: &str) -> String {
 fn already_signed_in_ordinary_text(machine: &str, email: &str) -> String {
     let who = if email.is_empty() { String::new() } else { crate::t!(" as {email}", " {email} で") };
     crate::t!(
-        "`default` on {machine} is already signed in{who}, with the sign-in Claude Code on {machine} already had. There's nothing to do.",
-        "{machine} の `default` は、既に{who}サインインしています({machine} の Claude Code が元から持っているサインインです)。このままで使えます。"
+        "`default` on {machine} is already signed in{who}, using the sign-in Claude Code already had there. Nothing else to do.",
+        "{machine} の `default` は、既に{who}サインインしています(Claude Code に元からあるサインインです)。このままで使えます。"
     )
 }
 
