@@ -6898,6 +6898,16 @@ impl Fleet {
                     "asked": asked,
                 });
                 let held = self.held.lock().unwrap_or_else(|e| e.into_inner()).of_thread(to_channel, to_thread);
+                // The reader is waiting on that machine: it hears once when the machine is back, as an
+                // asker told it went offline does ([`Self::asks_machine_back`]), so it need not come back
+                // and look. An exchange whose answer came (a refusal at a usage limit, say) was never told
+                // it went offline, and was never told it was back
+                if !exchange_ended && self.note_waiting_on(&b, to_channel, to_thread, from_channel, from_thread) {
+                    rlog("info", &format!("ask: {from_channel}:{from_thread} read {to_channel}:{to_thread} while {b} is offline; it is told when {b} is back"));
+                }
+                out["summary"] = serde_json::json!(format!(
+                    "The machine for that thread ({b}) is not connected to the gateway now; its agent may still be working, but nothing can be read. You are told when {b} is back online; do not check again to wait for it."
+                ));
                 if let Some((n, since)) = held {
                     out["held"] = serde_json::json!({
                         "count": n,
@@ -8138,6 +8148,18 @@ impl Fleet {
                     .push((ch, ts, origin, origin_thread));
             }
         }
+    }
+
+    /// `reader` (channel, thread) is waiting on the thread `channel`/`thread` of the offline `machine`:
+    /// it is told once when the machine is back. `false` = it was already going to be told.
+    fn note_waiting_on(&self, machine: &str, channel: &str, thread: &str, reader_channel: &str, reader_thread: &str) -> bool {
+        let mut told = self.offline_told.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = told.entry(machine.to_string()).or_default();
+        if rows.iter().any(|(c, t, oc, ot)| c == channel && t == thread && oc == reader_channel && ot == reader_thread) {
+            return false;
+        }
+        rows.push((channel.to_string(), thread.to_string(), reader_channel.to_string(), reader_thread.to_string()));
+        true
     }
 
     /// A machine whose asks were told it went offline is back: their agents hear so, once. Not the
@@ -15346,6 +15368,50 @@ mod ask_tests {
         r.fleet.links.register("pve", Conn::new(tx));
         let out = r.fleet.thread_activity("C1", "1.1", "C2", &thread).await.unwrap();
         assert_eq!(out["state"], "no_answer");
+    }
+
+    /// The asker whose answer already came (a refusal at a usage limit) reads the thread while its
+    /// machine is offline: it hears once when the machine is back, and a machine that drops and
+    /// comes back again does not tell it again unless it reads again.
+    #[tokio::test]
+    async fn an_asker_that_read_an_offline_thread_hears_when_the_machine_is_back() {
+        let (mut r, thread) = approved("read-offline").await;
+        r.fleet.thread_routes.lock().await.insert(thread.clone(), "3dm-mbpti".into());
+        // The answer came: nothing is owed, so the departure itself tells nobody
+        r.fleet.asks.lock().await.get_mut(&thread).unwrap().1.outstanding = false;
+        r.fleet.asks_machine_left("3dm-mbpti").await;
+        assert!(r.msgs.try_recv().is_err(), "nothing owed, no offline notice");
+        let out = r.fleet.thread_activity("C1", "1.1", "C2", &thread).await.unwrap();
+        assert_eq!(out["state"], "machine_offline");
+        assert!(out["summary"].as_str().unwrap().contains("You are told when 3dm-mbpti is back online"), "{}", out["summary"]);
+        // Read twice: still told once
+        r.fleet.thread_activity("C1", "1.1", "C2", &thread).await.unwrap();
+        r.fleet.asks_machine_back("3dm-mbpti", &[]).await;
+        let m = r.msgs.try_recv().expect("told it is back");
+        eprintln!("back-online notice after reading an offline thread: {}", m.text);
+        assert_eq!((m.channel.as_str(), m.thread_ts.as_deref()), ("C1", Some("1.1")));
+        assert!(m.text.contains("The machine 3dm-mbpti is back online") && m.text.contains(&thread), "{}", m.text);
+        assert_eq!(m.from_agent.clone().unwrap().kind, DeliveryKind::Notice);
+        assert!(r.msgs.try_recv().is_err(), "once");
+        // Drops and comes back again (a laptop waking for a minute): not told again
+        r.fleet.asks_machine_left("3dm-mbpti").await;
+        r.fleet.asks_machine_back("3dm-mbpti", &[]).await;
+        assert!(r.msgs.try_recv().is_err(), "a flapping machine does not repeat the notice");
+        // A thread whose request is held hears it was handed over instead, not "back" too
+        r.fleet.thread_activity("C1", "1.1", "C2", &thread).await.unwrap();
+        r.fleet.asks_machine_back("3dm-mbpti", &[("C2".to_string(), thread.clone())]).await;
+        assert!(r.msgs.try_recv().is_err(), "handed over, not told twice");
+    }
+
+    /// An ended exchange is not waited on: reading it while its machine is offline signs nothing up.
+    #[tokio::test]
+    async fn reading_an_ended_exchange_offline_signs_nothing_up() {
+        let (mut r, thread) = approved("read-ended").await;
+        r.fleet.thread_routes.lock().await.insert(thread.clone(), "pve".into());
+        r.fleet.asks.lock().await.get_mut(&thread).unwrap().1.state = AskState::Ended;
+        r.fleet.thread_activity("C1", "1.1", "C2", &thread).await.unwrap();
+        r.fleet.asks_machine_back("pve", &[]).await;
+        assert!(r.msgs.try_recv().is_err());
     }
 
     #[tokio::test]
