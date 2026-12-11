@@ -251,7 +251,7 @@ impl Bridge {
             .entries
             .iter()
             .filter(|(_, e)| e.agent_id.is_some())
-            .filter(|(root, _)| self.running_account(root) == name)
+            .filter(|(root, e)| self.account_running_or_recorded(root, e) == name)
             .filter_map(|(_, e)| e.channel_id.clone());
         let chosen = self
             .accounts
@@ -267,6 +267,24 @@ impl Bridge {
         channels.sort();
         channels.dedup();
         channels
+    }
+
+    /// The account thread `root`'s conversation runs on, as far as it can be told: what it really
+    /// runs on when its config folder is known (read from the process, or recorded at its start),
+    /// else the account on the thread's record. Without a folder, [`Bridge::running_account`]
+    /// reads "no folder" as `default`'s, which a machine that cannot read a process's environment
+    /// (Windows, macOS) gets for every thread started without one recorded — seen 2026-12-11:
+    /// 101 of nucbox's `personal` threads counted as `default`'s.
+    fn account_running_or_recorded(&self, root: &str, e: &crate::bridge::state::ThreadEntry) -> String {
+        let read = e.agent_id.as_deref().and_then(|sid| {
+            let window = crate::agent::SessionId::from(sid.to_string()).window_name();
+            let pid = self.deps.agent.pid_of(self.workers.window_of(sid).as_deref(), &window)?;
+            self.deps.agent.config_dir_of(pid)
+        });
+        if read.is_none() && e.config_dir.is_none() {
+            return e.account.clone().unwrap_or_else(|| accounts::DEFAULT.to_string());
+        }
+        self.running_account(root)
     }
 
     /// The accounts other than `default` that conversations here use or will use: the ones the

@@ -338,6 +338,16 @@ pub const CUT_OFF_STOPPED: &str = "cut_off_stopped";
 /// Grace period before the usage-limit watch starts (don't hit start-up with a probe).
 const USAGE_MONITOR_STARTUP_DELAY_MS: u64 = 60_000;
 
+/// The "last polled" mark that makes the first `/usage` probe due [`USAGE_MONITOR_STARTUP_DELAY_MS`]
+/// after start-up. The next probe is due a whole interval after the mark, so marking the start-up
+/// plus the delay put the first probe an hour out: for that hour after every restart no limit was
+/// known (the gate is in memory) and none was measured (2026-12-11).
+fn first_usage_poll_mark(started_at_ms: u64) -> u64 {
+    (started_at_ms + USAGE_MONITOR_STARTUP_DELAY_MS)
+        .saturating_sub(crate::bridge::command::UsageWatch::POLL_MS)
+        .max(1)
+}
+
 /// How long to wait for a person. Wrapped up inside the hook's declared timeout (125s) and the Bridge's wait (120s).
 const PERM_WAIT_MS: u64 = 115_000;
 
@@ -1473,7 +1483,7 @@ impl Bridge {
             };
         // Wait a bit right after start-up (don't hit start-up with a probe)
         if self.usage_polled_at_ms == 0 {
-            self.usage_polled_at_ms = self.started_at_ms + USAGE_MONITOR_STARTUP_DELAY_MS;
+            self.usage_polled_at_ms = first_usage_poll_mark(self.started_at_ms);
             return;
         }
         if now < due || self.access.owner.is_empty() {
@@ -1520,7 +1530,7 @@ impl Bridge {
             };
         // Wait a bit right after start-up (don't hit start-up with a probe)
         if self.usage_polled_at_ms == 0 {
-            self.usage_polled_at_ms = self.started_at_ms + USAGE_MONITOR_STARTUP_DELAY_MS;
+            self.usage_polled_at_ms = first_usage_poll_mark(self.started_at_ms);
             return;
         }
         if now < due || self.access.owner.is_empty() {

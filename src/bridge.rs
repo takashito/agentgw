@@ -6956,6 +6956,35 @@ mod tests {
         let _ = agent;
     }
 
+    /// **A conversation whose config folder is unknown counts on its recorded account.** A machine
+    /// that cannot read a process's environment (Windows, macOS) and a thread started without its
+    /// folder recorded: "no folder" read as `default`'s counted 101 of nucbox's `personal`
+    /// conversations as `default`'s, and the Owner was told again (2026-12-11 23:55 JST).
+    #[tokio::test]
+    async fn a_conversation_with_no_folder_known_counts_on_its_recorded_account() {
+        let (d, slack, agent, clock) = flow_deps("limit-recorded");
+        let eu = crate::accounts::folder(d.dir.path(), "U_OWNER", "eu");
+        std::fs::create_dir_all(&eu).unwrap();
+        crate::accounts::mark_signed_in(&eu);
+        let (mut b, _fx) = Bridge::for_test(d);
+        running_thread(&mut b, &agent).await;
+        let e = b.threads.entries.get_mut(ROOT).unwrap();
+        e.account = Some("eu".into());
+        e.config_dir = None;
+        let now = crate::clock::Clock::now_ms(clock.as_ref());
+        let dms = |slack: &FakeChat| slack.calls().into_iter().filter(|c| c.starts_with("post D-U_OWNER")).collect::<Vec<_>>();
+
+        b.set_limit("default", now + 3_600_000, None);
+        settle().await;
+        assert!(dms(&slack).is_empty(), "{:?}", slack.calls());
+
+        b.set_limit("eu", now + 3_600_000, None);
+        settle().await;
+        let got = dms(&slack);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains("<#C1>"), "{got:?}");
+    }
+
     /// A channel on `default` with a live conversation: its limit is told, with the channel linked.
     #[tokio::test]
     async fn a_limit_that_stops_a_live_conversation_links_its_channel() {
@@ -6968,6 +6997,25 @@ mod tests {
         let got: Vec<String> = slack.calls().into_iter().filter(|c| c.starts_with("post D-U_OWNER")).collect();
         assert_eq!(got.len(), 1, "{:?}", slack.calls());
         assert!(got[0].contains("<#C1>") && !got[0].contains("this account") && !got[0].contains("このアカウント"), "{got:?}");
+    }
+
+    /// **The first `/usage` probe is a minute after start-up, not an hour.** The limit is held in
+    /// memory, so for the hour after every restart none was known (2026-12-11).
+    #[tokio::test]
+    async fn the_first_usage_probe_is_a_minute_after_start_up() {
+        let (d, _slack, agent, clock) = flow_deps("usage-first");
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.started_at_ms = crate::clock::Clock::now_ms(clock.as_ref());
+        *agent.usage.lock().unwrap() = Some(vec![crate::agent::UsageRow {
+            label: "Current week (all models)".into(),
+            pct: "100".into(),
+            reset: "Nov 28, 11:09pm (UTC)".into(),
+        }]);
+        b.usage_tick().await;
+        assert_eq!(b.limited_until_ms, 0, "not right at start-up");
+        clock.advance(61_000);
+        b.usage_tick().await;
+        assert!(b.limited_until_ms != 0, "measured a minute after start-up");
     }
 
     /// **`/usage` showing no window at its limit lifts the gate**, whatever reset time was recorded.
