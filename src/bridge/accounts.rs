@@ -606,7 +606,13 @@ impl Bridge {
             if let Some(rows) = &usage {
                 self.accounts.usage.insert(name.clone(), (usage_line(rows, now), now));
             }
-            let signed_in = a.as_ref().is_some_and(|a| a.logged_in) && !self.accounts.signed_out.contains(name);
+            let signed_in = counts_as_signed_in(
+                name,
+                holds,
+                a.as_ref().is_some_and(|a| a.logged_in),
+                self.accounts.signed_out.contains(name),
+                cfg!(target_os = "macos"),
+            );
             let users: Vec<String> = if name == accounts::DEFAULT {
                 Vec::new()
             } else {
@@ -866,6 +872,17 @@ fn one_account_text(machine: &str) -> String {
     )
 }
 
+/// Whether `account` shows `name` as signed in. `default` without agentgw's own sign-in runs on the
+/// sign-in agents always had. On macOS that is the Keychain's, the only one there, so what
+/// `claude auth status` says of it is taken as is: a Mac whose `default` was signed in outside
+/// `login` showed "not yet" while it worked. Elsewhere such a `default` still shows "not yet".
+pub(crate) fn counts_as_signed_in(name: &str, holds: bool, logged_in: bool, watch_saw_out: bool, keychain: bool) -> bool {
+    if name == accounts::DEFAULT && !holds && !keychain {
+        return false;
+    }
+    logged_in && !watch_saw_out
+}
+
 /// One account in `account`'s list, as one block's text:
 /// `*default* alice@…` and under it one indented line per limit,
 /// `` `5時間        <bar>` 13% 使用 - 12/06 16:30 JST にリセット (このペースだと … ごろに上限に達します)``.
@@ -881,8 +898,9 @@ pub(crate) fn account_block_text(
     seen: &mut Vec<(String, String)>,
     users: &[String],
 ) -> String {
-    // `default` before the Owner ever signed it in: just that (Owner, 2026-12-06)
-    if name == accounts::DEFAULT && !holds {
+    // `default` before the Owner ever signed it in: just that (Owner, 2026-12-06). A `default`
+    // that runs on a sign-in made outside agentgw (macOS: the Keychain) is shown as signed in
+    if name == accounts::DEFAULT && !holds && !signed_in {
         return crate::t!("*default* sign-in: not yet", "*default* サインイン: まだです");
     }
     let email = auth.map(|a| a.email.clone()).unwrap_or_default();

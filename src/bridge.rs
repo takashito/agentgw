@@ -9927,6 +9927,48 @@ mod tests {
         });
     }
 
+    /// **A Mac's `default` signed in outside `login` shows as signed in** (seen 2026-12-11 on a
+    /// Mac: "sign-in: not yet" under its own email, while `login` said it was signed in and the
+    /// limit notice came from it). On macOS the sign-in is the Keychain's, so `claude auth status`
+    /// is taken as is; a `default` never signed in still shows "not yet", and on Linux and Windows
+    /// a `default` without its own sign-in shows "not yet" as before.
+    #[test]
+    fn a_macs_default_signed_in_outside_login_shows_as_signed_in() {
+        use crate::bridge::accounts::{account_block_text, counts_as_signed_in};
+        // (name, holds, logged in, the watch saw it signed out, keychain) → shown signed in
+        let cases = [
+            (("default", false, true, false, true), true),
+            (("default", false, false, false, true), false),
+            (("default", false, true, true, true), false),
+            (("default", false, true, false, false), false),
+            (("default", true, true, false, false), true),
+            (("default", true, true, false, true), true),
+            (("work", false, true, false, false), true),
+            (("work", true, false, false, false), false),
+            (("work", true, true, true, false), false),
+        ];
+        for ((n, h, l, o, k), want) in cases {
+            assert_eq!(counts_as_signed_in(n, h, l, o, k), want, "{n} holds={h} logged_in={l} out={o} keychain={k}");
+        }
+        crate::clock::set_owner_zone("Asia/Tokyo");
+        let auth = |logged_in: bool| crate::agent::AuthStatus { logged_in, email: "tito@example.com".into(), ..Default::default() };
+        let rows = |p: &str| vec![crate::agent::UsageRow { label: "Current session".into(), pct: p.into(), reset: "Dec 12, 12pm (Asia/Tokyo)".into() }];
+        for lang in [crate::i18n::Lang::Ja, crate::i18n::Lang::En] {
+            crate::i18n::with(lang, || {
+                // The Mac's case: no mark, signed in, at its limit — its email, ⛔ and the usage line
+                let mac = account_block_text("default", false, Some(&auth(true)), true, Some(&rows("100")), &mut Vec::new(), &[]);
+                assert!(mac.starts_with("*default* tito@example.com ⛔\n"), "{mac}");
+                assert!(mac.contains(" 100%`"), "{mac}");
+                assert!(!mac.contains("まだ") && !mac.contains("not yet"), "{mac}");
+                // Never signed in (or Linux / Windows, where it does not count): "not yet", as before
+                let want = crate::t!("*default* sign-in: not yet", "*default* サインイン: まだです");
+                for (a, signed_in) in [(Some(auth(false)), false), (None, false), (Some(auth(true)), false)] {
+                    assert_eq!(account_block_text("default", false, a.as_ref(), signed_in, None, &mut Vec::new(), &[]), want);
+                }
+            });
+        }
+    }
+
     /// Not a check: prints what the account commands post, built by the real code with **this
     /// machine's real accounts** (their sign-in and `/usage` are only read). Run on dock with
     /// `cargo test --lib show_the_account_texts -- --ignored --nocapture`.
