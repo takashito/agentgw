@@ -9817,6 +9817,31 @@ mod tests {
         assert!(slack.calls().iter().any(|c| c.contains("`nope`")), "{:?}", slack.calls());
     }
 
+    /// **A bare `login` / `logout` in a channel is about that channel's account** (OPS-232, seen
+    /// 2026-12-11: on a channel set to `personal`, `login` answered about `default`). Where the
+    /// channel uses `default`, or has no account of its own (a direct message), it is `default`.
+    #[tokio::test]
+    async fn bare_login_and_logout_are_about_the_channels_account() {
+        let (d, slack, agent, _clock) = flow_deps("bare-login-channel-account");
+        let personal = crate::accounts::folder(d.dir.path(), "U_OWNER", "personal");
+        std::fs::create_dir_all(&personal).unwrap();
+        crate::accounts::mark_signed_in(&personal);
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.accounts.map.insert("C1".into(), serde_json::json!({"name": "personal", "from": "", "from_name": "", "channel_name": "c1", "machine": b.machine_name}));
+        b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> login")).await;
+        settle().await;
+        assert!(slack.calls().iter().any(|c| c.contains("`personal`") && c.contains("already signed in")), "{:?}", slack.calls());
+        assert!(!slack.calls().iter().any(|c| c.contains("`default`")), "{:?}", slack.calls());
+        b.on_inbound(&channel_msg("1782000002.000100", "U_OWNER", "<@U_BOT> logout")).await;
+        settle().await;
+        assert_eq!(*agent.logged_out.lock().unwrap(), vec![Some(personal.to_string_lossy().into_owned())], "the channel's account only");
+        // A direct message has no account of its own: `default`
+        let mut dm = channel_msg("1782000003.000100", "U_OWNER", "login");
+        dm.channel = "D1".into();
+        dm.channel_kind = crate::chat::ChannelKind::Dm;
+        assert_eq!(b.message_account(&dm.channel, &dm.ts), crate::accounts::DEFAULT);
+    }
+
     /// **`logout default` signs out what `default` runs on** (OPS-232). Without a sign-in of
     /// agentgw's in its folder, that is the ordinary one, as the bare `logout`; signing out the empty
     /// folder said "signed out" while it went on working. With its own sign-in, its folder.

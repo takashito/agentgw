@@ -283,7 +283,7 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 | 🔥 | `warm on\|off [#channel]` | Keep an agent started ahead of time for this channel (or the one named) |
 | 🔔 | `set-home` | Send notices (online, offline, errors) to this channel |
 | 🤖 | `allow-bot @bot` · `remove-bot @bot` | Let another bot's messages start work |
-| 🔑 | `login [name]` · `logout [name]` | Sign in to a Claude account (`default` if no name; a new name adds an account) · sign it out and stop the conversations running on it |
+| 🔑 | `login [name]` · `logout [name]` | Sign in to a Claude account (with no name, the account the channel uses: `default` unless the channel chose another, and `default` in a direct message; a new name adds an account) · sign it out and stop the conversations running on it |
 | 👤 | `account` · `account <name>` | List the accounts: email, sign-in, channels using each, usage · use that account for new conversations in this channel |
 | 🔁 | `account-change [ask-once\|ask-every\|ask-never]` | Show or set whether to ask before moving a conversation to another account |
 | 🔄 | `restart` | Restart agentgw (picks up a new version); running agents keep going |

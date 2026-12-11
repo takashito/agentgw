@@ -16,6 +16,9 @@ in [README.md](README.md#release-notes).
 - `logout default` now signs out the sign-in the default account actually uses, instead of reporting success while that sign-in stays active.
 - agentgw no longer reports that Claude Code is signed out on a machine whose default account has its own working sign-in.
 
+### Changed
+- `login` and `logout` without an account name now act on the account the channel uses, instead of always on the default account. In a direct message, and in channels that use the default account, they still act on the default account.
+
 ## [0.83.0] - 2026-12-11
 
 ### Added

@@ -912,6 +912,19 @@ impl Bridge {
             // With separate sign-ins, bare `login` is `login default`: the Owner's own folder
             // On a Mac too once `login default` gave `default` its own folder: that folder is what
             // runs, so it is the one asked, not the ordinary sign-in
+            // A bare `login` / `logout` in a channel is about the account that channel's
+            // conversations run on (the thread's, else the channel's, else `default` — as `usage`):
+            // on a channel set to `personal`, `login` answered about `default` (2026-12-11)
+            Cmd::Login if self.message_account(&msg.channel, root_ts) != crate::accounts::DEFAULT => {
+                let name = self.message_account(&msg.channel, root_ts);
+                ctx.info("bridge", &format!("slack-events: login (this channel's {name}) command msg={} channel={} dm={dm}", msg.ts, msg.channel));
+                self.account_login(&msg.channel, sender, root_ts, &name).await;
+            }
+            Cmd::Logout if self.message_account(&msg.channel, root_ts) != crate::accounts::DEFAULT => {
+                let name = self.message_account(&msg.channel, root_ts);
+                ctx.info("bridge", &format!("slack-events: logout (this channel's {name}) command msg={} channel={} dm={dm}", msg.ts, msg.channel));
+                self.account_logout(&msg.channel, root_ts, &name).await;
+            }
             Cmd::Login
                 if crate::accounts::separate_sign_ins()
                     || crate::accounts::holds_sign_in(&crate::accounts::folder(self.deps.dir.path(), &self.access.owner, crate::accounts::DEFAULT)) =>
