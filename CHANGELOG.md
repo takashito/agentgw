@@ -8,6 +8,10 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Fixed
+- When another request comes into a thread, the plan shown to the thread that asked (the agent's task list, copied into that thread as progress) no longer lists items finished for an earlier request as done. Only the current request's items are shown and counted.
+- The plan in that progress copy no longer disappears after agentgw restarts.
+
 ## [0.83.1] - 2026-12-11
 
 ### Changed
