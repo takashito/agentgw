@@ -9925,7 +9925,12 @@ mod tests {
     fn account_headings_say_same_used_up_and_signed_out() {
         crate::clock::set_owner_zone("Asia/Tokyo");
         let auth = |e: &str| crate::agent::AuthStatus { logged_in: true, email: e.into(), ..Default::default() };
-        let rows = |p: &str| vec![crate::agent::UsageRow { label: "Current week (all models)".into(), pct: p.into(), reset: "Dec 8, 2:59pm (Asia/Tokyo)".into() }];
+        // The reset is always two days ahead: a fixed date turns into a past one and the "( あと …"
+        // part disappears (this test failed from 2026-12-08 on)
+        let day = (chrono::Utc::now() + chrono::Duration::hours(9) + chrono::Duration::days(2)).date_naive();
+        let reset = format!("{}, 2:59pm (Asia/Tokyo)", day.format("%b %-d"));
+        let shown = format!(" 100%` :arrows_counterclockwise: {} 15:00 JST ( あと ", day.format("%m/%d"));
+        let rows = |p: &str| vec![crate::agent::UsageRow { label: "Current week (all models)".into(), pct: p.into(), reset: reset.clone() }];
         crate::i18n::with(crate::i18n::Lang::Ja, || {
             let mut seen = Vec::new();
             let a = crate::bridge::accounts::account_block_text("default", true, Some(&auth("a@example.com")), true, Some(&rows("18")), &mut seen, &[]);
@@ -9936,7 +9941,7 @@ mod tests {
             // The mark after the name and email (the Owner, 2026-12-07)
             assert!(full.starts_with("*jp* b@example.com ⛔\n"), "{full}");
             // 2:59pm is shown as the next 5 minutes; a used-up limit takes the same form as the others
-            assert!(full.contains(" 100%` :arrows_counterclockwise: 12/08 15:00 JST ( あと "), "{full}");
+            assert!(full.contains(&shown), "{full}");
             let out = crate::bridge::accounts::account_block_text("jp", true, Some(&auth("b@example.com")), false, None, &mut seen, &[]);
             assert_eq!(out, "❌ *jp* b@example.com - サインインが切れています。 `login jp` と送ってください");
             for t in [&a, &b, &full, &out] {
