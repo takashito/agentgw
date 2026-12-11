@@ -334,6 +334,10 @@ pub struct Bridge {
     /// One entry per window: a newer prompt for the same window replaces the older one, so a
     /// stale prompt cannot answer a modal that has since changed.
     dialog_pending: HashMap<String, DialogPending>,
+    /// When a row of a screen dialog was last pressed, by thread (epoch ms). A screen read that
+    /// began before the press, or just after it while the screen has not redrawn yet, still shows
+    /// the dialog: it is not offered again (2026-12-11, the same confirmation caught twice).
+    dialog_pressed: HashMap<String, u64>,
     /// Sessions whose start-up screens are still being watched (`start_spawn_screen_watch`).
     /// **That watch answers the workspace-trust screen itself**, so while it runs the dialog scan
     /// leaves a still-starting window alone: offering the same screen to the thread raced the
@@ -663,6 +667,7 @@ impl Bridge {
             lost_suspects: Default::default(),
             dialog_watch_at_ms: 0,
             dialog_pending: HashMap::new(),
+            dialog_pressed: HashMap::new(),
             spawn_watching: Default::default(),
             narration: HashMap::new(),
             hooks_settings: config.hooks_settings,
@@ -2714,12 +2719,12 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
         }
         // An answer to a permission prompt the gateway holds: into the main loop with the button
         // presses, under an action no Slack button carries (`perm_click_from_relay` refuses it)
-        machine::FromRelay::PermDecision { req_id, conf_id, channel, thread_ts, allow, lead, by, reason } => {
+        machine::FromRelay::PermDecision { req_id, conf_id, channel, thread_ts, allow, lead, by, reason, pick } => {
             let click = slack::PermClick {
                 req_id: conf_id,
                 action: if allow { slack::GW_ALLOW } else { slack::GW_DENY }.to_string(),
                 by,
-                state: serde_json::json!({"req_id": req_id, "lead": lead, "reason": reason, "channel": channel, "thread_ts": thread_ts}),
+                state: serde_json::json!({"req_id": req_id, "lead": lead, "reason": reason, "channel": channel, "thread_ts": thread_ts, "pick": pick}),
                 value: String::new(),
                 message_ts: String::new(),
             };
@@ -4996,6 +5001,214 @@ mod tests {
         assert!(rest.iter().any(|f| f.contains("PermApplied") && f.contains("Yes")), "{rest:?}");
     }
 
+    /// Claude Code's account screen in an asked thread: its rows go to the gateway with it, the
+    /// Owner's pick on the gateway's notice presses that row, and "copy and continue" presses the
+    /// confirmation after it too — one press, as the notice says (2026-12-11).
+    #[tokio::test]
+    async fn the_owners_pick_on_the_gateway_presses_the_row_and_the_copy_goes_through() {
+        let (d, slack, agent, clock) = flow_deps("owner-pick");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        on_hook_user_prompt_for_test(&mut b, &sid).await;
+        settle().await;
+        let copy_row = "Copy to alice@example.com (Example) and continue";
+        *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+            title: "This session belongs to another account".into(),
+            footer: "Esc to exit".into(),
+            options: vec!["Exit Claude Code".into(), "Change login".into(), copy_row.into()],
+            details: vec![String::new(); 3],
+            asked: false,
+            context: vec!["Started as another account".into(), "Logged in as alice@example.com (Example)".into()],
+            selected: 0,
+        });
+        b.stall.clear();
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        let mut sent = Vec::new();
+        while let Ok(f) = up.try_recv() {
+            sent.push(f);
+        }
+        let (conf, input) = sent
+            .iter()
+            .find_map(|f| match f {
+                crate::bridge::gateway::link::LinkFrame::PermAsk { conf_id, input, .. } => Some((conf_id.clone(), input.clone())),
+                _ => None,
+            })
+            .expect("the screen goes to the gateway");
+        assert_eq!(input["rows"], serde_json::json!(["Exit Claude Code", "Change login", copy_row]));
+        let mut pick = gateway_says(&conf, false, false);
+        pick.by = "<@U_OWNER>".into();
+        pick.state["pick"] = copy_row.into();
+        b.on_perm_click(pick).await;
+        assert_eq!(*agent.answered.lock().unwrap(), vec![Some(2)]);
+        let (_, rest) = perm_frames(&mut up);
+        assert!(rest.iter().any(|f| f.contains("PermApplied") && f.contains("Ok(") && f.contains("Copy to")), "{rest:?}");
+        // The confirmation after it is pressed without asking anyone again
+        *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+            title: "Copy this session to alice@example.com (Example)?".into(),
+            footer: "Esc to go back".into(),
+            options: vec!["Continue".into(), "Go Back".into()],
+            details: vec![String::new(); 2],
+            asked: false,
+            context: Vec::new(),
+            selected: 0,
+        });
+        b.stall.clear();
+        clock.advance(15_000);
+        b.dialog_tick().await;
+        settle().await;
+        assert_eq!(*agent.answered.lock().unwrap(), vec![Some(2), Some(0)]);
+        let (asks, _) = perm_frames(&mut up);
+        assert!(asks.is_empty(), "nobody is asked about the confirmation: {asks:?}");
+        assert!(slack.calls().iter().any(|p| p.contains("and continued, as the Owner chose")), "{:?}", slack.calls());
+    }
+
+    /// The same as a real machine on 2026-12-11 20:13 JST: the prompt was taken back after a
+    /// restart, so it names the window otherwise than the screen watch does. One press of "copy
+    /// and continue" still presses the confirmation after it, and the screen read that still shows
+    /// that confirmation just after the press is not offered again.
+    #[tokio::test]
+    async fn one_press_copies_and_continues_even_for_a_prompt_taken_back_after_a_restart() {
+        let (d, _slack, agent, clock) = flow_deps("owner-pick-adopted");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        on_hook_user_prompt_for_test(&mut b, &sid).await;
+        settle().await;
+        let copy_row = "Copy to alice@example.com (Example) and continue";
+        *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+            title: "This session belongs to another account".into(),
+            footer: "Esc to exit".into(),
+            options: vec!["Exit Claude Code".into(), "Change login".into(), copy_row.into()],
+            details: vec![String::new(); 3],
+            asked: false,
+            context: vec!["Started as another account".into(), "Logged in as alice@example.com (Example)".into()],
+            selected: 0,
+        });
+        b.stall.clear();
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        let (asks, _) = perm_frames(&mut up);
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        // Taken back after a restart: the record names the window by another name
+        for p in b.dialog_pending.values_mut() {
+            p.window = "agentgw-old-name".into();
+        }
+        b.stall.clear();
+        let mut pick = gateway_says(&asks[0].0, false, false);
+        pick.by = "<@U_OWNER>".into();
+        pick.state["pick"] = copy_row.into();
+        b.on_perm_click(pick).await;
+        assert_eq!(*agent.answered.lock().unwrap(), vec![Some(2)]);
+        let _ = perm_frames(&mut up);
+        let confirm = crate::agent::Dialog {
+            title: "Copy this session to alice@example.com (Example)?".into(),
+            footer: "Esc to go back".into(),
+            options: vec!["Continue".into(), "Go Back".into()],
+            details: vec![String::new(); 2],
+            asked: false,
+            context: Vec::new(),
+            selected: 0,
+        };
+        *agent.dialog.lock().unwrap() = Some(confirm);
+        b.stall.clear();
+        clock.advance(15_000);
+        // A screen read that started before the press below, and is acted on after it (the
+        // reading runs off the loop)
+        let stale = b.read_dialog_screens().expect("due").await;
+        b.dialog_watch_at_ms = 0;
+        b.dialog_tick().await;
+        settle().await;
+        assert_eq!(*agent.answered.lock().unwrap(), vec![Some(2), Some(0)], "the confirmation is pressed too");
+        b.decide_dialogs(stale).await;
+        settle().await;
+        let (asks, _) = perm_frames(&mut up);
+        assert!(asks.is_empty(), "the confirmation just pressed is not caught again: {asks:?}");
+        assert_eq!(agent.answered.lock().unwrap().len(), 2, "pressed once");
+        assert!(b.dialog_pending.is_empty());
+    }
+
+    /// A row that is neither yes nor no, pressed in the agent's own thread, is told to the gateway
+    /// as the row chosen — not as a denial (2026-12-11 17:44 JST).
+    #[tokio::test]
+    async fn a_choice_pressed_in_the_thread_is_told_as_chosen() {
+        let (d, _slack, agent, clock) = flow_deps("thread-pick");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        on_hook_user_prompt_for_test(&mut b, &sid).await;
+        settle().await;
+        *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+            title: "This session belongs to another account".into(),
+            footer: "Esc to exit".into(),
+            options: vec!["Exit Claude Code".into(), "Change login".into(), "Copy to a@b (B) and continue".into()],
+            details: vec![String::new(); 3],
+            asked: false,
+            context: Vec::new(),
+            selected: 0,
+        });
+        b.stall.clear();
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        let _ = perm_frames(&mut up);
+        let req = b.dialog_pending.keys().next().cloned().expect("the prompt in the thread");
+        let owner = b.access.owner.clone();
+        b.on_perm_click(slack::PermClick {
+            req_id: req,
+            action: "dlg-2".into(),
+            by: owner,
+            state: serde_json::Value::Null,
+            value: String::new(),
+            message_ts: String::new(),
+        })
+        .await;
+        let (_, rest) = perm_frames(&mut up);
+        let closed = rest.iter().find(|f| f.contains("PermClosed")).expect("the gateway is told");
+        assert!(closed.contains("picked:Copy to a@b (B) and continue"), "{closed}");
+    }
+
+    /// An agent stopped while a confirmation is on its screen (its ask was closed): the prompt in
+    /// the thread and the one the gateway holds are closed with it — left open, the Owner's
+    /// buttons stayed and pressed nothing (2026-12-11).
+    #[tokio::test]
+    async fn stopping_the_agent_closes_the_confirmation_on_its_screen() {
+        let (d, slack, agent, clock) = flow_deps("stop-closes");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        on_hook_user_prompt_for_test(&mut b, &sid).await;
+        settle().await;
+        *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+            title: "This session belongs to another account".into(),
+            footer: "Esc to exit".into(),
+            options: vec!["Exit Claude Code".into(), "Change login".into(), "Copy to a@b (B) and continue".into()],
+            details: vec![String::new(); 3],
+            asked: false,
+            context: Vec::new(),
+            selected: 0,
+        });
+        b.stall.clear();
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        let (asks, _) = perm_frames(&mut up);
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        let key = ThreadKey::new("C_ADMIN", ROOT);
+        b.terminate(&key, Some(&sid), None).await;
+        assert!(b.dialog_pending.is_empty() && b.lead_confs.is_empty());
+        let (_, rest) = perm_frames(&mut up);
+        assert!(rest.iter().any(|f| f.contains("PermClosed") && f.contains("stopped")), "{rest:?}");
+        assert!(slack.calls().iter().any(|c| c.contains("This Claude was stopped, so these buttons do nothing now.")), "{:?}", slack.calls());
+    }
+
     #[tokio::test]
     async fn a_safety_check_on_the_screen_replaces_the_leads_prompt() {
         let (d, _slack, agent, clock) = flow_deps("lead-superseded");
@@ -5447,6 +5660,30 @@ mod tests {
         // And it is gone from disk, so the next start has nothing to do
         let on_disk = std::fs::read_to_string(b.deps.dir.join("threads.json")).unwrap();
         assert!(!on_disk.contains("permPrompts"), "{on_disk}");
+    }
+
+    /// A prompt the gateway holds for an agent whose window went with the previous process is
+    /// closed at start-up: its screen no longer exists, and the Owner's buttons on the gateway's
+    /// notice would press nothing (2026-12-11).
+    #[tokio::test]
+    async fn a_prompt_held_for_an_agent_that_is_gone_is_closed_at_startup() {
+        let (d, _slack, _agent, _clock) = flow_deps("gone-conf");
+        std::fs::write(d.dir.join("threads.json"), r#"{"1.1":{"session_id":"s1","channel_id":"C1"}}"#).unwrap();
+        std::fs::write(
+            d.dir.join("lead-confs.json"),
+            r#"{"1.1":{"id":"c-1","channel":"C1","tool":"","tool_use_id":"","shown":"This session belongs to another account"}}"#,
+        )
+        .unwrap();
+        let (mut b, _fx) = Bridge::for_test(d);
+        assert_eq!(b.lead_confs.len(), 1, "loaded");
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+
+        b.adopt_dialog_prompts(&LogCtx::default());
+
+        assert!(b.lead_confs.is_empty());
+        let (_, rest) = perm_frames(&mut up);
+        assert!(rest.iter().any(|f| f.contains("PermClosed") && f.contains("stopped") && f.contains("c-1")), "{rest:?}");
     }
 
     /// **One delivery per window at a time.** Two texts racing into the same input box interleave, so a

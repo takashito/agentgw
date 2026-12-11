@@ -208,6 +208,7 @@ pub enum FromRelay {
         lead: bool,
         by: String,
         reason: String,
+        pick: String,
     },
     /// A refusal that talking won't fix. **No retry.**
     Fatal(Fatal),
@@ -470,8 +471,8 @@ impl FromRelay {
             F::ReadActivity { req_id, channel, thread_ts } => FromRelay::ReadActivity { req_id, channel, thread_ts },
             F::ReadTranscript { req_id, session_id } => FromRelay::ReadTranscript { req_id, session_id },
             F::ReadLive { req_id } => FromRelay::ReadLive { req_id },
-            F::PermDecision { req_id, conf_id, channel, thread_ts, allow, lead, by, reason } => {
-                FromRelay::PermDecision { req_id, conf_id, channel, thread_ts, allow, lead, by, reason }
+            F::PermDecision { req_id, conf_id, channel, thread_ts, allow, lead, by, reason, pick } => {
+                FromRelay::PermDecision { req_id, conf_id, channel, thread_ts, allow, lead, by, reason, pick }
             }
             // Answers and asks only ever go the other way
             F::ProjectSet { .. }

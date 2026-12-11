@@ -1683,6 +1683,13 @@ pub const GW_DENY: &str = "gw-deny";
 /// The buttons on the gateway's notice to the Owner: `perm:<action>:<confirmation id>`.
 pub const OWNER_ALLOW: &str = "owner-allow";
 pub const OWNER_DENY: &str = "owner-deny";
+/// The buttons on the gateway's notice of a choice screen, one per row: `owner-pick-<row>`.
+pub const OWNER_PICK: &str = "owner-pick-";
+
+/// The row an `owner-pick-<row>` press names.
+pub fn owner_pick_row(action: &str) -> Option<usize> {
+    action.strip_prefix(OWNER_PICK)?.parse().ok()
+}
 
 /// The `action` of the two answers to a [`FolderOffer`](crate::bridge::state::FolderOffer).
 pub const FOLDER_YES: &str = "mkdir-yes";

@@ -25,6 +25,9 @@ const QUESTION_TOOL: &str = "AskUserQuestion";
 /// agent sends hooks, and each of those re-arms the clock this reads.
 const DIALOG_WATCH_EVERY_MS: u64 = 10_000;
 const DIALOG_WATCH_QUIET_MS: u64 = 10_000;
+/// How long after a row of a screen dialog was pressed the same thread's screen is not offered
+/// again: a read from before the press, or a screen not redrawn yet, still shows the old dialog.
+const DIALOG_PRESS_SETTLE_MS: u64 = 5_000;
 /// How long a screen dialog may wait for a person before the agent is closed
 /// ([`Bridge::give_up_dialog`]). Long enough to come back from a meeting, short of "hours".
 const DIALOG_GIVE_UP_MS: u64 = 30 * 60_000;
@@ -94,6 +97,34 @@ impl HumanNotice {
 
     /// A dialog found holding the agent's screen (Claude Code's own permission screen among them).
     pub fn screen(d: &Dialog) -> Self {
+        // **The account screens in words**: their lines ("Started as another account") said
+        // nothing to the person reading the notice (2026-12-11)
+        if let Some((screen, _)) = d.account_copy_row() {
+            let to = d.copy_target().map(|a| notice_snippet(&a));
+            let what = match (screen, to) {
+                (crate::agent::AccountScreen::OtherAccount, Some(a)) => crate::t!(
+                    "its Claude is stopped at the screen for a conversation started on another account (signed in now: {a})",
+                    "Claude が、別のアカウントで始めた会話の画面で止まっています(今のサインイン: {a})"
+                ),
+                (crate::agent::AccountScreen::OtherAccount, None) => crate::t!(
+                    "its Claude is stopped at the screen for a conversation started on another account",
+                    "Claude が、別のアカウントで始めた会話の画面で止まっています"
+                ),
+                (crate::agent::AccountScreen::CopyConfirm, Some(a)) => crate::t!(
+                    "its Claude is stopped at the last check before copying its conversation to {a}",
+                    "Claude が、会話を {a} に写す前の確認で止まっています"
+                ),
+                (crate::agent::AccountScreen::CopyConfirm, None) => crate::t!(
+                    "its Claude is stopped at the last check before copying its conversation to another account",
+                    "Claude が、会話を別のアカウントに写す前の確認で止まっています"
+                ),
+            };
+            return Self {
+                what,
+                todo: crate::t!("To let it go on, open it and choose how to go on.", "進めるには、開いて、どうするかを選んでください。"),
+                always: false,
+            };
+        }
         let title = notice_snippet(&d.title);
         let rows = notice_snippet(&d.options.join(" / "));
         // The first line may name no folder ("Reads outside the working directories are
@@ -1788,7 +1819,7 @@ impl Bridge {
 
     /// The watched screens, read side by side. `None` = not due, or nobody to look at.
     /// **The decision of whether to look is made here, on the loop**; only the reading is handed out.
-    fn read_dialog_screens(
+    pub(super) fn read_dialog_screens(
         &mut self,
     ) -> Option<impl std::future::Future<Output = DialogScan> + 'static> {
         let now = self.deps.clock.now_ms();
@@ -1884,12 +1915,23 @@ impl Bridge {
                 && let Some((screen, row)) = d.account_copy_row()
             {
                 let (mode, ok) = self.copy_policy();
+                // The Owner chose "copy and continue" on the gateway's notice a moment ago: the
+                // confirmation after it is part of the same choice
+                let owner_chose = screen == crate::agent::AccountScreen::CopyConfirm
+                    && self.accounts.owner_copy.get(&thread_ts).is_some_and(|until| now <= *until);
+                if owner_chose {
+                    self.accounts.owner_copy.remove(&thread_ts);
+                    let d = d.clone();
+                    let copy = self.copy_without_asking(&window, &d, screen, row, mode, true, &key, &ctx);
+                    crate::bridge::thread_lang::scoped(&channel, &thread_ts, copy).await;
+                    continue;
+                }
                 if mode.copies_without_asking(&channel, d.copy_target().as_deref(), &ok) {
                     let pressed = self.accounts.copy_pressed.entry(window.clone()).or_default();
                     if *pressed < COPY_PRESS_CAP {
                         *pressed += 1;
                         let d = d.clone();
-                        let copy = self.copy_without_asking(&window, &d, screen, row, mode, &key, &ctx);
+                        let copy = self.copy_without_asking(&window, &d, screen, row, mode, false, &key, &ctx);
                         crate::bridge::thread_lang::scoped(&channel, &thread_ts, copy).await;
                     }
                     continue;
@@ -1917,6 +1959,11 @@ impl Bridge {
             let Some(d) = on_screen else {
                 continue;
             };
+            // Pressed a moment ago: this read may be from before the press, or the screen has not
+            // redrawn yet. The next round sees what is really there
+            if self.dialog_pressed.get(&thread_ts).is_some_and(|at| at.saturating_add(DIALOG_PRESS_SETTLE_MS) > now) {
+                continue;
+            }
             let put = self.put_dialog(&window, d, Vec::new(), &channel, &thread_ts, &ctx);
             if crate::bridge::thread_lang::scoped(&channel, &thread_ts, put).await {
                 // Waiting for a person on purpose now; the prompt is the thread's answer
@@ -2099,6 +2146,7 @@ impl Bridge {
         screen: crate::agent::AccountScreen,
         row: usize,
         mode: crate::accounts::CopyMode,
+        by_owner: bool,
         key: &ThreadKey,
         ctx: &LogCtx,
     ) {
@@ -2121,6 +2169,9 @@ impl Bridge {
         match self.deps.agent.answer_dialog(&Window::of(window), Some(row), ctx).await {
             Ok(()) => {
                 self.delivery_trouble.remove(window);
+                if let (_, Some(root)) = key.split() {
+                    self.dialog_pressed.insert(root, self.deps.clock.now_ms());
+                }
                 ctx.info(
                     "bridge",
                     &format!("account copy: window={window} {screen:?} -> \"{}\" without asking ({})", d.options[row], mode.as_str()),
@@ -2128,6 +2179,10 @@ impl Bridge {
                 if screen == crate::agent::AccountScreen::CopyConfirm {
                     let to = d.copy_target().unwrap_or_default();
                     let text = match mode {
+                        _ if by_owner => crate::t!(
+                            "Copied this thread's conversation to {to} and continued, as the Owner chose.",
+                            "Owner が選んだので、このスレッドの会話を {to} に写して続けました。"
+                        ),
                         crate::accounts::CopyMode::AskNever => crate::t!(
                             "Copied this thread's conversation to {to} and continued. The setting is to do so without asking.",
                             "このスレッドの会話を {to} に写して続けました。設定で、聞かずに続けることになっています。"
@@ -2144,7 +2199,7 @@ impl Bridge {
         }
     }
 
-    async fn retire_dialog_prompt_saying(&mut self, req_id: &str, why: &str, ctx: &LogCtx) {
+    pub(super) async fn retire_dialog_prompt_saying(&mut self, req_id: &str, why: &str, ctx: &LogCtx) {
         let Some(p) = self.dialog_pending.remove(req_id) else {
             return;
         };
@@ -2722,6 +2777,7 @@ impl Bridge {
         let done = match &answered {
             Ok(()) => {
                 self.delivery_trouble.remove(&p.window);
+                self.dialog_pressed.insert(p.thread_ts.clone(), self.deps.clock.now_ms());
                 ctx.info(
                     "bridge",
                     &format!(
@@ -2816,12 +2872,19 @@ impl Bridge {
         // relay hop, same channel -- and are told apart here by which table holds the id
         if let Some(p) = self.dialog_pending.remove(&click.req_id) {
             let row = click.action.strip_prefix("dlg-").and_then(|a| a.parse::<usize>().ok());
-            let yes = row
-                .and_then(|i| p.dialog.options.get(i))
-                .is_some_and(|o| o.trim().to_lowercase().starts_with("yes"));
+            // **What the row is, not "yes or else no"**: a choice such as "Copy to … and continue"
+            // was told to the asking thread as a denial (2026-12-11 17:44 JST), and so was "Yes,
+            // and don't ask again"
+            let outcome = match row.and_then(|i| p.dialog.options.get(i)) {
+                Some(o) => match crate::bridge::perm_screen::row_outcome(o) {
+                    "picked" => format!("picked:{}", o.trim()),
+                    other => other.to_string(),
+                },
+                None => "deny".to_string(),
+            };
             let _ = self.on_dialog_click(&click, p).await;
             if let Some(thread_ts) = settles {
-                self.close_lead_conf(&thread_ts, &click.by, if yes { "allow" } else { "deny" });
+                self.close_lead_conf(&thread_ts, &click.by, &outcome);
             }
             return;
         }
@@ -2950,11 +3013,11 @@ impl Bridge {
         }
         // What the screen shows besides its first line (what the call is for, the command or the
         // path), for the notices: the first line alone may not say which folder it reads
-        let input = if d.context.is_empty() {
-            serde_json::Value::Null
-        } else {
-            serde_json::json!({ "screen": d.context.iter().map(|c| notice_snippet(c)).collect::<Vec<_>>() })
-        };
+        // and its rows: a screen that is a choice, not yes/no, is answered by picking one of them
+        let mut input = serde_json::json!({ "rows": d.options });
+        if !d.context.is_empty() {
+            input["screen"] = serde_json::json!(d.context.iter().map(|c| notice_snippet(c)).collect::<Vec<_>>());
+        }
         self.send_perm_ask(req_id, channel, thread_ts, prompt_ts, "", &input, HumanNotice::screen(d), true, "", notice_snippet(&d.title));
     }
 
@@ -3035,7 +3098,7 @@ impl Bridge {
     }
 
     /// The prompt the gateway holds for this thread was settled here: tell it how.
-    fn close_lead_conf(&mut self, thread_ts: &str, by: &str, outcome: &str) {
+    pub(super) fn close_lead_conf(&mut self, thread_ts: &str, by: &str, outcome: &str) {
         if let Some(c) = self.lead_confs.remove(thread_ts) {
             let key = ThreadKey::new(&c.channel, thread_ts);
             self.note_activity(|b, now| b.permission(&key, None, now));
@@ -3062,15 +3125,20 @@ impl Bridge {
         let text = |k: &str| st[k].as_str().unwrap_or_default().to_string();
         let (req_id, channel, thread_ts, reason) = (text("req_id"), text("channel"), text("thread_ts"), text("reason"));
         let allow = click.action == slack::GW_ALLOW;
-        let result = self
-            .apply_gateway_decision(&click.req_id, &channel, &thread_ts, allow, &click.by, &reason)
-            .await;
+        // A row the Owner picked on the gateway's notice of a choice screen (no yes row to press)
+        let pick = text("pick");
+        let lead = st["lead"].as_bool().unwrap_or(true);
+        let result = if pick.is_empty() {
+            self.apply_gateway_decision(&click.req_id, &channel, &thread_ts, allow, &click.by, &reason).await
+        } else {
+            self.apply_gateway_pick(&click.req_id, &channel, &thread_ts, &pick, lead, &click.by).await
+        };
         LogCtx { session_id: None, thread_key: Some(ThreadKey::new(&channel, &thread_ts)) }.info(
             "bridge",
             &format!(
                 "perm conf={} -> {} by {} (reason: {reason}): {result:?}",
                 click.req_id,
-                if allow { "allow" } else { "deny" },
+                if !pick.is_empty() { format!("pick \"{pick}\"") } else if allow { "allow".into() } else { "deny".into() },
                 click.by
             ),
         );
@@ -3148,6 +3216,65 @@ impl Bridge {
             message_ts: String::new(),
         };
         let pressed = self.on_dialog_click(&press, p).await;
+        self.drop_lead_conf(thread_ts);
+        pressed.map(|()| format!("pressed \u{201c}{}\u{201d} on the agent's screen", d.options[row]))
+    }
+
+    /// The Owner picked a row of a choice screen on the gateway's notice (a screen with no yes row,
+    /// such as the account screen): press the row with that text on the agent's screen. A screen
+    /// that no longer offers it is not pressed. `lead` false = the Owner's own press.
+    async fn apply_gateway_pick(
+        &mut self,
+        conf_id: &str,
+        channel: &str,
+        thread_ts: &str,
+        pick: &str,
+        lead: bool,
+        by: &str,
+    ) -> Result<String, String> {
+        if !self.lead_confs.get(thread_ts).is_some_and(|c| c.id == conf_id) {
+            return Err("that confirmation is no longer open on its machine".into());
+        }
+        if !self.dialog_pending.values().any(|p| p.thread_ts == thread_ts) {
+            let window = self
+                .threads
+                .get(thread_ts)
+                .and_then(|e| e.agent_id.clone())
+                .map(|sid| self.workers.window_for(&sid));
+            let ctx = LogCtx { session_id: None, thread_key: Some(ThreadKey::new(channel, thread_ts)) };
+            match window {
+                Some(w) => {
+                    self.offer_dialog(&w, channel, thread_ts, &ctx).await;
+                }
+                None => return Err("the thread has no agent now".into()),
+            }
+        }
+        let Some(dreq) = self.dialog_pending.iter().find(|(_, p)| p.thread_ts == thread_ts).map(|(id, _)| id.clone()) else {
+            self.close_lead_conf(thread_ts, "", "moved_on");
+            return Err("no confirmation is on the agent's screen now; it has moved on".into());
+        };
+        let d = self.dialog_pending[&dreq].dialog.clone();
+        let Some(row) = d.options.iter().position(|o| o.trim() == pick.trim()) else {
+            return Err(format!("the agent's screen now shows a different confirmation: {}", notice_snippet(&d.title)));
+        };
+        let p = self.dialog_pending.remove(&dreq).expect("found above");
+        let press = slack::PermClick {
+            req_id: dreq,
+            action: format!("dlg-{row}"),
+            by: by.to_string(),
+            state: serde_json::Value::Null,
+            value: String::new(),
+            message_ts: String::new(),
+        };
+        let pressed = self.on_dialog_click(&press, p).await;
+        // "Copy and continue" is one choice on the notice, two screens on the agent's: the
+        // confirmation that follows is pressed too (`owner_copy`)
+        if pressed.is_ok()
+            && !lead
+            && matches!(d.account_copy_row(), Some((crate::agent::AccountScreen::OtherAccount, r)) if r == row)
+        {
+            self.accounts.owner_copy.insert(thread_ts.to_string(), self.deps.clock.now_ms() + 60_000);
+        }
         self.drop_lead_conf(thread_ts);
         pressed.map(|()| format!("pressed \u{201c}{}\u{201d} on the agent's screen", d.options[row]))
     }
@@ -3245,6 +3372,26 @@ impl Bridge {
         }
         if let Err(e) = self.threads.save() {
             ctx.error("bridge", &format!("threads.json save failed: {e}"));
+        }
+        // A prompt the gateway holds for an agent whose window is gone (the previous process
+        // stopped it, or the machine restarted) belongs to a screen that no longer exists: close
+        // it, or the Owner's buttons on the gateway's notice stay and press nothing (2026-12-11)
+        let gone: Vec<String> = self
+            .lead_confs
+            .keys()
+            .filter(|thread_ts| {
+                let sid = self.threads.get(thread_ts).and_then(|e| e.agent_id.clone());
+                let alive = sid.is_some_and(|sid| {
+                    let name = SessionId::from(sid.clone()).window_name();
+                    live.contains(&name) || self.workers.window_of(&sid).is_some_and(|w| live.contains(&w))
+                });
+                !alive
+            })
+            .cloned()
+            .collect();
+        for thread_ts in gone {
+            ctx.info("bridge", &format!("prompt for {thread_ts} closed — its agent's window is gone"));
+            self.close_lead_conf(&thread_ts, "", "stopped");
         }
     }
 

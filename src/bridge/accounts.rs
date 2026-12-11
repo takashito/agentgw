@@ -67,6 +67,12 @@ pub struct AccountState {
     /// How many times each window's account screen was answered without asking — a cap, so a
     /// screen that does not move on is not pressed for ever.
     pub copy_pressed: HashMap<String, u32>,
+    /// Threads whose account screen the Owner answered with "copy and continue" on the gateway's
+    /// notice, until when (epoch ms): the confirmation that follows is pressed for them, so one
+    /// press copies and continues, as the notice says. **By thread, not window**: a prompt taken
+    /// back after a restart names the window one way and the screen watch another, and the mark
+    /// was missed (2026-12-11).
+    pub owner_copy: HashMap<String, u64>,
 }
 
 impl Bridge {

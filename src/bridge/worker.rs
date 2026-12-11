@@ -621,6 +621,23 @@ impl Bridge {
             // kill (the only kind on Windows) sends no hook, and an agent still marked at work with
             // its window gone was reported as "stopped unexpectedly" a couple of minutes later
             self.note_activity(|b, now| b.session_end(key, now));
+            // A confirmation on its screen went with it: the prompt in the thread, and the notice
+            // the gateway holds (with the Owner's buttons, once passed up), are closed now. Left
+            // open, their buttons stayed and pressed nothing (2026-12-11)
+            // The gateway's first, so its notice says the Claude was stopped (retiring the prompt
+            // below would close it as "moved on")
+            if !self.perm_pending.values().any(|p| p.thread_ts == root_ts) {
+                self.close_lead_conf(&root_ts, "", "stopped");
+            }
+            let up: Vec<String> =
+                self.dialog_pending.iter().filter(|(_, p)| p.thread_ts == root_ts).map(|(id, _)| id.clone()).collect();
+            let why = crate::t!(
+                "This Claude was stopped, so these buttons do nothing now.",
+                "この Claude は止まったので、このボタンはもう効きません。"
+            );
+            for id in up {
+                self.retire_dialog_prompt_saying(&id, &why, &ctx).await;
+            }
         }
         // 4. Discard what was waiting. Keeping it would feed old messages nobody waits for
         // into the next agent's user_prompt

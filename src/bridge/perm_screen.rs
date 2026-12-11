@@ -43,6 +43,127 @@ pub fn dialog_row(options: &[String], allow: bool) -> Option<usize> {
     })
 }
 
+/// A screen whose rows are a choice, not a yes/no question: no row says yes (Claude Code's
+/// account screens, the usage-limit screen). Allow and Deny cannot answer it; a person picks a row.
+pub fn is_choice(options: &[String]) -> bool {
+    !options.is_empty() && !options.iter().any(|o| row_outcome(o) == "allow")
+}
+
+/// What pressing a row on a screen comes to, for the thread that asked: `allow` (a yes row of any
+/// kind), `deny` (a no row), or `picked` (any other row: a choice, neither).
+pub fn row_outcome(row: &str) -> &'static str {
+    let o = row.trim().to_lowercase();
+    if o.starts_with("yes") {
+        "allow"
+    } else if o.starts_with("no") {
+        "deny"
+    } else {
+        "picked"
+    }
+}
+
+/// A choice screen said in plain words, for a person who is not looking at the agent's terminal:
+/// what stopped it, and for each row a short name (a button's label) and what choosing it does.
+#[derive(Debug, PartialEq)]
+pub struct ChoiceWords {
+    pub situation: String,
+    /// One per row: (label, what it does — empty when there is nothing to add).
+    pub rows: Vec<(String, String)>,
+}
+
+/// The account a screen says Claude Code is signed in as now ("Logged in as …").
+fn signed_in_as(context: &[String]) -> Option<String> {
+    context
+        .iter()
+        .find_map(|c| c.trim().strip_prefix("Logged in as"))
+        .map(|a| a.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|a| !a.is_empty())
+}
+
+/// Slack's limit on a button's label.
+const LABEL_MAX: usize = 75;
+
+/// The words for a choice screen, in the language in scope. `title` is the screen's first line,
+/// `context` what it shows under it, `options` its rows. Claude Code's two account screens are said
+/// in words; any other screen is quoted, since its words cannot be translated here.
+pub fn choice_words(title: &str, context: &[String], options: &[String]) -> ChoiceWords {
+    let cut = |s: &str| {
+        let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if s.chars().count() <= LABEL_MAX { s } else { format!("{}\u{2026}", s.chars().take(LABEL_MAX - 1).collect::<String>()) }
+    };
+    let copy_warning = || {
+        crate::t!(
+            "Copying hands the conversation so far (including the files Claude read) to that account, and its organization's admins may be able to read it.",
+            "写すと、これまでの会話(Claude が読んだファイルを含む)がそのアカウントに渡り、その組織の管理者が読めることがあります。"
+        )
+    };
+    let title = title.trim();
+    if title.starts_with("This session belongs to another account") {
+        let account = signed_in_as(context);
+        let situation = match &account {
+            Some(a) => crate::t!(
+                "This Claude's conversation was started on another account, and Claude Code is signed in as {a} now. So it stopped before reading the new messages.",
+                "この Claude の会話は別のアカウントで始めた物で、今の Claude Code は {a} でサインインしています。そのため、新しいメッセージを読む前に止まっています。"
+            ),
+            None => crate::t!(
+                "This Claude's conversation was started on another account than the one Claude Code is signed in to now. So it stopped before reading the new messages.",
+                "この Claude の会話は、今 Claude Code がサインインしているのとは別のアカウントで始めた物です。そのため、新しいメッセージを読む前に止まっています。"
+            ),
+        };
+        let to = account.clone().unwrap_or_else(|| crate::t!("the account signed in now", "今のアカウント"));
+        let rows = options
+            .iter()
+            .map(|o| {
+                let o = o.trim();
+                if o.starts_with("Exit") {
+                    (crate::t!("Close Claude Code", "Claude Code を閉じる"), crate::t!("Close Claude Code without continuing the conversation.", "会話を続けずに、Claude Code を閉じます。"))
+                } else if o.starts_with("Change login") {
+                    (
+                        crate::t!("Sign in again", "サインインし直す"),
+                        crate::t!("Sign in again as the account that started the conversation.", "会話を始めたアカウントでサインインし直します。"),
+                    )
+                } else if o.starts_with("Copy to ") {
+                    let warn = copy_warning();
+                    (
+                        crate::t!("Copy to this account and continue", "今のアカウントに写して続ける"),
+                        crate::t!("Copy the conversation to {to} and continue. {warn}", "会話を {to} に写して続けます。{warn}"),
+                    )
+                } else {
+                    (cut(o), String::new())
+                }
+            })
+            .collect();
+        return ChoiceWords { situation, rows };
+    }
+    if let Some(to) = title.strip_prefix("Copy this session to ").map(|t| t.trim_end_matches('?').trim().to_string()) {
+        let warn = copy_warning();
+        let situation = crate::t!(
+            "The last check before copying this Claude's conversation to {to}. {warn}",
+            "この Claude の会話を {to} に写す前の、最後の確認です。{warn}"
+        );
+        let rows = options
+            .iter()
+            .map(|o| match o.trim() {
+                "Continue" => (
+                    crate::t!("Copy and continue", "写して続ける"),
+                    crate::t!("Copy it and continue. The waiting messages are then read.", "写して続けます。待っているメッセージが読まれます。"),
+                ),
+                "Go Back" | "Go back" => (crate::t!("Go back", "戻る"), crate::t!("Back to the previous choice, without copying.", "写さずに、前の選択に戻ります。")),
+                other => (cut(other), String::new()),
+            })
+            .collect();
+        return ChoiceWords { situation, rows };
+    }
+    let shown = cut(title).replace('`', "'");
+    ChoiceWords {
+        situation: crate::t!(
+            "Claude Code's screen is asking it to choose (the screen says: `{shown}` )",
+            "Claude Code の画面に選択が出ています(画面の表示: `{shown}` )"
+        ),
+        rows: options.iter().map(|o| (cut(o), String::new())).collect(),
+    }
+}
+
 /// The files in agentgw's state folder that hold sign-ins, keys or tokens, as file names or
 /// gitignore-style patterns below it. Everything else there (logs, the files people post, Claude's
 /// memory and conversations, the threads) is the agent's to read.
@@ -99,5 +220,51 @@ mod tests {
         assert_eq!(dialog_row(&rows, true), Some(0));
         assert_eq!(dialog_row(&rows, false), Some(2));
         assert_eq!(dialog_row(&["Continue".to_string()], true), None);
+    }
+
+    fn strings(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A screen with no yes row is a choice; what a pressed row comes to is what the row is.
+    #[test]
+    fn a_choice_is_neither_yes_nor_no() {
+        assert!(is_choice(&strings(&["Exit Claude Code", "Change login", "Copy to a@b (B) and continue"])));
+        assert!(is_choice(&strings(&["Continue", "Go Back"])));
+        assert!(!is_choice(&strings(&["Yes", "No"])));
+        assert!(!is_choice(&strings(&["Yes, and don't ask again", "No"])), "a yes row of any kind makes it yes/no");
+        assert!(!is_choice(&[]));
+        assert_eq!(row_outcome("Yes, and don't ask again for rm commands"), "allow");
+        assert_eq!(row_outcome("No, and tell Claude what to do differently"), "deny");
+        assert_eq!(row_outcome("Copy to a@b (B) and continue"), "picked");
+    }
+
+    /// The account screens in words, each row named for a button; any other screen quoted.
+    #[test]
+    fn choice_screens_in_words() {
+        let rows = strings(&["Exit Claude Code", "Change login", "Copy to alice@example.com (Example) and continue"]);
+        let context = strings(&["Started as another account", "Logged in as   alice@example.com (Example)"]);
+        let ja = crate::i18n::with(crate::i18n::Lang::Ja, || choice_words("This session belongs to another account", &context, &rows));
+        assert!(ja.situation.contains("今の Claude Code は alice@example.com (Example) でサインインしています"), "{}", ja.situation);
+        assert!(!ja.situation.contains("Started as"));
+        let labels: Vec<&str> = ja.rows.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, ["Claude Code を閉じる", "サインインし直す", "今のアカウントに写して続ける"]);
+        assert!(ja.rows[2].1.contains("その組織の管理者が読めることがあります"), "{}", ja.rows[2].1);
+        let en = crate::i18n::with(crate::i18n::Lang::En, || choice_words("This session belongs to another account", &context, &rows));
+        let labels: Vec<&str> = en.rows.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, ["Close Claude Code", "Sign in again", "Copy to this account and continue"]);
+
+        let confirm = crate::i18n::with(crate::i18n::Lang::Ja, || {
+            choice_words("Copy this session to alice@example.com (Example)?", &[], &strings(&["Continue", "Go Back"]))
+        });
+        assert!(confirm.situation.starts_with("この Claude の会話を alice@example.com (Example) に写す前の、最後の確認です。"), "{}", confirm.situation);
+        assert_eq!(confirm.rows.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), ["写して続ける", "戻る"]);
+
+        let other = crate::i18n::with(crate::i18n::Lang::Ja, || {
+            choice_words("What do you want to do?", &[], &strings(&["Stop and wait for the limit to reset", "x".repeat(90).as_str()]))
+        });
+        assert_eq!(other.situation, "Claude Code の画面に選択が出ています(画面の表示: `What do you want to do?` )");
+        assert_eq!(other.rows[0], ("Stop and wait for the limit to reset".to_string(), String::new()));
+        assert_eq!(other.rows[1].0.chars().count(), 75, "a button's label fits Slack's limit");
     }
 }
