@@ -232,7 +232,10 @@ impl MirrorBook {
 
     /// A copy kept from before a restart: the same post goes on being rewritten. Nothing is drawn
     /// until something changes (or it ends).
-    pub fn restore(&mut self, key: &ThreadKey, to: Target, ts: String, link: Option<String>, progress: Option<String>, now_ms: u64) {
+    /// `plan` is the agent's plan as it stands (kept by `bridge::plan` across the restart): without
+    /// it the copy's next redraw lost its plan until the agent's list changed again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore(&mut self, key: &ThreadKey, to: Target, ts: String, link: Option<String>, progress: Option<String>, plan: Option<String>, now_ms: u64) {
         if self.mirrors.contains_key(key) {
             return;
         }
@@ -240,6 +243,7 @@ impl MirrorBook {
         m.ts = Some(ts);
         m.link = link;
         m.progress = progress;
+        m.plan = plan;
         m.open_now = true;
     }
 
@@ -704,6 +708,16 @@ mod tests {
         assert_eq!((f.end, f.ts.as_deref()), (End::Done, Some("1.5")), "the post to delete");
     }
 
+    /// The plan kept across a restart is drawn again with the next report, not dropped.
+    #[test]
+    fn a_restored_copy_keeps_its_plan() {
+        let mut b = MirrorBook::default();
+        b.restore(&key(), to(), "1.5".into(), None, Some("first report".into()), Some("✓ 1. Read\n▶ 2. Change".into()), 10);
+        b.on_progress(&key(), to(), "second report", 20);
+        let s = b.take_dirty(MIN_GAP_MS + 20).remove(0).blocks.to_string();
+        assert!(s.contains("second report") && s.contains("✓ 1. Read\\n▶ 2. Change"), "{s}");
+    }
+
     /// A copy kept across a restart goes on in the same post, and its answer deletes that post.
     #[test]
     fn a_restored_copy_is_rewritten_in_place_and_deleted_once_answered() {
@@ -715,7 +729,7 @@ mod tests {
         assert_eq!((rec.ts.as_str(), rec.progress.as_deref()), ("1.5", Some("first report")));
         // A restart: a new book, read back from the record
         let mut b = MirrorBook::default();
-        b.restore(&key(), to(), rec.ts.clone(), rec.link.clone(), rec.progress.clone(), 10);
+        b.restore(&key(), to(), rec.ts.clone(), rec.link.clone(), rec.progress.clone(), None, 10);
         assert!(b.take_dirty(10).is_empty(), "nothing to draw until something changes");
         b.on_done(&key());
         let f = b.take_dirty(20).remove(0);

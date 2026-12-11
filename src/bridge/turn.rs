@@ -3885,7 +3885,11 @@ impl Bridge {
             let (Some(c), Some(channel)) = (e.ask_copy.as_ref(), e.channel_id.as_deref()) else { continue };
             let title = e.asked_from.as_ref().and_then(|a| a.title.clone());
             let to = crate::bridge::mirror::Target { channel: c.channel.clone(), thread_ts: c.thread_ts.clone(), title };
-            m.restore(&ThreadKey::new(channel, root), to, c.ts.clone(), c.link.clone(), c.progress.clone(), now);
+            let key = ThreadKey::new(channel, root);
+            // The plan as it stands, less what Claude Code cleared since (`bridge::plan`)
+            let saved = e.claude_session.as_deref().or(e.agent_id.as_deref()).and_then(|sid| crate::bridge::plan::saved_in(e.config_dir.as_deref(), sid));
+            let plan = self.plans.shown_with(&key, saved.as_deref());
+            m.restore(&key, to, c.ts.clone(), c.link.clone(), c.progress.clone(), plan, now);
         }
     }
 

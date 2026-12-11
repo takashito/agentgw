@@ -76,6 +76,14 @@ fn tasks_root(session_id: &str, transcript: Option<&str>) -> Option<PathBuf> {
     Some(config.join("tasks"))
 }
 
+/// The list Claude Code saved for `session_id` under the config folder `config` (the thread's
+/// record keeps both), whatever call made it. None in tests or without one.
+pub fn saved_in(config: Option<&str>, session_id: &str) -> Option<Vec<Item>> {
+    let config = config.filter(|c| !c.is_empty())?;
+    let fake = format!("{config}/projects/x.jsonl");
+    task_dirs(session_id, Some(&fake)).iter().find_map(|d| read_saved(d))
+}
+
 /// The config folder a transcript `<config>/projects/<folder>/<id>.jsonl` is in.
 fn config_of_transcript(path: &str) -> Option<PathBuf> {
     Path::new(path).ancestors().find(|a| a.file_name().is_some_and(|n| n == "projects")).and_then(Path::parent).map(Path::to_path_buf)
@@ -357,6 +365,16 @@ impl PlanBook {
     /// The plan as it stands, for the copy in the asking thread. None without one.
     pub fn shown(&self, key: &ThreadKey) -> Option<String> {
         self.plans.get(key).map(Plan::current).filter(|c| !c.is_empty()).map(|c| render(&c))
+    }
+
+    /// [`shown`](Self::shown), less the finished items Claude Code no longer holds in `saved` (its
+    /// list now), by the same rule as a task-list call: for the copy drawn again after a restart.
+    pub fn shown_with(&self, key: &ThreadKey, saved: Option<&[Item]>) -> Option<String> {
+        let mut current = self.plans.get(key)?.current();
+        if let Some(saved) = saved.filter(|s| s.iter().any(|i| i.status != Status::Completed)) {
+            current.retain(|i| i.status != Status::Completed || saved.iter().any(|s| s.id == i.id));
+        }
+        (!current.is_empty()).then(|| render(&current))
     }
 
     pub fn forget(&mut self, key: &ThreadKey) {
@@ -662,6 +680,20 @@ mod tests {
         b.apply_saved(&key(), "TaskUpdate", &json!({"taskId": "2", "status": "completed"}), &json!({}), Some(&list));
         let shown = b.shown(&key()).unwrap();
         assert!(shown.contains(". A") && shown.contains(". B"), "{shown}");
+    }
+
+    #[test]
+    fn the_plan_drawn_after_a_restart_leaves_out_what_claude_code_cleared() {
+        let mut b = PlanBook::default();
+        after_one_request(&mut b);
+        create(&mut b, 5, "Fix gen-app.py");
+        update(&mut b, "5", "completed");
+        create(&mut b, 6, "Rebuild");
+        let list = saved(&[("5", "Fix gen-app.py", "completed"), ("6", "Rebuild", "pending")]);
+        let shown = b.shown_with(&key(), Some(&list)).unwrap();
+        assert!(!shown.contains("Tool for uk") && shown.contains("Fix gen-app.py") && shown.contains("Rebuild"), "{shown}");
+        assert!(b.shown_with(&key(), None).unwrap().contains("Tool for uk"), "no list: as kept");
+        assert!(saved_in(Some("/nowhere"), "abc").is_none(), "never the real user's files in a test");
     }
 
     #[test]
