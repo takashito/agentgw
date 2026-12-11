@@ -6690,6 +6690,49 @@ mod tests {
         assert!(!b.limit_gate(&other, &ThreadKey::new("C2", "1782000009.000100"), "1782000009.000100"), "a default channel is not stopped by eu's limit");
     }
 
+    /// **The Owner hears of a limit only when it stops a channel**, and the notice links that
+    /// channel. The usage watch measures `default` on every machine, so `default` at 100% told the
+    /// Owner "Claude on this account has stopped" on machines whose channels used other accounts
+    /// (2026-12-11, nucbox and 3dwin).
+    #[tokio::test]
+    async fn a_limit_no_channel_uses_is_not_told_to_the_owner() {
+        let (d, slack, agent, clock) = flow_deps("limit-unused");
+        let eu = crate::accounts::folder(d.dir.path(), "U_OWNER", "eu");
+        std::fs::create_dir_all(&eu).unwrap();
+        crate::accounts::mark_signed_in(&eu);
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.accounts.map.insert("C1".into(), serde_json::json!({"name": "eu", "from": "", "from_name": "", "channel_name": "c1", "machine": b.machine_name}));
+        let now = crate::clock::Clock::now_ms(clock.as_ref());
+        let dms = |slack: &FakeChat| slack.calls().into_iter().filter(|c| c.starts_with("post D-U_OWNER")).collect::<Vec<_>>();
+
+        // `default` at its limit, found by the usage watch: no channel here uses it
+        b.set_limit("default", now + 3_600_000, None);
+        settle().await;
+        assert!(dms(&slack).is_empty(), "{:?}", slack.calls());
+
+        // `eu` at its limit: C1 chose it, so the Owner hears, with C1 as a link
+        b.set_limit("eu", now + 3_600_000, None);
+        settle().await;
+        let got = dms(&slack);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains("<#C1>"), "{got:?}");
+        let _ = agent;
+    }
+
+    /// A channel on `default` with a live conversation: its limit is told, with the channel linked.
+    #[tokio::test]
+    async fn a_limit_that_stops_a_live_conversation_links_its_channel() {
+        let (d, slack, agent, clock) = flow_deps("limit-live");
+        let (mut b, _fx) = Bridge::for_test(d);
+        running_thread(&mut b, &agent).await;
+        let now = crate::clock::Clock::now_ms(clock.as_ref());
+        b.set_limit("default", now + 3_600_000, None);
+        settle().await;
+        let got: Vec<String> = slack.calls().into_iter().filter(|c| c.starts_with("post D-U_OWNER")).collect();
+        assert_eq!(got.len(), 1, "{:?}", slack.calls());
+        assert!(got[0].contains("<#C1>") && !got[0].contains("this account") && !got[0].contains("このアカウント"), "{got:?}");
+    }
+
     /// **`/usage` showing no window at its limit lifts the gate**, whatever reset time was recorded.
     /// The gate used to move only when a window was at its limit, so a reset time read wrong (a
     /// year ahead) refused every request long after usage had dropped to 2% (seen 2026-11-28).

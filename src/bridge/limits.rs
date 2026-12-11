@@ -212,18 +212,16 @@ impl Bridge {
         if told {
             return;
         }
+        let channels = self.channels_on_account(name, channel);
+        // No channel here uses it: nothing has stopped, so the Owner is not told. The usage watch
+        // measures `default` on every machine, whether a channel uses it or not (seen 2026-12-11:
+        // "default has stopped Claude" on two machines whose channels were on other accounts).
+        // A request that arrives for it later is held at the gate, which tells the Owner then
+        if channels.is_empty() {
+            LogCtx::default().info("bridge", &format!("usage limit: {name} is at its limit until {reset}, but no channel here uses it — not telling the Owner"));
+            return;
+        }
         self.accounts.dm_told.insert((name.to_string(), reset));
-        let mut channels: Vec<String> = self
-            .threads
-            .entries
-            .iter()
-            .filter(|(_, e)| e.agent_id.is_some() && e.account.as_deref().unwrap_or(accounts::DEFAULT) == name)
-            .filter_map(|(_, e)| e.channel_id.clone())
-            .chain(channel.map(str::to_string))
-            .filter(|c| c.starts_with('C') || c.starts_with('G'))
-            .collect();
-        channels.sort();
-        channels.dedup();
         let channels: Vec<String> = channels.iter().map(|c| format!("<#{c}>")).collect();
         let email = self.accounts.emails.get(name).cloned().unwrap_or_default();
         // The Owner's DM is in the language they usually write in (it is no thread's)
@@ -241,6 +239,34 @@ impl Bridge {
                 Err(e) => LogCtx::default().error("bridge", &format!("usage limit: could not open the Owner's DM: {e}")),
             }
         });
+    }
+
+    /// The channels here that account `name`'s limit stops: `seen` (where the limit was met), the
+    /// channels whose live conversation runs on it (what it really runs on, not the thread's record,
+    /// which an older thread leaves empty = `default`), and the channels on this machine that chose
+    /// it. Sorted, without DMs.
+    fn channels_on_account(&self, name: &str, seen: Option<&str>) -> Vec<String> {
+        let live = self
+            .threads
+            .entries
+            .iter()
+            .filter(|(_, e)| e.agent_id.is_some())
+            .filter(|(root, _)| self.running_account(root) == name)
+            .filter_map(|(_, e)| e.channel_id.clone());
+        let chosen = self
+            .accounts
+            .map
+            .iter()
+            .filter(|(_, v)| v["machine"].as_str() == Some(self.machine_name.as_str()) && v["name"].as_str() == Some(name))
+            .map(|(c, _)| c.clone());
+        let mut channels: Vec<String> = live
+            .chain(chosen)
+            .chain(seen.map(str::to_string))
+            .filter(|c| c.starts_with('C') || c.starts_with('G'))
+            .collect();
+        channels.sort();
+        channels.dedup();
+        channels
     }
 
     /// The accounts other than `default` that conversations here use or will use: the ones the
@@ -391,12 +417,7 @@ pub(super) fn limit_dm_text(machine: &str, name: &str, email: &str, channels: &[
     let at = when(reset);
     let who = if email.is_empty() { String::new() } else { format!(" ({email})") };
     let who_ja = if email.is_empty() { String::new() } else { format!("({email})") };
-    if channels.is_empty() {
-        return crate::t!(
-            "`{name}`{who} on {machine} has reached its usage limit, so Claude on it has stopped. It comes back around {at}. Requests that arrive until then will be passed to Claude at that time.",
-            "{machine} の `{name}`{who_ja}が利用上限に達し、このアカウントの Claude が止まっています。戻るのは {at} ごろです。それまでに届いた依頼は、その時刻に Claude に渡します。"
-        );
-    }
+    // Always names the stopped channels: `limit_dm` does not send it without one
     let (en, ja) = (channels.join(", "), channels.join("・"));
     crate::t!(
         "`{name}`{who} on {machine} has reached its usage limit, so Claude in {en} has stopped. It comes back around {at}. Requests that arrive until then will be passed to Claude at that time.",
