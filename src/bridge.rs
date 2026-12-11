@@ -9428,6 +9428,26 @@ mod tests {
         assert!(slack.calls().iter().any(|c| c.contains(said)), "{:?}", slack.calls());
     }
 
+    /// **`login` agrees with `account` about a `default` signed in outside `login`** (2026-12-11, on
+    /// Windows: `account` said "not yet" and `login` began a sign-in). With no sign-in of agentgw's
+    /// in `default`'s folder, `login` asks the sign-in it runs on: signed in, it says so and starts
+    /// nothing; signed out, it starts the sign-in as before.
+    #[tokio::test]
+    async fn login_of_a_default_signed_in_outside_login_says_so() {
+        if !crate::accounts::separate_sign_ins() {
+            return; // a Mac's bare `login` asks `signed_in` instead
+        }
+        for signed_in in [true, false] {
+            let (d, slack, agent, _clock) = flow_deps(&format!("login-default-ordinary-{signed_in}"));
+            *agent.signed_in.lock().unwrap() = Some(Some(signed_in));
+            let (mut b, _fx) = Bridge::for_test(d);
+            b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> login")).await;
+            settle().await;
+            let said = slack.calls().iter().any(|c| c.contains("is already signed in") && c.contains("already had"));
+            assert_eq!(said, signed_in, "signed_in={signed_in}: {:?}", slack.calls());
+        }
+    }
+
     /// Every text the account commands post goes by the thread's language, including what `login`
     /// posts from a task of its own while it waits for the URL and the code. (Seen 2026-12-06: in a
     /// Japanese thread `account` answered in Japanese, and `login` posted its link and its "signed in"
@@ -9797,12 +9817,86 @@ mod tests {
         assert!(slack.calls().iter().any(|c| c.contains("`nope`")), "{:?}", slack.calls());
     }
 
+    /// **`logout default` signs out what `default` runs on** (OPS-232). Without a sign-in of
+    /// agentgw's in its folder, that is the ordinary one, as the bare `logout`; signing out the empty
+    /// folder said "signed out" while it went on working. With its own sign-in, its folder.
+    #[tokio::test]
+    async fn logout_default_signs_out_the_sign_in_it_runs_on() {
+        let (d, _slack, agent, _clock) = flow_deps("logout-default-ordinary");
+        let dir = crate::accounts::folder(d.dir.path(), "U_OWNER", crate::accounts::DEFAULT);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> logout default")).await;
+        settle().await;
+        assert_eq!(*agent.logged_out.lock().unwrap(), vec![None], "the ordinary sign-in");
+        let (d, _slack, agent, _clock) = flow_deps("logout-default-own");
+        let dir = crate::accounts::folder(d.dir.path(), "U_OWNER", crate::accounts::DEFAULT);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::accounts::mark_signed_in(&dir);
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.on_inbound(&channel_msg("1782000002.000100", "U_OWNER", "<@U_BOT> logout default")).await;
+        settle().await;
+        assert_eq!(*agent.logged_out.lock().unwrap(), vec![Some(dir.to_string_lossy().into_owned())], "its own folder");
+    }
+
+    /// **Another account is measured in its own folder, never the ordinary one** (OPS-232). One
+    /// whose sign-in is gone showed as signed in under `default`'s email. One signed in outside
+    /// `login` (no mark of agentgw's) shows signed in and gets the mark, so its conversations run
+    /// as `account` says; `login` of it says it is signed in instead of starting a second sign-in.
+    #[tokio::test]
+    async fn another_account_is_measured_in_its_own_folder() {
+        if !crate::accounts::separate_sign_ins() {
+            return; // a Mac first checks that its folders keep sign-ins apart
+        }
+        let (d, slack, agent, _clock) = flow_deps("account-own-folder");
+        let gone = crate::accounts::folder(d.dir.path(), "U_OWNER", "acc-gone");
+        let outside = crate::accounts::folder(d.dir.path(), "U_OWNER", "acc-out");
+        for f in [&gone, &outside] {
+            std::fs::create_dir_all(f).unwrap();
+        }
+        agent.signed_out_dirs.lock().unwrap().push(Some(gone.to_string_lossy().into_owned()));
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> account")).await;
+        settle().await;
+        let asked = agent.auth_asked.lock().unwrap().clone();
+        assert!(asked.contains(&Some(gone.to_string_lossy().into_owned())), "{asked:?}");
+        let post = slack.calls().into_iter().find(|c| c.contains("acc-gone")).unwrap_or_else(|| panic!("{:?}", slack.calls()));
+        let gone_block = post.split("\n\n").find(|b| b.contains("acc-gone")).unwrap();
+        assert!(gone_block.starts_with("❌ *acc-gone*") && !gone_block.contains('%'), "signed out, no usage: {post}");
+        assert!(!crate::accounts::holds_sign_in(&gone), "a signed-out folder gets no mark");
+        assert!(crate::accounts::holds_sign_in(&outside), "signed in outside login: marked");
+        assert_eq!(b.account_choice("acc-out"), crate::accounts::Choice::Folder(outside.clone()));
+        // `login` of one signed in outside `login` says so and starts nothing
+        crate::accounts::unmark_signed_in(&outside);
+        b.on_inbound(&channel_msg("1782000002.000100", "U_OWNER", "<@U_BOT> login acc-out")).await;
+        settle().await;
+        assert!(slack.calls().iter().any(|c| c.contains("acc-out") && (c.contains("already signed in") || c.contains("既に"))), "{:?}", slack.calls());
+        assert!(crate::accounts::holds_sign_in(&outside));
+    }
+
+    /// **The machine's sign-in watch does not ask the ordinary sign-in once `default` has its own**
+    /// (OPS-232): the accounts' watch checks that folder, and the ordinary one may well be signed
+    /// out while every agent works.
+    #[tokio::test]
+    async fn the_machine_watch_skips_the_ordinary_sign_in_once_default_has_its_own() {
+        let (d, slack, agent, _clock) = flow_deps("sign-in-watch-own-default");
+        let dir = crate::accounts::folder(d.dir.path(), "U_OWNER", crate::accounts::DEFAULT);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::accounts::mark_signed_in(&dir);
+        *agent.signed_in.lock().unwrap() = Some(Some(false));
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.sign_in_tick().await;
+        assert!(!slack.calls().iter().any(|c| c.contains("signed out") || c.contains("切れています")), "{:?}", slack.calls());
+    }
+
     /// `account` lists each account under its own heading, with its usage measured on the spot,
     /// in the language people write in when the command itself says none (seen 2026-12-06: a bare
     /// `account` came out in English on one line, with times as `Asia/Tokyo`).
     #[tokio::test]
     async fn the_account_list_is_one_heading_per_account_in_the_owners_language() {
         let (d, slack, agent, _clock) = flow_deps("account-list");
+        // `default` has no sign-in of agentgw's, and the ordinary one is signed out too
+        agent.signed_out_dirs.lock().unwrap().push(None);
         let eu = crate::accounts::folder(d.dir.path(), "U_OWNER", "acc-eu");
         std::fs::create_dir_all(&eu).unwrap();
         crate::accounts::mark_signed_in(&eu);
@@ -9950,40 +10044,28 @@ mod tests {
         });
     }
 
-    /// **A Mac's `default` signed in outside `login` shows as signed in** (seen 2026-12-11 on a
-    /// Mac: "sign-in: not yet" under its own email, while `login` said it was signed in and the
-    /// limit notice came from it). On macOS the sign-in is the Keychain's, so `claude auth status`
-    /// is taken as is; a `default` never signed in still shows "not yet", and on Linux and Windows
-    /// a `default` without its own sign-in shows "not yet" as before.
+    /// **A `default` signed in outside `login` shows as signed in, on every OS** (seen 2026-12-11:
+    /// "sign-in: not yet" under its own email on a Mac, then on Windows, while it worked). What
+    /// `claude auth status` says of the sign-in it runs on is taken as is; a `default` signed in
+    /// nowhere, or one the sign-in watch saw signed out, still shows "not yet".
     #[test]
-    fn a_macs_default_signed_in_outside_login_shows_as_signed_in() {
+    fn a_default_signed_in_outside_login_shows_as_signed_in() {
         use crate::bridge::accounts::{account_block_text, counts_as_signed_in};
-        // (name, holds, logged in, the watch saw it signed out, keychain) → shown signed in
-        let cases = [
-            (("default", false, true, false, true), true),
-            (("default", false, false, false, true), false),
-            (("default", false, true, true, true), false),
-            (("default", false, true, false, false), false),
-            (("default", true, true, false, false), true),
-            (("default", true, true, false, true), true),
-            (("work", false, true, false, false), true),
-            (("work", true, false, false, false), false),
-            (("work", true, true, true, false), false),
-        ];
-        for ((n, h, l, o, k), want) in cases {
-            assert_eq!(counts_as_signed_in(n, h, l, o, k), want, "{n} holds={h} logged_in={l} out={o} keychain={k}");
+        // (logged in, the watch saw it signed out) → shown signed in
+        for ((l, o), want) in [((true, false), true), ((false, false), false), ((true, true), false), ((false, true), false)] {
+            assert_eq!(counts_as_signed_in(l, o), want, "logged_in={l} out={o}");
         }
         crate::clock::set_owner_zone("Asia/Tokyo");
         let auth = |logged_in: bool| crate::agent::AuthStatus { logged_in, email: "tito@example.com".into(), ..Default::default() };
         let rows = |p: &str| vec![crate::agent::UsageRow { label: "Current session".into(), pct: p.into(), reset: "Dec 12, 12pm (Asia/Tokyo)".into() }];
         for lang in [crate::i18n::Lang::Ja, crate::i18n::Lang::En] {
             crate::i18n::with(lang, || {
-                // The Mac's case: no mark, signed in, at its limit — its email, ⛔ and the usage line
+                // No mark of agentgw's, signed in, at its limit — its email, ⛔ and the usage line
                 let mac = account_block_text("default", false, Some(&auth(true)), true, Some(&rows("100")), &mut Vec::new(), &[]);
                 assert!(mac.starts_with("*default* tito@example.com ⛔\n"), "{mac}");
                 assert!(mac.contains(" 100%`"), "{mac}");
                 assert!(!mac.contains("まだ") && !mac.contains("not yet"), "{mac}");
-                // Never signed in (or Linux / Windows, where it does not count): "not yet", as before
+                // Signed in nowhere: "not yet", as before
                 let want = crate::t!("*default* sign-in: not yet", "*default* サインイン: まだです");
                 for (a, signed_in) in [(Some(auth(false)), false), (None, false), (Some(auth(true)), false)] {
                     assert_eq!(account_block_text("default", false, a.as_ref(), signed_in, None, &mut Vec::new(), &[]), want);

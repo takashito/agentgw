@@ -488,13 +488,33 @@ impl Bridge {
                 }
             }
         }
-        if accounts::holds_sign_in(&dir)
+        // Another account is asked in its own folder even without agentgw's mark: one signed in
+        // outside `login` gets the mark instead of a second sign-in (on a Mac, the check above
+        // already made sure its folder keeps a sign-in of its own)
+        let holds = accounts::holds_sign_in(&dir);
+        if (holds || (name != accounts::DEFAULT && dir.is_dir()))
             && let Some(a) = self.deps.agent.auth_status(Some(dir.to_string_lossy().into_owned())).await
             && a.logged_in
         {
+            if !holds {
+                accounts::mark_signed_in(&dir);
+            }
             self.on_account_signed_in(name, true, a.email.clone());
             LogCtx::default().info("bridge", &format!("login: account {name} is already signed in"));
             self.post(channel, root_ts, already_signed_in_text(&machine, name, &a.email), &key);
+            return;
+        }
+        // `default` without its own sign-in runs on the one agents always had. When that one is
+        // signed in, `account` shows it signed in, so `login` says so too instead of starting a
+        // sign-in (2026-12-11: `account` said "not yet" and `login` began one, on Windows)
+        if name == accounts::DEFAULT
+            && !accounts::holds_sign_in(&dir)
+            && !self.accounts.signed_out.contains(name)
+            && let Some(a) = self.deps.agent.auth_status(None).await
+            && a.logged_in
+        {
+            LogCtx::default().info("bridge", "login: default is already signed in on the ordinary sign-in");
+            self.post(channel, root_ts, already_signed_in_ordinary_text(&machine, &a.email), &key);
             return;
         }
         self.start_login(channel.to_string(), user.to_string(), root_ts.to_string(), Some(name.to_string()));
@@ -531,6 +551,13 @@ impl Bridge {
             return;
         }
         let dir = accounts::folder(self.deps.dir.path(), &self.access.owner, name);
+        // `default` without its own sign-in runs on the one agents always had: that is the one
+        // `logout default` signs out, as the bare `logout` does. Signing out its empty folder said
+        // "signed out" while it went on working
+        if name == accounts::DEFAULT && !accounts::holds_sign_in(&dir) {
+            self.user_logout(channel, root_ts);
+            return;
+        }
         if !dir.is_dir() {
             self.post(channel, root_ts, no_such_account_text(&machine, name), &key);
             return;
@@ -583,7 +610,9 @@ impl Bridge {
         for (i, name) in names.iter().enumerate() {
             let dir = accounts::folder(&state, &owner, name);
             let holds = accounts::holds_sign_in(&dir);
-            let folder = holds.then(|| dir.to_string_lossy().into_owned());
+            // Another account is always asked in its own folder: asking the ordinary one showed it
+            // signed in, under `default`'s email, after its own sign-in was gone
+            let folder = (holds || name != accounts::DEFAULT).then(|| dir.to_string_lossy().into_owned());
             let agent = self.deps.agent.clone();
             asking.spawn(async move {
                 let a = agent.auth_status(folder.clone()).await;
@@ -600,6 +629,23 @@ impl Bridge {
         let mut found: Vec<(bool, Option<crate::agent::AuthStatus>, Option<Vec<crate::agent::UsageRow>>)> = vec![(false, None, None); names.len()];
         while let Some(Ok((i, holds, a, usage))) = asking.join_next().await {
             found[i] = (holds, a, usage);
+        }
+        // Another account signed in outside `login`, with no mark of agentgw's: it gets the mark
+        // so its conversations run, as `account` shows. On a Mac only where each folder keeps its
+        // own sign-in (where it does not, every folder answers with `default`'s)
+        for (i, name) in names.iter().enumerate() {
+            let (holds, a, _) = &found[i];
+            if name == accounts::DEFAULT || *holds || !a.as_ref().is_some_and(|a| a.logged_in) {
+                continue;
+            }
+            if accounts::separate_sign_ins() || self.keychain_split().await == KeychainSplit::Apart {
+                LogCtx::default().info("bridge", &format!("account: {name} is signed in outside login — marking it signed in"));
+                accounts::mark_signed_in(&accounts::folder(&state, &owner, name));
+                found[i].0 = true;
+            } else {
+                // The answer was `default`'s sign-in, not this folder's: it has none of its own
+                found[i] = (false, Some(crate::agent::AuthStatus { logged_in: false, email: String::new() }), None);
+            }
         }
         let (machine, now) = (self.machine_name.clone(), self.deps.clock.now_ms());
         // Slack reads `*` and `` ` `` as marks only with a space or punctuation beside them, so they
@@ -634,13 +680,7 @@ impl Bridge {
             if let Some(rows) = &usage {
                 self.accounts.usage.insert(name.clone(), (usage_line(rows, now), now));
             }
-            let signed_in = counts_as_signed_in(
-                name,
-                holds,
-                a.as_ref().is_some_and(|a| a.logged_in),
-                self.accounts.signed_out.contains(name),
-                cfg!(target_os = "macos"),
-            );
+            let signed_in = counts_as_signed_in(a.as_ref().is_some_and(|a| a.logged_in), self.accounts.signed_out.contains(name));
             let users: Vec<String> = if name == accounts::DEFAULT {
                 Vec::new()
             } else {
@@ -872,6 +912,16 @@ fn already_signed_in_text(machine: &str, name: &str, email: &str) -> String {
     )
 }
 
+/// `login` of a `default` running on the sign-in Claude Code already had on the machine. No
+/// `logout` hint: `logout default` would not touch that sign-in.
+fn already_signed_in_ordinary_text(machine: &str, email: &str) -> String {
+    let who = if email.is_empty() { String::new() } else { crate::t!(" as {email}", " {email} で") };
+    crate::t!(
+        "`default` on {machine} is already signed in{who}, with the sign-in Claude Code on {machine} already had. There's nothing to do.",
+        "{machine} の `default` は、既に{who}サインインしています({machine} の Claude Code が元から持っているサインインです)。このままで使えます。"
+    )
+}
+
 fn no_such_account_text(machine: &str, name: &str) -> String {
     crate::t!(
         "There is no account `{name}` on {machine}.",
@@ -932,14 +982,11 @@ fn cannot_check_accounts_text(machine: &str) -> String {
     )
 }
 
-/// Whether `account` shows `name` as signed in. `default` without agentgw's own sign-in runs on the
-/// sign-in agents always had. On macOS that is the Keychain's, the only one there, so what
-/// `claude auth status` says of it is taken as is: a Mac whose `default` was signed in outside
-/// `login` showed "not yet" while it worked. Elsewhere such a `default` still shows "not yet".
-pub(crate) fn counts_as_signed_in(name: &str, holds: bool, logged_in: bool, watch_saw_out: bool, keychain: bool) -> bool {
-    if name == accounts::DEFAULT && !holds && !keychain {
-        return false;
-    }
+/// Whether `account` shows `name` as signed in: what `claude auth status` says of the folder it
+/// runs on, unless the sign-in watch saw it signed out. `default` without agentgw's own sign-in
+/// runs on the sign-in agents always had (the ordinary config folder, or the Keychain on macOS),
+/// so that is the one asked; it showed "not yet" on Windows and Linux while it worked (2026-12-11).
+pub(crate) fn counts_as_signed_in(logged_in: bool, watch_saw_out: bool) -> bool {
     logged_in && !watch_saw_out
 }
 
@@ -958,8 +1005,8 @@ pub(crate) fn account_block_text(
     seen: &mut Vec<(String, String)>,
     users: &[String],
 ) -> String {
-    // `default` before the Owner ever signed it in: just that (Owner, 2026-12-06). A `default`
-    // that runs on a sign-in made outside agentgw (macOS: the Keychain) is shown as signed in
+    // `default` signed in nowhere: just that (Owner, 2026-12-06). A `default` that runs on a
+    // sign-in made outside agentgw is shown as signed in, on every OS
     if name == accounts::DEFAULT && !holds && !signed_in {
         return crate::t!("*default* sign-in: not yet", "*default* サインイン: まだです");
     }
@@ -1154,6 +1201,7 @@ pub(crate) fn sample_texts() -> Vec<(&'static str, String)> {
         ("T2 signed in, acc-jp (thread)", signed_in_text("dock", "acc-jp", "alice@example.org")),
         ("T4 account <name>, conversations running (thread)", switched_text("acc-eu", "alice@example.com", 2)),
         ("T3 already signed in (thread)", already_signed_in_text("dock", "acc-jp", "alice@example.org")),
+        ("T3 already signed in, ordinary sign-in (thread)", already_signed_in_ordinary_text("dock", "alice@example.org")),
         ("T7 no such account (thread)", no_such_account_text("dock", "acc-us")),
         ("T8 not signed in (thread)", not_signed_in_text("dock", "acc-jp")),
         ("T9 logout acc-jp (thread)", signed_out_text("dock", "acc-jp")),

@@ -1244,7 +1244,7 @@ impl Bridge {
 
     /// `logout`. Only the CLI sign-out is spawned;
     /// cleaning up agents is handed back to main. The Owner is kept.
-    pub(super) fn user_logout(&mut self, channel: &str, root_ts: &str) {
+    pub(in crate::bridge) fn user_logout(&mut self, channel: &str, root_ts: &str) {
         // Unlike the restart flag this one **really matters** — user_logout spawns and returns at once,
         // so a second logout can arrive during the few seconds `claude auth logout` runs
         if self.sign_in.signing_out {
@@ -1331,6 +1331,12 @@ impl Bridge {
         let now = self.deps.clock.now_ms();
         let due = self.sign_in.checked_at_ms == 0 || now >= self.sign_in.checked_at_ms + EVERY_MS;
         if !due || self.access.owner.is_empty() {
+            return false;
+        }
+        // Once `login` signed `default` into its own folder, the ordinary sign-in is not what runs
+        // here: the accounts' watch checks that folder. Asking the ordinary one would say "signed
+        // out" of a machine whose agents work
+        if crate::accounts::holds_sign_in(&crate::accounts::folder(self.deps.dir.path(), &self.access.owner, crate::accounts::DEFAULT)) {
             return false;
         }
         self.sign_in.checked_at_ms = now;

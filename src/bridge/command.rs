@@ -910,7 +910,12 @@ impl Bridge {
             // So ask for the actual state, and if expired start signing in here (on this machine).
             // If already signed in, stop — falling through to the agent makes it ask back "log in to what?"
             // With separate sign-ins, bare `login` is `login default`: the Owner's own folder
-            Cmd::Login if crate::accounts::separate_sign_ins() => {
+            // On a Mac too once `login default` gave `default` its own folder: that folder is what
+            // runs, so it is the one asked, not the ordinary sign-in
+            Cmd::Login
+                if crate::accounts::separate_sign_ins()
+                    || crate::accounts::holds_sign_in(&crate::accounts::folder(self.deps.dir.path(), &self.access.owner, crate::accounts::DEFAULT)) =>
+            {
                 ctx.info("bridge", &format!("slack-events: login (default) command msg={} channel={} dm={dm}", msg.ts, msg.channel));
                 self.account_login(&msg.channel, sender, root_ts, crate::accounts::DEFAULT).await;
             }

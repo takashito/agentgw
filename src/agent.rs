@@ -1017,6 +1017,12 @@ pub mod fake {
         pub limit_hit: Mutex<Option<LimitHit>>,
         /// What `signed_in` answers once set; unset means `Some(true)` (the usual case).
         pub signed_in: Mutex<Option<Option<bool>>>,
+        /// Config folders (`None` = the ordinary one) `auth_status` says are signed out, whatever
+        /// `signed_in` says. Every folder `auth_status` was asked about goes in `auth_asked`.
+        pub signed_out_dirs: Mutex<Vec<Option<String>>>,
+        pub auth_asked: Mutex<Vec<Option<String>>>,
+        /// Config folders `logout_as` signed out (`None` = the ordinary one).
+        pub logged_out: Mutex<Vec<Option<String>>>,
         /// Sign-in codes handed to `login_submit_code`.
         pub submitted_codes: Mutex<Vec<String>>,
         /// What `login_required` answers for every window (the sign-in screen is up).
@@ -1309,6 +1315,13 @@ pub mod fake {
         async fn signed_in(&self) -> Option<bool> {
             self.signed_in.lock().unwrap().unwrap_or(Some(true))
         }
+        async fn auth_status(&self, config_dir: Option<String>) -> Option<AuthStatus> {
+            self.auth_asked.lock().unwrap().push(config_dir.clone());
+            if self.signed_out_dirs.lock().unwrap().contains(&config_dir) {
+                return Some(AuthStatus { logged_in: false, email: String::new() });
+            }
+            self.signed_in().await.map(|logged_in| AuthStatus { logged_in, email: String::new() })
+        }
         fn context_report(&self, _r: &str) -> Option<ContextReport> {
             None
         }
@@ -1329,6 +1342,10 @@ pub mod fake {
             LoginOutcome::Success
         }
         async fn logout(&self) -> Result<(), ProbeErr> {
+            Ok(())
+        }
+        async fn logout_as(&self, config_dir: Option<String>) -> Result<(), ProbeErr> {
+            self.logged_out.lock().unwrap().push(config_dir);
             Ok(())
         }
     }
