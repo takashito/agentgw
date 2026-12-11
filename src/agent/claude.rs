@@ -1656,6 +1656,11 @@ impl Claude {
     /// `claude auth status` for the account whose config folder is `config_dir` (`None` =
     /// agentgw's own): whether it is signed in, and as whom.
     pub async fn auth_status(&self, config_dir: Option<&str>) -> Option<crate::agent::AuthStatus> {
+        Self::auth_status_in(config_dir).await
+    }
+
+    /// [`Claude::auth_status`] without an agent at hand.
+    pub async fn auth_status_in(config_dir: Option<&str>) -> Option<crate::agent::AuthStatus> {
         let mut cmd = tokio::process::Command::new("claude");
         if let Some(d) = config_dir {
             cmd.env("CLAUDE_CONFIG_DIR", d);

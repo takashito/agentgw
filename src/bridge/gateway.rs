@@ -229,6 +229,10 @@ pub mod link {
             #[serde(default, skip_serializing_if = "String::is_empty")]
             url: String,
         },
+        /// macOS: whether Claude Code there keeps each config folder's sign-in apart in the Keychain
+        /// (`Apart` / `Shared` / `Unknown`). Sent once after connecting, so the gateway's log shows it
+        /// before anyone signs in to a second account there.
+        KeychainSplit { split: String },
         /// The agentgw version this machine runs. Sent on connecting, beside [`LinkFrame::MachineHost`],
         /// so `machines` can show it and `update` can tell when a machine came back on the new one.
         MachineVersion {
@@ -4763,6 +4767,9 @@ impl Fleet {
             } => {
                 self.assign_project(&channel, &thread_ts, &machine, path, thread_only, false)
                     .await
+            }
+            link::LinkFrame::KeychainSplit { split } => {
+                LogCtx::default().info("relay", &format!("machine {bridge_id}: keeps accounts apart in the Keychain: {split}"));
             }
             link::LinkFrame::MachineVersion { version, build, triple, asks, schedules, up_secs } => {
                 let id = bridge_id.to_string();

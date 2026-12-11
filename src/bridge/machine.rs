@@ -505,6 +505,7 @@ impl FromRelay {
             | F::SetHome { .. }
             | F::MachineHome { .. }
             | F::MachineHost { .. }
+            | F::KeychainSplit { .. }
             | F::MachineVersion { .. }
             | F::StartUpdate { .. }
             | F::UpdateFailed { .. }

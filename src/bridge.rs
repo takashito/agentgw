@@ -2344,6 +2344,24 @@ fn report_folders(
         url: gateway_url.unwrap_or_default().to_string(),
     });
     let _ = up.send(version_frame());
+    // macOS: check once whether a second account could be signed in here without touching the
+    // first, so the answer is in the gateway's log before the Owner tries
+    if cfg!(target_os = "macos") {
+        let (up, probe) = (up.clone(), dir.path().join(".agentgw-keychain-probe-start"));
+        tokio::spawn(async move {
+            let _ = std::fs::remove_dir_all(&probe);
+            let split = if std::fs::create_dir_all(&probe).is_ok() {
+                let ordinary = crate::agent::claude::Claude::auth_status_in(None).await;
+                let empty = crate::agent::claude::Claude::auth_status_in(Some(&probe.to_string_lossy())).await;
+                crate::bridge::accounts::keychain_split_of(ordinary.as_ref(), empty.as_ref())
+            } else {
+                crate::bridge::accounts::KeychainSplit::Unknown
+            };
+            let _ = std::fs::remove_dir_all(&probe);
+            LogCtx::default().info("bridge", &format!("keychain: keeps accounts apart: {split:?}"));
+            let _ = up.send(crate::bridge::gateway::link::LinkFrame::KeychainSplit { split: format!("{split:?}") });
+        });
+    }
     for (channel, route) in bridge::Access::load(dir).routes {
         let Some(path) = route.repo_path.filter(|p| !p.is_empty()) else {
             continue;
