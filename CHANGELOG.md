@@ -8,6 +8,18 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Added
+- On a Mac, `login <name>` can add Claude accounts besides the default one, once agentgw has checked that the Mac keeps each account's sign-in separate.
+
+### Changed
+- Times in notices about messages that could not be delivered, and the time a scheduled task is set to run, are shown in the Owner's time zone instead of UTC.
+- Claude is no longer told to write tables in its Slack replies.
+- Japanese messages use more natural wording.
+
+### Fixed
+- On a Mac, the account list no longer says the default account is not signed in when it was signed in outside agentgw.
+- A thread that asked another channel for work is now told when that channel's machine is back online, even when the answer had already arrived before the machine went offline.
+
 ## [0.82.0] - 2026-12-09
 
 ### Added
