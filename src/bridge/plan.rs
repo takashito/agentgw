@@ -28,8 +28,8 @@ use std::path::{Path, PathBuf};
 /// call — or None. Tried in [`task_dirs`] order; a folder counts only when the item the call
 /// touched is in it as the call left it (the short folder name may be shared by two sessions
 /// started within the same minute).
-pub fn saved_for(session_id: &str, tool: &str, input: &Value, response: &Value) -> Option<Vec<Item>> {
-    task_dirs(session_id).iter().filter_map(|d| read_saved(d)).find(|items| holds_call(items, tool, input, response))
+pub fn saved_for(session_id: &str, transcript: Option<&str>, tool: &str, input: &Value, response: &Value) -> Option<Vec<Item>> {
+    task_dirs(session_id, transcript).iter().filter_map(|d| read_saved(d)).find(|items| holds_call(items, tool, input, response))
 }
 
 /// Whether `items` shows the item this task-list call touched as the call left it.
@@ -52,23 +52,33 @@ fn holds_call(items: &[Item], tool: &str, input: &Value, response: &Value) -> bo
 
 /// Where Claude Code may save `session_id`'s task list: one `<id>.json` per item in
 /// `<config>/tasks/<session id>/` (seen on Linux) or `<config>/tasks/session-<first 8 of the
-/// id>/` (seen on Windows), the config folder being `CLAUDE_CONFIG_DIR` or `~/.claude`. Empty in
-/// tests (never the real user's files) or for an id that is not a plain name.
-pub fn task_dirs(session_id: &str) -> Vec<PathBuf> {
-    let Some(tasks) = tasks_root(session_id) else { return Vec::new() };
+/// id>/` (seen on Windows), the config folder being the agent's own: the one its transcript
+/// (`<config>/projects/…`) is in — an agent on another account has its own — else
+/// `CLAUDE_CONFIG_DIR` or `~/.claude`. Empty in tests (never the real user's files) or for an id
+/// that is not a plain name.
+pub fn task_dirs(session_id: &str, transcript: Option<&str>) -> Vec<PathBuf> {
+    let Some(tasks) = tasks_root(session_id, transcript) else { return Vec::new() };
     let short: String = session_id.chars().take(8).collect();
     vec![tasks.join(session_id), tasks.join(format!("session-{short}"))]
 }
 
-fn tasks_root(session_id: &str) -> Option<PathBuf> {
+fn tasks_root(session_id: &str, transcript: Option<&str>) -> Option<PathBuf> {
     if cfg!(test) || session_id.is_empty() || !session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return None;
+    }
+    if let Some(config) = transcript.and_then(config_of_transcript) {
+        return Some(config.join("tasks"));
     }
     let config = match std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|d| !d.is_empty()) {
         Some(d) => PathBuf::from(d),
         None => PathBuf::from(crate::state_dir::home_env()?).join(".claude"),
     };
     Some(config.join("tasks"))
+}
+
+/// The config folder a transcript `<config>/projects/<folder>/<id>.jsonl` is in.
+fn config_of_transcript(path: &str) -> Option<PathBuf> {
+    Path::new(path).ancestors().find(|a| a.file_name().is_some_and(|n| n == "projects")).and_then(Path::parent).map(Path::to_path_buf)
 }
 
 /// The task list saved in `dir` (`{"id", "subject", "status", …}` per file), in id order. None
@@ -284,6 +294,12 @@ impl PlanBook {
             _ => return false,
         }
         if let Some(saved) = saved {
+            // **Claude Code clears its list once every item is finished.** A finished item it no
+            // longer holds, while it holds work still to do, was cleared with an earlier request's
+            // list. (Not while every item it holds is finished: it may be clearing that list now.)
+            if saved.iter().any(|i| i.status != Status::Completed) {
+                plan.items.retain(|i| i.status != Status::Completed || saved.iter().any(|s| s.id == i.id));
+            }
             let at = |i: &Item| saved.iter().position(|s| s.id == i.id).unwrap_or(usize::MAX);
             plan.items.sort_by_key(at);
         }
@@ -554,7 +570,9 @@ mod tests {
         assert_eq!(render(&items), "▶ 1. A\n✓ 2. B\n○ 3. J");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(read_saved(&dir).is_none());
-        assert!(task_dirs("abc").is_empty(), "never the real user's files in a test");
+        assert!(task_dirs("abc", None).is_empty(), "never the real user's files in a test");
+        assert_eq!(config_of_transcript("/h/.claude-x/projects/-mnt-dev/abc.jsonl"), Some(PathBuf::from("/h/.claude-x")));
+        assert_eq!(config_of_transcript("/h/abc.jsonl"), None);
     }
 
     /// The thread of the bug: four items finished for one request, then a request on another issue
@@ -620,6 +638,30 @@ mod tests {
         let r = b.take_report(&key()).unwrap();
         assert_eq!(r.plan, "▶ 1. C");
         assert_eq!((r.done, r.total), (0, 1));
+    }
+
+    #[test]
+    fn finished_items_claude_code_cleared_are_left_out() {
+        // The plan as it stood before this build: an earlier request's four items, never marked
+        let mut b = PlanBook::default();
+        after_one_request(&mut b);
+        create(&mut b, 5, "Fix gen-app.py");
+        create(&mut b, 6, "Rebuild");
+        update(&mut b, "5", "completed");
+        b.take_report(&key());
+        // Claude Code's own list holds only this request's items
+        let list = saved(&[("5", "Fix gen-app.py", "completed"), ("6", "Rebuild", "in_progress")]);
+        b.apply_saved(&key(), "TaskUpdate", &json!({"taskId": "6", "status": "in_progress"}), &json!({}), Some(&list));
+        assert_eq!(b.shown(&key()).unwrap(), "✓ 1. Fix gen-app.py\n▶ 2. Rebuild");
+        // Every item finished: the list may be cleared under the call, so nothing more is dropped
+        let mut b = PlanBook::default();
+        create(&mut b, 1, "A");
+        create(&mut b, 2, "B");
+        update(&mut b, "1", "completed");
+        let list = saved(&[("2", "B", "completed")]);
+        b.apply_saved(&key(), "TaskUpdate", &json!({"taskId": "2", "status": "completed"}), &json!({}), Some(&list));
+        let shown = b.shown(&key()).unwrap();
+        assert!(shown.contains(". A") && shown.contains(". B"), "{shown}");
     }
 
     #[test]

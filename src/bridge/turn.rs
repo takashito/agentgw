@@ -1027,7 +1027,7 @@ impl Bridge {
             return;
         }
         // The list Claude Code saved, for a plan the Bridge lost to a restart
-        let saved = crate::bridge::plan::saved_for(p["session_id"].as_str().unwrap_or_default(), name, &p["tool_input"], &p["tool_response"]);
+        let saved = crate::bridge::plan::saved_for(p["session_id"].as_str().unwrap_or_default(), p["transcript_path"].as_str(), name, &p["tool_input"], &p["tool_response"]);
         if !self.plans.apply_saved(key, name, &p["tool_input"], &p["tool_response"], saved.as_deref()) {
             return;
         }
