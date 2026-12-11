@@ -5102,6 +5102,41 @@ mod tests {
         assert!(closed.contains("picked:Copy to a@b (B) and continue"), "{closed}");
     }
 
+    /// An agent stopped while a confirmation is on its screen (its ask was closed): the prompt in
+    /// the thread and the one the gateway holds are closed with it — left open, the Owner's
+    /// buttons stayed and pressed nothing (2026-12-11).
+    #[tokio::test]
+    async fn stopping_the_agent_closes_the_confirmation_on_its_screen() {
+        let (d, slack, agent, clock) = flow_deps("stop-closes");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        on_hook_user_prompt_for_test(&mut b, &sid).await;
+        settle().await;
+        *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+            title: "This session belongs to another account".into(),
+            footer: "Esc to exit".into(),
+            options: vec!["Exit Claude Code".into(), "Change login".into(), "Copy to a@b (B) and continue".into()],
+            details: vec![String::new(); 3],
+            asked: false,
+            context: Vec::new(),
+            selected: 0,
+        });
+        b.stall.clear();
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        let (asks, _) = perm_frames(&mut up);
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        let key = ThreadKey::new("C_ADMIN", ROOT);
+        b.terminate(&key, Some(&sid), None).await;
+        assert!(b.dialog_pending.is_empty() && b.lead_confs.is_empty());
+        let (_, rest) = perm_frames(&mut up);
+        assert!(rest.iter().any(|f| f.contains("PermClosed") && f.contains("moved_on")), "{rest:?}");
+        assert!(slack.calls().iter().any(|c| c.contains("This Claude was stopped, so these buttons do nothing now.")), "{:?}", slack.calls());
+    }
+
     #[tokio::test]
     async fn a_safety_check_on_the_screen_replaces_the_leads_prompt() {
         let (d, _slack, agent, clock) = flow_deps("lead-superseded");

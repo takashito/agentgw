@@ -2188,7 +2188,7 @@ impl Bridge {
         }
     }
 
-    async fn retire_dialog_prompt_saying(&mut self, req_id: &str, why: &str, ctx: &LogCtx) {
+    pub(super) async fn retire_dialog_prompt_saying(&mut self, req_id: &str, why: &str, ctx: &LogCtx) {
         let Some(p) = self.dialog_pending.remove(req_id) else {
             return;
         };
@@ -3086,7 +3086,7 @@ impl Bridge {
     }
 
     /// The prompt the gateway holds for this thread was settled here: tell it how.
-    fn close_lead_conf(&mut self, thread_ts: &str, by: &str, outcome: &str) {
+    pub(super) fn close_lead_conf(&mut self, thread_ts: &str, by: &str, outcome: &str) {
         if let Some(c) = self.lead_confs.remove(thread_ts) {
             let key = ThreadKey::new(&c.channel, thread_ts);
             self.note_activity(|b, now| b.permission(&key, None, now));
