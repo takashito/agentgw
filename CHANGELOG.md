@@ -8,6 +8,8 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+## [0.83.0] - 2026-12-11
+
 ### Added
 - On a Mac, `login <name>` can now sign in more Claude accounts besides the default one, so each channel can use its own account, as on Linux and Windows. agentgw first checks that the Mac keeps each account's sign-in apart.
 
