@@ -144,6 +144,42 @@ fn screen_lines(input: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The rows of a confirmation read off the screen, as the machine sent them (empty from an older
+/// machine, or for a tool's prompt).
+fn screen_rows(input: &serde_json::Value) -> Vec<String> {
+    input
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|l| l.as_str()).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+impl GwPerm {
+    /// A confirmation read off the screen whose rows are a choice, not yes/no (the account screen,
+    /// the usage-limit screen): its rows, to offer as they are. None for a yes/no one, and for a
+    /// tool's prompt.
+    fn choice_rows(&self) -> Option<Vec<String>> {
+        let rows = screen_rows(&self.input);
+        (self.tool.is_empty() && crate::bridge::perm_screen::is_choice(&rows)).then_some(rows)
+    }
+
+    /// The choice screen in words, in the language in scope.
+    fn choice_words(&self) -> Option<crate::bridge::perm_screen::ChoiceWords> {
+        let rows = self.choice_rows()?;
+        Some(crate::bridge::perm_screen::choice_words(&self.shown, &screen_lines(&self.input), &rows))
+    }
+
+    /// What a row is called in the notices: its label for a screen said in words, else its text.
+    fn row_label(&self, row: &str) -> String {
+        let rows = screen_rows(&self.input);
+        let words = crate::bridge::perm_screen::choice_words(&self.shown, &screen_lines(&self.input), &rows);
+        rows.iter()
+            .position(|r| r.trim() == row.trim())
+            .and_then(|i| words.rows.get(i).map(|(label, _)| label.clone()))
+            .unwrap_or_else(|| row.trim().to_string())
+    }
+}
+
 /// What a confirmation read off the screen does, sorted out of its lines for the Owner's notice.
 /// The screen's own words ("Bash command", "Reads outside the working directories are blocked
 /// (permissions.…)") are English setting names the Owner cannot judge by (2026-12-06):
@@ -296,6 +332,13 @@ fn whole_command(input: &serde_json::Value) -> Option<String> {
 /// The line that closes a prompt, in the language in scope.
 fn closed_line(outcome: &str, by: &str, reason: &str, shown: &str) -> String {
     let reason_part = if reason.is_empty() { String::new() } else { crate::t!(" \u{2014} reason: {reason}", "(理由: {reason})") };
+    // A row of a choice screen, by the name the notice gave it
+    if let Some(label) = outcome.strip_prefix("picked:") {
+        return crate::t!(
+            ":white_check_mark: {by} chose \u{201c}{label}\u{201d}{reason_part}.",
+            ":white_check_mark: {by} が「{label}」を選びました{reason_part}。"
+        );
+    }
     // A confirmation read off the screen has no command of its own here, only its heading ("Reads
     // outside the working directories are blocked…"), which is not what runs: the line names none
     if shown.is_empty() {
@@ -329,6 +372,54 @@ fn closed_line(outcome: &str, by: &str, reason: &str, shown: &str) -> String {
 fn left_words(ms: u64) -> String {
     let minutes = ms.div_ceil(60_000);
     if minutes <= 1 { "a minute".to_string() } else { format!("{minutes} minutes") }
+}
+
+/// Why the Owner's press did nothing, for the notice, in the language in scope: one of a few set
+/// sentences (the machine's English goes to the log only). None when the prompt moved on — the
+/// notice already says so in its closing line.
+fn owner_failure_line(e: &str, machine: &str) -> Option<String> {
+    if e.contains("no longer open") || e.contains("moved on") {
+        return None;
+    }
+    Some(if e.contains("different confirmation") || e.contains("no yes row") || e.contains("no no row") || e.contains("row to press") {
+        crate::t!(
+            "Claude's screen had changed to another confirmation, so nothing was pressed. Open this Claude's thread to check.",
+            "Claude の画面が別の確認に変わっていたので、押していません。この Claude のスレッドを開いて確かめてください。"
+        )
+    } else if e.contains("no agent now") {
+        crate::t!("This Claude is no longer running, so nothing was pressed.", "この Claude はもう動いていないので、押せませんでした。")
+    } else if e.contains("could not be reached") {
+        crate::t!(
+            "Could not reach {machine} to pass on your answer. Open this Claude's thread and choose there.",
+            "{machine} につながらず、答えを渡せませんでした。この Claude のスレッドを開いて、そこで選んでください。"
+        )
+    } else if e.contains("already settled") || e.contains("no open permission prompt") {
+        crate::t!("This confirmation has already been answered.", "この確認はもう済んでいます。")
+    } else {
+        crate::t!(
+            "Could not pass on your answer. Open this Claude's thread and choose there.",
+            "答えを渡せませんでした。この Claude のスレッドを開いて、そこで選んでください。"
+        )
+    })
+}
+
+/// The Owner's notice for a choice screen: one button per row, named as the notice names it.
+fn owner_choice_blocks(text: &str, conf_id: &str, labels: &[String]) -> serde_json::Value {
+    let buttons: Vec<serde_json::Value> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            serde_json::json!({
+                "type": "button",
+                "action_id": format!("perm:{}{i}:{conf_id}", crate::chat::slack::OWNER_PICK),
+                "text": {"type": "plain_text", "text": label},
+            })
+        })
+        .collect();
+    serde_json::json!([
+        {"type": "markdown", "text": text},
+        {"type": "actions", "elements": buttons},
+    ])
 }
 
 /// The Owner's notice: what, how it got there, and the two buttons.
@@ -626,7 +717,17 @@ impl Fleet {
         if let Some(d) = purpose(&p.input) {
             about.push_str(&format!("What it is for (the agent's own words): {d}\n"));
         }
-        if p.tool.is_empty() {
+        if let Some(rows) = p.choice_rows() {
+            about.push_str(&format!("It was found on the agent's screen; its first line: {}\n", p.shown));
+            for l in screen_lines(&p.input) {
+                about.push_str(&format!("  {l}\n"));
+            }
+            about.push_str(&format!(
+                "It is a choice, not a yes/no question. Its rows: {}. allow and deny cannot answer it: \
+                 pass it up with decision escalate, and the Owner picks a row on a notice.\n",
+                rows.join(" / ")
+            ));
+        } else if p.tool.is_empty() {
             about.push_str(&format!("It was found on the agent's screen; its first line: {}\n", p.shown));
             let lines = screen_lines(&p.input);
             if !lines.is_empty() {
@@ -693,7 +794,7 @@ impl Fleet {
         let mention = self.owner().map(|o| format!("<@{o}> ")).unwrap_or_default();
         // **In the language of the thread the notice goes to** (the Owner's)
         let lang = crate::bridge::thread_lang::of(&top.channel, &top.thread_ts, None).await;
-        let (text, fallback) = crate::i18n::with(lang, || {
+        let (text, fallback, labels) = crate::i18n::with(lang, || {
             let (shown, tool) = (&p.shown, &p.tool);
             let purpose = purpose(&p.input)
                 .map(|d| crate::t!("\u{2022} What it is for: {d}\n", "\u{2022} 何のための作業か: {d}\n"))
@@ -736,6 +837,39 @@ impl Fleet {
                     "{asker}{sp}の Claude に知らせを届けられなかったので、Owner に回しました。"
                 ),
             };
+            // **A choice screen is a choice for the Owner, with its rows as the buttons**: Allow and
+            // Deny pressed nothing on the account screen, and its line under the heading went out
+            // as "what it is for" (2026-12-11)
+            if let Some(words) = p.choice_words() {
+                let situation = &words.situation;
+                let rows = words
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (label, note))| {
+                        let n = i + 1;
+                        if note.is_empty() { format!("{n}. **{label}**") } else { format!("{n}. **{label}** \u{2014} {note}") }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let text = crate::t!(
+                    "{mention}:raising_hand: **The Claude in {name} is waiting for you to choose**\n\
+                     \u{2022} Where it stopped: {situation}\n\
+                     \u{2022} What you can choose:\n{rows}\n\
+                     \u{2022} How it reached you: {came}\n\
+                     \u{2022} What to do: choose with a button below. Your choice is made on this Claude's screen. Until you choose, this Claude waits (after 30 minutes it gives up on this work).\n\
+                     [Open this Claude's thread]({link})",
+                    "{mention}:raising_hand: **{name} の Claude が、Owner の選択を待っています**\n\
+                     \u{2022} 止まっている所: {situation}\n\
+                     \u{2022} 選べること:\n{rows}\n\
+                     \u{2022} ここに届いた経緯: {came}\n\
+                     \u{2022} お願い: 下のボタンから選んでください。押した物が、その Claude の画面で選ばれます。押すまで、この Claude は待っています(30分たつと、この作業を止めます)。\n\
+                     [この Claude のスレッドを開く]({link})"
+                );
+                let fallback = crate::t!("The Claude in {name} is waiting for you to choose", "{name} の Claude が、Owner の選択を待っています");
+                let labels = words.rows.into_iter().map(|(label, _)| label).collect::<Vec<_>>();
+                return (text, fallback, Some(labels));
+            }
             // **Why the Owner is asked is how it came up**: agentgw does not decide a prompt is the
             // Owner's, nor read the command for the Owner (2026-12-06 22:23 JST)
             let text = crate::t!(
@@ -751,9 +885,12 @@ impl Fleet {
                  [この Claude のスレッドを開く]({link})"
             );
             let fallback = crate::t!("The Claude in {name} is waiting for your permission", "{name} の Claude が、Owner の許可を待っています");
-            (text, fallback)
+            (text, fallback, None)
         });
-        let blocks = crate::i18n::with(lang, || owner_blocks(&text, conf_id));
+        let blocks = match &labels {
+            Some(labels) => owner_choice_blocks(&text, conf_id, labels),
+            None => crate::i18n::with(lang, || owner_blocks(&text, conf_id)),
+        };
         match self.api.post_blocks(&top.channel, &fallback, blocks, Some(&top.thread_ts)).await {
             Ok(ts) => {
                 let mut book = self.perms.lock().unwrap_or_else(|e| e.into_inner());
@@ -867,6 +1004,14 @@ impl Fleet {
         if reason.trim().is_empty() {
             return Err("give a reason: it is kept in the record".into());
         }
+        // **A choice is not a yes or a no**: allow and deny press nothing on such a screen (the
+        // machine found no yes row to press, 2026-12-11), so they are refused here, before the machine
+        if !escalate && let Some(rows) = p.choice_rows() {
+            return refuse(&format!(
+                "this screen is a choice, not a yes/no question (its rows: {}); allow and deny cannot answer it. Pass it up with decision escalate, and the Owner picks a row",
+                rows.join(" / ")
+            ));
+        }
         if escalate {
             if p.owner_asked {
                 return refuse("the Owner has been asked already; you may deny it (decision deny)");
@@ -882,7 +1027,7 @@ impl Fleet {
         // Named by its channel alone: `allowed by #channel` (no role word — a channel is just a channel)
         let by = super::asker_label(from_channel, self.run_task_name(from_channel).as_deref());
         let who = format!("{from_channel}:{from_thread}");
-        let note = self.decide_perm(conf_id, allow, true, &by, &who, reason).await?;
+        let note = self.decide_perm(conf_id, allow, "", true, &by, &who, reason).await?;
         Ok(serde_json::json!({"status": if allow {"allowed"} else {"denied"}, "result": note}))
     }
 
@@ -926,19 +1071,37 @@ impl Fleet {
             return;
         }
         let allow = click.action == crate::chat::slack::OWNER_ALLOW;
+        // A row of a choice screen: the button's number, into the rows the prompt came with (not
+        // the button's own text, which only names it)
+        let pick = match crate::chat::slack::owner_pick_row(&click.action) {
+            Some(i) => match known.as_ref().and_then(|p| p.choice_rows()).and_then(|rows| rows.get(i).cloned()) {
+                Some(row) => row,
+                None => return,
+            },
+            None => String::new(),
+        };
         let by = format!("<@{}>", click.by);
-        if let Err(e) = self.decide_perm(&click.req_id, allow, false, &by, &click.by, "").await {
+        if let Err(e) = self.decide_perm(&click.req_id, allow, &pick, false, &by, &click.by, "").await {
             rlog("info", &format!("perm: the Owner's answer to {} did not go through: {e}", click.req_id));
             let p = self.perms.lock().unwrap_or_else(|e| e.into_inner()).get(&click.req_id).cloned();
-            if let Some((ch, ts, text)) = p.and_then(|p| p.owner_notice) {
-                let said = format!("{text}\n:warning: {e}");
-                let _ = self.api.update_markdown(&ch, &ts, &said).await;
+            // **Said in the notice's language, never the machine's own English** (it went into a
+            // Japanese notice as it was, 2026-12-11). One that moved on already got its line
+            if let Some(p) = p
+                && let Some((ch, ts, text)) = p.owner_notice.clone()
+            {
+                let lang = crate::bridge::thread_lang::of(&ch, if p.notice_thread.is_empty() { &ts } else { &p.notice_thread }, None).await;
+                if let Some(line) = crate::i18n::with(lang, || owner_failure_line(&e, &p.machine)) {
+                    let said = format!("{text}\n:warning: {line}");
+                    let _ = self.api.update_markdown(&ch, &ts, &said).await;
+                }
             }
         }
     }
 
     /// Hand an answer to the machine with the prompt, and keep the record of how it went.
-    async fn decide_perm(&self, conf_id: &str, allow: bool, lead: bool, by: &str, who: &str, reason: &str) -> Result<String, String> {
+    /// `pick`: the row to press on a choice screen, by its text (empty for allow / deny).
+    #[allow(clippy::too_many_arguments)]
+    async fn decide_perm(&self, conf_id: &str, allow: bool, pick: &str, lead: bool, by: &str, who: &str, reason: &str) -> Result<String, String> {
         let Some(p) = self.perms.lock().unwrap_or_else(|e| e.into_inner()).get(conf_id).cloned() else {
             return Err(format!("no open permission prompt has the id {conf_id}"));
         };
@@ -959,11 +1122,19 @@ impl Fleet {
             lead,
             by: by.to_string(),
             reason: reason.to_string(),
+            pick: pick.to_string(),
         };
         let sent = self.send_frame(&p.machine, &frame).await;
         let got = if sent { tokio::time::timeout(APPLY_WAIT, rx).await.ok().and_then(Result::ok) } else { None };
         self.reads.lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id);
-        let decision = if allow { "allow" } else { "deny" };
+        let decision = if !pick.is_empty() {
+            format!("picked:{pick}")
+        } else if allow {
+            "allow".to_string()
+        } else {
+            "deny".to_string()
+        };
+        let decision = decision.as_str();
         let result: Result<String, String> = match got {
             Some(s) => serde_json::from_str(&s).unwrap_or_else(|_| Err("the machine's answer could not be read".into())),
             // **Late is not lost.** The machine can take the answer after this wait (20s on a
@@ -1018,7 +1189,7 @@ impl Fleet {
         };
         self.save_perms();
         self.perm_log(
-            if outcome == "allow" || outcome == "deny" { "answered" } else { "closed" },
+            if outcome == "allow" || outcome == "deny" || outcome.starts_with("picked:") { "answered" } else { "closed" },
             conf_id,
             &p,
             serde_json::json!({"by": who, "decision": outcome, "reason": reason, "result": note}),
@@ -1035,7 +1206,16 @@ impl Fleet {
         // The sentence that follows brings its own full stop
         let reason = reason.trim().trim_end_matches(['。', '.', '．']);
         let shown = if p.tool.is_empty() { "" } else { p.shown.as_str() };
-        let line_in = |lang| crate::i18n::with(lang, || closed_line(outcome, by, reason, shown));
+        let line_in = |lang| {
+            crate::i18n::with(lang, || {
+                // A row picked is named as the notice named it, in this language
+                let outcome = match outcome.strip_prefix("picked:") {
+                    Some(raw) => format!("picked:{}", p.row_label(raw)),
+                    None => outcome.to_string(),
+                };
+                closed_line(&outcome, by, reason, shown)
+            })
+        };
         if let Some((ch, ts, text)) = &p.owner_notice {
             // In the language of the notice's thread, as the notice itself was
             let lang = crate::bridge::thread_lang::of(ch, if p.notice_thread.is_empty() { ts } else { &p.notice_thread }, None).await;

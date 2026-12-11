@@ -548,6 +548,10 @@ pub mod link {
             /// Who answered, as the thread will show it.
             by: String,
             reason: String,
+            /// The row to press, by its text, on a screen that is a choice rather than yes/no (the
+            /// Owner picked it on the notice). Empty: `allow` says yes or no.
+            #[serde(default, skip_serializing_if = "String::is_empty")]
+            pick: String,
         },
         /// machine → gateway: how the answer went (what was pressed, or why nothing was).
         PermApplied {
@@ -5732,7 +5736,8 @@ impl Fleet {
         // The Owner's buttons on a permission notice: the gateway holds that prompt, wherever the
         // notice was posted
         if let Some(click) = crate::chat::slack::perm_click_from_relay(&action, &body)
-            && [crate::chat::slack::OWNER_ALLOW, crate::chat::slack::OWNER_DENY].contains(&click.action.as_str())
+            && ([crate::chat::slack::OWNER_ALLOW, crate::chat::slack::OWNER_DENY].contains(&click.action.as_str())
+                || crate::chat::slack::owner_pick_row(&click.action).is_some())
         {
             let fleet = self.clone();
             tokio::spawn(async move { fleet.on_owner_perm_click(click).await });
@@ -15482,7 +15487,9 @@ mod ask_tests {
         let (fleet, log) = (r.fleet.clone(), seen.clone());
         tokio::spawn(async move {
             while let Some(f) = downs.recv().await {
-                if let crate::bridge::machine::FromRelay::PermDecision { req_id, conf_id, allow, lead, by, .. } = f {
+                if let crate::bridge::machine::FromRelay::PermDecision { req_id, conf_id, allow, lead, by, pick, .. } = f {
+                    // The row picked on a choice screen rides on `by`, for the tests that look
+                    let by = if pick.is_empty() { by } else { format!("{by} pick={pick}") };
                     // A machine that says nothing in time: its req_id is kept where `by` goes, for
                     // the test to give its word late
                     if answer.as_ref().err().is_some_and(|e| e == "SILENT") {
@@ -15689,6 +15696,149 @@ mod ask_tests {
         r.fleet.answer_permission("parent", "C1", "1.1", "v1", true, false, "the work is to push this").await.unwrap();
         assert_eq!(seen.lock().unwrap().len(), 1);
         assert!(!calls(&r.api).iter().any(|c| c.starts_with("post_blocks")), "the Owner is not asked");
+    }
+
+    /// Claude Code's account screen, as a machine reports it: three rows, none of them yes.
+    fn account_screen(thread: &str, conf: &str) -> link::LinkFrame {
+        link::LinkFrame::PermAsk {
+            conf_id: conf.into(),
+            channel: "C2".into(),
+            thread_ts: thread.into(),
+            ts: "9.9".into(),
+            tool: String::new(),
+            input: serde_json::json!({
+                "rows": ["Exit Claude Code", "Change login", "Copy to alice@example.com (Example) and continue"],
+                "screen": ["Started as another account", "Logged in as alice@example.com (Example)"],
+            }),
+            shown: "This session belongs to another account".into(),
+            what: "its Claude is stopped at the screen for a conversation started on another account".into(),
+            todo: "To let it go on, open it and choose how to go on.".into(),
+            closed_too: false,
+        }
+    }
+
+    /// Up to the Owner's notice: held, told to the asking agent (who cannot allow or deny it), and
+    /// passed up. Returns the notice.
+    async fn account_screen_to_owner(r: &mut Rig, thread: &str, asker_ts: &str, conf: &str) -> String {
+        r.fleet.on_machine_frame("parent", account_screen(thread, conf)).await;
+        let held = r.fleet.perms.lock().unwrap()[conf].hold_until_ms;
+        r.fleet.escalate_lead_perms(held).await;
+        let told = r.msgs.try_recv().expect("the asking agent is told").text;
+        assert!(told.contains("It is a choice, not a yes/no question"), "{told}");
+        assert!(told.contains("Exit Claude Code / Change login / Copy to alice@example.com (Example) and continue"), "{told}");
+        let refused = r.fleet.answer_permission("parent", "C1", asker_ts, conf, true, false, "the Owner said to copy").await.unwrap_err();
+        assert!(refused.contains("is a choice") && refused.contains("escalate"), "{refused}");
+        r.fleet.answer_permission("parent", "C1", asker_ts, conf, false, true, "which account to go on with is the Owner's").await.unwrap();
+        calls(&r.api).into_iter().find(|c| c.starts_with(&format!("post_blocks C1 {asker_ts} "))).expect("the Owner is asked")
+    }
+
+    /// A screen with no yes row reaches the Owner as a choice: the screen in words, its rows as the
+    /// buttons, and a press picks that row on the agent's screen (2026-12-11: Allow and Deny pressed
+    /// nothing, the line under the heading went out as "what it is for", and English was added).
+    #[tokio::test]
+    async fn an_account_screen_reaches_the_owner_as_a_choice_in_japanese() {
+        let (mut r, thread, seen) = perm_rig_from("choice-ja", "on", Ok("pressed".into()), "8.3").await;
+        crate::bridge::thread_lang::set("C1", "8.3", crate::i18n::Lang::Ja);
+        let notice = account_screen_to_owner(&mut r, &thread, "8.3", "a1").await;
+        for part in [
+            "の Claude が、Owner の選択を待っています",
+            "止まっている所: この Claude の会話は別のアカウントで始めた物で、今の Claude Code は alice@example.com (Example) でサインインしています。そのため、新しいメッセージを読む前に止まっています。",
+            "1. **Claude Code を閉じる** \u{2014} 会話を続けずに、Claude Code を閉じます。",
+            "2. **サインインし直す** \u{2014} 会話を始めたアカウントでサインインし直します。",
+            "3. **今のアカウントに写して続ける** \u{2014} 会話を alice@example.com (Example) に写して続けます。写すと、",
+            "ここに届いた経緯: <#C1> の Claude が見て、Owner に回しました(理由: which account to go on with is the Owner's)。",
+            "下のボタンから選んでください。押した物が、その Claude の画面で選ばれます。",
+            "perm:owner-pick-0:a1", "perm:owner-pick-2:a1", "\"Claude Code を閉じる\"", "\"サインインし直す\"", "\"今のアカウントに写して続ける\"",
+        ] {
+            assert!(notice.contains(part), "missing {part}: {notice}");
+        }
+        for word in ["許可", "拒否", "Started as", "何のための作業か", "Exit Claude Code", "owner-allow"] {
+            assert!(!notice.contains(word), "{word}: {notice}");
+        }
+        let press = PermClick {
+            req_id: "a1".into(),
+            action: format!("{}2", crate::chat::slack::OWNER_PICK),
+            by: "U_OWNER".into(),
+            state: serde_json::Value::Null,
+            value: String::new(),
+            message_ts: "9.7".into(),
+        };
+        r.fleet.on_owner_perm_click(press).await;
+        let sent = seen.lock().unwrap().clone();
+        assert_eq!(sent, vec![("a1".to_string(), false, false, "<@U_OWNER> pick=Copy to alice@example.com (Example) and continue".to_string())]);
+        let rewritten = calls(&r.api).into_iter().filter(|c| c.starts_with("update_md C1 ")).last().expect("rewritten");
+        assert!(rewritten.contains(":white_check_mark: <@U_OWNER> が「今のアカウントに写して続ける」を選びました。"), "{rewritten}");
+        assert!(!rewritten.contains(":warning:"), "{rewritten}");
+    }
+
+    #[tokio::test]
+    async fn an_account_screen_reaches_the_owner_as_a_choice_in_english() {
+        let (mut r, thread, _) = perm_rig_from("choice-en", "on", Ok("pressed".into()), "8.4").await;
+        crate::bridge::thread_lang::set("C1", "8.4", crate::i18n::Lang::En);
+        let notice = account_screen_to_owner(&mut r, &thread, "8.4", "a2").await;
+        for part in [
+            "is waiting for you to choose",
+            "Where it stopped: This Claude's conversation was started on another account, and Claude Code is signed in as alice@example.com (Example) now.",
+            "1. **Close Claude Code** \u{2014} Close Claude Code without continuing the conversation.",
+            "3. **Copy to this account and continue** \u{2014} Copy the conversation to alice@example.com (Example) and continue. Copying hands",
+            "choose with a button below",
+            "\"Close Claude Code\"", "\"Sign in again\"", "\"Copy to this account and continue\"",
+        ] {
+            assert!(notice.contains(part), "missing {part}: {notice}");
+        }
+        assert!(!notice.contains("\"Allow\"") && !notice.contains("What it is for"), "{notice}");
+        // Picked in the agent's own thread instead: the notice says what was chosen, not "denied"
+        r.fleet
+            .on_machine_frame(
+                "parent",
+                link::LinkFrame::PermClosed {
+                    conf_id: "a2".into(),
+                    channel: "C2".into(),
+                    thread_ts: thread.clone(),
+                    by: "U_OWNER".into(),
+                    outcome: "picked:Copy to alice@example.com (Example) and continue".into(),
+                },
+            )
+            .await;
+        let rewritten = calls(&r.api).into_iter().filter(|c| c.starts_with("update_md C1 ")).last().expect("rewritten");
+        assert!(rewritten.contains(":white_check_mark: <@U_OWNER> chose \u{201c}Copy to this account and continue\u{201d}."), "{rewritten}");
+        assert!(!rewritten.contains("denied"), "{rewritten}");
+        assert_eq!(records(&r).last().unwrap()["event"], "answered");
+    }
+
+    /// A press that did nothing says why in the notice's language — never the machine's English —
+    /// and one that moved on gets no second line (2026-12-10: "no confirmation is on the agent's
+    /// screen now; it has moved on" under a Japanese notice).
+    #[tokio::test]
+    async fn a_press_that_did_nothing_says_why_in_the_notices_language() {
+        for (n, error, want) in [
+            ("5", "the agent's screen now shows a different confirmation: Copy this session to x?", Some("Claude の画面が別の確認に変わっていたので、押していません。")),
+            ("6", "no confirmation is on the agent's screen now; it has moved on", None),
+        ] {
+            let ts = format!("8.{n}");
+            let (mut r, thread, _) = perm_rig_from(&format!("fail-{n}"), "on", Err(error.into()), &ts).await;
+            crate::bridge::thread_lang::set("C1", &ts, crate::i18n::Lang::Ja);
+            account_screen_to_owner(&mut r, &thread, &ts, "f1").await;
+            let press = PermClick {
+                req_id: "f1".into(),
+                action: format!("{}0", crate::chat::slack::OWNER_PICK),
+                by: "U_OWNER".into(),
+                state: serde_json::Value::Null,
+                value: String::new(),
+                message_ts: "9.7".into(),
+            };
+            r.fleet.on_owner_perm_click(press).await;
+            let updates: Vec<String> = calls(&r.api).into_iter().filter(|c| c.starts_with("update_md C1 ")).collect();
+            let all = updates.join("\n");
+            assert!(!all.contains("different confirmation") && !all.contains("moved on"), "no English: {all}");
+            match want {
+                Some(line) => assert!(all.contains(&format!(":warning: {line}")), "{all}"),
+                None => {
+                    assert!(!all.contains(":warning:"), "{all}");
+                    assert!(all.contains("答えを待たずに、Claude が先へ進みました"), "{all}");
+                }
+            }
+        }
     }
 
     /// The Owner reads the notice in the language of the thread it goes to — here Japanese, though

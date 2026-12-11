@@ -2714,12 +2714,12 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
         }
         // An answer to a permission prompt the gateway holds: into the main loop with the button
         // presses, under an action no Slack button carries (`perm_click_from_relay` refuses it)
-        machine::FromRelay::PermDecision { req_id, conf_id, channel, thread_ts, allow, lead, by, reason } => {
+        machine::FromRelay::PermDecision { req_id, conf_id, channel, thread_ts, allow, lead, by, reason, pick } => {
             let click = slack::PermClick {
                 req_id: conf_id,
                 action: if allow { slack::GW_ALLOW } else { slack::GW_DENY }.to_string(),
                 by,
-                state: serde_json::json!({"req_id": req_id, "lead": lead, "reason": reason, "channel": channel, "thread_ts": thread_ts}),
+                state: serde_json::json!({"req_id": req_id, "lead": lead, "reason": reason, "channel": channel, "thread_ts": thread_ts, "pick": pick}),
                 value: String::new(),
                 message_ts: String::new(),
             };
@@ -4994,6 +4994,112 @@ mod tests {
         let (more, rest) = perm_frames(&mut up);
         assert!(more.is_empty(), "the same rule's screen is not a new prompt: {more:?}");
         assert!(rest.iter().any(|f| f.contains("PermApplied") && f.contains("Yes")), "{rest:?}");
+    }
+
+    /// Claude Code's account screen in an asked thread: its rows go to the gateway with it, the
+    /// Owner's pick on the gateway's notice presses that row, and "copy and continue" presses the
+    /// confirmation after it too — one press, as the notice says (2026-12-11).
+    #[tokio::test]
+    async fn the_owners_pick_on_the_gateway_presses_the_row_and_the_copy_goes_through() {
+        let (d, slack, agent, clock) = flow_deps("owner-pick");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        on_hook_user_prompt_for_test(&mut b, &sid).await;
+        settle().await;
+        let copy_row = "Copy to alice@example.com (Example) and continue";
+        *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+            title: "This session belongs to another account".into(),
+            footer: "Esc to exit".into(),
+            options: vec!["Exit Claude Code".into(), "Change login".into(), copy_row.into()],
+            details: vec![String::new(); 3],
+            asked: false,
+            context: vec!["Started as another account".into(), "Logged in as alice@example.com (Example)".into()],
+            selected: 0,
+        });
+        b.stall.clear();
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        let mut sent = Vec::new();
+        while let Ok(f) = up.try_recv() {
+            sent.push(f);
+        }
+        let (conf, input) = sent
+            .iter()
+            .find_map(|f| match f {
+                crate::bridge::gateway::link::LinkFrame::PermAsk { conf_id, input, .. } => Some((conf_id.clone(), input.clone())),
+                _ => None,
+            })
+            .expect("the screen goes to the gateway");
+        assert_eq!(input["rows"], serde_json::json!(["Exit Claude Code", "Change login", copy_row]));
+        let mut pick = gateway_says(&conf, false, false);
+        pick.by = "<@U_OWNER>".into();
+        pick.state["pick"] = copy_row.into();
+        b.on_perm_click(pick).await;
+        assert_eq!(*agent.answered.lock().unwrap(), vec![Some(2)]);
+        let (_, rest) = perm_frames(&mut up);
+        assert!(rest.iter().any(|f| f.contains("PermApplied") && f.contains("Ok(") && f.contains("Copy to")), "{rest:?}");
+        // The confirmation after it is pressed without asking anyone again
+        *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+            title: "Copy this session to alice@example.com (Example)?".into(),
+            footer: "Esc to go back".into(),
+            options: vec!["Continue".into(), "Go Back".into()],
+            details: vec![String::new(); 2],
+            asked: false,
+            context: Vec::new(),
+            selected: 0,
+        });
+        b.stall.clear();
+        clock.advance(15_000);
+        b.dialog_tick().await;
+        settle().await;
+        assert_eq!(*agent.answered.lock().unwrap(), vec![Some(2), Some(0)]);
+        let (asks, _) = perm_frames(&mut up);
+        assert!(asks.is_empty(), "nobody is asked about the confirmation: {asks:?}");
+        assert!(slack.calls().iter().any(|p| p.contains("and continued, as the Owner chose")), "{:?}", slack.calls());
+    }
+
+    /// A row that is neither yes nor no, pressed in the agent's own thread, is told to the gateway
+    /// as the row chosen — not as a denial (2026-12-11 17:44 JST).
+    #[tokio::test]
+    async fn a_choice_pressed_in_the_thread_is_told_as_chosen() {
+        let (d, _slack, agent, clock) = flow_deps("thread-pick");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        on_hook_user_prompt_for_test(&mut b, &sid).await;
+        settle().await;
+        *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+            title: "This session belongs to another account".into(),
+            footer: "Esc to exit".into(),
+            options: vec!["Exit Claude Code".into(), "Change login".into(), "Copy to a@b (B) and continue".into()],
+            details: vec![String::new(); 3],
+            asked: false,
+            context: Vec::new(),
+            selected: 0,
+        });
+        b.stall.clear();
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        let _ = perm_frames(&mut up);
+        let req = b.dialog_pending.keys().next().cloned().expect("the prompt in the thread");
+        let owner = b.access.owner.clone();
+        b.on_perm_click(slack::PermClick {
+            req_id: req,
+            action: "dlg-2".into(),
+            by: owner,
+            state: serde_json::Value::Null,
+            value: String::new(),
+            message_ts: String::new(),
+        })
+        .await;
+        let (_, rest) = perm_frames(&mut up);
+        let closed = rest.iter().find(|f| f.contains("PermClosed")).expect("the gateway is told");
+        assert!(closed.contains("picked:Copy to a@b (B) and continue"), "{closed}");
     }
 
     #[tokio::test]
