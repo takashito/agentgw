@@ -469,11 +469,25 @@ impl Bridge {
             return;
         }
         let machine = self.machine_name.clone();
-        if name != accounts::DEFAULT && !accounts::separate_sign_ins() {
-            self.post(channel, root_ts, one_account_text(&machine), &key);
-            return;
-        }
         let dir = accounts::folder(self.deps.dir.path(), &self.access.owner, name);
+        // macOS keeps the sign-in in the Keychain. Before the first sign-in of another account,
+        // check that a separate config folder gets a Keychain item of its own: if it shared the
+        // ordinary one, signing in would replace `default`'s sign-in
+        if name != accounts::DEFAULT && !accounts::separate_sign_ins() && !accounts::holds_sign_in(&dir) {
+            let split = self.keychain_split().await;
+            LogCtx::default().info("bridge", &format!("login: does this Mac keep accounts apart: {split:?}"));
+            match split {
+                KeychainSplit::Apart => {}
+                KeychainSplit::Shared => {
+                    self.post(channel, root_ts, one_account_text(&machine), &key);
+                    return;
+                }
+                KeychainSplit::Unknown => {
+                    self.post(channel, root_ts, cannot_check_accounts_text(&machine), &key);
+                    return;
+                }
+            }
+        }
         if accounts::holds_sign_in(&dir)
             && let Some(a) = self.deps.agent.auth_status(Some(dir.to_string_lossy().into_owned())).await
             && a.logged_in
@@ -484,6 +498,20 @@ impl Bridge {
             return;
         }
         self.start_login(channel.to_string(), user.to_string(), root_ts.to_string(), Some(name.to_string()));
+    }
+
+    /// Whether Claude Code on this Mac keeps the sign-in of a separate config folder apart from
+    /// the ordinary one: asks `claude auth status` of the ordinary folder and of an empty one.
+    async fn keychain_split(&self) -> KeychainSplit {
+        let probe = self.deps.dir.path().join(".agentgw-keychain-probe");
+        let _ = std::fs::remove_dir_all(&probe);
+        if std::fs::create_dir_all(&probe).is_err() {
+            return KeychainSplit::Unknown;
+        }
+        let ordinary = self.deps.agent.auth_status(None).await;
+        let empty = self.deps.agent.auth_status(Some(probe.to_string_lossy().into_owned())).await;
+        let _ = std::fs::remove_dir_all(&probe);
+        keychain_split_of(ordinary.as_ref(), empty.as_ref())
     }
 
     /// The folder bare `logout` signs out: `default`'s once `login` signed it in, else agentgw's own.
@@ -865,10 +893,42 @@ fn signed_out_text(machine: &str, name: &str) -> String {
     )
 }
 
+/// Whether a separate config folder keeps its own sign-in on this Mac.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeychainSplit {
+    /// An empty folder is signed out while the ordinary one is signed in: each folder has its own
+    Apart,
+    /// An empty folder is signed in too: every folder reads the ordinary sign-in
+    Shared,
+    /// Couldn't tell (the ordinary folder is signed out, or `claude auth status` gave no answer)
+    Unknown,
+}
+
+/// [`KeychainSplit`] from `claude auth status` of the ordinary folder and of an empty one.
+pub(crate) fn keychain_split_of(ordinary: Option<&crate::agent::AuthStatus>, empty: Option<&crate::agent::AuthStatus>) -> KeychainSplit {
+    match (ordinary, empty) {
+        (Some(o), Some(e)) if o.logged_in => {
+            if e.logged_in {
+                KeychainSplit::Shared
+            } else {
+                KeychainSplit::Apart
+            }
+        }
+        _ => KeychainSplit::Unknown,
+    }
+}
+
 fn one_account_text(machine: &str) -> String {
     crate::t!(
-        "On {machine}, only the `default` account can be used; other accounts can't be added. (macOS keeps the sign-in in the Keychain, and keeping several apart there hasn't been checked yet.)",
-        "{machine} で使えるのは `default` のアカウントだけで、ほかのアカウントは足せません(macOS はサインインをキーチェーンに置き、そこで複数を分けておけるかを、まだ確かめていないため)。"
+        "Other accounts can't be added on {machine}. Claude Code on this Mac reads the same sign-in from the Keychain for every account, so signing in to another one would replace `default`'s.",
+        "{machine} では、 `default` 以外のアカウントを足せません。この Mac の Claude Code は、どのアカウントでもキーチェーンの同じサインインを読むので、別のアカウントでサインインすると `default` のサインインが置き換わってしまいます。"
+    )
+}
+
+fn cannot_check_accounts_text(machine: &str) -> String {
+    crate::t!(
+        "Couldn't add an account on {machine}: whether this Mac keeps each account's sign-in apart can only be checked while `default` is signed in. Send `login` to sign `default` in first, then send this again.",
+        "{machine} にアカウントを足せませんでした。この Mac がアカウントごとにサインインを分けておけるかは、 `default` がサインインしている時にしか確かめられません。先に `login` を送って `default` にサインインし、そのあとでもう一度送ってください。"
     )
 }
 
@@ -1104,13 +1164,26 @@ pub(crate) fn sample_texts() -> Vec<(&'static str, String)> {
         ("T13 kept request passed on (thread)", l::released_notice()),
         ("limit more than a day away (thread)", crate::bridge::turn::limited_notice(reset)),
         ("T14 sign-in expired (Owner's DM)", l::signed_out_dm_text("dock", "acc-jp", "alice@example.org")),
-        ("T16 laptop Mac, login <name> (thread)", one_account_text("laptop")),
+        ("T16 laptop Mac, login <name>, one sign-in for all (thread)", one_account_text("laptop")),
+        ("T16b laptop Mac, login <name>, default signed out (thread)", cannot_check_accounts_text("laptop")),
     ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another account is offered on a Mac only when an empty config folder is signed out while
+    /// the ordinary one is signed in.
+    #[test]
+    fn a_mac_keeps_accounts_apart_only_when_an_empty_folder_is_signed_out() {
+        let a = |logged_in| Some(crate::agent::AuthStatus { logged_in, email: String::new() });
+        assert_eq!(keychain_split_of(a(true).as_ref(), a(false).as_ref()), KeychainSplit::Apart);
+        assert_eq!(keychain_split_of(a(true).as_ref(), a(true).as_ref()), KeychainSplit::Shared);
+        assert_eq!(keychain_split_of(a(false).as_ref(), a(false).as_ref()), KeychainSplit::Unknown);
+        assert_eq!(keychain_split_of(None, a(false).as_ref()), KeychainSplit::Unknown);
+        assert_eq!(keychain_split_of(a(true).as_ref(), None), KeychainSplit::Unknown);
+    }
 
     /// The `account-change` answers, in both languages, as the thread sees them.
     #[test]

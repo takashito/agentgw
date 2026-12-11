@@ -105,9 +105,10 @@ pub fn valid_name(name: &str) -> bool {
         && !name.ends_with('-')
 }
 
-/// Whether this machine can keep accounts apart. On macOS Claude Code keeps the sign-in in the
-/// Keychain; until it is shown that a separate config folder gets a separate Keychain item there,
-/// only `default` is offered.
+/// Whether this machine keeps accounts apart without checking first. On macOS Claude Code keeps
+/// the sign-in in the Keychain, so `login <name>` first checks that a separate config folder gets a
+/// Keychain item of its own (an empty folder reads as signed out), and the bare `login` stays the
+/// ordinary folder's sign-in (the one the Owner's own `claude` uses).
 pub fn separate_sign_ins() -> bool {
     !cfg!(target_os = "macos") || std::env::var("AGENTGW_MAC_ACCOUNTS").is_ok_and(|v| v == "on")
 }
