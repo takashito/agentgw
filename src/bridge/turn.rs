@@ -25,6 +25,9 @@ const QUESTION_TOOL: &str = "AskUserQuestion";
 /// agent sends hooks, and each of those re-arms the clock this reads.
 const DIALOG_WATCH_EVERY_MS: u64 = 10_000;
 const DIALOG_WATCH_QUIET_MS: u64 = 10_000;
+/// How long after a row of a screen dialog was pressed the same thread's screen is not offered
+/// again: a read from before the press, or a screen not redrawn yet, still shows the old dialog.
+const DIALOG_PRESS_SETTLE_MS: u64 = 5_000;
 /// How long a screen dialog may wait for a person before the agent is closed
 /// ([`Bridge::give_up_dialog`]). Long enough to come back from a meeting, short of "hours".
 const DIALOG_GIVE_UP_MS: u64 = 30 * 60_000;
@@ -1816,7 +1819,7 @@ impl Bridge {
 
     /// The watched screens, read side by side. `None` = not due, or nobody to look at.
     /// **The decision of whether to look is made here, on the loop**; only the reading is handed out.
-    fn read_dialog_screens(
+    pub(super) fn read_dialog_screens(
         &mut self,
     ) -> Option<impl std::future::Future<Output = DialogScan> + 'static> {
         let now = self.deps.clock.now_ms();
@@ -1915,9 +1918,9 @@ impl Bridge {
                 // The Owner chose "copy and continue" on the gateway's notice a moment ago: the
                 // confirmation after it is part of the same choice
                 let owner_chose = screen == crate::agent::AccountScreen::CopyConfirm
-                    && self.accounts.owner_copy.get(&window).is_some_and(|until| now <= *until);
+                    && self.accounts.owner_copy.get(&thread_ts).is_some_and(|until| now <= *until);
                 if owner_chose {
-                    self.accounts.owner_copy.remove(&window);
+                    self.accounts.owner_copy.remove(&thread_ts);
                     let d = d.clone();
                     let copy = self.copy_without_asking(&window, &d, screen, row, mode, true, &key, &ctx);
                     crate::bridge::thread_lang::scoped(&channel, &thread_ts, copy).await;
@@ -1956,6 +1959,11 @@ impl Bridge {
             let Some(d) = on_screen else {
                 continue;
             };
+            // Pressed a moment ago: this read may be from before the press, or the screen has not
+            // redrawn yet. The next round sees what is really there
+            if self.dialog_pressed.get(&thread_ts).is_some_and(|at| at.saturating_add(DIALOG_PRESS_SETTLE_MS) > now) {
+                continue;
+            }
             let put = self.put_dialog(&window, d, Vec::new(), &channel, &thread_ts, &ctx);
             if crate::bridge::thread_lang::scoped(&channel, &thread_ts, put).await {
                 // Waiting for a person on purpose now; the prompt is the thread's answer
@@ -2161,6 +2169,9 @@ impl Bridge {
         match self.deps.agent.answer_dialog(&Window::of(window), Some(row), ctx).await {
             Ok(()) => {
                 self.delivery_trouble.remove(window);
+                if let (_, Some(root)) = key.split() {
+                    self.dialog_pressed.insert(root, self.deps.clock.now_ms());
+                }
                 ctx.info(
                     "bridge",
                     &format!("account copy: window={window} {screen:?} -> \"{}\" without asking ({})", d.options[row], mode.as_str()),
@@ -2766,6 +2777,7 @@ impl Bridge {
         let done = match &answered {
             Ok(()) => {
                 self.delivery_trouble.remove(&p.window);
+                self.dialog_pressed.insert(p.thread_ts.clone(), self.deps.clock.now_ms());
                 ctx.info(
                     "bridge",
                     &format!(
@@ -3246,7 +3258,6 @@ impl Bridge {
             return Err(format!("the agent's screen now shows a different confirmation: {}", notice_snippet(&d.title)));
         };
         let p = self.dialog_pending.remove(&dreq).expect("found above");
-        let window = p.window.clone();
         let press = slack::PermClick {
             req_id: dreq,
             action: format!("dlg-{row}"),
@@ -3262,7 +3273,7 @@ impl Bridge {
             && !lead
             && matches!(d.account_copy_row(), Some((crate::agent::AccountScreen::OtherAccount, r)) if r == row)
         {
-            self.accounts.owner_copy.insert(window, self.deps.clock.now_ms() + 60_000);
+            self.accounts.owner_copy.insert(thread_ts.to_string(), self.deps.clock.now_ms() + 60_000);
         }
         self.drop_lead_conf(thread_ts);
         pressed.map(|()| format!("pressed \u{201c}{}\u{201d} on the agent's screen", d.options[row]))

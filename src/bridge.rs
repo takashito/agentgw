@@ -334,6 +334,10 @@ pub struct Bridge {
     /// One entry per window: a newer prompt for the same window replaces the older one, so a
     /// stale prompt cannot answer a modal that has since changed.
     dialog_pending: HashMap<String, DialogPending>,
+    /// When a row of a screen dialog was last pressed, by thread (epoch ms). A screen read that
+    /// began before the press, or just after it while the screen has not redrawn yet, still shows
+    /// the dialog: it is not offered again (2026-12-11, the same confirmation caught twice).
+    dialog_pressed: HashMap<String, u64>,
     /// Sessions whose start-up screens are still being watched (`start_spawn_screen_watch`).
     /// **That watch answers the workspace-trust screen itself**, so while it runs the dialog scan
     /// leaves a still-starting window alone: offering the same screen to the thread raced the
@@ -663,6 +667,7 @@ impl Bridge {
             lost_suspects: Default::default(),
             dialog_watch_at_ms: 0,
             dialog_pending: HashMap::new(),
+            dialog_pressed: HashMap::new(),
             spawn_watching: Default::default(),
             narration: HashMap::new(),
             hooks_settings: config.hooks_settings,
@@ -5059,6 +5064,73 @@ mod tests {
         let (asks, _) = perm_frames(&mut up);
         assert!(asks.is_empty(), "nobody is asked about the confirmation: {asks:?}");
         assert!(slack.calls().iter().any(|p| p.contains("and continued, as the Owner chose")), "{:?}", slack.calls());
+    }
+
+    /// The same as a real machine on 2026-12-11 20:13 JST: the prompt was taken back after a
+    /// restart, so it names the window otherwise than the screen watch does. One press of "copy
+    /// and continue" still presses the confirmation after it, and the screen read that still shows
+    /// that confirmation just after the press is not offered again.
+    #[tokio::test]
+    async fn one_press_copies_and_continues_even_for_a_prompt_taken_back_after_a_restart() {
+        let (d, _slack, agent, clock) = flow_deps("owner-pick-adopted");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        on_hook_user_prompt_for_test(&mut b, &sid).await;
+        settle().await;
+        let copy_row = "Copy to alice@example.com (Example) and continue";
+        *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+            title: "This session belongs to another account".into(),
+            footer: "Esc to exit".into(),
+            options: vec!["Exit Claude Code".into(), "Change login".into(), copy_row.into()],
+            details: vec![String::new(); 3],
+            asked: false,
+            context: vec!["Started as another account".into(), "Logged in as alice@example.com (Example)".into()],
+            selected: 0,
+        });
+        b.stall.clear();
+        clock.advance(30_000);
+        b.dialog_tick().await;
+        let (asks, _) = perm_frames(&mut up);
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        // Taken back after a restart: the record names the window by another name
+        for p in b.dialog_pending.values_mut() {
+            p.window = "agentgw-old-name".into();
+        }
+        b.stall.clear();
+        let mut pick = gateway_says(&asks[0].0, false, false);
+        pick.by = "<@U_OWNER>".into();
+        pick.state["pick"] = copy_row.into();
+        b.on_perm_click(pick).await;
+        assert_eq!(*agent.answered.lock().unwrap(), vec![Some(2)]);
+        let _ = perm_frames(&mut up);
+        let confirm = crate::agent::Dialog {
+            title: "Copy this session to alice@example.com (Example)?".into(),
+            footer: "Esc to go back".into(),
+            options: vec!["Continue".into(), "Go Back".into()],
+            details: vec![String::new(); 2],
+            asked: false,
+            context: Vec::new(),
+            selected: 0,
+        };
+        *agent.dialog.lock().unwrap() = Some(confirm);
+        b.stall.clear();
+        clock.advance(15_000);
+        // A screen read that started before the press below, and is acted on after it (the
+        // reading runs off the loop)
+        let stale = b.read_dialog_screens().expect("due").await;
+        b.dialog_watch_at_ms = 0;
+        b.dialog_tick().await;
+        settle().await;
+        assert_eq!(*agent.answered.lock().unwrap(), vec![Some(2), Some(0)], "the confirmation is pressed too");
+        b.decide_dialogs(stale).await;
+        settle().await;
+        let (asks, _) = perm_frames(&mut up);
+        assert!(asks.is_empty(), "the confirmation just pressed is not caught again: {asks:?}");
+        assert_eq!(agent.answered.lock().unwrap().len(), 2, "pressed once");
+        assert!(b.dialog_pending.is_empty());
     }
 
     /// A row that is neither yes nor no, pressed in the agent's own thread, is told to the gateway
