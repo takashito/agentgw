@@ -863,6 +863,8 @@ impl Bridge {
             Some(crate::chat::DeliveryKind::Ask) => {
                 self.ledger.track_from_agent(&key, &msg.ts);
                 self.note_asked_from(&root_ts, &msg.channel, from_agent.as_ref());
+                // What the agent finished before this request is not this request's (`bridge::plan`)
+                self.plans.new_request(&key, crate::bridge::asks::request_issue(None, &msg.text).as_deref());
                 // The request's title names this thread, if nothing has named it yet
                 if let Some(t) = from_agent.as_ref().and_then(|o| o.auto_title.as_ref()) {
                     self.rename_thread(&key, crate::bridge::state::TitleAsk::auto(t), &ctx(None)).await;

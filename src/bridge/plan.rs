@@ -132,6 +132,18 @@ pub struct Item {
 #[serde(default)]
 struct Plan {
     items: Vec<Item>,
+    /// Items finished for an **earlier request** in the same thread: left out of the plan shown and
+    /// reported, and of `done` / `total` (Claude Code keeps them in its list, and ✓ beside the
+    /// current request's items read as work done for it).
+    /// Matched by id and words (by words alone for `TodoWrite`, whose ids are positions).
+    earlier: Vec<Item>,
+    /// Items finished when the last request came that did not name a new issue: they become
+    /// `earlier` once the agent adds an item to its list (a new piece of work, not an answer).
+    maybe_earlier: Vec<Item>,
+    /// The issue the last request in this thread led with.
+    issue: Option<String>,
+    /// The list was last written with `TodoWrite` (items are matched by their words).
+    by_words: bool,
     /// Items finished since the last report, by subject.
     finished: Vec<String>,
     /// Items added or taken away since the last report.
@@ -196,6 +208,7 @@ impl PlanBook {
             plan.items = saved.iter().filter(|i| Some(&i.id) != touched.as_ref()).cloned().collect();
         }
         let before = plan.items.clone();
+        let mut added = false;
         match tool {
             "TodoWrite" => {
                 let Some(todos) = input["todos"].as_array() else { return false };
@@ -211,9 +224,11 @@ impl PlanBook {
                 // An item is the same item by its words: TodoWrite has no ids
                 let old: Vec<&str> = before.iter().map(|i| i.subject.as_str()).collect();
                 let new: Vec<&str> = plan.items.iter().map(|i| i.subject.as_str()).collect();
-                if old.iter().any(|s| !new.contains(s)) || new.iter().any(|s| !old.contains(s)) {
+                added = new.iter().any(|s| !old.contains(s));
+                if added || old.iter().any(|s| !new.contains(s)) {
                     plan.changed = true;
                 }
+                plan.by_words = true;
                 for it in &plan.items {
                     let was_done = before.iter().any(|b| b.subject == it.subject && b.status == Status::Completed);
                     if it.status == Status::Completed && !was_done && old.contains(&it.subject.as_str()) {
@@ -227,12 +242,15 @@ impl PlanBook {
                 plan.items.retain(|i| i.id != id);
                 plan.items.push(Item { id, subject: subject.to_string(), status: Status::Pending });
                 plan.changed = true;
+                plan.by_words = false;
+                added = true;
             }
             "TaskUpdate" => {
                 let Some(id) = input["taskId"].as_str().map(str::to_string).or_else(|| input["taskId"].as_u64().map(|n| n.to_string())) else {
                     return false;
                 };
                 let status = input["status"].as_str().unwrap_or_default();
+                plan.by_words = false;
                 if status == "deleted" {
                     let n = plan.items.len();
                     plan.items.retain(|i| i.id != id);
@@ -269,7 +287,31 @@ impl PlanBook {
             let at = |i: &Item| saved.iter().position(|s| s.id == i.id).unwrap_or(usize::MAX);
             plan.items.sort_by_key(at);
         }
+        // A new item after a request that named no new issue: the request was new work, so what
+        // was finished when it came belongs to the request before
+        if added && !plan.maybe_earlier.is_empty() {
+            let moved = std::mem::take(&mut plan.maybe_earlier);
+            plan.earlier.extend(moved);
+        }
         plan.items != before
+    }
+
+    /// A request came into `key`'s thread from another channel's agent (`issue` = the issue it
+    /// leads with). Items already finished then belong to an earlier request: at once when it names
+    /// another issue than the request before; when it names none, once the agent adds an item (an
+    /// answer to a question adds none). A request on the same issue changes nothing.
+    pub fn new_request(&mut self, key: &ThreadKey, issue: Option<&str>) {
+        let plan = self.plans.entry(key.clone()).or_default();
+        let finished: Vec<Item> = plan.items.iter().filter(|i| i.status == Status::Completed && !plan.is_earlier(i)).cloned().collect();
+        match issue {
+            Some(id) if plan.issue.as_deref() == Some(id) => {}
+            Some(id) => {
+                plan.earlier.extend(finished);
+                plan.maybe_earlier.clear();
+                plan.issue = Some(id.to_string());
+            }
+            None => plan.maybe_earlier = finished,
+        }
     }
 
     /// The report owed for `key`'s thread, if an item finished or the plan changed since the last one.
@@ -283,10 +325,14 @@ impl PlanBook {
         if plan.items.is_empty() && finished.is_empty() {
             return None;
         }
+        let current = plan.current();
+        if current.is_empty() && finished.is_empty() {
+            return None;
+        }
         Some(Report {
-            plan: render(&plan.items),
-            done: plan.items.iter().filter(|i| i.status == Status::Completed).count(),
-            total: plan.items.len(),
+            plan: render(&current),
+            done: current.iter().filter(|i| i.status == Status::Completed).count(),
+            total: current.len(),
             finished,
             changed,
         })
@@ -294,11 +340,23 @@ impl PlanBook {
 
     /// The plan as it stands, for the copy in the asking thread. None without one.
     pub fn shown(&self, key: &ThreadKey) -> Option<String> {
-        self.plans.get(key).filter(|p| !p.items.is_empty()).map(|p| render(&p.items))
+        self.plans.get(key).map(Plan::current).filter(|c| !c.is_empty()).map(|c| render(&c))
     }
 
     pub fn forget(&mut self, key: &ThreadKey) {
         self.plans.remove(key);
+    }
+}
+
+impl Plan {
+    /// Whether `item` is one finished for an earlier request (and still finished).
+    fn is_earlier(&self, item: &Item) -> bool {
+        item.status == Status::Completed && self.earlier.iter().any(|e| e.subject == item.subject && (self.by_words || e.id == item.id))
+    }
+
+    /// The current request's items (see [`render`]): those finished for earlier requests left out.
+    fn current(&self) -> Vec<Item> {
+        self.items.iter().filter(|i| !self.is_earlier(i)).cloned().collect()
     }
 }
 
@@ -497,6 +555,81 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(read_saved(&dir).is_none());
         assert!(task_dirs("abc").is_empty(), "never the real user's files in a test");
+    }
+
+    /// The thread of the bug: four items finished for one request, then a request on another issue
+    fn after_one_request(b: &mut PlanBook) {
+        b.new_request(&key(), Some("WORK-503"));
+        for (id, s) in [(1, "Tool for uk"), (2, "Fetch UK"), (3, "Commit"), (4, "Write uk.md")] {
+            create(b, id, s);
+            update(b, &id.to_string(), "completed");
+        }
+        b.take_report(&key());
+    }
+
+    #[test]
+    fn items_finished_for_an_earlier_request_are_left_out() {
+        let mut b = PlanBook::default();
+        after_one_request(&mut b);
+        b.new_request(&key(), Some("WORK-505"));
+        create(&mut b, 5, "Fix gen-app.py");
+        create(&mut b, 6, "Rebuild");
+        update(&mut b, "5", "completed");
+        update(&mut b, "6", "in_progress");
+        let r = b.take_report(&key()).unwrap();
+        assert_eq!(r.plan, "✓ 1. Fix gen-app.py\n▶ 2. Rebuild");
+        assert_eq!((r.done, r.total), (1, 2));
+        assert_eq!(r.finished, vec!["Fix gen-app.py"]);
+        assert_eq!(b.shown(&key()).unwrap(), r.plan);
+    }
+
+    #[test]
+    fn a_request_on_the_same_issue_or_an_answer_keeps_the_ticks() {
+        let mut b = PlanBook::default();
+        after_one_request(&mut b);
+        b.new_request(&key(), Some("WORK-503"));
+        create(&mut b, 5, "One more");
+        assert!(b.shown(&key()).unwrap().starts_with("✓ 1. Tool for uk"), "same issue: the same request");
+        // A message naming no issue, after which the agent only goes on: an answer
+        b.new_request(&key(), None);
+        update(&mut b, "5", "completed");
+        let r = b.take_report(&key()).unwrap();
+        assert_eq!((r.done, r.total), (5, 5));
+        assert!(r.plan.starts_with("✓ 1. Tool for uk"));
+    }
+
+    #[test]
+    fn a_request_naming_no_issue_is_new_work_once_an_item_is_added() {
+        let mut b = PlanBook::default();
+        after_one_request(&mut b);
+        b.new_request(&key(), None);
+        create(&mut b, 5, "New work");
+        let r = b.take_report(&key()).unwrap();
+        assert_eq!(r.plan, "○ 1. New work");
+        assert_eq!((r.done, r.total), (0, 1));
+    }
+
+    #[test]
+    fn todo_write_lists_match_earlier_items_by_their_words() {
+        let mut b = PlanBook::default();
+        let todos = |l: &[(&str, &str)]| json!({"todos": l.iter().map(|(c, s)| json!({"content": c, "status": s, "activeForm": c})).collect::<Vec<_>>()});
+        b.new_request(&key(), Some("OPS-1"));
+        b.apply(&key(), "TodoWrite", &todos(&[("A", "completed"), ("B", "completed")]), &json!({}));
+        b.new_request(&key(), Some("OPS-2"));
+        b.apply(&key(), "TodoWrite", &todos(&[("C", "in_progress"), ("A", "completed"), ("B", "completed")]), &json!({}));
+        let r = b.take_report(&key()).unwrap();
+        assert_eq!(r.plan, "▶ 1. C");
+        assert_eq!((r.done, r.total), (0, 1));
+    }
+
+    #[test]
+    fn a_thread_with_one_request_shows_as_before() {
+        let mut b = PlanBook::default();
+        b.new_request(&key(), Some("OPS-1"));
+        create(&mut b, 1, "A");
+        create(&mut b, 2, "B");
+        update(&mut b, "1", "completed");
+        assert_eq!(b.shown(&key()).unwrap(), "✓ 1. A\n○ 2. B");
     }
 
     #[test]
