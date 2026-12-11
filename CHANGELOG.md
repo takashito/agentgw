@@ -8,6 +8,8 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+## [0.83.1] - 2026-12-11
+
 ### Changed
 - `login` and `logout` without an account name now act on the account the channel uses, instead of always on the default account. In a direct message, and in channels that use the default account, they still act on the default account.
 
