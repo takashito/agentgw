@@ -5590,6 +5590,30 @@ mod tests {
         assert!(!on_disk.contains("permPrompts"), "{on_disk}");
     }
 
+    /// A prompt the gateway holds for an agent whose window went with the previous process is
+    /// closed at start-up: its screen no longer exists, and the Owner's buttons on the gateway's
+    /// notice would press nothing (2026-12-11).
+    #[tokio::test]
+    async fn a_prompt_held_for_an_agent_that_is_gone_is_closed_at_startup() {
+        let (d, _slack, _agent, _clock) = flow_deps("gone-conf");
+        std::fs::write(d.dir.join("threads.json"), r#"{"1.1":{"session_id":"s1","channel_id":"C1"}}"#).unwrap();
+        std::fs::write(
+            d.dir.join("lead-confs.json"),
+            r#"{"1.1":{"id":"c-1","channel":"C1","tool":"","tool_use_id":"","shown":"This session belongs to another account"}}"#,
+        )
+        .unwrap();
+        let (mut b, _fx) = Bridge::for_test(d);
+        assert_eq!(b.lead_confs.len(), 1, "loaded");
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+
+        b.adopt_dialog_prompts(&LogCtx::default());
+
+        assert!(b.lead_confs.is_empty());
+        let (_, rest) = perm_frames(&mut up);
+        assert!(rest.iter().any(|f| f.contains("PermClosed") && f.contains("moved_on") && f.contains("c-1")), "{rest:?}");
+    }
+
     /// **One delivery per window at a time.** Two texts racing into the same input box interleave, so a
     /// message that arrives while a delivery is still running waits in the queue, and the report of the
     /// first one is what sends it. The fake holds its delivery open so the test can look in between —

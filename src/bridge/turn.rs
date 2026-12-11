@@ -3362,6 +3362,26 @@ impl Bridge {
         if let Err(e) = self.threads.save() {
             ctx.error("bridge", &format!("threads.json save failed: {e}"));
         }
+        // A prompt the gateway holds for an agent whose window is gone (the previous process
+        // stopped it, or the machine restarted) belongs to a screen that no longer exists: close
+        // it, or the Owner's buttons on the gateway's notice stay and press nothing (2026-12-11)
+        let gone: Vec<String> = self
+            .lead_confs
+            .keys()
+            .filter(|thread_ts| {
+                let sid = self.threads.get(thread_ts).and_then(|e| e.agent_id.clone());
+                let alive = sid.is_some_and(|sid| {
+                    let name = SessionId::from(sid.clone()).window_name();
+                    live.contains(&name) || self.workers.window_of(&sid).is_some_and(|w| live.contains(&w))
+                });
+                !alive
+            })
+            .cloned()
+            .collect();
+        for thread_ts in gone {
+            ctx.info("bridge", &format!("prompt for {thread_ts} closed — its agent's window is gone"));
+            self.close_lead_conf(&thread_ts, "", "moved_on");
+        }
     }
 
     #[cfg(test)]
