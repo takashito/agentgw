@@ -3380,7 +3380,7 @@ impl Bridge {
             .collect();
         for thread_ts in gone {
             ctx.info("bridge", &format!("prompt for {thread_ts} closed — its agent's window is gone"));
-            self.close_lead_conf(&thread_ts, "", "moved_on");
+            self.close_lead_conf(&thread_ts, "", "stopped");
         }
     }
 

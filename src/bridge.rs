@@ -5133,7 +5133,7 @@ mod tests {
         b.terminate(&key, Some(&sid), None).await;
         assert!(b.dialog_pending.is_empty() && b.lead_confs.is_empty());
         let (_, rest) = perm_frames(&mut up);
-        assert!(rest.iter().any(|f| f.contains("PermClosed") && f.contains("moved_on")), "{rest:?}");
+        assert!(rest.iter().any(|f| f.contains("PermClosed") && f.contains("stopped")), "{rest:?}");
         assert!(slack.calls().iter().any(|c| c.contains("This Claude was stopped, so these buttons do nothing now.")), "{:?}", slack.calls());
     }
 
@@ -5611,7 +5611,7 @@ mod tests {
 
         assert!(b.lead_confs.is_empty());
         let (_, rest) = perm_frames(&mut up);
-        assert!(rest.iter().any(|f| f.contains("PermClosed") && f.contains("moved_on") && f.contains("c-1")), "{rest:?}");
+        assert!(rest.iter().any(|f| f.contains("PermClosed") && f.contains("stopped") && f.contains("c-1")), "{rest:?}");
     }
 
     /// **One delivery per window at a time.** Two texts racing into the same input box interleave, so a

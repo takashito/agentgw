@@ -357,6 +357,10 @@ fn closed_line(outcome: &str, by: &str, reason: &str, shown: &str) -> String {
             ":no_entry_sign: denied by {by}{reason_part}. It does not run: `{shown}`",
             ":no_entry_sign: {by} が拒否しました{reason_part}。実行されません: `{shown}`"
         ),
+        "stopped" => crate::t!(
+            "This Claude was stopped, so this confirmation is closed. Nothing to do here.",
+            "この Claude は止まったので、この確認は閉じました。何もしなくて大丈夫です。"
+        ),
         "superseded" => crate::t!(
             "Another confirmation came up on Claude Code's screen, so this one is closed. Nothing to do here.",
             "Claude Code の画面に別の確認が出たので、こちらは閉じました。何もしなくて大丈夫です。"

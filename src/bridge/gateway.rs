@@ -15771,6 +15771,26 @@ mod ask_tests {
         assert!(!rewritten.contains(":warning:"), "{rewritten}");
     }
 
+    /// The agent was stopped while the Owner's notice was up (its ask closed): the notice says so in
+    /// its language and loses its buttons, instead of claiming the Claude went on.
+    #[tokio::test]
+    async fn a_notice_whose_agent_was_stopped_says_so() {
+        for (lang, ts, line) in [
+            (crate::i18n::Lang::Ja, "8.6", "この Claude は止まったので、この確認は閉じました。何もしなくて大丈夫です。"),
+            (crate::i18n::Lang::En, "8.7", "This Claude was stopped, so this confirmation is closed. Nothing to do here."),
+        ] {
+            let (mut r, thread, _) = perm_rig_from(&format!("stopped-{ts}"), "on", Ok("pressed".into()), ts).await;
+            crate::bridge::thread_lang::set("C1", ts, lang);
+            account_screen_to_owner(&mut r, &thread, ts, "a4").await;
+            r.fleet
+                .on_machine_frame("parent", link::LinkFrame::PermClosed { conf_id: "a4".into(), channel: "C2".into(), thread_ts: thread.clone(), by: String::new(), outcome: "stopped".into() })
+                .await;
+            let rewritten = calls(&r.api).into_iter().filter(|c| c.starts_with("update_md C1 ")).last().expect("rewritten");
+            assert!(rewritten.contains(line), "{rewritten}");
+            assert!(!rewritten.contains("owner-pick") && !rewritten.contains("先へ進みました") && !rewritten.contains("went on"), "{rewritten}");
+        }
+    }
+
     #[tokio::test]
     async fn an_account_screen_reaches_the_owner_as_a_choice_in_english() {
         let (mut r, thread, _) = perm_rig_from("choice-en", "on", Ok("pressed".into()), "8.4").await;
