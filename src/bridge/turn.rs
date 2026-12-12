@@ -3846,6 +3846,9 @@ impl Bridge {
         // own person. No separate "a person is needed" notice goes up the chain for it — that only
         // repeated the reply, once per thread above.
         self.answer_asker(&key, &root, &d, posted_in_asker);
+        if matches!(d.kind, "reply" | "edit" | "no_reply" | "react" | "ask") {
+            self.done_answered(&root, d.body.as_ref().and_then(|b| b.holds_done), d.kind == "reply", &ctx);
+        }
         // A post asking the Owner to do something goes into their Slack To-do list
         if d.kind == "reply"
             && let Some(b) = d.body.as_ref().filter(|b| b.owner_todo && !b.ts.is_empty())
@@ -5017,6 +5020,15 @@ pub async fn execute_tool(
             }
             // Attachments are validated **before** the text is posted — if even one
             // is rejected, the text is not posted either
+            // What is left, after a person's `done`: say under it how to end the thread all the same
+            let holds_done = crate::bridge::done_check::Holds::of(&args["holds_done"]);
+            let text = match (holds_done, thread.as_deref()) {
+                (Some(h), Some(t)) => {
+                    let lang = crate::bridge::thread_lang::current(&s("channel_id"), t);
+                    format!("{}\n\n{}", s("text").trim_end(), crate::i18n::with(lang, || crate::bridge::done_check::how_to_end_line(h)))
+                }
+                _ => s("text"),
+            };
             let posted = match check_attachment_sizes(&files, slack::MAX_ATTACHMENT_BYTES) {
                 Err(e) => Err(e),
                 // Send a long body in pieces. Unsplit, Slack rejects the whole body
@@ -5024,7 +5036,7 @@ pub async fn execute_tool(
                     post_chunked(slack, 
                         state_dir,
                         &s("channel_id"),
-                        &s("text"),
+                        &text,
                         thread.as_deref(),
                         // **Markdown is the default**. Back to mrkdwn only with `markdown: false`
                         args["markdown"].as_bool().unwrap_or(true),
@@ -5072,6 +5084,7 @@ pub async fn execute_tool(
                         needs_human: args["needs_human"].as_bool().unwrap_or(false),
                         kind: reply_kind(&args),
                         owner_todo: flag_arg(&args, "owner_todo", &c),
+                        holds_done,
                         files: uploaded,
                     }),
                 };
@@ -5174,6 +5187,7 @@ pub async fn execute_tool(
                                 needs_human: args["needs_human"].as_bool().unwrap_or(false),
                                 kind: reply_kind(&args),
                                 owner_todo: false,
+                                holds_done: None,
                                 files: Vec::new(),
                             }),
                         };
@@ -5234,7 +5248,7 @@ pub async fn execute_tool(
                 other => return Err(format!("outcome must be done or ended, not {}", other.unwrap_or("missing"))),
             };
             let c = dctx(None);
-            c.info("bridge", &format!("disposition=end_session outcome={} covers=[{}]", if done { "done" } else { "ended" }, ids.join(",")));
+            c.info("bridge", &format!("disposition=end_session outcome={}{} covers=[{}]", if done { "done" } else { "ended" }, if flag_arg(args, "close_anyway", &c) { " (the person said to end it anyway)" } else { "" }, ids.join(",")));
             let d = Disposition {
                 kind: if done { "end_done" } else { "end" },
                 channel_id: String::new(),
@@ -5847,6 +5861,26 @@ pub(crate) mod tests {
         let d = rx.try_recv().expect("a disposition");
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         assert_eq!(d.body.unwrap().files, vec![crate::chat::InboundFile { id: format!("F_{name}"), name }]);
+    }
+
+    /// `holds_done`: agentgw adds the line saying how to end the thread all the same — under the post
+    /// only, the thread that asked gets the agent's own words.
+    #[tokio::test]
+    async fn a_reply_that_holds_a_done_says_how_to_end_the_thread_anyway() {
+        use crate::bridge::done_check::Holds;
+        for (flag, holds, line) in [
+            (serde_json::json!("ends"), Holds::Ends, "To end this thread anyway, write `done` again."),
+            (serde_json::json!("did_it"), Holds::DidIt, "Once you have done that, write `done`. To end this thread anyway, write \"end it anyway\"."),
+            (serde_json::json!(true), Holds::DidIt, "Once you have done that"),
+        ] {
+            let (api, dir, tx, mut rx) = harness();
+            let args = serde_json::json!({"channel_id": "C1", "text": "The names are not in yet.", "thread_ts": "1.0", "holds_done": flag});
+            execute_tool(&api, &dir, "sid", "reply", &args, &tx).await.unwrap();
+            let posted = api.calls().join("\n");
+            assert!(posted.contains(&format!("The names are not in yet.\n\n{line}")), "{posted}");
+            let body = rx.try_recv().expect("a disposition").body.unwrap();
+            assert!(body.holds_done == Some(holds) && body.text == "The names are not in yet.", "{body:?}");
+        }
     }
 
     /// Validation comes before posting the text — if even one is unreadable, **nothing** is posted.

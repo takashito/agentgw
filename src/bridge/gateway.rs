@@ -432,6 +432,9 @@ pub mod link {
         /// machine → gateway: add apps, bots or the Owner to a channel the bot is in (`invite_to_channel`).
         /// `users` are IDs or names. Answered with [`LinkFrame::AskAnswer`].
         InviteToChannel { req_id: String, channel_id: String, users: Vec<String> },
+        /// machine → gateway: the state of a thread's issue, for a person's `done`
+        /// ([`crate::bridge::done_check`]). Answered with [`LinkFrame::AskAnswer`].
+        LookUpIssue { req_id: String, issue: String },
         /// machine → gateway: an agent adds, removes, turns on or off, or lists scheduled tasks
         /// (`schedule_<action>`, `args` as the tool got them). Answered with [`LinkFrame::AskAnswer`].
         Schedule {
@@ -4917,6 +4920,17 @@ impl Fleet {
                     let result = fleet.join_channel(&machine, &channel_id).await;
                     if !fleet.send_frame(&machine, &link::LinkFrame::AskAnswer { req_id, result }).await {
                         rlog("info", &format!("{machine}: could not return the joined channel (link dropped)"));
+                    }
+                });
+            }
+            link::LinkFrame::LookUpIssue { req_id, issue } => {
+                let (fleet, machine) = (self.clone(), bridge_id.to_string());
+                tokio::spawn(async move {
+                    use crate::bridge::done_check::{IssueTracker, Linear};
+                    let look = Linear { dir: fleet.dir.clone() }.look(&issue).await;
+                    let result = serde_json::to_value(look).map_err(|e| e.to_string());
+                    if !fleet.send_frame(&machine, &link::LinkFrame::AskAnswer { req_id, result }).await {
+                        rlog("info", &format!("{machine}: could not return an issue's state (link dropped)"));
                     }
                 });
             }

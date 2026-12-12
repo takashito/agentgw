@@ -266,6 +266,10 @@ pub struct ThreadEntry {
     /// so a restart rewrites the same post, and marks it done, instead of opening a second one.
     #[serde(rename = "askCopy", default, skip_serializing_if = "Option::is_none")]
     pub ask_copy: Option<AskCopy>,
+    /// Where the thread stands after a `done` that did not end it, its issue being open
+    /// ([`crate::bridge::done_check`]).
+    #[serde(rename = "doneCheck", default, skip_serializing_if = "Option::is_none")]
+    pub done_check: Option<crate::bridge::done_check::DoneCheck>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -2268,6 +2272,9 @@ pub struct DispoBody {
     pub kind: String,
     /// The agent marked the post `owner_todo`: it asks the Owner to do something ([`crate::bridge::owner_todos`]).
     pub owner_todo: bool,
+    /// The agent marked the post `holds_done`: it says what is left instead of ending the thread
+    /// ([`crate::bridge::done_check`]).
+    pub holds_done: Option<crate::bridge::done_check::Holds>,
     /// The files posted with it (`reply`'s `files`, as uploaded): passed on with the answer to the
     /// thread that asked, which downloads them as it does a person's attachments.
     pub files: Vec<crate::chat::InboundFile>,

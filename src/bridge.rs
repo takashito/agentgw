@@ -21,6 +21,7 @@ pub mod mirror;
 pub mod plan;
 pub mod perm_screen;
 pub mod thread_lang;
+pub mod done_check;
 pub mod owner_todos;
 pub mod accounts;
 pub mod limits;
@@ -369,6 +370,10 @@ pub struct Bridge {
     machines_now: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
     /// The Owner's Slack To-dos for posts marked `owner_todo` ([`owner_todos`]). `None` = off.
     owner_todos: Option<crate::bridge::owner_todos::OwnerTodosRef>,
+    /// Where the state of a thread's issue is read for `done` ([`done_check`]). `None` = not read (tests).
+    issues: Option<crate::bridge::done_check::IssueTrackerRef>,
+    /// message id → the line the agent gets above a `done` that is on its way to it.
+    done_notes: HashMap<String, String>,
     /// The sign-in / sign-out in progress ([`command::SignIn`]).
     sign_in: command::SignIn,
     /// Whether a restart has begun. A flag so the few hundred ms until exit(0) don't run twice
@@ -681,6 +686,8 @@ impl Bridge {
             link: config.link,
             machines_now: config.machines_now,
             owner_todos: None,
+            issues: None,
+            done_notes: HashMap::new(),
             sign_in: command::SignIn::default(),
             restarting: false,
             step_down: Arc::new(tokio::sync::Notify::new()),
@@ -1956,6 +1963,11 @@ impl Bridge {
         {
             report_folders(&b.deps.dir, up, &Host::name().await, Some(&link_address));
         }
+        // The issue a thread carries, looked at when a person writes `done`: a machine asks its gateway
+        b.issues = match (up_is_linked, gateway_ask.clone()) {
+            (true, Some(ask)) => Some(Arc::new(done_check::ViaGateway(ask))),
+            _ => Some(Arc::new(done_check::Linear { dir: b.deps.dir.clone() })),
+        };
         // The Owner's To-dos (off unless channels are named). Only where the Owner's web sign-in is
         // kept: the gateway, or a Bridge on its own — never a machine linked to one
         if !up_is_linked {
@@ -4589,6 +4601,182 @@ mod tests {
         settle_deliveries(&mut b, &mut deliv).await;
         let last = agent.delivered.lock().unwrap().last().unwrap().1.clone();
         assert!(!last.contains(crate::agent::DONE_NOTE), "{last}");
+    }
+
+    /// An issue tracker that answers the same every time, and counts the questions.
+    struct FakeIssues(done_check::Look, std::sync::atomic::AtomicUsize);
+    #[async_trait::async_trait]
+    impl done_check::IssueTracker for FakeIssues {
+        async fn look(&self, _issue: &str) -> done_check::Look {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.clone()
+        }
+    }
+
+    /// A finished conversation at ROOT (its agent is gone) named after an issue, in the state `look` says.
+    fn rested_thread(b: &mut Bridge, title: &str, look: done_check::Look) -> Arc<FakeIssues> {
+        let issues = Arc::new(FakeIssues(look, Default::default()));
+        b.issues = Some(issues.clone());
+        b.threads.upsert(ROOT, crate::bridge::state::ThreadEntry {
+            agent_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            channel_id: Some("C1".into()),
+            title: Some(title.into()),
+            ..Default::default()
+        });
+        issues
+    }
+
+    async fn say(b: &mut Bridge, fx: &mut mpsc::Receiver<CmdFx>, ts: &str, text: &str) {
+        b.on_inbound(&in_thread(ts, text)).await;
+        while let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(100), fx.recv()).await {
+            b.on_cmd_fx(f).await;
+        }
+        settle().await;
+    }
+
+    /// What the agent was (or is being) given for this message.
+    fn given_for(b: &Bridge, ts: &str) -> String {
+        let all = b.ledger.undisposed(&ThreadKey::new("C1", ROOT));
+        all.into_iter().find(|(id, _)| id == ts).map(|(_, e)| e).expect("handed over")
+    }
+
+    fn open_issue() -> done_check::Look {
+        done_check::Look::Open { state: "In Progress".into() }
+    }
+
+    fn marked_done(slack: &FakeChat) -> bool {
+        slack.calls().contains(&format!("react C1 {ROOT} white_check_mark"))
+    }
+
+    /// `done` with no agent running, the thread's issue open: the thread does not end. The agent is
+    /// started again on its conversation, with the `done` and what to make of it.
+    #[tokio::test]
+    async fn done_with_the_issue_open_wakes_the_agent_instead_of_ending() {
+        let (d, slack, agent, _clock) = flow_deps("done-open");
+        let (mut b, mut fx) = Bridge::for_test(d);
+        rested_thread(&mut b, "WORK-7 the slide", open_issue());
+        say(&mut b, &mut fx, "1782000000.000200", "done").await;
+        assert!(!marked_done(&slack), "{:?}", slack.calls());
+        assert_eq!(agent.spawned.lock().unwrap().len(), 1, "woken once");
+        let given = given_for(&b, "1782000000.000200");
+        assert!(given.contains("WORK-7") && given.contains("(state: In Progress)") && given.contains("holds_done"), "{given}");
+        assert_eq!(b.threads.get(ROOT).unwrap().done_check, Some(done_check::DoneCheck::Asked));
+    }
+
+    /// Told what is left, the person writes `done` again: the thread ends, and says the issue stays open.
+    #[tokio::test]
+    async fn a_second_done_after_hearing_what_is_left_ends_the_thread() {
+        let (d, slack, _agent, _clock) = flow_deps("done-twice");
+        let (mut b, mut fx) = Bridge::for_test(d);
+        rested_thread(&mut b, "WORK-7 the slide", open_issue());
+        say(&mut b, &mut fx, "1782000000.000200", "done").await;
+        let sid = b.threads.get(ROOT).unwrap().agent_id.clone().unwrap();
+        let mut left = dispo("reply", &["1782000000.000200"], Some("the names are not in yet"), &sid);
+        left.channel_id = "C1".into();
+        left.body.as_mut().unwrap().holds_done = Some(done_check::Holds::Ends);
+        b.on_disposition(left).await;
+        assert_eq!(b.threads.get(ROOT).unwrap().done_check, Some(done_check::DoneCheck::Told));
+        say(&mut b, &mut fx, "1782000000.000300", "done").await;
+        b.run_drains().await;
+        settle().await;
+        let calls = slack.calls();
+        assert!(marked_done(&slack), "{calls:?}");
+        assert!(calls.iter().any(|c| c.contains("WORK-7 is still open in Linear (In Progress).")), "{calls:?}");
+        assert_eq!(b.threads.get(ROOT).unwrap().done_check, None);
+    }
+
+    /// What is left is something the person was asked to do: their next `done` means they did it, so it
+    /// goes to the agent. And what they were told holds only while it is the last thing said — after
+    /// another reply from the agent, `done` is looked at afresh.
+    #[tokio::test]
+    async fn a_second_done_goes_to_the_agent_when_it_may_mean_i_did_it() {
+        for (n, holds, later) in [("todo", done_check::Holds::DidIt, false), ("later", done_check::Holds::Ends, true)] {
+            let (d, slack, agent, _clock) = flow_deps(&format!("done-did-it-{n}"));
+            let (mut b, mut fx) = Bridge::for_test(d);
+            let issues = rested_thread(&mut b, "WORK-7 the slide", open_issue());
+            b.done_answered(ROOT, Some(holds), true, &LogCtx::default());
+            if later {
+                b.done_answered(ROOT, None, false, &LogCtx::default());
+                assert_eq!(b.threads.get(ROOT).unwrap().done_check, Some(done_check::DoneCheck::Told), "a reaction says nothing new");
+                b.done_answered(ROOT, None, true, &LogCtx::default());
+            }
+            say(&mut b, &mut fx, "1782000000.000200", "done").await;
+            assert!(!marked_done(&slack), "{n}: {:?}", slack.calls());
+            assert_eq!(agent.spawned.lock().unwrap().len(), 1, "{n}");
+            assert_eq!(issues.1.load(std::sync::atomic::Ordering::Relaxed), 1, "{n}");
+            assert!(given_for(&b, "1782000000.000200").contains("did it"), "{n}");
+        }
+    }
+
+    /// Told what is left, the person asks for it instead: the agent hears both readings, and a later
+    /// `done` is looked at afresh (it does not end the thread on the strength of the old one).
+    #[tokio::test]
+    async fn another_message_after_hearing_what_is_left_starts_over() {
+        let (d, slack, _agent, _clock) = flow_deps("done-then-words");
+        let (mut b, mut fx) = Bridge::for_test(d);
+        rested_thread(&mut b, "WORK-7 the slide", open_issue());
+        b.set_done_check(ROOT, Some(done_check::DoneCheck::Told), &LogCtx::default());
+        say(&mut b, &mut fx, "1782000000.000200", "put the names in").await;
+        let given = given_for(&b, "1782000000.000200");
+        assert!(given.contains(done_check::TOLD_NOTE), "{given}");
+        assert_eq!(b.threads.get(ROOT).unwrap().done_check, None);
+        assert!(!marked_done(&slack));
+    }
+
+    /// The agent the first `done` woke is gone without an answer (a crash, a sign-in that ran out):
+    /// the next `done` ends the thread rather than trying for ever.
+    #[tokio::test]
+    async fn done_ends_the_thread_when_the_agent_it_woke_never_answered() {
+        let (d, slack, _agent, _clock) = flow_deps("done-unanswered");
+        let (mut b, mut fx) = Bridge::for_test(d);
+        rested_thread(&mut b, "WORK-7 the slide", open_issue());
+        b.set_done_check(ROOT, Some(done_check::DoneCheck::Asked), &LogCtx::default());
+        say(&mut b, &mut fx, "1782000000.000200", "done").await;
+        assert!(marked_done(&slack), "{:?}", slack.calls());
+    }
+
+    /// `done` ends the thread at once when nothing holds it: the issue is closed, the name is not an
+    /// issue, the check is off, or the issue cannot be read (then the last line says so).
+    #[tokio::test]
+    async fn done_ends_the_thread_when_no_open_issue_holds_it() {
+        use done_check::Look;
+        for (n, title, look, asked, line) in [
+            ("closed", "WORK-7 the slide", Look::Closed, 1, None),
+            ("missing", "UTF-8 the slide", Look::Missing, 1, None),
+            ("off", "WORK-7 the slide", Look::Off, 1, None),
+            ("none", "the slide of WORK-7", open_issue(), 0, None),
+            ("unread", "WORK-7 the slide", Look::Unreadable { why: "timed out".into() }, 1, Some("Linear could not be read, so WORK-7 may still be open.")),
+        ] {
+            let (d, slack, agent, _clock) = flow_deps(&format!("done-ends-{n}"));
+            let (mut b, mut fx) = Bridge::for_test(d);
+            let issues = rested_thread(&mut b, title, look);
+            say(&mut b, &mut fx, "1782000000.000200", "done").await;
+            let calls = slack.calls();
+            assert!(marked_done(&slack), "{n}: {calls:?}");
+            assert!(agent.spawned.lock().unwrap().is_empty(), "{n}: nobody is woken");
+            assert_eq!(issues.1.load(std::sync::atomic::Ordering::Relaxed), asked, "{n}");
+            let said = calls.iter().find(|c| c.contains("Thread done")).expect("the last line");
+            match line {
+                Some(l) => assert!(said.contains(l), "{n}: {said}"),
+                None => assert!(said.ends_with("To continue, write here again."), "{n}: {said}"),
+            }
+        }
+    }
+
+    /// The account is at its usage limit: nobody can be asked what is left, so agentgw says the issue
+    /// is open and the next `done` ends the thread (it is not kept until the reset).
+    #[tokio::test]
+    async fn done_at_the_usage_limit_says_so_and_the_next_one_ends_the_thread() {
+        let (d, slack, agent, clock) = flow_deps("done-limited");
+        let (mut b, mut fx) = Bridge::for_test(d);
+        rested_thread(&mut b, "WORK-7 the slide", open_issue());
+        b.limited_until_ms = crate::clock::Clock::now_ms(clock.as_ref()) + 3_600_000;
+        say(&mut b, &mut fx, "1782000000.000200", "done").await;
+        let calls = slack.calls();
+        assert!(calls.iter().any(|c| c.contains("usage limit") && c.contains("write `done` again")), "{calls:?}");
+        assert!(agent.spawned.lock().unwrap().is_empty() && !marked_done(&slack));
+        say(&mut b, &mut fx, "1782000000.000300", "done").await;
+        assert!(marked_done(&slack), "{:?}", slack.calls());
     }
 
     /// The asker closing a thread: finished (`done`, an older gateway's empty text too) gets ✅,

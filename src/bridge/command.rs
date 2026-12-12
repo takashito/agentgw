@@ -708,6 +708,9 @@ pub(super) enum CmdFx {
     /// Slack took the agent's rename. The name is remembered only now, so a refused one leaves the
     /// thread's old name in place (the rename itself runs off the loop, like every Slack call).
     ThreadTitled { root_ts: String, title: String },
+    /// A person wrote `done` in a thread that carries an issue, and the issue was looked up
+    /// ([`crate::bridge::done_check`]).
+    DoneLooked { msg: Box<InboundMsg>, root_ts: String, issue: String, look: crate::bridge::done_check::Look },
 }
 
 impl CmdFx {
@@ -716,6 +719,7 @@ impl CmdFx {
         match self {
             CmdFx::LogoutFinished { channel, thread_ts, .. } => Some(ThreadKey::new(channel, thread_ts)),
             CmdFx::SpawnScreen { key, .. } => key.clone(),
+            CmdFx::DoneLooked { msg, root_ts, .. } => Some(ThreadKey::new(&msg.channel, root_ts)),
             CmdFx::LoginFinished { .. } | CmdFx::ThreadTitled { .. } | CmdFx::AccountSignedIn { .. } => None,
         }
     }
@@ -781,16 +785,11 @@ impl Bridge {
         }
         let dm = msg.channel_kind == crate::chat::ChannelKind::Dm;
 
-        // A bare `done` to a running agent is **its** to read: it may answer something the agent
-        // asked the person to do ("I did it"), which only the agent knows. It goes there as a
-        // message with a note, and the agent either carries on or ends with `end_session`.
-        // With no agent running there is nothing to answer, so it ends the thread here
-        if cmd == Cmd::Done && self.agent_running(root_ts) {
-            ctx.info(
-                "bridge",
-                &format!("slack-events: done to a running agent — delivered for it to decide msg={}", msg.ts),
-            );
-            return false;
+        // `done` does not always end the thread: the agent may have asked the person to do something,
+        // or the thread's issue may still be open (`bridge::done_check`)
+        if cmd == Cmd::Done {
+            ctx.info("bridge", &format!("slack-events: done command msg={} channel={} dm={dm}", msg.ts, msg.channel));
+            return self.on_done(msg, key, root_ts, &ctx).await;
         }
 
         match cmd {
@@ -807,18 +806,11 @@ impl Bridge {
                 self.user_stop(msg, key, root_ts, &ctx);
             }
             // exit. Ends **only the agent** — the thread stays
-            ending @ (Cmd::Exit | Cmd::Done) => {
-                let done = ending == Cmd::Done;
-                ctx.info(
-                    "bridge",
-                    &format!(
-                        "slack-events: {} command msg={} channel={} dm={dm}",
-                        if done { "done" } else { "exit" },
-                        msg.ts, msg.channel
-                    ),
-                );
-                self.user_exit(msg, key, root_ts, done, &ctx).await;
+            Cmd::Exit => {
+                ctx.info("bridge", &format!("slack-events: exit command msg={} channel={} dm={dm}", msg.ts, msg.channel));
+                self.user_exit(msg, key, root_ts, false, None, &ctx).await;
             }
+            Cmd::Done => unreachable!("taken by `on_done` above"),
             // resume. Hand the line over to the local terminal
             Cmd::Resume => {
                 ctx.info(

@@ -549,7 +549,7 @@ pub fn auto_title(title: Option<&str>, text: &str) -> String {
 
 /// An issue identifier (`OPS-29`, `WORK-322`: capital letters, a dash, digits) at the start of
 /// `line`, after any Markdown marks.
-fn leading_issue(line: &str) -> Option<String> {
+pub(super) fn leading_issue(line: &str) -> Option<String> {
     let line = line.trim_start_matches(['#', '>', '-', '*', '_', '`', ' ']);
     let word: String = line.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
     let (team, num) = word.split_once('-')?;

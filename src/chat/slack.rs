@@ -73,10 +73,20 @@ impl NameCache {
     }
 }
 
+/// Where the Web API is. `AGENTGW_SLACK_API_URL` (environment only) points a test instance at a stand-in
+/// Slack; nobody sets it otherwise.
+fn connector() -> std::io::Result<SlackClientHyperHttpsConnector> {
+    let c = SlackClientHyperConnector::new()?;
+    Ok(match std::env::var("AGENTGW_SLACK_API_URL") {
+        Ok(url) if !url.is_empty() => c.with_slack_api_url(&url),
+        _ => c,
+    })
+}
+
 impl Api {
     pub fn new(bot_token: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         Ok(Self {
-            client: Arc::new(SlackClient::new(SlackClientHyperConnector::new()?)),
+            client: Arc::new(SlackClient::new(connector()?)),
             token: SlackApiToken::new(bot_token.to_string().into()),
             bot_token: bot_token.to_string(),
             names: NameCache::default(),
@@ -935,7 +945,7 @@ impl Api {
             tokio::spawn(catch_up(bot_token.to_string(), since_ms, tx.clone(), fleet.clone()));
         }
         let token = SlackApiToken::new(app_token.to_string().into());
-        let client = Arc::new(SlackClient::new(SlackClientHyperConnector::new()?));
+        let client = Arc::new(SlackClient::new(connector()?));
         let mut listener_env = SlackClientEventsListenerEnvironment::new(client.clone())
             .with_error_handler(on_listener_error)
             .with_user_state(tx)

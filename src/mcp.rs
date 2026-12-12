@@ -61,6 +61,7 @@ impl Mcp {
                         "needs_human": { "type": "boolean", "description": "Set true when a person must decide or act before the work can continue. The thread that asked you is notified." },
                         "kind": { "type": "string", "enum": ["progress", "question", "done"], "description": "For a reply to a request from another channel's Claude: what this reply is. progress = work under way, nothing for that Claude to do (it is posted in its thread but may not wake it); question = that Claude must answer before you can go on; done = the result (the default when left out). needs_human always reaches it." },
                         "owner_todo": { "type": "boolean", "description": OWNER_TODO_DESCRIPTION },
+                        "holds_done": { "type": "string", "enum": ["ends", "did_it"], "description": "Only for the reply to a person's \"done\" that says what is left instead of ending the thread. did_it: something left is theirs to do, so their next \"done\" means they did it and comes to you. ends: nothing left is theirs to do, so their next \"done\" ends the thread as it is. agentgw adds a line under the reply that tells them." },
                         "files": {
                             "type": "array",
                             "items": { "type": "string" },
@@ -194,6 +195,7 @@ impl Mcp {
                     "type": "object",
                     "properties": {
                         "outcome": { "type": "string", "enum": ["done", "ended"], "description": "done: the work here is finished (✅). ended: stop without marking it done." },
+                        "close_anyway": { "type": "boolean", "description": "Set true only when the person was told what is left in this thread and said to end it all the same." },
                         "message_ids": { "type": "array", "items": { "type": "string" }, "description": "The inbound message_id(s) this answers (e.g. the person's \"done\"), as with reply." },
                     },
                     "required": ["outcome"],

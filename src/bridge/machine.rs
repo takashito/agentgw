@@ -492,6 +492,7 @@ impl FromRelay {
             | F::CreateChannel { .. }
             | F::JoinChannel { .. }
             | F::InviteToChannel { .. }
+            | F::LookUpIssue { .. }
             | F::AgentReply { .. }
             | F::NeedsHuman { .. }
             | F::PermAsk { .. }

@@ -342,7 +342,7 @@ pub struct Envelope {
     /// tells the agent what that means (its reply goes back, or this is the answer to its ask).
     pub from_agent: Option<EnvelopeAgent>,
     /// A line for the agent above a person's message (a bare `done`: [`DONE_NOTE`]).
-    pub note: Option<&'static str>,
+    pub note: Option<String>,
     /// Set when a scheduled task sent this: `scheduled_task` / `scheduled_run`, with [`SCHEDULED_NOTE`].
     pub scheduled: Option<crate::chat::ScheduledMark>,
 }
@@ -537,7 +537,7 @@ impl Envelope {
             Some(who) => format!(" loop_guard=\"true\" loop_notify=\"{who}\""),
         };
         let (agent, note, quotes) = match &e.from_agent {
-            None => (String::new(), e.note.map(|n| format!("{n}\n")).unwrap_or_default(), String::new()),
+            None => (String::new(), e.note.as_ref().map(|n| format!("{n}\n")).unwrap_or_default(), String::new()),
             Some(a) => (
                 format!(
                     " from_channel=\"{}\" from_thread=\"{}\"{}",

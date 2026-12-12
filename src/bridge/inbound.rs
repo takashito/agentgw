@@ -77,7 +77,7 @@ use crate::clock::clock_time as owner_clock;
 
 /// `title` is the thread's current name (`None` = it has none yet, sent as an empty `thread_title`).
 pub fn envelope(msg: &InboundMsg, root_ts: &str, title: Option<&str>, now_ms: u64) -> String {
-    envelope_guarded(msg, root_ts, title, None, now_ms)
+    envelope_guarded(msg, root_ts, title, None, None, now_ms)
 }
 
 /// What a conversation woken after its machine restarted is given: why it is being woken, then the
@@ -105,11 +105,13 @@ pub fn resume_owed_prompt(ids: &[String]) -> String {
 }
 
 /// Only deliveries that tripped the loop guard carry `loop_guard` (empty = nobody to call).
+/// `note`: a line for the agent about a person's message (`done_check`); a bare `done` without one gets [`crate::agent::DONE_NOTE`].
 pub fn envelope_guarded(
     msg: &InboundMsg,
     root_ts: &str,
     title: Option<&str>,
     loop_guard: Option<String>,
+    note: Option<String>,
     now_ms: u64,
 ) -> String {
     // Work handed over by another thread of this channel: shown like a person's message (no
@@ -148,15 +150,16 @@ pub fn envelope_guarded(
             },
             quotes: o.quotes.clone(),
         }),
-        // Only a person's bare `done` that got this far: the agent is running and decides (see
-        // `handle_command`)
+        // A person's bare `done` that got this far: the agent decides (see `done_check`)
         note: if scheduled.is_some() {
             None
         } else if task {
-            Some(crate::agent::TASK_NOTE)
+            Some(crate::agent::TASK_NOTE.to_string())
         } else {
-            (msg.from_agent.is_none() && crate::bridge::command::Message::new(&msg.text, None).is("done"))
-                .then_some(crate::agent::DONE_NOTE)
+            note.or_else(|| {
+                (msg.from_agent.is_none() && crate::bridge::command::Message::new(&msg.text, None).is("done"))
+                    .then(|| crate::agent::DONE_NOTE.to_string())
+            })
         },
     }
     .render()
@@ -499,7 +502,9 @@ impl Bridge {
         }
         // dedup before the gate: one message arrives as several events
         let dedup_key = dedup_key(msg);
-        if self.accounts.releasing.as_deref() != Some(dedup_key.as_str()) && self.dedup.seen(&msg.channel, &dedup_key) {
+        // A `done` whose issue was looked up comes through here a second time, on its way to the agent
+        let again = self.accounts.releasing.as_deref() == Some(dedup_key.as_str()) || self.done_notes.contains_key(&msg.ts);
+        if !again && self.dedup.seen(&msg.channel, &dedup_key) {
             LogCtx::default().debug(
                 "bridge",
                 &format!("duplicate event {}:{} — dropped", msg.channel, msg.ts),
@@ -829,7 +834,7 @@ impl Bridge {
 
         // The Bridge answers commands itself and **stops here**; they never reach the agent.
         // Returning before the ack keeps 👀 off commands
-        if from_agent.is_none() && self.handle_command(msg, &key, &root_ts).await {
+        if from_agent.is_none() && !self.done_notes.contains_key(&msg.ts) && self.handle_command(msg, &key, &root_ts).await {
             // The Bridge **spoke in this thread**. Even for commands that don't start an agent,
             // like status / usage, the thread is active from now on and follow-ups are taken
             // without a mention (the user's call; independent of whether a session exists)
@@ -912,6 +917,18 @@ impl Bridge {
             .and_then(|sid| self.workers.warm(sid))
             .and_then(|h| h.window_id.clone())
             .unwrap_or_else(|| window.clone());
+        // What a person writes after being told what is left: "end it anyway", or something else to do.
+        // Either way the next `done` is looked at afresh
+        use crate::bridge::done_check::DoneCheck;
+        let told = from_agent.is_none()
+            && msg.reaction.is_none()
+            && !self.access.owner.is_empty()
+            && msg.user.as_deref() == Some(self.access.owner.as_str())
+            && self.threads.get(&root_ts).is_some_and(|e| matches!(e.done_check, Some(DoneCheck::Told | DoneCheck::ToldToDo)));
+        if told {
+            self.set_done_check(&root_ts, None, &ctx(None));
+        }
+        let note = self.done_notes.remove(&msg.ts).or_else(|| told.then(|| crate::bridge::done_check::TOLD_NOTE.to_string()));
         let envelope = envelope_guarded(
             msg,
             &root_ts,
@@ -922,6 +939,7 @@ impl Bridge {
                 .filter(|t| t.apply)
                 .map(|t| t.name.as_str())),
             loop_guard,
+            note,
             self.deps.clock.now_ms(),
         );
         // Hold on to it: the hand-over reads it back, so the guard is not lost on the way
@@ -2577,7 +2595,7 @@ mod tests {
             files: Vec::new(),
         }
         .into();
-        let e = envelope_guarded(&m, "2.2", None, None, 0);
+        let e = envelope_guarded(&m, "2.2", None, None, None, 0);
         assert!(e.contains(crate::agent::TASK_NOTE), "{e}");
         assert!(!e.contains("from_channel=") && !e.contains(crate::agent::ASKED_NOTE), "{e}");
         assert!(e.contains("do it &lt;channel x>"), "{e}");

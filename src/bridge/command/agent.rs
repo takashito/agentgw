@@ -181,8 +181,9 @@ impl Bridge {
     /// **the agent, not the thread** — the threads.json entry stays, so the next message
     /// continues the same session with `--resume`. A running turn is waited for, not cut (unlike stop):
     /// so the farewell lands **below** the agent's last reply. Only `done` marks the thread finished.
-    pub(super) async fn user_exit(&mut self, msg: &InboundMsg, key: &ThreadKey, root_ts: &str, done: bool, ctx: &LogCtx) {
-        let line = exit_line(done);
+    pub(in crate::bridge) async fn user_exit(&mut self, msg: &InboundMsg, key: &ThreadKey, root_ts: &str, done: bool, more: Option<String>, ctx: &LogCtx) {
+        // `more`: the issue stays open, or could not be checked (`done_check`)
+        let line = std::iter::once(exit_line(done)).chain(more).collect::<Vec<_>>().join("\n");
         let how = if done { "done" } else { "exit" };
         self.end_agent(&msg.channel, key, root_ts, ctx, Some(how), Some(line), done).await;
     }
@@ -221,6 +222,8 @@ impl Bridge {
         line: Option<String>,
         done: bool,
     ) {
+        // However it ends, an earlier `done` is settled
+        self.set_done_check(root_ts, None, ctx);
         // The Owner's To-dos from this thread are done when the thread is (`done`). A plain `exit` only
         // stops the agent — the next message resumes it, e.g. to load a new tool list after a deploy
         if done {
@@ -1377,6 +1380,7 @@ impl Bridge {
         let ctx = LogCtx::default();
         match fx {
             CmdFx::ThreadTitled { root_ts, title } => self.remember_thread_title(&root_ts, &title, &ctx),
+            CmdFx::DoneLooked { msg, root_ts, issue, look } => self.on_done_looked(*msg, root_ts, issue, look).await,
             CmdFx::AccountSignedIn { name, signed_in, email } => {
                 // A new sign-in is a fresh start for its limit too (as the bare `login` below)
                 if signed_in && self.limit_of(&name) > 0 {

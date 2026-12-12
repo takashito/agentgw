@@ -119,7 +119,7 @@ impl CurlWeb {
 }
 
 /// One line of a curl config: `name = "value"`, the value quoted the way curl reads it.
-fn curl_line(name: &str, value: &str) -> String {
+pub(super) fn curl_line(name: &str, value: &str) -> String {
     let v = value.replace('\\', "\\\\").replace('"', "\\\"");
     format!("{name} = \"{v}\"\n")
 }
