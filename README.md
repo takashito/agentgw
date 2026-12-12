@@ -269,7 +269,7 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 |---|---|---|
 | 🛑 | `stop` | Stop the current turn (or react with 🛑) |
 | 👋 | `exit` · `bye` | End this thread's agent; your next message resumes it |
-| ✅ | `done` | Mark the thread done and end its agent |
+| ✅ | `done` | Mark the thread done and end its agent. With open work in Linear, the agent checks what is left first (optional) |
 | 🗜️ | `compact` | Compact the context |
 | 🧠 | `model` · `effort` · `mode` | Show or switch the model, effort level or permission mode (`manual`, `plan`, `edit`, `auto`) |
 | 📊 | `context` (`ctx`) · `usage` (`usg`) · `status` | Context usage · subscription usage · version, memory and running sessions |
@@ -293,6 +293,11 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 <summary>Details: exit and done, cd and route, update, new channels, account-change</summary>
 
 - **`exit` and `done`** also close the requests this thread sent to other channels; a line in the thread lists them. While the agent is running, `done` goes to it first: if it had asked you to do something, it takes `done` as "I did it" and carries on.
+- **`done` and Linear (optional):** in a thread whose name starts with a Linear issue ID (`ABC-123 …`), `done` looks the issue up first.
+  - **Still open:** the agent checks what is left. Nothing left: it completes the issue and the thread is done. Something left: it tells you what, and the thread stays open. To end it anyway, do what the last line of that reply says — write `done` again, or "end it anyway".
+  - **Already closed, or no issue:** the thread is done right away.
+  - **Linear can't be read (or takes over 5 seconds):** the thread is done, with a line saying the issue may still be open.
+  - **To turn it on:** put a Linear API key, alone, in a file only you can read, and write the file's full path (no `~`) in the gateway's `.env`: `AGENTGW_LINEAR_KEY_FILE=/path/to/key`. No restart is needed. The agent needs its own access to Linear to complete issues.
 - **`cd` and `route`:** if the folder doesn't exist, buttons offer to create it. A Yes to `route` also moves the session running in this thread. A DM works in the gateway's home folder until `route` gives it one; `route <gateway>` puts it back.
 - **`update`:** `agentgw update` from the gateway's terminal does the same. To try a build without releasing it, run `agentgw update local` in the repository folder after `cargo dist`.
 - **A new channel:** when the bot joins a channel with no machine, it asks the Owner there which machine should handle it, with one button per machine and **Later**. With only the gateway connected, the gateway takes it. A channel an agent creates or joins goes to that agent's machine.

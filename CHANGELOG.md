@@ -8,7 +8,11 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Added
+- `done` can check Linear before it ends a thread. In a thread named after a Linear issue that is still open, the agent looks at what is left: it completes the issue and ends the thread, or tells you what is left and how to end the thread anyway. Set `AGENTGW_LINEAR_KEY_FILE` on the gateway to turn it on.
+
 ### Fixed
+- The line that closes a thread is now in the thread's language when the agent ends its own session.
 - When another request comes into a thread, the plan shown to the thread that asked (the agent's task list, copied into that thread as progress) no longer lists items finished for an earlier request as done. Only the current request's items are shown and counted.
 - The plan in that progress copy no longer disappears after agentgw restarts.
 

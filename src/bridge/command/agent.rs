@@ -201,8 +201,9 @@ impl Bridge {
     /// The agent ends its own session (`end_session`), after the turn it is in. Like `exit`, the
     /// thread stays and the next message resumes it; `done` marks the thread finished.
     pub(in crate::bridge) async fn agent_exit(&mut self, channel: &str, key: &ThreadKey, root_ts: &str, done: bool, ctx: &LogCtx) {
-        // The same words as `done` / `exit`: what happened to the thread, not who did it
-        let line = exit_line(done);
+        // The same words as `done` / `exit`: what happened to the thread, not who did it — in the thread's
+        // language (a tool call names no thread, so the loop could not set it)
+        let line = crate::i18n::with(crate::bridge::thread_lang::current(channel, root_ts), || exit_line(done));
         self.end_agent(channel, key, root_ts, ctx, Some("end_session"), Some(line), done).await;
     }
 

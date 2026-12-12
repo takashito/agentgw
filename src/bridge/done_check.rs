@@ -213,7 +213,16 @@ pub fn thread_issue(entry: &ThreadEntry) -> Option<String> {
         .and_then(leading_issue)
         .or_else(|| asked.and_then(|a| a.issue.clone()))
         .or_else(|| asked.and_then(|a| a.title.as_deref()).and_then(leading_issue))
-        .or_else(|| entry.topic.as_deref().and_then(leading_issue))
+        .or_else(|| entry.topic.as_deref().map(after_mentions).and_then(leading_issue))
+}
+
+/// An opening message without the mentions it starts with (`<@U…> OPS-3 …`).
+fn after_mentions(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while let Some((_, after)) = rest.strip_prefix("<@").and_then(|r| r.split_once('>')) {
+        rest = after.trim_start();
+    }
+    rest
 }
 
 /// The line above a `done` in a thread that carries an issue. Read by the agent, so English only.
@@ -231,8 +240,9 @@ pub fn done_note(issue: &OpenIssue) -> String {
          yourself where you can, do the work that was waiting for it, and go on to (2) once that is finished. \
          (2) Otherwise they want to finish this thread. Is any of its work left: a request not carried out, a \
          question or choice of yours they have not answered (\"done\" does not answer one), a result not checked? \
-         Nothing left: set the issue to its completed state, then call end_session with outcome done; do not ask \
-         first. (If the issue goes on in another thread, leave it open and just end.) \
+         Nothing left: set the issue to its completed state, reply in one line that nothing is left and the issue \
+         is completed, then call end_session with outcome done; do not ask first. (If the issue goes on in another \
+         thread, leave it open, say so, and end.) \
          Something left: do not end the session, and do not start on it now. Reply with what is left, in plain \
          words for someone who does not remember the details: one line per item, with what you need from them. \
          Pass holds_done to that reply: \"did_it\" when any item is something they would go and do (then their \
@@ -255,8 +265,8 @@ pub fn how_to_end_line(holds: Holds) -> String {
             "残したまま終えるときは、もう一度 `done` と書いてください。"
         ),
         Holds::DidIt => crate::t!(
-            "Once you have done that, write `done`. To end this thread anyway, write \"end it anyway\".",
-            "済んだら `done` と書いてください。残したまま終えるときは「このまま終えて」と書いてください。"
+            "When you have done your part, write `done`. To end this thread anyway, write \"end it anyway\".",
+            "頼まれたことが済んだら `done`、残したまま終えるときは「このまま終えて」と書いてください。"
         ),
     }
 }
@@ -269,8 +279,8 @@ fn left_open_line(issue: &str, look: &Look) -> Option<String> {
             "Linear の {issue} は開いたままです({state})。"
         )),
         Look::Unreadable { .. } => Some(crate::t!(
-            "Linear could not be read, so {issue} may still be open.",
-            "Linear を読めなかったので、{issue} は開いたままかもしれません。"
+            "Linear could not be read, so {issue} may still be open. Check it in Linear.",
+            "Linear を読めなかったので、{issue} は開いたままかもしれません。Linear で確かめてください。"
         )),
         _ => None,
     }
@@ -387,8 +397,12 @@ mod tests {
         let titled = |t: &str| thread_issue(&ThreadEntry { title: Some(t.into()), ..Default::default() });
         assert_eq!(titled("WORK-7 the slide").as_deref(), Some("WORK-7"));
         assert_eq!(titled("the slide of WORK-7"), None, "only mentioned");
-        let opened = ThreadEntry { topic: Some("OPS-3 look at this".into()), ..Default::default() };
-        assert_eq!(thread_issue(&opened).as_deref(), Some("OPS-3"));
+        for opening in ["OPS-3 look at this", "<@U1> OPS-3 look at this", "<@U1> <@U2|x>  OPS-3 look"] {
+            let opened = ThreadEntry { topic: Some(opening.into()), ..Default::default() };
+            assert_eq!(thread_issue(&opened).as_deref(), Some("OPS-3"), "{opening}");
+        }
+        let cut = ThreadEntry { topic: Some("<@U1".into()), ..Default::default() };
+        assert_eq!(thread_issue(&cut), None);
         assert_eq!(thread_issue(&ThreadEntry::default()), None);
     }
 

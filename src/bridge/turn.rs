@@ -5870,8 +5870,8 @@ pub(crate) mod tests {
         use crate::bridge::done_check::Holds;
         for (flag, holds, line) in [
             (serde_json::json!("ends"), Holds::Ends, "To end this thread anyway, write `done` again."),
-            (serde_json::json!("did_it"), Holds::DidIt, "Once you have done that, write `done`. To end this thread anyway, write \"end it anyway\"."),
-            (serde_json::json!(true), Holds::DidIt, "Once you have done that"),
+            (serde_json::json!("did_it"), Holds::DidIt, "When you have done your part, write `done`. To end this thread anyway, write \"end it anyway\"."),
+            (serde_json::json!(true), Holds::DidIt, "When you have done your part"),
         ] {
             let (api, dir, tx, mut rx) = harness();
             let args = serde_json::json!({"channel_id": "C1", "text": "The names are not in yet.", "thread_ts": "1.0", "holds_done": flag});
