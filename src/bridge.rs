@@ -429,6 +429,9 @@ pub struct Bridge {
     /// How many agents were live when the cleanup last said it is over the cap with all of them at
     /// work (0 = not over). Said again only when the count changes.
     over_cap_logged: usize,
+    /// Agents whose record was read for the output style they run with: the words compared, and
+    /// whether they matched. Read again when the style changes.
+    style_checked: HashMap<String, (String, bool)>,
     /// What `activity.json` and `plans.json` were last written with, so a tick writes only a change.
     books_saved: (String, String),
 }
@@ -707,6 +710,7 @@ impl Bridge {
             machine_name: config.machine_name,
             activity: config.activity,
             over_cap_logged: 0,
+            style_checked: HashMap::new(),
             books_saved,
         }
     }
@@ -7844,6 +7848,50 @@ mod tests {
         b.threads.set_asked("7.1", "C_ASKED", Some(done));
         let (snaps, _) = b.idle_snapshots(&b.live_windows());
         assert!(snaps.iter().any(|s| s.key == keys[8] && s.eligible));
+    }
+
+    /// **An agent running without the current output style is restarted when free**, one per round,
+    /// so its next message wakes it with the style. One at work, one that spoke a minute ago, one
+    /// already on the style and one whose record can't be read stay.
+    #[tokio::test]
+    async fn a_free_agent_without_the_style_is_taken_down_to_take_it() {
+        let (d, _slack, agent, _clock) = flow_deps("restyle");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let keys = seated(&mut b, &agent, 2);
+        let now = b.deps.clock.now_ms();
+        b.activity.lock().unwrap().turn_start(&keys[0], now); // at work
+        b.activity.lock().unwrap().turn_end(&keys[1], now); // free, quiet for 5 minutes
+        let style = Some("Answer first.".to_string());
+
+        // The record can't be read: left alone
+        b.restyle_idle_worker(&b.live_windows(), style.clone()).await;
+        assert!(agent_alive(&agent, 0) && agent_alive(&agent, 1));
+        // Already on the style: left alone
+        *agent.style_in_use.lock().unwrap() = Some(Some("Answer first.".into()));
+        b.restyle_idle_worker(&b.live_windows(), style.clone()).await;
+        assert!(agent_alive(&agent, 1));
+        // No style configured: nothing to do
+        b.style_checked.clear();
+        *agent.style_in_use.lock().unwrap() = Some(None);
+        b.restyle_idle_worker(&b.live_windows(), None).await;
+        assert!(agent_alive(&agent, 1));
+        // Spoke a minute ago: not yet
+        *agent.last_activity.lock().unwrap() = Some(now - 60_000);
+        b.restyle_idle_worker(&b.live_windows(), style.clone()).await;
+        assert!(agent_alive(&agent, 1));
+        // Free, quiet, without the style: taken down; the one at work stays. The thread is kept for --resume
+        *agent.last_activity.lock().unwrap() = Some(now - 6 * 60_000);
+        b.restyle_idle_worker(&b.live_windows(), style.clone()).await;
+        // The kill runs in its own task
+        for _ in 0..50 {
+            if !agent_alive(&agent, 1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(agent_alive(&agent, 0), "an agent at work was taken down");
+        assert!(!agent_alive(&agent, 1), "the free agent without the style was kept");
+        assert!(b.threads.entries.get("1782000000.000101").and_then(|e| e.agent_id.as_ref()).is_some());
     }
 
     /// **Every agent at work: run over the cap** rather than take one down, and say so once.

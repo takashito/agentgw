@@ -1981,6 +1981,10 @@ impl crate::agent::Agent for Claude {
         Transcript::locate(remembered, session_id).map(|t| t.model_id(256 * 1024))
     }
 
+    fn output_style_in_use(&self, remembered: Option<&str>, session_id: &str) -> Option<Option<String>> {
+        Transcript::locate(remembered, session_id)?.output_style().ok()
+    }
+
     fn session_limit_error(
         &self,
         remembered: Option<&str>,
@@ -2291,6 +2295,26 @@ impl Transcript {
                 .ok()
                 .map(|t| t.timestamp_millis() as u64)
         })
+    }
+
+    /// The words of the output style the conversation last ran with. Claude Code records the style
+    /// once when a session starts or is resumed, so it may sit anywhere in a long record: the whole
+    /// file is read, line by line, looking only at lines that name it.
+    pub fn output_style(&self) -> std::io::Result<Option<String>> {
+        use std::io::BufRead;
+        let mut last = None;
+        for line in std::io::BufReader::new(std::fs::File::open(&self.path)?).split(b'\n') {
+            let line = line?;
+            if !line.windows(26).any(|w| w == b"output_style_instructions\"") {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_slice::<serde_json::Value>(&line) else { continue };
+            let a = &entry["attachment"];
+            if a["type"] == "output_style_instructions" {
+                last = a["style"]["prompt"].as_str().map(|p| p.trim().to_string());
+            }
+        }
+        Ok(last)
     }
 
     /// The **last** model id named in the final `n` bytes. `Ok(None)` = readable but no id.
@@ -2687,6 +2711,23 @@ impl HookIntake {
 
 #[cfg(test)]
 mod tests {
+    /// The style a conversation last ran with is read from anywhere in its record; a later
+    /// resume with another style wins, and a record with none says none.
+    #[test]
+    fn the_output_style_in_use_is_the_last_one_recorded() {
+        let dir = std::env::temp_dir().join(format!("agentgw-style-rec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("s.jsonl");
+        let style = |p: &str| format!(r#"{{"type":"attachment","attachment":{{"type":"output_style_instructions","style":{{"name":"agentgw-style:owner-plain","prompt":"{p}"}}}}}}"#);
+        let user = r#"{"type":"user","message":{"content":"output_style_instructions is a word"}}"#;
+        std::fs::write(&f, format!("{user}\n")).unwrap();
+        let t = Transcript::at(f.to_string_lossy().into_owned());
+        assert_eq!(t.output_style().unwrap(), None);
+        std::fs::write(&f, format!("{}\n{user}\n{}\n{user}\n", style("Old."), style("Answer first.\\n"))).unwrap();
+        assert_eq!(t.output_style().unwrap().as_deref(), Some("Answer first."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use crate::agent::Agent;
     use crate::agent::SessionId;

@@ -46,6 +46,9 @@ pub const POOL_SWEEP_INTERVAL_MS: u64 = 5_000;
 /// How often to check for cold agents to tear down (same value as `WORKER_CLEANUP_MS`).
 pub const CLEANUP_INTERVAL_MS: u64 = 60_000;
 
+/// How long a free agent must have been quiet before it is restarted to take a new output style.
+pub const RESTYLE_QUIET_MS: u64 = 5 * 60_000;
+
 /// Warm-up markers for one agent. Updated on every hook.
 #[derive(Clone, Default, Debug)]
 pub struct Hooked {
@@ -1229,6 +1232,49 @@ impl Bridge {
         self.notice_lost_agents(&live);
         self.reap_stray_windows().await;
         self.evict_idle_worker(&live).await;
+        self.restyle_idle_worker(&live, crate::output_style::current_words()).await;
+    }
+
+    /// Takes down one free agent that runs without the output style agents are started with now (or
+    /// with an older one), so its next message wakes it with `--resume` and the style. Claude Code
+    /// reads a style only when it starts; without this, a conversation started before the style came
+    /// (or changed) would keep running without it for as long as it is spoken to.
+    ///
+    /// **Only one that is free** by the same test as the cleanup (not in a turn, owing nothing,
+    /// not waiting for a person or an answer) and has been quiet for [`RESTYLE_QUIET_MS`]: someone
+    /// speaking to it right now would wait for it to start again. Nothing is posted: from the
+    /// thread's view nothing happened. An agent whose record can't be read is left alone.
+    pub(super) async fn restyle_idle_worker(&mut self, live: &HashMap<String, String>, style: Option<String>) {
+        let Some(now) = style else { return };
+        let (snaps, sid_of) = self.idle_snapshots(live);
+        self.style_checked.retain(|sid, _| live.contains_key(sid));
+        for s in snaps.into_iter().filter(|s| s.eligible && s.idle_ms >= RESTYLE_QUIET_MS) {
+            let Some(sid) = sid_of.get(&s.key).cloned() else { continue };
+            let fresh = match self.style_checked.get(&sid) {
+                Some((words, ok)) if *words == now => *ok,
+                _ => {
+                    let path = self.workers.warm(&sid).and_then(|h| h.transcript_path.clone());
+                    let Some(in_use) = self.deps.agent.output_style_in_use(path.as_deref(), &sid) else { continue };
+                    let ok = in_use.as_deref() == Some(now.as_str());
+                    self.style_checked.insert(sid.clone(), (now.clone(), ok));
+                    ok
+                }
+            };
+            if fresh {
+                continue;
+            }
+            LogCtx { session_id: Some(sid.clone()), thread_key: Some(s.key.clone()) }.info(
+                "bridge",
+                &format!(
+                    "output style: worker key={} session={sid} runs without the current style — \
+                     taken down while free, so its next message wakes it with the style",
+                    s.key
+                ),
+            );
+            self.style_checked.remove(&sid);
+            self.terminate_cold(&s.key, Some(&sid)).await;
+            return;
+        }
     }
 
     /// Notices an agent that **died at work** — its window gone while it was in a turn, or while

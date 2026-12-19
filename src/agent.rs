@@ -906,6 +906,9 @@ pub trait Agent: Send + Sync + 'static {
     /// A conversation's whole record, to carry to another machine. `None` if there is none to read.
     fn read_session(&self, session_id: &str) -> Option<String>;
     fn last_activity_ms(&self, remembered: Option<&str>, session_id: &str) -> Option<u64>;
+    /// The words of the output style this conversation last ran with, from its own record.
+    /// `None` = the record can't be read; `Some(None)` = it ran with no style.
+    fn output_style_in_use(&self, remembered: Option<&str>, session_id: &str) -> Option<Option<String>>;
     fn current_model(
         &self,
         remembered: Option<&str>,
@@ -1051,6 +1054,8 @@ pub mod fake {
         pub removed_worktrees: Mutex<Vec<String>>,
         /// What `last_activity_ms` answers for every session (when its record was last written).
         pub last_activity: Mutex<Option<u64>>,
+        /// What `output_style_in_use` answers (default: the record can't be read).
+        pub style_in_use: Mutex<Option<Option<String>>>,
         /// What `usage_rows` answers (the rows `/usage` showed). Unset means unreadable.
         pub usage: Mutex<Option<Vec<UsageRow>>>,
         /// When set, the terminal multiplexer is not answering: the window list comes back empty
@@ -1262,6 +1267,9 @@ pub mod fake {
         }
         fn last_activity_ms(&self, _r: Option<&str>, _s: &str) -> Option<u64> {
             *self.last_activity.lock().unwrap()
+        }
+        fn output_style_in_use(&self, _r: Option<&str>, _s: &str) -> Option<Option<String>> {
+            self.style_in_use.lock().unwrap().clone()
         }
         fn current_model(
             &self,

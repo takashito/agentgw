@@ -67,6 +67,19 @@ pub fn for_spawn() -> Option<String> {
     dir.join(STYLE).is_file().then(|| dir.join(DIR).to_string_lossy().into_owned())
 }
 
+/// The words of the style agents are started with now (its body, without the front matter), to
+/// tell an agent still running on an older one (or none). `None` = no style.
+pub fn current_words() -> Option<String> {
+    let text = std::fs::read_to_string(StateDir::resolve().join(STYLE)).ok()?;
+    Some(body(&text).to_string())
+}
+
+/// A style's body: what Claude Code sends the model, and records as the style's `prompt`.
+pub fn body(text: &str) -> &str {
+    let rest = text.strip_prefix("---\n").and_then(|r| r.split_once("\n---\n").map(|(_, b)| b));
+    rest.unwrap_or(text).trim()
+}
+
 /// The style with `force-for-plugin: true` in its front matter: without it a plugin's style is only
 /// one more choice in the menu.
 fn applied_by_itself(text: &str) -> String {
@@ -80,6 +93,13 @@ fn applied_by_itself(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_body_is_what_follows_the_front_matter() {
+        assert_eq!(body("---\nname: a\n---\nAnswer first.\n"), "Answer first.");
+        assert_eq!(body("Answer first.\n"), "Answer first.");
+        assert_eq!(body(&applied_by_itself("No front matter.")), "No front matter.");
+    }
 
     fn tmp(name: &str) -> StateDir {
         let d = std::env::temp_dir().join(format!("agentgw-os-{}-{name}", std::process::id()));
