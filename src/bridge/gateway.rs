@@ -10158,10 +10158,8 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(dir.join(crate::system_prompt::FILE)).unwrap(), "new rules");
         // The output style goes the same way, on its own
-        let style = dir.join("style.md");
-        std::fs::write(&style, "Answer first.").unwrap();
-        let env = std::fs::read_to_string(dir.join(".env")).unwrap();
-        std::fs::write(dir.join(".env"), format!("{env}{}={}\n", crate::output_style::SOURCE_KEY, style.display())).unwrap();
+        // It is the file beside the rules, with no setting of its own
+        std::fs::write(dir.join(crate::output_style::SOURCE_NAME), "Answer first.").unwrap();
         fleet.send_texts_if_changed();
         fleet.send_texts_if_changed();
         for frames in [&mut to_a, &mut to_b] {

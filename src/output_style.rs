@@ -10,16 +10,18 @@
 //! `outputStyle` in the user's or a folder's settings. So a new machine or folder needs nothing
 //! installed, and a `claude` a person starts is left alone.
 //!
-//! **One copy, kept by the gateway**, the same way as the system prompt text: `AGENTGW_OUTPUT_STYLE_FILE`
-//! in the gateway's `.env` names the file, each machine gets its text at the handshake and after an
-//! edit. Claude Code reads a style when it starts, so an agent already running takes it the next time
+//! **One copy, kept by the gateway**, the same way as the system prompt text: the file
+//! `output-style.md` beside the gateway's rules file (`AGENTGW_SYSTEM_PROMPT_FILE`) — no setting of its
+//! own. Each machine gets its text at the handshake and after an edit. Claude Code reads a style when it starts, so an agent already running takes it the next time
 //! it is started or woken. No source (or an empty one) = agents run without it.
 
 use crate::log::LogCtx;
 use crate::state_dir::StateDir;
 
-/// The `.env` key on the gateway (or a Bridge that runs alone) naming the source file.
-pub const SOURCE_KEY: &str = "AGENTGW_OUTPUT_STYLE_FILE";
+/// Which source this is, for [`crate::system_prompt::read_or_log`] (not a setting: there is none).
+pub const SOURCE_KEY: &str = "output style";
+/// The source's file name, in the same folder as the rules file.
+pub const SOURCE_NAME: &str = "output-style.md";
 
 /// The plugin folder in the state directory.
 const DIR: &str = "output-style";
@@ -89,10 +91,10 @@ mod tests {
     #[test]
     fn the_source_becomes_a_plugin_whose_style_applies_by_itself() {
         let dir = tmp("source");
-        let src = dir.join("style.md");
+        let src = dir.join(SOURCE_NAME);
         let text = "---\nname: plain\nkeep-coding-instructions: true\n---\nAnswer first.\n";
         std::fs::write(&src, text).unwrap();
-        std::fs::write(dir.join(".env"), format!("{SOURCE_KEY}={}\n", src.display())).unwrap();
+        std::fs::write(dir.join(".env"), format!("{}={}\n", crate::system_prompt::SOURCE_KEY, dir.join("rules.md").display())).unwrap();
         assert_eq!(load_source(&dir).as_deref(), Some(text), "machines get the source as it is");
         assert_eq!(
             std::fs::read_to_string(dir.join(STYLE)).unwrap(),

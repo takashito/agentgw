@@ -41,14 +41,26 @@ pub(crate) fn read_or_log(dir: &StateDir, key: &str, what: &str) -> Option<Strin
 /// Read the source `key` names in `.env` without keeping or logging anything. `Ok(None)` = no source set;
 /// `Err` names the path that could not be read.
 fn read_source(dir: &StateDir, key: &str) -> Result<Option<String>, (String, std::io::Error)> {
-    let source = dir
-        .load_env()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.trim().to_string())
-        .filter(|v| !v.is_empty());
-    match source {
+    let named = |k: &str| {
+        dir.load_env()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    // The output style has no setting of its own: it is the file `output-style.md` beside the rules
+    // (in the same repository), so the two are found together and nothing more is set by hand.
+    // That file missing is "no style", not an error
+    if key == crate::output_style::SOURCE_KEY {
+        let Some(rules) = named(SOURCE_KEY) else { return Ok(None) };
+        let path = std::path::Path::new(&rules).with_file_name(crate::output_style::SOURCE_NAME);
+        if !path.exists() {
+            return Ok(None);
+        }
+        return read_capped(&path).map(Some).map_err(|e| (path.display().to_string(), e));
+    }
+    match named(key) {
         None => Ok(None),
         Some(path) => read_capped(std::path::Path::new(&path)).map(Some).map_err(|e| (path, e)),
     }
