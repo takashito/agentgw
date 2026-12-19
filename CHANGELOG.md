@@ -8,13 +8,20 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+## [0.84.0] - 2026-12-20
+
 ### Added
-- `done` can check Linear before it ends a thread. In a thread named after a Linear issue that is still open, the agent looks at what is left: it completes the issue and ends the thread, or tells you what is left and how to end the thread anyway. Set `AGENTGW_LINEAR_KEY_FILE` on the gateway to turn it on.
+- You can set one output style for Claude Code on every machine. Put a file named `output-style.md` in the same folder as the gateway's system prompt file. New sessions use it at once. A running session restarts with it after it has been idle for 5 minutes.
+- When you type `done` in a thread whose title starts with a Linear issue ID, agentgw checks the issue first. If the issue is still open, Claude tells you what is left instead of closing the thread. To turn this on, set `AGENTGW_LINEAR_KEY_FILE` on the gateway.
+- When Claude Code asks you to pick from a list (for example, which account to use), Slack now shows each choice as a button. Before, it showed only Allow and Deny.
 
 ### Fixed
-- The line that closes a thread is now in the thread's language when the agent ends its own session.
-- When another request comes into a thread, the plan shown to the thread that asked (the agent's task list, copied into that thread as progress) no longer lists items finished for an earlier request as done. Only the current request's items are shown and counted.
-- The plan in that progress copy no longer disappears after agentgw restarts.
+- When Claude closes a thread by itself, its closing message is now in the thread's language.
+- When Claude reports progress to another thread, its task list now shows only the tasks for the current request. Before, it also showed finished tasks from earlier requests.
+- That task list is no longer lost when agentgw restarts.
+- agentgw now tells you about a usage limit only when the limit stops a channel, and names that channel.
+- agentgw now checks usage limits 1 minute after it starts. Before, it waited 1 hour.
+- When Claude is stopped, its permission messages in Slack are now closed. Before, their buttons stayed and did nothing.
 
 ## [0.83.1] - 2026-12-11
 
