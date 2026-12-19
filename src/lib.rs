@@ -14,6 +14,7 @@ pub mod clock;
 pub mod files;
 pub mod log;
 pub mod state_dir;
+pub mod output_style;
 pub mod system_prompt;
 pub mod service;
 pub mod schedule;

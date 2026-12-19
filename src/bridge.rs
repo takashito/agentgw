@@ -1524,6 +1524,7 @@ impl Bridge {
                 // The gateway (or a Bridge on its own) reads the text for its agents' system prompt
                 // itself; machines take it from the handshake below
                 crate::system_prompt::load_source(&dir);
+                crate::output_style::load_source(&dir);
                 (bot_token.clone(), None, None, None)
             }
             machine::Mode::Relay {
@@ -1540,9 +1541,10 @@ impl Bridge {
                 // Nothing can be written to Slack until the first Ready. **Wait**
                 let (token, home, gateway) = loop {
                     match rx.recv().await {
-                        Some(machine::FromRelay::Ready { bot_token, home, gateway, quiet_updates, owner, system_prompt }) => {
+                        Some(machine::FromRelay::Ready { bot_token, home, gateway, quiet_updates, owner, system_prompt, output_style }) => {
                             set_quiet_updates(quiet_updates);
                             crate::system_prompt::adopt(&dir, system_prompt);
+                            crate::output_style::adopt(&dir, output_style);
                             // Before the Bridge is built, so it starts with the gateway's Owner
                             adopt_owner(&dir, owner);
                             break (bot_token, home, gateway);
@@ -1657,6 +1659,7 @@ impl Bridge {
                 presence: tokio::sync::Mutex::new(crate::bridge::gateway::Presence::starting_at(crate::clock::now_ms())),
                 owner_sent: Default::default(),
                 prompt_watch: Default::default(),
+                style_watch: Default::default(),
                 bot_user_id: Default::default(),
                 msg_tx: msg_tx.clone(),
                 click_tx: click_tx.clone(),
@@ -2578,9 +2581,10 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
         }
         // Comes with every handshake. Apply the home Relay holds to our current value
         // (a machine that missed a `set-home` catches up on reconnect)
-        machine::FromRelay::Ready { home, quiet_updates, owner, system_prompt, .. } => {
+        machine::FromRelay::Ready { home, quiet_updates, owner, system_prompt, output_style, .. } => {
             set_quiet_updates(quiet_updates);
             crate::system_prompt::adopt(dir, system_prompt);
+            crate::output_style::adopt(dir, output_style);
             if adopt_owner(dir, owner) | adopt_home(dir, home) {
                 let _ = reload.send(()).await;
             }
@@ -2594,6 +2598,7 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
         // Owner changes (`channel` is empty then). A machine never decides one itself
         // The gateway's text changed while we stayed linked: agents started from now on take it
         machine::FromRelay::SystemPrompt { text } => crate::system_prompt::adopt(dir, text),
+        machine::FromRelay::OutputStyle { text } => crate::output_style::adopt(dir, text),
         machine::FromRelay::Linked { owner_user_id, .. } => {
             if adopt_owner(dir, Some(owner_user_id)) {
                 let _ = reload.send(()).await;

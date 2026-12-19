@@ -111,12 +111,20 @@ pub mod link {
             /// the same words. Missing = the gateway has none: the machine drops its copy too.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             system_prompt: Option<String>,
+            /// The output style every agent runs with (`output_style`), handed over the same way.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            output_style: Option<String>,
         },
         /// The gateway's source for the system prompt text changed while machines stayed connected:
         /// the new text (missing = there is none now, and the machine drops its copy). Agents started
         /// after this take it; running ones keep what they started with. A machine too old to know
         /// this frame drops it and catches up at its next handshake (`Ready`).
         SystemPrompt {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            text: Option<String>,
+        },
+        /// The same for the output style: its source changed while machines stayed connected.
+        OutputStyle {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             text: Option<String>,
         },
@@ -801,6 +809,7 @@ pub mod link {
                     quiet_updates: true,
                     owner: Some("U_OWNER".into()),
                     system_prompt: Some("# rules".into()),
+                    output_style: Some("# style".into()),
                 },
                 LinkFrame::Ready {
                     bot_token: "xoxb-1".into(),
@@ -809,6 +818,7 @@ pub mod link {
                     quiet_updates: false,
                     owner: None,
                     system_prompt: None,
+                    output_style: None,
                 },
                 LinkFrame::Event {
                     name: "message".into(),
@@ -900,6 +910,7 @@ pub mod link {
                 quiet_updates: false,
                 owner: None,
                 system_prompt: None,
+                output_style: None,
             };
             assert_eq!(encode(&f), r#"{"t":"ready","bot_token":"xoxb-1"}"#);
         }
@@ -2999,6 +3010,8 @@ pub struct Fleet {
     pub owner_sent: std::sync::Mutex<Option<String>>,
     /// Looks at the system prompt source for edits (`watch_presence` hands a change to all).
     pub prompt_watch: std::sync::Mutex<crate::system_prompt::SourceWatch>,
+    /// The same for the output style's source.
+    pub style_watch: std::sync::Mutex<crate::system_prompt::SourceWatch>,
     /// Our own Slack user id (for detecting `@mention`). Filled after auth.test.
     pub bot_user_id: AsyncMutex<Option<String>>,
     /// Local delivery. Flows into **the same two channels as direct mode**.
@@ -3659,6 +3672,7 @@ impl Fleet {
             quiet_updates: crate::bridge::quiet_updates(),
             owner: self.owner(),
             system_prompt: crate::system_prompt::load_source(&self.dir),
+            output_style: crate::output_style::load_source(&self.dir),
         });
         // Posts that waited the few seconds it was away
         self.hand_waiting(bridge_id);
@@ -3739,7 +3753,7 @@ impl Fleet {
             n += 1;
             if n % 5 == 0 {
                 self.send_owner_if_changed();
-                self.send_system_prompt_if_changed();
+                self.send_texts_if_changed();
             }
             if n % 30 == 0 && now_ms().saturating_sub(born) >= away::STARTUP_GRACE_MS {
                 self.tell_long_away(now_ms()).await;
@@ -3765,20 +3779,26 @@ impl Fleet {
         }
     }
 
-    /// The system prompt source was edited: keep the new text as our own copy and hand it to every
-    /// connected machine, so agents started from now on read it. A machine that connects later gets it
-    /// in its `Ready`.
-    fn send_system_prompt_if_changed(&self) {
-        let changed = self.prompt_watch.lock().unwrap_or_else(|e| e.into_inner()).look(&self.dir);
-        let Some(text) = changed else { return };
-        let bytes = text.as_ref().map_or(0, |t| t.len());
-        crate::system_prompt::adopt(&self.dir, text.clone());
-        let frame = link::LinkFrame::SystemPrompt { text };
+    /// The system prompt or output style source was edited: keep the new text as our own copy and hand
+    /// it to every connected machine, so agents started from now on read it. A machine that connects
+    /// later gets it in its `Ready`.
+    fn send_texts_if_changed(&self) {
+        let look = |watch: &std::sync::Mutex<crate::system_prompt::SourceWatch>, key: &str| {
+            watch.lock().unwrap_or_else(|e| e.into_inner()).look(&self.dir, key)
+        };
+        if let Some(text) = look(&self.prompt_watch, crate::system_prompt::SOURCE_KEY) {
+            crate::system_prompt::adopt(&self.dir, text.clone());
+            self.send_text("system prompt", link::LinkFrame::SystemPrompt { text });
+        }
+        if let Some(text) = look(&self.style_watch, crate::output_style::SOURCE_KEY) {
+            crate::output_style::adopt(&self.dir, text.clone());
+            self.send_text("output style", link::LinkFrame::OutputStyle { text });
+        }
+    }
+
+    fn send_text(&self, what: &str, frame: link::LinkFrame) {
         let to: Vec<String> = self.links.connected().into_iter().filter(|m| self.links.send_to(m, &frame)).collect();
-        rlog(
-            "info",
-            &format!("system prompt changed ({bytes} bytes) — sent to {}", if to.is_empty() { "no machine".to_string() } else { to.join(", ") }),
-        );
+        rlog("info", &format!("{what} changed — sent to {}", if to.is_empty() { "no machine".to_string() } else { to.join(", ") }));
     }
 
     /// Take one raw Slack event. **Only the gateway goes through here.**
@@ -9623,6 +9643,7 @@ mod tests {
             quiet_updates: crate::bridge::quiet_updates(),
             owner: None,
             system_prompt: None,
+            output_style: None,
         }
     }
 
@@ -10123,19 +10144,31 @@ mod tests {
         let (b, mut to_b) = conn();
         fleet.links.register("pve", a);
         fleet.links.register("nucbox", b);
-        fleet.send_system_prompt_if_changed();
-        fleet.send_system_prompt_if_changed();
+        fleet.send_texts_if_changed();
+        fleet.send_texts_if_changed();
         assert!(to_a.try_recv().is_err(), "unchanged: nothing sent");
         std::fs::write(&src, "new rules").unwrap();
-        fleet.send_system_prompt_if_changed();
-        fleet.send_system_prompt_if_changed();
-        fleet.send_system_prompt_if_changed();
+        fleet.send_texts_if_changed();
+        fleet.send_texts_if_changed();
+        fleet.send_texts_if_changed();
         for frames in [&mut to_a, &mut to_b] {
             let sent: Vec<String> = std::iter::from_fn(|| frames.try_recv().ok()).collect();
             assert_eq!(sent.len(), 1, "{sent:?}");
             assert_eq!(link::decode(&sent[0]), Some(link::LinkFrame::SystemPrompt { text: Some("new rules".into()) }));
         }
         assert_eq!(std::fs::read_to_string(dir.join(crate::system_prompt::FILE)).unwrap(), "new rules");
+        // The output style goes the same way, on its own
+        let style = dir.join("style.md");
+        std::fs::write(&style, "Answer first.").unwrap();
+        let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+        std::fs::write(dir.join(".env"), format!("{env}{}={}\n", crate::output_style::SOURCE_KEY, style.display())).unwrap();
+        fleet.send_texts_if_changed();
+        fleet.send_texts_if_changed();
+        for frames in [&mut to_a, &mut to_b] {
+            let sent: Vec<String> = std::iter::from_fn(|| frames.try_recv().ok()).collect();
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(link::decode(&sent[0]), Some(link::LinkFrame::OutputStyle { text: Some("Answer first.".into()) }));
+        }
     }
 
     #[tokio::test]
@@ -10318,6 +10351,7 @@ mod tests {
             presence: Default::default(),
             owner_sent: Default::default(),
             prompt_watch: Default::default(),
+            style_watch: Default::default(),
             bot_user_id: Default::default(),
             msg_tx,
             click_tx,
@@ -13224,6 +13258,7 @@ mod ask_tests {
             presence: Default::default(),
             owner_sent: Default::default(),
             prompt_watch: Default::default(),
+            style_watch: Default::default(),
             bot_user_id: Default::default(),
             msg_tx,
             click_tx: tokio::sync::mpsc::channel(4).0,

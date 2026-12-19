@@ -25,28 +25,27 @@ const MAX_BYTES: u64 = 64 * 1024;
 /// text for the machines. `None` (no source set, or it can't be read) removes the copy, so nothing
 /// stale is handed on.
 pub fn load_source(dir: &StateDir) -> Option<String> {
-    let text = match read_source(dir) {
-        Ok(text) => text,
-        Err((path, e)) => {
-            LogCtx::default().error(
-                "bridge",
-                &format!("system prompt: cannot read {path} ({e}) — agents start without it"),
-            );
-            None
-        }
-    };
+    let text = read_or_log(dir, SOURCE_KEY, "system prompt");
     adopt(dir, text.clone());
     text
 }
 
-/// Read the source named in `.env` without keeping or logging anything. `Ok(None)` = no source set;
+/// The text of the source `key` names in `.env`. One that cannot be read is logged as `what`, and is none.
+pub(crate) fn read_or_log(dir: &StateDir, key: &str, what: &str) -> Option<String> {
+    read_source(dir, key).unwrap_or_else(|(path, e)| {
+        LogCtx::default().error("bridge", &format!("{what}: cannot read {path} ({e}) — agents start without it"));
+        None
+    })
+}
+
+/// Read the source `key` names in `.env` without keeping or logging anything. `Ok(None)` = no source set;
 /// `Err` names the path that could not be read.
-fn read_source(dir: &StateDir) -> Result<Option<String>, (String, std::io::Error)> {
+fn read_source(dir: &StateDir, key: &str) -> Result<Option<String>, (String, std::io::Error)> {
     let source = dir
         .load_env()
         .unwrap_or_default()
         .into_iter()
-        .find(|(k, _)| k == SOURCE_KEY)
+        .find(|(k, _)| k == key)
         .map(|(_, v)| v.trim().to_string())
         .filter(|v| !v.is_empty());
     match source {
@@ -71,10 +70,10 @@ pub struct SourceWatch {
 }
 
 impl SourceWatch {
-    /// Look at the source now. `Some(text)` = it changed: keep it and hand it to the machines.
-    pub fn look(&mut self, dir: &StateDir) -> Option<Option<String>> {
+    /// Look at the source `key` names now. `Some(text)` = it changed: keep it and hand it to the machines.
+    pub fn look(&mut self, dir: &StateDir, key: &str) -> Option<Option<String>> {
         // An unreadable source reads as none, the same as at a handshake
-        self.see(read_source(dir).unwrap_or(None))
+        self.see(read_source(dir, key).unwrap_or(None))
     }
 
     fn see(&mut self, now: Option<String>) -> Option<Option<String>> {
@@ -209,10 +208,10 @@ mod tests {
         std::fs::write(&src, "one").unwrap();
         std::fs::write(dir.join(".env"), format!("{SOURCE_KEY}={}\n", src.display())).unwrap();
         let mut w = SourceWatch::default();
-        assert_eq!(w.look(&dir), None);
+        assert_eq!(w.look(&dir, SOURCE_KEY), None);
         std::fs::write(&src, "two").unwrap();
-        assert_eq!(w.look(&dir), None);
-        assert_eq!(w.look(&dir), Some(Some("two".into())));
+        assert_eq!(w.look(&dir, SOURCE_KEY), None);
+        assert_eq!(w.look(&dir, SOURCE_KEY), Some(Some("two".into())));
         assert!(!dir.join(FILE).exists(), "looking keeps nothing; the caller adopts");
     }
 }

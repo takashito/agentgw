@@ -115,9 +115,13 @@ pub enum FromRelay {
         owner: Option<String>,
         /// The text for the end of every agent's system prompt (`None` = the gateway has none).
         system_prompt: Option<String>,
+        /// The output style every agent runs with (`None` = the gateway has none).
+        output_style: Option<String>,
     },
     /// The gateway's system prompt text changed while this machine stayed connected (`None` = none now).
     SystemPrompt { text: Option<String> },
+    /// The same for the output style.
+    OutputStyle { text: Option<String> },
     /// One Slack event.
     Event {
         name: String,
@@ -377,6 +381,7 @@ impl FromRelay {
                 quiet_updates,
                 owner,
                 system_prompt,
+                output_style,
             } => FromRelay::Ready {
                 bot_token,
                 home,
@@ -384,8 +389,10 @@ impl FromRelay {
                 quiet_updates,
                 owner,
                 system_prompt,
+                output_style,
             },
             F::SystemPrompt { text } => FromRelay::SystemPrompt { text },
+            F::OutputStyle { text } => FromRelay::OutputStyle { text },
             F::Event { name, event } => FromRelay::Event { name, event },
             F::Action { action, body } => FromRelay::Action { action, body },
             F::Linked {
