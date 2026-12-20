@@ -25,6 +25,7 @@ pub mod done_check;
 pub mod owner_todos;
 pub mod accounts;
 pub mod limits;
+pub mod check_run;
 
 use crate::agent::claude::HookIntake;
 use crate::agent::claude::Claude;
@@ -868,6 +869,8 @@ impl Bridge {
             );
             return;
         }
+        // Check programs running here stop with this process (the next one checks again)
+        crate::bridge::check_run::stop_all();
         self.restarting = true;
         machine::LEAVING.store(true, std::sync::atomic::Ordering::SeqCst);
         ctx.info(
@@ -1085,6 +1088,7 @@ impl Bridge {
     /// signal-hook's registry allows several receivers per signal, so it coexists with this arm.
     async fn shutdown(&mut self, reason: &str) -> ! {
         machine::LEAVING.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::bridge::check_run::stop_all();
         let ctx = LogCtx::default();
         ctx.info(
             "bridge",
@@ -1975,6 +1979,8 @@ impl Bridge {
             && let Some(up) = &b.ask_gateway
         {
             report_folders(&b.deps.dir, up, &Host::name().await, Some(&link_address));
+            // It runs scheduled tasks' check programs (after its version, which clears what it said before)
+            let _ = up.send(crate::bridge::gateway::link::LinkFrame::ChecksCapable {});
         }
         // The issue a thread carries, looked at when a person writes `done`: a machine asks its gateway
         b.issues = match (up_is_linked, gateway_ask.clone()) {
@@ -2600,6 +2606,8 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
             }
             // The gateway may have restarted without our folders; say where we work
             report_folders(dir, up, machine, Some(gateway_url));
+            // It runs scheduled tasks' check programs (after its version, which clears what it said before)
+            let _ = up.send(crate::bridge::gateway::link::LinkFrame::ChecksCapable {});
             // **The first one at start-up doesn't come through here** (the wait loop before construction eats it). Only
             // reconnects get here, so post online each time
             let _ = relink.send(()).await;
@@ -2767,6 +2775,15 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
             };
             let _ = up.send(crate::bridge::gateway::link::LinkFrame::ActivityRead { req_id, activity });
         }
+        // A scheduled task's check program: run apart, so a slow program holds up nothing else
+        machine::FromRelay::RunCheck { req_id, folder, command, timeout_seconds } => {
+            let up = up.clone();
+            tokio::spawn(async move {
+                let raw = crate::bridge::check_run::run(&folder, &command, timeout_seconds).await;
+                let activity = serde_json::to_value(&raw).unwrap_or_default();
+                let _ = up.send(crate::bridge::gateway::link::LinkFrame::ActivityRead { req_id, activity });
+            });
+        }
         // The list of which account each channel uses: the gateway asks what runs here
         machine::FromRelay::ReadLive { req_id } => {
             let activity = live_here(dir, agent.as_ref());
@@ -2820,6 +2837,7 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
                 };
                 if here {
                     let _ = up.send(version_frame());
+                    let _ = up.send(crate::bridge::gateway::link::LinkFrame::ChecksCapable {});
                     return;
                 }
                 let tag = crate::setup::update::tag_of(&version);
@@ -2872,6 +2890,7 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
                     // Already on it: say so, and the gateway counts it done
                     Ok(None) => {
                         let _ = up.send(version_frame());
+                        let _ = up.send(crate::bridge::gateway::link::LinkFrame::ChecksCapable {});
                     }
                     Err((build, why)) => {
                         LogCtx::default().error("bridge", &format!("update to {build} failed: {why}"));

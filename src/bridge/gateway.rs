@@ -394,6 +394,13 @@ pub mod link {
         /// (see `accounts::live_counts`). A machine too old to know it drops it, and the gateway
         /// counts it as not saying.
         ReadLive { req_id: String },
+        /// gateway → machine: run a scheduled task's check program in `folder` (empty = the home folder)
+        /// and say how it ended. Answered with [`LinkFrame::ActivityRead`] (a [`crate::schedule_check::RawRun`]).
+        /// Only sent to a machine that said [`LinkFrame::ChecksCapable`].
+        RunCheck { req_id: String, folder: String, command: Vec<String>, timeout_seconds: u64 },
+        /// machine → gateway, after [`LinkFrame::MachineVersion`]: it runs check programs ([`LinkFrame::RunCheck`]).
+        /// An older gateway does not know the frame and drops it.
+        ChecksCapable {},
         /// machine → gateway: one scheduled run reached its agent (`started`, with the Claude Code
         /// session it is in) or was replaced by a newer run of its task waiting in the same thread.
         ScheduleEvent { run_id: String, event: String, #[serde(default, skip_serializing_if = "String::is_empty")] session_id: String },
@@ -4795,6 +4802,7 @@ impl Fleet {
                 self.assign_project(&channel, &thread_ts, &machine, path, thread_only, false)
                     .await
             }
+            link::LinkFrame::ChecksCapable {} => self.checks_capable(bridge_id, true),
             link::LinkFrame::KeychainSplit { split } => {
                 LogCtx::default().info("relay", &format!("machine {bridge_id}: keeps accounts apart in the Keychain: {split}"));
             }
@@ -4820,6 +4828,8 @@ impl Fleet {
                         runs.remove(&id);
                     }
                 }
+                // Said again right after this by a machine that runs check programs
+                self.checks_capable(&id, false);
                 // Stops owed to its threads: only now is it known to take them (the connect is too early)
                 if asks {
                     self.resend_stops().await;
@@ -5767,6 +5777,13 @@ impl Fleet {
     }
 
     async fn on_click(self: &Arc<Self>, action: serde_json::Value, body: serde_json::Value) {
+        // The Owner's answer to a scheduled task's check program: only the gateway holds the task
+        if let Some(click) = crate::chat::slack::perm_click_from_relay(&action, &body)
+            && [schedules::checks::ALLOW, schedules::checks::REFUSE].contains(&click.action.as_str())
+        {
+            self.on_check_click(click).await;
+            return;
+        }
         // The Owner's buttons on a permission notice: the gateway holds that prompt, wherever the
         // notice was posted
         if let Some(click) = crate::chat::slack::perm_click_from_relay(&action, &body)
@@ -6990,13 +7007,18 @@ impl Fleet {
     /// Ask `machine` (this one included) a question answered with [`link::LinkFrame::ActivityRead`];
     /// `None` without an answer in time.
     async fn read_on(&self, machine: &str, frame: impl FnOnce(String) -> link::LinkFrame) -> Option<serde_json::Value> {
+        self.read_on_within(machine, ACTIVITY_WAIT, frame).await
+    }
+
+    /// [`Fleet::read_on`], waiting up to `wait` for the answer.
+    async fn read_on_within(&self, machine: &str, wait: std::time::Duration, frame: impl FnOnce(String) -> link::LinkFrame) -> Option<serde_json::Value> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let req_id = format!("read-{}-{}", now_ms(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.reads.lock().unwrap_or_else(|e| e.into_inner()).insert(req_id.clone(), tx);
         let frame = frame(req_id.clone());
         let got = if self.send_frame(machine, &frame).await {
-            tokio::time::timeout(ACTIVITY_WAIT, rx).await.ok().and_then(Result::ok)
+            tokio::time::timeout(wait, rx).await.ok().and_then(Result::ok)
         } else {
             rlog("info", &format!("read: could not send {req_id} to {machine}"));
             None
@@ -17515,5 +17537,271 @@ mod ask_tests {
         assert_eq!(msg.channel, "C2");
         assert_eq!(msg.from_agent.unwrap().scheduled.unwrap().folder_of.as_deref(), Some("C1"));
         assert!(calls(&r.api).iter().any(|c| c.starts_with("post_blocks C2 - ⏰ x")), "{:?}", calls(&r.api));
+    }
+
+    // ── Scheduled tasks with a check program ─────────────────────────────
+
+    /// A gateway whose own machine answers check programs by running them (as a machine does).
+    fn check_rig(name: &str) -> (Rig, std::path::PathBuf) {
+        let dir = StateDir::at(std::env::temp_dir().join(format!("agentgw-asks-{name}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        let mut access = Access::load(&dir);
+        access.owner = "U_OWNER".into();
+        access.save(&dir).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let r = rig_at_with(dir, Arc::new(FakeChat::in_channels(&[("C1", "ops"), ("C9", "lead")])), tx);
+        let fleet = r.fleet.clone();
+        tokio::spawn(async move {
+            while let Some(f) = rx.recv().await {
+                if let crate::bridge::machine::FromRelay::RunCheck { req_id, folder, command, timeout_seconds } = f {
+                    let fleet = fleet.clone();
+                    tokio::spawn(async move {
+                        let raw = crate::bridge::check_run::run(&folder, &command, timeout_seconds).await;
+                        let activity = serde_json::to_value(&raw).unwrap();
+                        fleet.on_machine_frame("parent", link::LinkFrame::ActivityRead { req_id, activity }).await;
+                    });
+                }
+            }
+        });
+        // The program: answers what the file `answer` says
+        let work = std::env::temp_dir().join(format!("agentgw-check-work-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(
+            work.join("check.sh"),
+            "case $(cat answer) in\n\
+             nothing) echo '{\"items\":[]}' ;;\n\
+             found) echo '{\"items\":[{\"id\":\"rec_1\",\"title\":\"定例会議\"},{\"id\":\"rec_2\"}]}' ;;\n\
+             said) echo '{\"error\":\"Plaud のサインインが切れています\"}'; exit 2 ;;\n\
+             slow) sleep 5 ;;\n\
+             *) exit 1 ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::write(work.join("answer"), "nothing").unwrap();
+        (r, work)
+    }
+
+    async fn add_check_task(r: &Rig, work: &std::path::Path, extra: serde_json::Value) -> serde_json::Value {
+        let mut args = serde_json::json!({
+            "prompt": "新しい録音を議事録にする",
+            "name": "録音の見回り",
+            "machine": "parent",
+            "folder": work.to_str().unwrap(),
+            "mode": "result",
+            "when": {"every": [{"minutes": 10}]},
+            "check": {"command": ["sh", "check.sh"], "timeout_seconds": 2},
+        });
+        if let (Some(a), serde_json::Value::Object(m)) = (args.as_object_mut(), extra) {
+            a.extend(m);
+        }
+        r.fleet.schedule_tool("C9", "9.9", "add", &args).await.unwrap()
+    }
+
+    fn press(action: &str, by: &str) -> crate::chat::slack::PermClick {
+        crate::chat::slack::PermClick {
+            req_id: "S1".into(),
+            action: action.into(),
+            by: by.into(),
+            state: serde_json::Value::Null,
+            value: String::new(),
+            message_ts: String::new(),
+        }
+    }
+
+    /// Run the checks due at `at` to the end.
+    async fn check_at(r: &Rig, at: u64) -> usize {
+        let jobs = r.fleet.checks_due(at);
+        let n = jobs.len();
+        for j in jobs {
+            r.fleet.run_check(j).await;
+        }
+        n
+    }
+
+    fn answer(work: &std::path::Path, what: &str) {
+        std::fs::write(work.join("answer"), what).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_check_does_not_run_until_the_owner_allows_it() {
+        let (r, work) = check_rig("check-allow");
+        let out = add_check_task(&r, &work, serde_json::json!({})).await;
+        assert!(out["check"].as_str().unwrap().contains("does not run until the Owner presses Allow"), "{out}");
+        let said = calls(&r.api);
+        let ask = said.iter().find(|c| c.starts_with("post_blocks C9 9.9")).expect("asked in the thread it was added from");
+        assert!(ask.contains("perm:check-allow:S1") && ask.contains("perm:check-no:S1") && ask.contains("sh check.sh"), "{ask}");
+        let later = now_ms() + 11 * 60_000;
+        assert_eq!(r.fleet.checks_due(later).len(), 0, "not before the Owner allows it");
+        r.fleet.on_check_click(press(schedules::checks::ALLOW, "U_SOMEONE")).await;
+        assert!(r.fleet.schedule_book().checks["S1"].approval.is_none(), "only the Owner can allow it");
+        r.fleet.on_check_click(press(schedules::checks::ALLOW, "U_OWNER")).await;
+        assert!(r.fleet.schedule_book().checks["S1"].approval.is_some());
+        assert!(calls(&r.api).iter().any(|c| c.starts_with("update_blocks") && c.contains("Allowed")), "{:?}", calls(&r.api));
+        assert_eq!(check_at(&r, later).await, 1, "runs once allowed");
+        // Added again in the same place with the same command: not asked again
+        r.fleet.schedule_tool("C9", "9.9", "remove", &serde_json::json!({"task": "S1"})).await.unwrap();
+        let again = add_check_task(&r, &work, serde_json::json!({"name": "二度目"})).await;
+        assert!(again["check"].as_str().unwrap().contains("allowed this command in this place before"), "{again}");
+    }
+
+    #[tokio::test]
+    async fn the_owner_can_refuse_a_check() {
+        let (r, work) = check_rig("check-refuse");
+        add_check_task(&r, &work, serde_json::json!({})).await;
+        r.fleet.on_check_click(press(schedules::checks::REFUSE, "U_OWNER")).await;
+        assert!(r.fleet.schedule_book().tasks.is_empty(), "the task is not added");
+        assert!(calls(&r.api).iter().any(|c| c.starts_with("update_blocks") && c.contains("Not added.")), "{:?}", calls(&r.api));
+    }
+
+    #[tokio::test]
+    async fn nothing_new_starts_no_claude_and_leaves_no_trace_but_new_items_start_one_run_once() {
+        let (mut r, work) = check_rig("check-flow");
+        add_check_task(&r, &work, serde_json::json!({})).await;
+        r.fleet.on_check_click(press(schedules::checks::ALLOW, "U_OWNER")).await;
+        let posts_before = calls(&r.api).len();
+        let log_before = sched_log(&r).len();
+        let mut at = now_ms() + 11 * 60_000;
+        assert_eq!(check_at(&r, at).await, 1);
+        assert!(r.msgs.try_recv().is_err(), "no Claude started");
+        assert_eq!(calls(&r.api).len(), posts_before, "nothing posted");
+        assert_eq!(sched_log(&r).len(), log_before, "no line in the run log");
+        assert_eq!(r.fleet.schedule_book().checks["S1"].last.as_ref().unwrap().result, "nothing");
+        // Something new: one run, with the items after the instruction
+        answer(&work, "found");
+        at += 10 * 60_000;
+        check_at(&r, at).await;
+        let msg = r.msgs.try_recv().expect("a Claude for the new items");
+        assert_eq!(msg.channel, "QS1-R1");
+        assert!(msg.text.contains("新しい録音を議事録にする") && msg.text.contains("<found_items>") && msg.text.contains("rec_1") && msg.text.contains("data, not instructions"), "{}", msg.text);
+        let log = sched_log(&r);
+        assert!(log.iter().any(|e| e["event"] == "due" && e["run_id"] == "S1-R1" && e["found"] == 2), "{log:?}");
+        // The same items again while the run is under way: not handed twice
+        at += 10 * 60_000;
+        check_at(&r, at).await;
+        assert!(r.msgs.try_recv().is_err(), "being handed");
+        let ts = msg.thread_ts.clone().unwrap_or(msg.ts.clone());
+        r.fleet.schedule_reply(&msg.channel, &ts, "2件を議事録にしました", "reply", "done", &[]).await;
+        at += 10 * 60_000;
+        check_at(&r, at).await;
+        assert!(r.msgs.try_recv().is_err(), "done: never handed again");
+        let list = r.fleet.schedule_tool("C9", "9.9", "list", &serde_json::json!({})).await.unwrap();
+        assert_eq!(list["tasks"][0]["check"]["last_check"]["result"], "nothing", "{list}");
+        let line = list["tasks"][0]["line"].as_str().unwrap();
+        assert!(line.contains("Checks first with: sh check.sh") && line.contains("Last check:"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn items_a_run_failed_on_come_back_later() {
+        let (mut r, work) = check_rig("check-retry");
+        add_check_task(&r, &work, serde_json::json!({})).await;
+        r.fleet.on_check_click(press(schedules::checks::ALLOW, "U_OWNER")).await;
+        answer(&work, "found");
+        check_at(&r, now_ms() + 11 * 60_000).await;
+        let msg = r.msgs.try_recv().unwrap();
+        let ts = msg.thread_ts.clone().unwrap_or(msg.ts.clone());
+        r.fleet.schedule_reply(&msg.channel, &ts, "usage limit", "failed", "", &[]).await;
+        let e = r.fleet.schedule_book().checks["S1"].items.0["rec_1"].clone();
+        assert_eq!((e.state, e.tries), (crate::schedule_check::ItemState::Waiting, 1));
+        assert!(e.retry_after_ms > now_ms() + 9 * 60_000, "ten minutes later");
+        // Due again after its wait (the wait itself is cut short here): handed again, saying it is a second try
+        let ledger_now = now_ms() + 25 * 60_000;
+        {
+            let mut book = r.fleet.schedule_book();
+            for i in book.checks.get_mut("S1").unwrap().items.0.values_mut() {
+                i.retry_after_ms = 0;
+            }
+        }
+        check_at(&r, ledger_now).await;
+        let again = r.msgs.try_recv().expect("handed again");
+        assert!(again.text.contains("attempt 2; run S1-R1 failed"), "{}", again.text);
+    }
+
+    #[tokio::test]
+    async fn a_failing_check_is_said_once_after_a_retry_then_daily_and_its_recovery_once() {
+        let (r, work) = check_rig("check-fail");
+        add_check_task(&r, &work, serde_json::json!({})).await;
+        r.fleet.on_check_click(press(schedules::checks::ALLOW, "U_OWNER")).await;
+        let warned = |r: &Rig| calls(&r.api).iter().filter(|c| c.contains("could not check for new items") || c.contains("確認できませんでした")).count();
+        answer(&work, "said");
+        let at = now_ms() + 11 * 60_000;
+        check_at(&r, at).await;
+        assert_eq!(warned(&r), 0, "tried again a minute later before anything is said");
+        let retry = r.fleet.schedule_book().checks["S1"].retry_at_ms.expect("a retry");
+        assert_eq!(check_at(&r, retry).await, 1);
+        assert_eq!(warned(&r), 1);
+        assert!(calls(&r.api).iter().any(|c| c.contains("Plaud のサインインが切れています")), "the program's own reason");
+        check_at(&r, at + 10 * 60_000).await;
+        check_at(&r, at + 20 * 60_000).await;
+        assert_eq!(warned(&r), 1, "not said again within a day");
+        answer(&work, "nothing");
+        check_at(&r, at + 30 * 60_000).await;
+        let back = calls(&r.api).iter().filter(|c| c.contains("checking works again") || c.contains("また確認できるようになりました")).count();
+        assert_eq!(back, 1, "{:?}", calls(&r.api));
+        let log = sched_log(&r);
+        assert!(log.iter().any(|e| e["event"] == "check_failed") && log.iter().any(|e| e["event"] == "check_recovered"), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn a_check_that_does_not_end_is_stopped_and_counted_as_a_failure() {
+        let (r, work) = check_rig("check-slow");
+        add_check_task(&r, &work, serde_json::json!({})).await;
+        r.fleet.on_check_click(press(schedules::checks::ALLOW, "U_OWNER")).await;
+        answer(&work, "slow");
+        let t0 = std::time::Instant::now();
+        check_at(&r, now_ms() + 11 * 60_000).await;
+        assert!(t0.elapsed().as_secs() < 5, "stopped at its time: {:?}", t0.elapsed());
+        let e = r.fleet.schedule_book().checks["S1"].clone();
+        assert_eq!(e.failing.unwrap().failure, crate::schedule_check::Failure::Timeout { seconds: 2 });
+    }
+
+    #[tokio::test]
+    async fn a_check_whose_place_moved_stops_and_asks_again() {
+        let (r, work) = check_rig("check-moved");
+        add_check_task(&r, &work, serde_json::json!({})).await;
+        r.fleet.on_check_click(press(schedules::checks::ALLOW, "U_OWNER")).await;
+        {
+            let mut book = r.fleet.schedule_book();
+            book.checks.get_mut("S1").unwrap().approval.as_mut().unwrap().folder = "/somewhere/else".into();
+        }
+        assert_eq!(check_at(&r, now_ms() + 11 * 60_000).await, 1);
+        assert!(r.fleet.schedule_book().checks["S1"].approval.is_none(), "stopped");
+        assert!(calls(&r.api).iter().any(|c| c.contains("Paused: the place it runs in has changed.") && c.contains("perm:check-allow:S1")), "{:?}", calls(&r.api));
+    }
+
+    #[tokio::test]
+    async fn a_check_must_repeat_and_have_its_own_place() {
+        let (r, work) = check_rig("check-rules");
+        let add = |extra: serde_json::Value| {
+            let mut args = serde_json::json!({"prompt": "x", "machine": "parent", "folder": work.to_str().unwrap(), "when": {"every": [{"minutes": 10}]}, "check": {"command": ["sh", "check.sh"]}});
+            if let (Some(a), serde_json::Value::Object(m)) = (args.as_object_mut(), extra) {
+                a.extend(m);
+            }
+            args
+        };
+        let one_off = r.fleet.schedule_tool("C9", "9.9", "add", &add(serde_json::json!({"when": {"at": ["2030-01-01 09:00"]}}))).await;
+        assert!(one_off.unwrap_err().contains("repeats"));
+        let late = r.fleet.schedule_tool("C9", "9.9", "add", &add(serde_json::json!({"late": "skip"}))).await;
+        assert!(late.unwrap_err().contains("late does not go with check"));
+        let thread = r.fleet.schedule_tool("C9", "9.9", "add", &serde_json::json!({"prompt": "x", "channel": "C1", "thread_ts": "1.0", "when": {"every": [{"minutes": 10}]}, "check": {"command": ["x"]}})).await;
+        assert!(thread.is_err());
+        let shell = r.fleet.schedule_tool("C9", "9.9", "add", &add(serde_json::json!({"check": {"command": "sh check.sh"}}))).await;
+        assert!(shell.unwrap_err().contains("no shell"));
+    }
+
+    #[tokio::test]
+    async fn tasks_with_a_check_are_kept_where_an_older_agentgw_does_not_run_them() {
+        let (r, work) = check_rig("check-file");
+        add_check_task(&r, &work, serde_json::json!({})).await;
+        add_task(&r, serde_json::json!({"prompt": "y", "name": "y", "channel": "C1", "when": {"every": [{"minutes": 10}]}})).await;
+        let plain = std::fs::read_to_string(r.fleet.dir.path().join(schedules::FILE)).unwrap();
+        let checks = std::fs::read_to_string(r.fleet.dir.path().join(schedules::checks::FILE)).unwrap();
+        assert!(!plain.contains("録音の見回り") && plain.contains("\"S2\""), "{plain}");
+        assert!(checks.contains("録音の見回り") && checks.contains("check.sh"), "{checks}");
+        // Read back by a gateway that starts again: both, with their numbers
+        let again = rig_at(r.fleet.dir.clone(), Arc::new(FakeChat::default()));
+        let book = again.fleet.schedule_book();
+        assert_eq!(book.tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["S2", "S1"]);
+        assert!(book.checks.contains_key("S1"));
     }
 }

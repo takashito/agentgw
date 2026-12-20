@@ -18,4 +18,5 @@ pub mod output_style;
 pub mod system_prompt;
 pub mod service;
 pub mod schedule;
+pub mod schedule_check;
 pub mod text;

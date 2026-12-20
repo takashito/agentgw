@@ -208,6 +208,11 @@ pub struct ScheduleBook {
     trimmed_ms: u64,
     /// Wakes the watcher when the book changes.
     pub wake: Arc<tokio::sync::Notify>,
+    /// The tasks' check programs, by task ID (kept in [`checks::FILE`] with their tasks).
+    pub checks: std::collections::BTreeMap<String, checks::Entry>,
+    /// The check programs the Owner allowed, each in its place.
+    pub approved: Vec<checks::Approval>,
+    pub live: checks::Live,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -231,6 +236,7 @@ fn timing_of(when: Option<&When>) -> Timing {
 
 // ── The approved lines ──────────────────────────────────────────────────
 
+pub mod checks;
 pub mod look;
 use look::{Notice, bold, text};
 
@@ -522,24 +528,40 @@ fn state_of(events: &[&serde_json::Value]) -> &'static str {
 }
 
 impl Fleet {
-    fn schedule_book(&self) -> std::sync::MutexGuard<'_, ScheduleBook> {
+    pub(super) fn schedule_book(&self) -> std::sync::MutexGuard<'_, ScheduleBook> {
         let mut book = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
         if !book.loaded {
             book.loaded = true;
             let saved = load(&self.dir);
             let top = saved.tasks.iter().filter_map(|t| t.id.trim_start_matches('S').parse::<u64>().ok()).max().unwrap_or(0);
-            book.next_id = saved.next_id.max(top + 1);
+            // The tasks with a check live in a file of their own, which an older agentgw does not read
+            let with_checks: checks::Saved = serde_json::from_value(self.dir.read_json_or(checks::FILE, serde_json::json!({}))).unwrap_or_default();
+            let top_checks = with_checks.tasks.iter().filter_map(|t| t.id.trim_start_matches('S').parse::<u64>().ok()).max().unwrap_or(0);
+            book.next_id = saved.next_id.max(top + 1).max(top_checks + 1);
             book.tasks = saved.tasks;
+            book.tasks.retain(|t| !with_checks.checks.contains_key(&t.id));
+            book.tasks.extend(with_checks.tasks.into_iter().filter(|t| with_checks.checks.contains_key(&t.id)));
+            book.checks = with_checks.checks;
+            book.approved = with_checks.approved;
             book.runs = saved.runs;
         }
         book
     }
 
     fn save_schedules(&self, book: &ScheduleBook) {
-        let saved = Saved { next_id: book.next_id, tasks: book.tasks.clone(), runs: book.runs.clone() };
+        let (with, plain): (Vec<Task>, Vec<Task>) = book.tasks.iter().cloned().partition(|t| book.checks.contains_key(&t.id));
+        let saved = Saved { next_id: book.next_id, tasks: plain, runs: book.runs.clone() };
         let value = serde_json::to_value(&saved).unwrap_or_else(|_| serde_json::json!({}));
         if let Err(e) = self.dir.write_json_atomic(FILE, &value) {
             rlog("error", &format!("schedule: could not write {FILE}: {e}"));
+        }
+        // Written once there is anything to write, so a gateway without checks has no such file
+        if !book.checks.is_empty() || !book.approved.is_empty() || self.dir.path().join(checks::FILE).exists() {
+            let c = checks::Saved { tasks: with, checks: book.checks.clone(), approved: book.approved.clone() };
+            let value = serde_json::to_value(&c).unwrap_or_else(|_| serde_json::json!({}));
+            if let Err(e) = self.dir.write_json_atomic(checks::FILE, &value) {
+                rlog("error", &format!("schedule: could not write {}: {e}", checks::FILE));
+            }
         }
         book.wake.notify_one();
     }
@@ -614,6 +636,8 @@ impl Fleet {
                 t.last_run = Some(LastRun { run_id: run_id.into(), state: state.into(), link: link.into() });
             }
         }
+        // A run that carried items its check found: they are done, or wait to be handed again
+        book.check_settled(task_id, run_id, state);
         self.save_schedules(&book);
     }
 
@@ -622,6 +646,11 @@ impl Fleet {
         loop {
             let now = now_ms();
             self.schedule_round(now).await;
+            // Each check runs apart: a slow program holds up no other task
+            for job in self.checks_due(now) {
+                let fleet = self.clone();
+                tokio::spawn(async move { fleet.run_check(job).await });
+            }
             self.trim_run_log(now);
             let next = self.schedule_next_wake(now_ms());
             let sleep = next.saturating_sub(now_ms()).min(MAX_SLEEP);
@@ -648,12 +677,16 @@ impl Fleet {
                 next = next.min(r.wait_until);
             }
         }
+        if let Some(r) = book.checks.values().filter_map(|e| e.retry_at_ms).min() {
+            next = next.min(r);
+        }
         next.max(now)
     }
 
     /// One look: start the runs that came due, skip those missed for too long, give up on waits.
     pub(crate) async fn schedule_round(&self, now: u64) {
         self.release_ended_runs_asks().await;
+        self.flush_check_notices().await;
         struct Due {
             task: Task,
             run_id: String,
@@ -663,7 +696,9 @@ impl Fleet {
         let (due, expired, forgotten) = {
             let mut book = self.schedule_book();
             let mut due = Vec::new();
-            for t in book.tasks.iter_mut().filter(|t| t.enabled) {
+            let with_checks: std::collections::HashSet<String> = book.checks.keys().cloned().collect();
+            // A task with a check runs its program first ([`Fleet::checks_due`])
+            for t in book.tasks.iter_mut().filter(|t| t.enabled && !with_checks.contains(&t.id)) {
                 let Ok(timing) = t.when.timing() else { continue };
                 let base = t.last_due_ms.unwrap_or(t.created_ms);
                 if let Some((count, latest)) = timing.due(base, now) {
@@ -685,7 +720,9 @@ impl Fleet {
         };
         for r in &forgotten {
             self.log_run((&r.task_id, &r.run_id, &r.name), "forgotten", serde_json::json!({"detail": "no end heard for 24 hours"}));
-            self.set_last(&r.task_id, &r.run_id, "ended", "");
+            // A run with items, with no thread to show it, that never ended: its items are handed again
+            let failed = crate::chat::is_quiet(&r.channel) && self.is_check_task(&r.task_id);
+            self.set_last(&r.task_id, &r.run_id, if failed { "failed" } else { "ended" }, "");
             if crate::chat::is_quiet(&r.channel) {
                 self.thread_routes.lock().await.remove(&r.thread_ts);
             }
@@ -696,6 +733,14 @@ impl Fleet {
         for r in &expired {
             let max = max_for(self.setting(&[MAX_KEY]).as_deref(), &r.machine);
             self.log_run((&r.task_id, &r.run_id, &r.name), "skipped", serde_json::json!({"detail": "no free slot before the next run", "machine": r.machine}));
+            let why = crate::i18n::with(lang_of(r.ja), || {
+                crate::t!(
+                    "the machine {} was running its limit of {max} scheduled tasks",
+                    "マシン {} で動いている定期タスクが上限の{max}つに達していました",
+                    r.machine
+                )
+            });
+            self.check_run_failing(&r.run_id, false, &why);
             self.set_last(&r.task_id, &r.run_id, "skipped", "");
             if let Some(task) = self.task_by_id(&r.task_id) {
                 let t = timing_of(Some(&task.when));
@@ -879,7 +924,8 @@ impl Fleet {
             let max = max_for(self.setting(&[MAX_KEY]).as_deref(), &machine);
             let busy = self.schedule_book().runs.iter().filter(|r| r.counted && r.machine == machine).count();
             if busy >= max {
-                let next = task.when.timing().ok().and_then(|t| t.next_after(now));
+                // A run with items its check found waits up to a day: its next time only checks again
+                let next = if self.is_check_task(&task.id) { None } else { task.when.timing().ok().and_then(|t| t.next_after(now)) };
                 run.wait_until = next.unwrap_or(now + WAIT_NO_NEXT_MS);
                 run.state = RunState::Waiting;
                 self.log_run(
@@ -947,6 +993,14 @@ impl Fleet {
             self.run_failed(task, &run, None, "failed", &format!("machine {machine} runs an agentgw without scheduled tasks"), &why).await;
             return;
         }
+        // Items its check found: after the instruction for the agent, and one line in its first post
+        let extras = self.check_extras(&task.id, &run.run_id);
+        let with_items = |mut n: Notice| {
+            if let Some((_, line)) = &extras {
+                n.lines.push(vec![text(line.clone())]);
+            }
+            n
+        };
         let mut mark = ScheduledMark {
             task_id: task.id.clone(),
             run_id: run.run_id.clone(),
@@ -970,7 +1024,7 @@ impl Fleet {
             (crate::chat::quiet_channel(&run.run_id), ts.clone(), ts)
         } else if let Place::Thread { channel, thread_ts } = &task.place {
             mark.resume_only = true;
-            let text = crate::i18n::with(lang, || heading(&task.name, &task.prompt, &t, run.due_ms, &run.run_id, late_at));
+            let text = crate::i18n::with(lang, || with_items(heading(&task.name, &task.prompt, &t, run.due_ms, &run.run_id, late_at)));
             let Some(ts) = self.post_heading(task, &run, channel, Some(thread_ts), &text).await else { return };
             (channel.clone(), thread_ts.clone(), ts)
         } else {
@@ -987,7 +1041,7 @@ impl Fleet {
                     return;
                 }
             };
-            let text = crate::i18n::with(lang, || heading(&task.name, &task.prompt, &t, run.due_ms, &run.run_id, late_at));
+            let text = crate::i18n::with(lang, || with_items(heading(&task.name, &task.prompt, &t, run.due_ms, &run.run_id, late_at)));
             let Some(root) = self.post_heading(task, &run, &at, None, &text).await else { return };
             match &task.place {
                 Place::Machine { folder, .. } => {
@@ -1008,7 +1062,10 @@ impl Fleet {
             channel: channel.clone(),
             thread_ts: root.clone(),
             ts,
-            text: instruction(&task.prompt, task.mode),
+            text: match &extras {
+                Some((block, _)) => instruction(&format!("{}\n\n{block}", task.prompt), task.mode),
+                None => instruction(&task.prompt, task.mode),
+            },
             origin_channel: None,
             origin_thread: None,
             kind: crate::chat::DeliveryKind::Task,
@@ -1089,8 +1146,10 @@ impl Fleet {
     async fn run_failed(&self, task: &Task, run: &Run, thread: Option<(&str, &str)>, outcome: &str, detail: &str, why: &str) {
         let lang = lang_of(run.ja);
         self.log_run((&task.id, &run.run_id, &task.name), "failed", serde_json::json!({"detail": format!("{outcome}: {detail}"), "machine": run.machine}));
-        self.set_last(&task.id, &run.run_id, "failed", "");
         let why = if why.is_empty() { crate::i18n::with(lang, || reason(outcome, detail, &run.machine)) } else { why.to_string() };
+        // A run stopped at a permission prompt would stop there again: its items are not handed again
+        self.check_run_failing(&run.run_id, detail == crate::chat::SCHEDULED_PERMISSION, &why);
+        self.set_last(&task.id, &run.run_id, "failed", "");
         let t = timing_of(Some(&task.when));
         let line = crate::i18n::with(lang, || failed_line(&task.name, &t, run.due_ms, &run.run_id, &why));
         self.say_for(task, thread, &line).await;
@@ -1154,8 +1213,10 @@ impl Fleet {
         let Some(m) = &h.delivery.scheduled else { return };
         let run = self.close_run(&m.run_id).await;
         self.log_run((&m.task_id, &m.run_id, &m.name), "gave_up", serde_json::json!({"machine": h.machine, "detail": format!("{} stayed offline", h.machine)}));
-        self.set_last(&m.task_id, &m.run_id, "gave_up", "");
         let ja = run.as_ref().is_some_and(|r| r.ja);
+        let why = crate::i18n::with(lang_of(ja), || crate::t!("the machine {} stayed offline", "マシン {} がオフラインのままでした", h.machine));
+        self.check_run_failing(&m.run_id, false, &why);
+        self.set_last(&m.task_id, &m.run_id, "gave_up", "");
         let due = run.as_ref().map_or(0, |r| r.due_ms);
         if run.as_ref().is_some_and(|r| r.counted) {
             self.start_waiting(now_ms()).await;
@@ -1356,6 +1417,7 @@ impl Fleet {
         match action {
             "add" => {
                 let task = self.new_task(args, now).await?;
+                let check = self.read_check(args, &task).await?;
                 let next = task.when.timing().ok().and_then(|t| t.next_after(now));
                 let line = crate::i18n::scoped(Lang::En, self.list_line(&task, now)).await;
                 let task = {
@@ -1369,7 +1431,12 @@ impl Fleet {
                     task
                 };
                 self.log_run((&task.id, "", &task.name), "added", from);
+                let check = match check {
+                    Some((spec, machine, folder)) => Some(self.check_added(&task, spec, machine, folder, (from_channel, from_thread)).await),
+                    None => None,
+                };
                 Ok(serde_json::json!({
+                    "check": check,
                     "task_id": task.id,
                     "name": task.name,
                     "name_made_up": task.name_auto,
@@ -1382,6 +1449,7 @@ impl Fleet {
                     let mut book = self.schedule_book();
                     let i = Self::find_task(&book, args)?;
                     let t = book.tasks.remove(i);
+                    book.checks.remove(&t.id);
                     self.save_schedules(&book);
                     t
                 };
@@ -1402,6 +1470,9 @@ impl Fleet {
                     self.save_schedules(&book);
                     out
                 };
+                if enabled {
+                    self.check_enabled(&id);
+                }
                 self.log_run((&id, "", &name), if enabled { "enabled" } else { "disabled" }, from);
                 Ok(serde_json::json!({"task_id": id, "name": name, "enabled": enabled}))
             }
@@ -1472,6 +1543,7 @@ impl Fleet {
                         "last_run": t.last_run,
                         "labels": t.labels,
                         "prompt": t.prompt,
+                        "check": self.check_summary(&t.id),
                     }));
                 }
                 Ok(serde_json::json!({"tasks": out}))
@@ -1550,7 +1622,7 @@ impl Fleet {
                 })
             })
             .collect();
-        Ok(serde_json::json!({"task_id": task.id, "name": task.name, "runs": runs}))
+        Ok(serde_json::json!({"task_id": task.id, "name": task.name, "runs": runs, "check": self.check_summary(&task.id)}))
     }
 
     /// Ask `machine` (this one included) for an excerpt of a Claude Code session's record.
@@ -1806,6 +1878,8 @@ impl Fleet {
             crate::t!("☑️ All its runs are over", "☑️ 予定の回は全部終わりました")
         } else if !t.enabled {
             crate::t!("⏸️ Stopped", "⏸️ 止めています")
+        } else if let Some(mark) = self.check_list_parts(&t.id).and_then(|(_, m)| m) {
+            mark
         } else {
             t.last_run.as_ref().map(|l| last_mark(&l.state)).unwrap_or_default()
         };
@@ -1816,16 +1890,20 @@ impl Fleet {
         if let Some(l) = &t.last_run {
             foot.push(crate::t!("last run ID {}", "最後の実行 ID {}", l.run_id));
         }
+        let mut fields = vec![
+            (crate::t!("When", "いつ"), vec![text(when)]),
+            (crate::t!("Runs in", "動く場所"), runs),
+            (crate::t!("Results", "結果の出し先"), posts),
+        ];
+        if let Some((more, _)) = self.check_list_parts(&t.id) {
+            fields.extend(more);
+        }
+        fields.push((crate::t!("Last result", "最後の結果"), last));
         look::Item {
             name: t.name.clone(),
             state,
             what: look::what_of(&t.prompt),
-            fields: vec![
-                (crate::t!("When", "いつ"), vec![text(when)]),
-                (crate::t!("Runs in", "動く場所"), runs),
-                (crate::t!("Results", "結果の出し先"), posts),
-                (crate::t!("Last result", "最後の結果"), last),
-            ],
+            fields,
             foot: foot.join(&crate::t!(" · ", "・")),
         }
     }
