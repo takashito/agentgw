@@ -112,16 +112,20 @@ pub struct ChannelUse {
     pub hidden: bool,
 }
 
-/// The answer to `channel` (Slack mrkdwn, one post): every channel on a line of its own, under a
-/// bold line for its machine — the gateway's machine first, then the others by name, and by
-/// channel name within each. A line is the channel's link and its folder, then, as the Owner wrote
-/// it, `account: *personal* / *2* sessions` — the account only when it is not `default`, the
-/// sessions only when some run. An offline machine says so on its own line. `home` is the
-/// gateway's own home folder, shown as `~`.
+/// The answer to `channel` (Slack mrkdwn, one post): a bold line for each machine — the gateway's
+/// machine first, then the others by name — and under it a line for each account its channels use,
+/// indented one step (the Owner, 2026-12-20: "アカウントはインデントして"), by name with `default`
+/// (no account chosen) last. Under each account, indented one more step, its channels by name: the
+/// channel's link and its folder, then `from #lead` when the account came from a Lead channel and
+/// `*2* sessions` when some conversations run. An offline machine says so on its own line. `home`
+/// is the gateway's own home folder, shown as `~`.
 /// Archived channels are left out unless `all` (`channel -a`), which marks them `(Archived)`.
 /// Deleted channels are left out of both.
 /// No table: Slack's table block folds every row past the eighth, and a code block loses the links.
+/// The indent is the ideographic space: Slack keeps it at the start of a line (only the first line
+/// of a post loses its leading spaces, and that line is a machine's).
 pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>, all: bool) -> String {
+    const STEP: &str = "\u{3000}";
     let uses: Vec<&ChannelUse> = uses.iter().filter(|u| !u.gone).collect();
     let all_uses = uses.len();
     let uses: Vec<&ChannelUse> = uses.into_iter().filter(|u| all || !u.archived).collect();
@@ -136,7 +140,10 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>, all
     let mut out: Vec<String> = Vec::new();
     for machine in machines {
         let mut here: Vec<&ChannelUse> = uses.iter().copied().filter(|u| u.machine == machine).collect();
-        here.sort_by_key(|u| if u.name.is_empty() { u.channel.clone() } else { u.name.clone() });
+        here.sort_by_key(|u| {
+            let name = if u.name.is_empty() { u.channel.clone() } else { u.name.clone() };
+            (u.account == crate::accounts::DEFAULT, u.account.clone(), name)
+        });
         let count = here.len();
         let online = here.iter().all(|u| u.online);
         if !out.is_empty() {
@@ -148,19 +155,22 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>, all
             let offline = crate::t!("offline", "オフライン");
             format!("*{machine}*　{count}　:red_circle: {offline}")
         });
-        for u in here {
+        let mut account: Option<&str> = None;
+        for u in &here {
+            if account != Some(u.account.as_str()) {
+                account = Some(&u.account);
+                let n = here.iter().filter(|o| o.account == u.account).count();
+                // The item name stays English in every thread: the Owner's answer (2026-12-06)
+                out.push(format!("{STEP}account: *{}*　{n}", u.account));
+            }
             let folder = match u.folder.as_deref().filter(|p| !p.is_empty()) {
                 Some(p) if u.machine == self_id => format!("`{}`", home_as_tilde(p, home)),
                 Some(p) => format!("`{p}`"),
                 None => crate::t!("folder unknown", "フォルダ不明"),
             };
             let mut tail: Vec<String> = Vec::new();
-            if u.account != crate::accounts::DEFAULT {
-                // The item names stay English in every thread: the Owner's answer (2026-12-06)
-                tail.push(match &u.account_from {
-                    Some(f) => format!("account: *{}* (from #{f})", u.account),
-                    None => format!("account: *{}*", u.account),
-                });
+            if let Some(f) = &u.account_from {
+                tail.push(format!("from #{f}"));
             }
             // An offline machine can't count its conversations: its machine line says offline
             match u.active {
@@ -170,7 +180,7 @@ pub fn channels_list(uses: &[ChannelUse], self_id: &str, home: Option<&str>, all
                 Some(k) => tail.push(format!("*{k}* sessions")),
                 None => tail.push("sessions: *unknown*".to_string()),
             }
-            let mut line = format!("• {}", super::place_name(&u.channel));
+            let mut line = format!("{STEP}{STEP}• {}", super::place_name(&u.channel));
             if u.hidden && !u.name.is_empty() {
                 line.push_str(&format!(" #{}", u.name));
             }
@@ -710,10 +720,10 @@ mod tests {
         let uses = vec![u("C1", "app", false), u("C2", "old", true)];
         let ja = |all| crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock", Some("/home/alice"), all));
         let en = |all| crate::i18n::with(crate::i18n::Lang::En, || channels_list(&uses, "dock", Some("/home/alice"), all));
-        assert_eq!(ja(false), "*dock*　1\n• <#C1>　`~/app`");
+        assert_eq!(ja(false), "*dock*　1\n　account: *default*　1\n　　• <#C1>　`~/app`");
         assert_eq!(en(false), ja(false));
-        assert_eq!(ja(true), "*dock*　2\n• <#C1>　`~/app`\n• <#C2> (アーカイブ済み)　`~/old`");
-        assert_eq!(en(true), "*dock*　2\n• <#C1>　`~/app`\n• <#C2> (Archived)　`~/old`");
+        assert_eq!(ja(true), "*dock*　2\n　account: *default*　2\n　　• <#C1>　`~/app`\n　　• <#C2> (アーカイブ済み)　`~/old`");
+        assert_eq!(en(true), "*dock*　2\n　account: *default*　2\n　　• <#C1>　`~/app`\n　　• <#C2> (Archived)　`~/old`");
         // A machine whose channels are all archived drops out of the plain list
         let only_old = vec![u("C2", "old", true)];
         let plain = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&only_old, "dock", None, false));
@@ -746,13 +756,14 @@ mod tests {
         let uses = vec![u("C1", "app"), gone, hidden];
         for all in [false, true] {
             let text = crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock", Some("/home/alice"), all));
-            assert_eq!(text, "*dock*　2\n• <#C1>　`~/app`\n• <#C3> #secret　`~/secret`", "all={all}");
+            assert_eq!(text, "*dock*　2\n　account: *default*　2\n　　• <#C1>　`~/app`\n　　• <#C3> #secret　`~/secret`", "all={all}");
         }
     }
 
-    /// `channel`: under each machine (the gateway first), by channel name.
+    /// `channel`: under each machine (the gateway first), the accounts indented one step (by name,
+    /// `default` last), and under each account its channels indented one more step, by name.
     #[test]
-    fn the_channel_list_groups_channels_under_their_machine() {
+    fn the_channel_list_groups_channels_under_their_machine_and_account() {
         let u = |ch: &str, name: &str, machine: &str, online: bool, active: Option<u64>, from: Option<&str>| ChannelUse {
             channel: ch.into(),
             name: name.into(),
@@ -766,43 +777,60 @@ mod tests {
             purpose: String::new(),
             topic: String::new(),
             archived: false,
-                gone: false,
-                hidden: false,
+            gone: false,
+            hidden: false,
         };
         let mut own = u("C5", "agentgw", "dock", true, Some(2), None);
         own.account = "personal".into();
         let mut quiet = u("C6", "lead", "dock", true, Some(0), None);
         quiet.account = "personal".into();
+        let mut work = u("C7", "work", "dock", true, None, None);
+        work.account = "acc-eu".into();
+        let mut win = u("C2", "beta", "win", false, None, None);
+        win.account = "acc-jp".into();
         let uses = vec![
             u("C3", "zeta", "dock", true, Some(1), None),
             u("C1", "alpha", "pve", true, Some(0), Some("home-lab")),
-            u("C2", "beta", "win", false, None, None),
+            win,
             u("C4", "app", "dock", true, Some(0), None),
             own,
             quiet,
+            work,
+            u("C8", "dock-lan", "dock", true, Some(1), Some("home-lab")),
         ];
         let ja = crate::i18n::with(crate::i18n::Lang::Ja, || channels_list(&uses, "dock", Some("/home/alice"), false));
         assert_eq!(
             ja,
-            "*dock*　4\n\
-             • <#C5>　`~/agentgw`    account: *personal* / *2* sessions\n\
-             • <#C4>　`~/app`\n\
-             • <#C6>　`~/lead`    account: *personal*\n\
-             • <#C3>　`~/zeta`    *1* session\n\
+            "*dock*　6\n\
+             　account: *acc-eu*　1\n\
+             　　• <#C7>　`~/work`    sessions: *unknown*\n\
+             　account: *acc-jp*　1\n\
+             　　• <#C8>　`~/dock-lan`    from #home-lab / *1* session\n\
+             　account: *personal*　2\n\
+             　　• <#C5>　`~/agentgw`    *2* sessions\n\
+             　　• <#C6>　`~/lead`\n\
+             　account: *default*　2\n\
+             　　• <#C4>　`~/app`\n\
+             　　• <#C3>　`~/zeta`    *1* session\n\
              \n\
              *pve*　1\n\
-             • <#C1>　`/w/alpha`    account: *acc-jp* (from #home-lab)\n\
+             　account: *acc-jp*　1\n\
+             　　• <#C1>　`/w/alpha`    from #home-lab\n\
              \n\
              *win*　1　:red_circle: オフライン\n\
-             • <#C2>　`/w/beta`"
+             　account: *acc-jp*　1\n\
+             　　• <#C2>　`/w/beta`"
         );
-        // The Owner's own line (23:53 JST), character for character
-        assert!(ja.contains("• <#C5>　`~/agentgw`    account: *personal* / *2* sessions\n"), "{ja}");
         // An English thread: only the offline mark changes
         let en = crate::i18n::with(crate::i18n::Lang::En, || channels_list(&uses, "dock", Some("/home/alice"), false));
         assert_eq!(en.replacen(":red_circle: offline", ":red_circle: オフライン", 1), ja);
-        // No heading line above the first machine (the Owner, 2026-12-07)
-        assert!(ja.starts_with("*dock*　4\n"), "{ja}");
+        // No heading line above the first machine (the Owner, 2026-12-07), and the first line
+        // has no indent (Slack drops the leading spaces of a post's first line)
+        assert!(ja.starts_with("*dock*　6\n"), "{ja}");
+        // Every channel is listed once
+        for ch in ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8"] {
+            assert_eq!(ja.matches(&format!("<#{ch}>")).count(), 1, "{ch}");
+        }
     }
 
     /// Only the gateway's own home is written as `~`; any other folder stays as it is.
