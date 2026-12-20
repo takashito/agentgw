@@ -146,7 +146,7 @@ pub fn place_words(machine: &str, folder: &str) -> String {
 
 /// The post asking the Owner to let a task's program run. `moved`: asked again because the place changed.
 pub fn ask_notice(task_id: &str, name: &str, when: &str, machine: &str, folder: &str, command: &str, moved: bool) -> Notice {
-    let mut lines = vec![vec![text("⏰ "), text(crate::t!("Start ", "")), bold(name), text(crate::t!("?", " を始めてよいですか?"))]];
+    let mut lines = vec![vec![text("⏰ "), text(crate::t!("Start ", "")), bold(name), text(crate::t!("?", "を始めてよいですか?"))]];
     if moved {
         lines.push(vec![text(crate::t!("Paused: the place it runs in has changed.", "動く場所が変わったので、止めています。"))]);
     }
@@ -823,5 +823,45 @@ impl Fleet {
         if let Some(e) = book.checks.get_mut(task_id) {
             e.items.restart_stopped();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::with;
+
+    fn shown(n: Notice) -> String {
+        format!("{}\n[{}]", n.text(), n.foot)
+    }
+
+    #[test]
+    fn the_approved_lines() {
+        with(Lang::Ja, || {
+            assert_eq!(
+                shown(ask_notice("S12", "録音の見回り", "10分ごと", "dock", "/home/u/dev/3d-it", "python3 tools/x.py", false)),
+                "⏰ 録音の見回りを始めてよいですか?\n決まった時刻にプログラムを動かし、新しい物があった時だけ Claude を起こします。\nいつ: 10分ごと\n動く場所: マシン dock の 3d-it フォルダ\nコマンド: python3 tools/x.py\n許可すると、次からは確認なしで動きます。プログラムの中身が変わっても、もう一度は聞きません。\n[定期タスク・番号 S12]"
+            );
+            assert!(ask_notice("S12", "x", "w", "dock", "", "c", true).text().contains("\n動く場所が変わったので、止めています。\n"));
+            assert!(ask_notice("S12", "x", "w", "dock", "", "c", false).text().contains("マシン dock のホームフォルダ"));
+            assert_eq!(allowed_line(Some("12月21日 10:20 JST")), "✅ 許可しました。次の確認: 12月21日 10:20 JST");
+            assert_eq!(new_items_line(&["定例会議".into(), "週次".into()], 1), "新しい物: 定例会議、週次 ほか1件");
+            assert_eq!(new_items_line(&[], 3), "新しい物: 3件");
+            assert_eq!(
+                shown(failed_notice("S12", "録音の見回り", &Failure::Said { text: "Plaud のサインインが切れています".into() }, None)),
+                "⚠️ 録音の見回り: 新しい物があるかを確認できませんでした\n理由: Plaud のサインインが切れています\n直るまで確認を続けます。直ったら知らせます。\n[定期タスク・番号 S12]"
+            );
+            assert!(failed_notice("S12", "x", &Failure::Exit { code: 1 }, Some("12月21日 10:20 JST")).text().starts_with("⚠️ x: 12月21日 10:20 JST から確認できていません\n理由: プログラムがエラーで終わりました(終了コード 1)"));
+            assert_eq!(failure_words(&Failure::Timeout { seconds: 60 }), "プログラムが60秒以内に終わりませんでした");
+            assert_eq!(recovered_notice("S12", "x", "12月21日 10:20 JST").text(), "✅ x: また確認できるようになりました(12月21日 10:20 JST から止まっていました)");
+            assert!(stopped_notice("S12", "x", &["定例会議".into()], "r").text().contains("Claude が3回やり直しても処理できませんでした\n対象: 定例会議\n理由: r\n"));
+            assert_eq!(last_check_words(Some(&LastCheck { at_ms: 1_796_428_800_000, result: "nothing".into(), count: 0 })), "12月5日 09:00 JST(新しい物なし)");
+        });
+        with(Lang::En, || {
+            assert!(ask_notice("S12", "x", "every 10 minutes", "dock", "/d/3d-it", "c", false).text().starts_with("⏰ Start x?\nA program runs at the set times"));
+            assert_eq!(new_items_line(&["a".into()], 2), "New: a and 2 more");
+            assert_eq!(failure_words(&Failure::Offline { machine: "dock".into() }), "the machine dock is offline");
+            assert_eq!(last_check_words(Some(&LastCheck { at_ms: 1_796_428_800_000, result: "found".into(), count: 2 })), "Dec 5 09:00 JST (2 new)");
+        });
     }
 }
