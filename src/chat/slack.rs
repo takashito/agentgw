@@ -352,12 +352,7 @@ impl Api {
             .enumerate()
             .map(|(i, o)| {
                 // The sign-in wait's one row is a key, said in words
-                let label = if dialog.sign_in().is_some() {
-                    crate::t!("I've signed in", "サインインした")
-                } else {
-                    button_label(o)
-                };
-                let mut b = button(&label, &format!("dlg-{i}"));
+                let mut b = button(&row_button_label(dialog, i, o), &format!("dlg-{i}"));
                 // Where the cursor already is, on a dialog nobody chose to open. **Not on a
                 // question** -- there the cursor is only ever on the first row, and colouring
                 // it reads as a recommendation the agent never made
@@ -2597,7 +2592,8 @@ pub(crate) fn perm_prompt_body(tool: &str, input: &serde_json::Value) -> String 
 /// thread unable to say later what the question had been, or what else had been on offer.
 /// Esc on this modal ends Claude Code rather than backing out of the modal.
 fn esc_exits(d: &crate::agent::Dialog) -> bool {
-    d.footer.to_ascii_lowercase().contains("esc to exit")
+    // The sign-in question's Esc is its "Not now" again (`esc to continue without …`): one button for it
+    d.footer.to_ascii_lowercase().contains("esc to exit") || d.sign_in_ask().is_some()
 }
 
 /// What the account screens are asking, said in plain words: a lead, and a line under each row
@@ -2668,6 +2664,9 @@ fn account_screen_note(d: &crate::agent::Dialog) -> Option<AccountNote> {
 fn dialog_body(d: &crate::agent::Dialog, open: bool) -> String {
     if let Some((name, url)) = d.sign_in() {
         return sign_in_body(name, url, open);
+    }
+    if let Some(name) = d.sign_in_ask() {
+        return sign_in_ask_body(name, open);
     }
     let account_note = account_screen_note(d);
     let rows: Vec<String> = d
@@ -2744,6 +2743,21 @@ fn sign_in_body(name: &str, url: &str, open: bool) -> String {
          1. このリンクをブラウザーで開いて、サインインしてください: {url}\n\
          2. 済んだら「サインインした」を押してください。Claude が続きを始め、待っているメッセージも渡ります。\n\
          サインインしない時は「サインインしない」を押してください。Claude はサインインせずに続けます。"
+    )
+}
+
+/// The question Claude Code asks before a connector's sign-in, in words, with what each button does.
+fn sign_in_ask_body(name: &str, open: bool) -> String {
+    if !open {
+        return crate::t!("**Sign in to {name}?**", "**{name} にサインインするか**");
+    }
+    crate::t!(
+        ":key: Claude asks whether to sign in to **{name}**, and waits.\n\
+         \u{2022} \"Sign in\": the sign-in link is posted here next.\n\
+         \u{2022} \"Not now\": Claude goes on without {name}.",
+        ":key: Claude が **{name}** にサインインするかを聞いて、止まっています。\n\
+         \u{2022} 「サインインする」: 次に、サインインのリンクをここに出します。\n\
+         \u{2022} 「今はしない」: Claude は {name} を使わずに続けます。"
     )
 }
 
@@ -2867,9 +2881,12 @@ pub fn who(by: &str) -> String {
 }
 
 pub fn answered_dialog(d: &crate::agent::Dialog, chosen: Option<usize>, by: &str) -> String {
+    let ask = d.sign_in_ask().is_some();
     let what = match (chosen.and_then(|i| d.options.get(i)), d.sign_in().is_some()) {
         (Some(_), true) => format!("\u{2705} {}", crate::t!("Signed in", "サインインした")),
         (None, true) => format!("\u{1f6ab} {}", crate::t!("Not signed in", "サインインしない")),
+        (Some(_), false) if ask && chosen == Some(0) => format!("\u{2705} {}", crate::t!("Sign in", "サインインする")),
+        (_, false) if ask => format!("\u{1f6ab} {}", crate::t!("Not now", "今はしない")),
         (Some(label), false) => format!("\u{2705} {label}"),
         (None, false) => format!("\u{1f6ab} {}", crate::t!("Cancelled", "取り消し")),
     };
@@ -2889,6 +2906,18 @@ const DIALOG_BUTTON_CAP: usize = 20;
 
 /// How many buttons Slack shows in one actions block before folding the rest away.
 const BUTTONS_PER_BLOCK: usize = 5;
+
+/// The label of row `i`'s button. **The sign-in screens' rows in the thread's language**: the
+/// wait's one row is a key said in words, the question's two are said as what they do.
+fn row_button_label(dialog: &crate::agent::Dialog, i: usize, row: &str) -> String {
+    if dialog.sign_in().is_some() {
+        crate::t!("I've signed in", "サインインした")
+    } else if dialog.sign_in_ask().is_some() {
+        if i == 0 { crate::t!("Sign in", "サインインする") } else { crate::t!("Not now", "今はしない") }
+    } else {
+        button_label(row)
+    }
+}
 
 /// A row as a button label. Slack takes 75 characters and rejects an empty one.
 fn button_label(option: &str) -> String {
@@ -3571,6 +3600,29 @@ mod tests {
         }
         let ja = with(Lang::Ja, || super::dialog_body(&d, true));
         assert!(ja.contains("「サインインした」") && ja.contains("「サインインしない」"), "{ja}");
+    }
+
+    /// The question before a connector's sign-in, in a Japanese thread and an English one: the
+    /// post and its buttons, from the real screen (2026-12-20).
+    #[test]
+    fn the_sign_in_question_is_said_in_the_threads_language() {
+        use crate::agent::screen::{tests::SIGN_IN_ASK_REAL, Pane};
+        use crate::i18n::{with, Lang};
+        let d = Pane::new(SIGN_IN_ASK_REAL).dialog().unwrap();
+        assert_eq!(d.sign_in_ask(), Some("claude.ai Plaud"));
+        assert!(esc_exits(&d), "a third button doing what Not now does");
+        for lang in [Lang::Ja, Lang::En] {
+            let body = with(lang, || super::dialog_body(&d, true));
+            let buttons: Vec<String> =
+                with(lang, || d.options.iter().enumerate().map(|(i, o)| super::row_button_label(&d, i, o)).collect());
+            println!("--- {lang:?}\n{body}\n[{}]", buttons.join("] ["));
+            let done = with(lang, || super::answered_dialog(&d, Some(0), "U1"));
+            let not = with(lang, || super::answered_dialog(&d, Some(1), "U1"));
+            println!("--- {lang:?} answered\n{done}\n--- {lang:?} not now\n{not}");
+            assert!(!body.contains("Yes, sign in") && !body.contains("enter to confirm"), "{body}");
+        }
+        let ja = with(Lang::Ja, || super::dialog_body(&d, true));
+        assert!(ja.contains("「サインインする」") && ja.contains("「今はしない」"), "{ja}");
     }
 
     /// The two account screens of a resumed conversation, read off copies of the real screens,

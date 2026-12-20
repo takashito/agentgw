@@ -739,6 +739,14 @@ impl Dialog {
         Some((name, url))
     }
 
+    /// Claude Code's question before a connector's sign-in ("Sign in to claude.ai Plaud?" with
+    /// "Yes, sign in" and "Not now"): the name of what it would sign in to. `None` for every other
+    /// dialog.
+    pub fn sign_in_ask(&self) -> Option<&str> {
+        let name = self.title.strip_prefix(SIGN_IN_TITLE)?.strip_suffix('?')?.trim();
+        (self.options.len() == 2 && self.options[0].starts_with("Yes") && !name.is_empty()).then_some(name)
+    }
+
     /// The account the conversation would be copied to, as the screen names it.
     pub fn copy_target(&self) -> Option<String> {
         let from_title = self.title.strip_prefix("Copy this session to ").map(|t| t.trim_end_matches('?').trim().to_string());
