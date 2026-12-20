@@ -8,6 +8,20 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+## [0.85.0] - 2026-12-21
+
+### Added
+- When Claude waits for you to sign in to a connector (for example, Plaud), the thread now shows the sign-in link with buttons to answer it, in the thread's language. Messages you send meanwhile wait and are passed on after you sign in.
+- When Claude in a thread you asked has waited for a person for an hour, the thread that asked is told.
+- In a thread you started, you are told once when Claude has been stopped for an hour in the middle of its work or waiting for you. The message says what it is in the middle of.
+
+### Changed
+- The `channel` list now groups channels by account under each machine, indented.
+
+### Fixed
+- When a message did not reach Claude, the thread now says why, based on what Claude's screen shows, and what to do.
+- `stop` now clears a message left unsent in Claude's input box, and closes a screen that covers it.
+
 ## [0.84.0] - 2026-12-20
 
 ### Added
