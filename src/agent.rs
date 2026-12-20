@@ -727,6 +727,18 @@ impl Dialog {
         None
     }
 
+    /// Claude Code's sign-in wait for a connector ("Sign in to claude.ai Plaud" over a sign-in
+    /// link), as [`crate::agent::screen::Pane::dialog`] reads it: the name of what it signs in to,
+    /// and the link. `None` for every other dialog.
+    pub fn sign_in(&self) -> Option<(&str, &str)> {
+        if self.options.len() != 1 || self.options[0] != SIGN_IN_ROW {
+            return None;
+        }
+        let name = self.title.strip_prefix(SIGN_IN_TITLE)?.trim();
+        let url = self.context.first().map(String::as_str).filter(|u| u.starts_with("https://"))?;
+        Some((name, url))
+    }
+
     /// The account the conversation would be copied to, as the screen names it.
     pub fn copy_target(&self) -> Option<String> {
         let from_title = self.title.strip_prefix("Copy this session to ").map(|t| t.trim_end_matches('?').trim().to_string());
@@ -735,6 +747,13 @@ impl Dialog {
             .filter(|a| !a.is_empty())
     }
 }
+
+/// How the sign-in wait's title starts on Claude Code's screen.
+pub const SIGN_IN_TITLE: &str = "Sign in to ";
+
+/// The one row of the sign-in wait: Enter, which has Claude Code check whether the sign-in in the
+/// browser is done. The screen draws no rows; this stands in for the key, and is shown in words.
+pub const SIGN_IN_ROW: &str = "Signed in (Enter)";
 
 /// The two screens Claude Code shows when a conversation started on another account is resumed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -818,6 +837,16 @@ pub trait Agent: Send + Sync + 'static {
     fn dialog(&self, w: &Window) -> Option<Dialog>;
     /// Whether text sits in the input box, unsent. Reads the screen and presses nothing.
     fn input_left(&self, w: &Window) -> bool;
+    /// Empties the input box, **only** when text sits in it unsent, nothing covers it and no turn is
+    /// running (the key that empties the box also stops a turn). True when the box came back empty.
+    fn clear_input(&self, _w: &Window) -> bool {
+        false
+    }
+    /// Whether something covers the screen that is neither a dialog this reads nor the input box:
+    /// a message typed in now would go to it, not to the agent. Reads the screen and presses nothing.
+    fn covered(&self, _w: &Window) -> bool {
+        false
+    }
     /// Presses Enter once, **only** when text sits in the input box unsent and nothing covers the
     /// box. Returns the end of the screen as it was before the press (for the log), or `None` when
     /// nothing was pressed. Never types: a second copy of a body cannot come of it.
@@ -1012,6 +1041,10 @@ pub mod fake {
         /// Windows `submit_left_input` pressed Enter in. Pressing empties the box when `submit_clears`.
         pub submits: Mutex<Vec<String>>,
         pub submit_clears: std::sync::atomic::AtomicBool,
+        /// Windows `clear_input` emptied (it empties only a box `input_left` says is full).
+        pub cleared: Mutex<Vec<String>>,
+        /// What `covered` answers: an unknown screen over the input box.
+        pub covered: std::sync::atomic::AtomicBool,
         /// Sessions whose conversation history exists (others can't be resumed).
         pub histories: Mutex<Vec<String>>,
         /// What `failure_type` answers (what the agent's own record says a failed turn died of).
@@ -1164,6 +1197,16 @@ pub mod fake {
         }
         fn input_left(&self, _w: &Window) -> bool {
             self.input_left.load(Ordering::SeqCst)
+        }
+        fn clear_input(&self, w: &Window) -> bool {
+            if !self.input_left.swap(false, Ordering::SeqCst) {
+                return false;
+            }
+            self.cleared.lock().unwrap().push(w.as_str().to_string());
+            true
+        }
+        fn covered(&self, _w: &Window) -> bool {
+            self.covered.load(Ordering::SeqCst)
         }
         fn submit_left_input(&self, w: &Window) -> Option<String> {
             if !self.input_left.load(Ordering::SeqCst) {

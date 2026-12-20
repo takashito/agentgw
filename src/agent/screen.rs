@@ -341,7 +341,9 @@ impl<'a> Pane<'a> {
     /// **The dialog is not looked up by name.** Modals we do not know are exactly the ones
     /// that get stuck, so everything shown comes off the screen itself.
     pub fn dialog(&self) -> Option<crate::agent::Dialog> {
-        let footer = self.modal_footer()?;
+        let Some(footer) = self.modal_footer() else {
+            return self.sign_in_wait();
+        };
         let lines: Vec<&str> = self.0.split('\n').collect();
         let at = lines.iter().position(|l| *l == footer)?;
         let from = at.saturating_sub(DIALOG_LOOK_BACK);
@@ -404,6 +406,75 @@ impl<'a> Pane<'a> {
             options: rows.iter().map(|(_, label, _)| label.clone()).collect(),
             details: rows.into_iter().map(|(_, _, detail)| detail).collect(),
         })
+    }
+
+    /// Claude Code waiting for a sign-in in the browser, which takes the whole screen and has no
+    /// cancel hint at its foot, so [`Self::modal_footer`] does not see it. Real screen (a
+    /// connector's sign-in tool, 2026-12-20, Claude Code 2.1.353):
+    ///
+    /// ```text
+    ///   Sign in to claude.ai Plaud
+    ///   ✢ Waiting for you to sign in with your browser…
+    ///   ⚠ Not signed in yet. Finish in your browser.
+    ///   Use the URL below to sign in (c to copy)
+    /// https://claude.ai/api/organizations/…/mcp/start-auth/mcpsrv_…
+    /// ```
+    ///
+    /// Read as a dialog of one row: Enter has Claude Code check the sign-in again, Esc gives it up.
+    /// Missed, it held an agent for ten hours (2026-12-20): every message was typed into it and
+    /// the thread was told to press a stop button that would not have helped.
+    pub fn sign_in_wait(&self) -> Option<crate::agent::Dialog> {
+        let lines: Vec<&str> = self.0.split('\n').map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+        let from = lines.len().saturating_sub(SIGN_IN_TAIL);
+        let title_at = from + lines[from..].iter().rposition(|l| l.trim().starts_with(crate::agent::SIGN_IN_TITLE))?;
+        let rest = &lines[title_at + 1..];
+        if !rest.iter().any(|l| l.to_ascii_lowercase().contains(SIGN_IN_WAITING)) {
+            return None;
+        }
+        let url_at = rest.iter().position(|l| l.trim().starts_with("https://"))?;
+        // A link wider than the pane wraps onto the next lines: they carry no spaces
+        let mut url = rest[url_at].trim().to_string();
+        for l in &rest[url_at + 1..] {
+            let t = l.trim();
+            if l.starts_with(' ') || t.contains(char::is_whitespace) || is_rule(t) {
+                break;
+            }
+            url.push_str(t);
+        }
+        if url.contains(char::is_whitespace) {
+            return None;
+        }
+        Some(crate::agent::Dialog {
+            title: lines[title_at].trim().to_string(),
+            footer: String::new(),
+            options: vec![crate::agent::SIGN_IN_ROW.to_string()],
+            details: vec![String::new()],
+            selected: 0,
+            asked: false,
+            context: vec![url],
+        })
+    }
+
+    /// Whether the input box is the one Claude Code is drawing now: its `❯` line sits right under
+    /// a rule, and a rule closes it below. The `❯` of a line already sent stays in the scrollback,
+    /// and a screen that covers the box (a sign-in wait) leaves only that one to find.
+    pub fn input_box_drawn(&self) -> bool {
+        let lines: Vec<&str> = self.0.split('\n').filter(|l| !l.trim().is_empty()).collect();
+        let Some(at) = lines.iter().rposition(|l| l.trim_start().starts_with('\u{276f}')) else {
+            return false;
+        };
+        at > 0 && is_rule(lines[at - 1]) && lines[at + 1..].iter().any(|l| is_rule(l))
+    }
+
+    /// A turn is running: the line just above the input box is the spinner with its clock
+    /// (`✻ Forging… (8s · ↓ 82 tokens)`, Claude Code 2.1.353 — the foot no longer says
+    /// `esc to interrupt` there).
+    pub fn working(&self) -> bool {
+        let lines: Vec<&str> = self.0.split('\n').filter(|l| !l.trim().is_empty()).collect();
+        let Some(at) = lines.iter().rposition(|l| l.trim_start().starts_with('\u{276f}')) else {
+            return false;
+        };
+        at >= 2 && is_rule(lines[at - 1]) && parse_elapsed(lines[at - 2]).is_some()
     }
 
     /// The TUI's live input box = the **last** `❯` line of the pane. A command **already sent**
@@ -981,6 +1052,13 @@ const MODAL_FOOTER_TAIL: usize = 10;
 
 const DIALOG_LOOK_BACK: usize = 30;
 
+/// How many lines from the foot of the screen the sign-in wait's title may sit. The real screen
+/// takes five, and a long link wraps onto a few more.
+const SIGN_IN_TAIL: usize = 10;
+
+/// What the sign-in wait says under its title, in lower case.
+const SIGN_IN_WAITING: &str = "sign in with your browser";
+
 /// Characters of the modal's question kept for the thread. A paragraph, not an essay.
 const DIALOG_TITLE_CAP: usize = 300;
 
@@ -1213,6 +1291,66 @@ fn capitalize(s: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The sign-in wait that held an agent ten hours on 2026-12-20, from the log of the thread
+    /// (Claude Code 2.1.353, a pane 150 wide). Above the rule: the conversation, with the `❯` of the
+    /// prompt that started the turn still on screen.
+    pub const SIGN_IN_SCREEN: &str = "\u{276f} plaud \u{8b70}\u{4e8b}\u{9332}\u{3068}\u{308a}\u{3053}\u{3093}\u{3067}\n\
+        \u{25cf} Bash(cd ~/dev/3d-it && git log --oneline -8)\n  \
+        \u{23bf}  $ cd ~/dev/3d-it && git log --oneline -8 -- meetings/3dmatrix\n     bin 2>/dev/null | head\n\
+        \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  \
+        Sign in to claude.ai Plaud\n  \
+        \u{2722} Waiting for you to sign in with your browser\u{2026}\n  \
+        \u{26a0} Not signed in yet. Finish in your browser.\n  \
+        Use the URL below to sign in (c to copy)\n\
+        https://claude.ai/api/organizations/479723fc-8ef0-44df-980f-f5b341aeb5da/mcp/start-auth/mcpsrv_01NaPTnrmHLcj5q77PhN9EWf\n\n\n";
+
+    #[test]
+    fn the_sign_in_wait_reads_as_a_dialog_with_its_link() {
+        let p = Pane::new(SIGN_IN_SCREEN);
+        let d = p.dialog().expect("the sign-in wait");
+        assert_eq!(
+            d.sign_in(),
+            Some((
+                "claude.ai Plaud",
+                "https://claude.ai/api/organizations/479723fc-8ef0-44df-980f-f5b341aeb5da/mcp/start-auth/mcpsrv_01NaPTnrmHLcj5q77PhN9EWf"
+            ))
+        );
+        assert_eq!((d.options.len(), d.selected, d.asked), (1, 0, false));
+        // The `❯` above is the prompt already sent, not a box with text in it
+        assert!(!p.input_box_drawn());
+        assert!(!p.input_box_empty(), "the old reading, which took the echo for an unsent box");
+    }
+
+    #[test]
+    fn a_sign_in_link_wider_than_the_pane_is_joined_up() {
+        let narrow = "  Sign in to claude.ai Plaud\n  \u{2722} Waiting for you to sign in with your browser\u{2026}\n  \
+            Use the URL below to sign in (c to copy)\nhttps://claude.ai/api/organizations/o-1/mcp/st\nart-auth/mcpsrv_01X\n";
+        let d = Pane::new(narrow).dialog().unwrap();
+        assert_eq!(d.sign_in().map(|(_, u)| u), Some("https://claude.ai/api/organizations/o-1/mcp/start-auth/mcpsrv_01X"));
+    }
+
+    #[test]
+    fn talk_of_signing_in_is_not_a_sign_in_wait() {
+        // The words in the conversation, with the input box drawn under them
+        let talk = "\u{25cf} Sign in to claude.ai Plaud first.\n  Waiting for you to sign in with your browser is what it says.\n\
+            \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f} \u{a0}\n\
+            \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  \u{23f5}\u{23f5} auto mode on\n";
+        assert_eq!(Pane::new(talk).dialog(), None);
+        assert!(Pane::new(talk).input_box_drawn());
+    }
+
+    /// Ctrl+C stops a running turn (measured 2026-12-20), so the box is emptied only when the
+    /// spinner is not over it.
+    #[test]
+    fn the_spinner_over_the_box_says_a_turn_is_running() {
+        let rule = "\u{2500}".repeat(20);
+        let working = format!("\u{2733} Forging\u{2026} (8s \u{b7} \u{2193} 82 tokens)\n{rule}\n\u{276f} \u{9014}\u{4e2d}\n{rule}\n  \u{23f5}\u{23f5} auto mode on\n");
+        let idle = format!("\u{25cf} done\n{rule}\n\u{276f} \u{9014}\u{4e2d}\n{rule}\n  \u{23f5}\u{23f5} auto mode on\n");
+        assert!(Pane::new(&working).working());
+        assert!(!Pane::new(&idle).working());
+        assert!(Pane::new(&idle).input_box_drawn());
+    }
 
     // ── Reading the screen and output ─────────────────────────────────────────
     // Everything below **guards against TUI drift** (two cases confirmed on real machines).

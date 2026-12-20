@@ -82,6 +82,21 @@ pub fn judge(snap: &serde_json::Value, outstanding: bool, limit_ms: u64) -> Opti
     })
 }
 
+/// How long an asked thread may wait on a person (a permission, a screen's confirmation, a sign-in)
+/// before the thread that asked hears it. Those are told at once to the thread that asked, as a
+/// person needed; this is for the one nobody answered (2026-12-20: a sign-in waited ten hours).
+pub const PERSON_WAIT_MS: u64 = 60 * 60_000;
+
+/// Whether the thread whose activity is `snap` has waited on a person for `limit_ms` or more.
+pub fn waited_on_person(snap: &serde_json::Value, limit_ms: u64) -> Option<Still> {
+    let quiet_ms = snap["last_activity_seconds_ago"].as_u64()? * 1000;
+    let state = snap["state"].as_str().unwrap_or_default();
+    (matches!(state, "waiting_for_permission" | "waiting_for_person") && quiet_ms >= limit_ms).then(|| Still {
+        quiet_ms,
+        summary: snap["summary"].as_str().unwrap_or_default().to_string(),
+    })
+}
+
 /// The thread that asked `thread` and the one above, for an escalation from `thread`: one step up,
 /// or `None` at the top (where the Owner is told instead).
 fn one_up(rows: &HashMap<String, (String, AskedFrom)>, channel: &str, thread: &str) -> Option<(String, String)> {
@@ -214,16 +229,25 @@ impl Fleet {
             if self.stall_book().told.contains_key(&key) {
                 continue;
             }
-            if let Some(still) = judge(&snap, outstanding, limit) {
+            let person = waited_on_person(&snap, PERSON_WAIT_MS);
+            if let Some(still) = person.or_else(|| judge(&snap, outstanding, limit)) {
                 let since = now.saturating_sub(still.quiet_ms);
                 let name = self.channel_label(&ch).await;
                 let (m, t) = (minutes(still.quiet_ms), when(since));
                 let summary = still.summary.clone();
-                let for_agent = format!(
-                    "The agent you asked in {name} (channel {ch}, thread {th}) has shown no activity for {m} minutes \
-                     (since {t}): {summary}\nIt may be stuck. Look with thread_activity, and follow up (ask_channel with \
-                     its thread_ts) or tell your person if it needs one."
-                );
+                let for_agent = if waited_on_person(&snap, PERSON_WAIT_MS).is_some() {
+                    format!(
+                        "The agent you asked in {name} (channel {ch}, thread {th}) has been waiting on a person for {m} \
+                         minutes (since {t}) and nobody has answered: {summary}\nThe thread shows what has to be done. \
+                         Tell your person, or answer it yourself if it is yours to answer."
+                    )
+                } else {
+                    format!(
+                        "The agent you asked in {name} (channel {ch}, thread {th}) has shown no activity for {m} minutes \
+                         (since {t}): {summary}\nIt may be stuck. Look with thread_activity, and follow up (ask_channel with \
+                         its thread_ts) or tell your person if it needs one."
+                    )
+                };
                 self.tell_stall(mode, "no_movement", &ch, &th, &for_agent, now, serde_json::json!({"quiet_minutes": m, "summary": summary}))
                     .await;
                 // Up to a followed top as well, when the thread told is not that top (`watched.rs`)
@@ -408,6 +432,16 @@ mod tests {
         for s in ["waiting_for_permission", "waiting_for_person", "agent_gone", "resting", "no_agent", "machine_offline", "no_answer"] {
             assert!(judge(&snap(s, 3600), true, LIMIT).is_none(), "{s}");
         }
+    }
+
+    #[test]
+    fn a_person_wait_nobody_answered_for_an_hour_is_a_stop() {
+        let hour = PERSON_WAIT_MS;
+        for s in ["waiting_for_permission", "waiting_for_person"] {
+            assert!(waited_on_person(&snap(s, 59 * 60), hour).is_none(), "{s}: not yet");
+            assert_eq!(waited_on_person(&snap(s, 60 * 60), hour).map(|w| w.quiet_ms), Some(hour), "{s}");
+        }
+        assert!(waited_on_person(&snap("running_tool", 10 * 3600), hour).is_none(), "judged by `judge`");
     }
 
     #[test]

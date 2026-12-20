@@ -97,6 +97,22 @@ impl HumanNotice {
 
     /// A dialog found holding the agent's screen (Claude Code's own permission screen among them).
     pub fn screen(d: &Dialog) -> Self {
+        // **The sign-in wait in words**: its title alone ("Sign in to claude.ai Plaud") does not
+        // say that Claude is stuck until someone signs in, nor where
+        if let Some((name, _)) = d.sign_in() {
+            let name = notice_snippet(name);
+            return Self {
+                what: crate::t!(
+                    "its Claude is stopped, waiting for a sign-in to {name}",
+                    "Claude が {name} へのサインインを待って止まっています"
+                ),
+                todo: crate::t!(
+                    "To let it go on, open it, sign in with the link there, and press \"I've signed in\" (or \"Don't sign in\").",
+                    "進めるには、開いて、そこにあるリンクからサインインし、「サインインした」を押してください(サインインしない時は「サインインしない」)。"
+                ),
+                always: false,
+            };
+        }
         // **The account screens in words**: their lines ("Started as another account") said
         // nothing to the person reading the notice (2026-12-11)
         if let Some((screen, _)) = d.account_copy_row() {
@@ -163,6 +179,33 @@ impl HumanNotice {
             always: false,
         }
     }
+}
+
+/// How long a thread the Owner started may sit mid-turn or waiting on a person before the Owner is
+/// told in it (`owner_thread_waits`), and how often those threads are read.
+const OWNER_WAIT_MS: u64 = 60 * 60_000;
+const OWNER_WAIT_EVERY_MS: u64 = 60_000;
+
+/// The line `owner_thread_waits` posts: to the Owner, how long and since when, and what to do.
+/// `tool` = the tool still running, if one is.
+fn owner_wait_text(owner: &str, minutes: u64, since: String, waiting: bool, tool: &str) -> String {
+    let to = if owner.is_empty() { String::new() } else { format!("<@{owner}> ") };
+    if waiting {
+        return crate::t!(
+            "{to}Claude has been waiting for an answer in this thread for {minutes} minutes, since {since}. Answer the confirmation above and it goes on.",
+            "{to}Claude が {since} から {minutes}分、このスレッドの答えを待っています。上の確認に答えると続きます。"
+        );
+    }
+    let doing = if tool.is_empty() {
+        String::new()
+    } else {
+        let tool = tool.replace('`', "'");
+        crate::t!(" It is still running `{tool}`.", "`{tool}` を実行したままです。")
+    };
+    crate::t!(
+        "{to}Claude has shown no activity for {minutes} minutes, since {since}.{doing} To stop it, write `stop` in this thread.",
+        "{to}Claude が {since} から {minutes}分、動いていません。{doing}止めるなら、このスレッドに `stop` と書いてください。"
+    )
 }
 
 /// A command or a screen line as it goes into a notice in another channel: secrets masked, on one
@@ -1787,6 +1830,59 @@ impl Bridge {
                 bridge::StallAction::Nothing => {}
             }
         }
+        self.owner_thread_waits(now);
+    }
+
+    /// **A thread the Owner started has no Claude above it to hear that it stopped**: the stall
+    /// notices of the gateway go to the thread that asked. So once a minute each such thread is read
+    /// the way `thread_activity` reads it, and one that has sat [`OWNER_WAIT_MS`] mid-turn (a tool
+    /// running, thinking) or waiting on a person gets one line in the thread, to the Owner.
+    ///
+    /// Mid-turn counts as well as a known wait, because a wait this does not recognise reads as a
+    /// tool running: a sign-in screen held an agent ten hours that way, and nobody was told
+    /// (2026-12-20). **Once per stop**: told again only after the thread has moved.
+    fn owner_thread_waits(&mut self, now: u64) {
+        if now < self.owner_wait_at_ms {
+            return;
+        }
+        self.owner_wait_at_ms = now + OWNER_WAIT_EVERY_MS;
+        let threads: Vec<ThreadKey> = self
+            .threads
+            .entries
+            .iter()
+            .filter(|(_, e)| e.agent_id.is_some() && e.asked_from.is_none())
+            .filter_map(|(ts, e)| e.channel_id.as_ref().map(|c| ThreadKey::new(c, ts)))
+            .collect();
+        let Ok(book) = self.activity.lock() else { return };
+        let mut due = Vec::new();
+        for key in threads {
+            let snap = book.snapshot(&key, true, now);
+            let Some(quiet_s) = snap["last_activity_seconds_ago"].as_u64() else { continue };
+            let since = now.saturating_sub(quiet_s * 1000);
+            // Moved since it was told: a new stop is news again
+            if self.owner_wait_told.get(&key).is_some_and(|t| since > *t + 5_000) {
+                self.owner_wait_told.remove(&key);
+            }
+            let state = snap["state"].as_str().unwrap_or_default().to_string();
+            let waiting = matches!(state.as_str(), "waiting_for_permission" | "waiting_for_person");
+            let stopped = waiting || matches!(state.as_str(), "running_tool" | "thinking");
+            if !stopped || quiet_s * 1000 < OWNER_WAIT_MS || self.owner_wait_told.contains_key(&key) {
+                continue;
+            }
+            let tool = snap["running"][0]["tool"].as_str().unwrap_or_default().to_string();
+            due.push((key, since, waiting, tool, quiet_s / 60));
+        }
+        drop(book);
+        for (key, since, waiting, tool, minutes) in due {
+            self.owner_wait_told.insert(key.clone(), since);
+            let (channel, Some(thread_ts)) = key.split() else { continue };
+            LogCtx { session_id: None, thread_key: Some(key.clone()) }
+                .info("bridge", &format!("owner wait: no activity for {minutes} min (waiting={waiting} tool={tool:?}); telling the Owner"));
+            let lang = crate::bridge::thread_lang::current(&channel, &thread_ts);
+            let _speak = crate::i18n::pin(lang);
+            let text = owner_wait_text(&self.access.owner, minutes, crate::clock::clock_time(since), waiting, &tool);
+            self.post_error_frame(channel, thread_ts, text);
+        }
     }
 
     /// Looks at the screen of every thread that has gone quiet, and offers whatever modal is
@@ -2681,7 +2777,13 @@ impl Bridge {
         let req_id = format!("d{:x}-{n}", self.deps.clock.now_ms());
         let posted = if questions.is_empty() {
             // What the screen shows besides its title goes out with secrets masked
-            let mut masked = Dialog { context: d.context.iter().map(|c| notice_snippet(c)).collect(), ..d.clone() };
+            // **Except the sign-in link**: it is what the person has to open, whole, and it holds
+            // no secret (it only starts a sign-in on claude.ai for whoever is signed in there)
+            let mut masked = if d.sign_in().is_some() {
+                d.clone()
+            } else {
+                Dialog { context: d.context.iter().map(|c| notice_snippet(c)).collect(), ..d.clone() }
+            };
             // **Asked once: the row that copies says what saying yes covers** -- the channel's other
             // conversations going to the same account then go on without asking
             if let Some((screen, row)) = d.account_copy_row()
@@ -2725,6 +2827,12 @@ impl Bridge {
                 d.options.len()
             ),
         );
+        // **A sign-in is the Owner's to do**: it goes into the Owner's To-do list where those are on,
+        // like a post an agent marks for the Owner. Answering it, or the next word of the Owner in
+        // the thread, checks it off
+        if d.sign_in().is_some() && self.owner_todos.as_ref().is_some_and(|t| t.on_in(channel)) {
+            self.owner_todo_add(channel, thread_ts, &prompt_ts, ctx);
+        }
         // A screen dialog holds the agent before or between turns, where nobody may be looking
         match questions.first() {
             Some(q) => self.needs_human(channel, thread_ts, &prompt_ts, false, HumanNotice::question(&q.title)),
@@ -2788,6 +2896,12 @@ impl Bridge {
             Ok(()) => {
                 self.delivery_trouble.remove(&p.window);
                 self.dialog_pressed.insert(p.thread_ts.clone(), self.deps.clock.now_ms());
+                // The sign-in's To-do is done once it is answered: everything put there up to now
+                if p.dialog.sign_in().is_some() {
+                    let now = self.deps.clock.now_ms();
+                    let now_ts = format!("{}.{:06}", now / 1000, (now % 1000) * 1000);
+                    self.owner_todo_owner_wrote(&p.channel, &p.thread_ts, &now_ts);
+                }
                 ctx.info(
                     "bridge",
                     &format!(

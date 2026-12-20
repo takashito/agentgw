@@ -331,6 +331,10 @@ pub struct Bridge {
     lost_suspects: std::collections::HashSet<String>,
     /// When the quiet threads' screens may be looked at again (epoch ms).
     dialog_watch_at_ms: u64,
+    /// When the threads the Owner started are next looked at for a long stop (epoch ms), and the
+    /// stops already told, by thread: the time of the thread's last activity when it was told.
+    owner_wait_at_ms: u64,
+    owner_wait_told: HashMap<ThreadKey, u64>,
     /// Dialogs on an agent's screen offered to the thread as buttons. reqId -> which window.
     /// One entry per window: a newer prompt for the same window replaces the older one, so a
     /// stale prompt cannot answer a modal that has since changed.
@@ -674,6 +678,8 @@ impl Bridge {
             perm_pending: HashMap::new(),
             lost_suspects: Default::default(),
             dialog_watch_at_ms: 0,
+            owner_wait_at_ms: 0,
+            owner_wait_told: HashMap::new(),
             dialog_pending: HashMap::new(),
             dialog_pressed: HashMap::new(),
             spawn_watching: Default::default(),
@@ -8361,7 +8367,9 @@ mod tests {
     }
 
     /// A body still sitting in the input box: a resend would only be added behind it, so the notice
-    /// says to clear the box first instead of "send it again".
+    /// says to write `stop`, which empties the box — **and `stop` does**, though nothing is unanswered
+    /// any more by then. The stop button it used to name sent Escape, which leaves the text in place
+    /// (measured 2026-12-20).
     #[tokio::test]
     async fn a_body_left_in_the_input_box_is_told_as_such() {
         use std::sync::atomic::Ordering::SeqCst;
@@ -8375,8 +8383,117 @@ mod tests {
         b.warn_unreceived(&LogCtx::default());
         settle().await;
         let calls = slack.calls();
-        assert!(calls.iter().any(|c| c.contains("still sitting in the agent's input box")), "{calls:?}");
-        assert!(!calls.iter().any(|c| c.contains("Send it again if")), "{calls:?}");
+        assert!(calls.iter().any(|c| c.contains("still in Claude's input box") && c.contains("`stop`")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("Send it again if") || c.contains("press stop")), "{calls:?}");
+
+        b.on_inbound(&in_thread("1782000000.000300", "stop")).await;
+        settle().await;
+        assert_eq!(agent.cleared.lock().unwrap().len(), 1, "the box was not emptied");
+    }
+
+    /// **A screen that covers the box is named by what it shows**, and `stop` presses Escape on it.
+    #[tokio::test]
+    async fn a_body_lost_under_an_unknown_screen_is_told_with_stop() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (d, slack, agent, clock) = flow_deps("covered");
+        let ((mut b, _fx), mut deliv) = Bridge::for_test_with_deliveries(d);
+        running_thread(&mut b, &agent).await;
+        b.on_inbound(&in_thread("1782000000.000200", "hello")).await;
+        settle_deliveries(&mut b, &mut deliv).await;
+        agent.covered.store(true, SeqCst);
+        clock.advance(200_000);
+        b.warn_unreceived(&LogCtx::default());
+        settle().await;
+        let calls = slack.calls();
+        assert!(calls.iter().any(|c| c.contains("takes no messages") && c.contains("`stop`")), "{calls:?}");
+        let before = agent.interrupted.lock().unwrap().len();
+        b.on_inbound(&in_thread("1782000000.000300", "stop")).await;
+        settle().await;
+        assert_eq!(agent.interrupted.lock().unwrap().len(), before + 1, "no Escape for the screen");
+    }
+
+    /// A dialog took the body: the thread is told to answer it, not to clear anything.
+    #[tokio::test]
+    async fn a_body_taken_by_a_dialog_says_to_answer_it() {
+        let (d, slack, agent, clock) = flow_deps("unreceived-dialog");
+        let ((mut b, _fx), mut deliv) = Bridge::for_test_with_deliveries(d);
+        running_thread(&mut b, &agent).await;
+        b.on_inbound(&in_thread("1782000000.000200", "hello")).await;
+        settle_deliveries(&mut b, &mut deliv).await;
+        *agent.dialog.lock().unwrap() = Some(crate::agent::screen::Pane::new(SIGN_IN_SCREEN).dialog().unwrap());
+        clock.advance(200_000);
+        b.warn_unreceived(&LogCtx::default());
+        settle().await;
+        let calls = slack.calls();
+        assert!(calls.iter().any(|c| c.contains("a confirmation on Claude's screen took it")), "{calls:?}");
+    }
+
+    /// The sign-in wait of 2026-12-20 as the screen showed it (the log of the thread it held).
+    const SIGN_IN_SCREEN: &str = "  \u{23bf}  $ cd ~/dev/3d-it && git log --oneline -8\n\
+        \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  \
+        Sign in to claude.ai Plaud\n  \
+        \u{2722} Waiting for you to sign in with your browser\u{2026}\n  \
+        \u{26a0} Not signed in yet. Finish in your browser.\n  \
+        Use the URL below to sign in (c to copy)\n\
+        https://claude.ai/api/organizations/o-1/mcp/start-auth/mcpsrv_01X\n";
+
+    /// **A sign-in wait is offered as buttons, with its link whole, and goes into the Owner's
+    /// To-do list where those are on** (2026-12-20: one held an agent ten hours, nobody told).
+    #[tokio::test]
+    async fn a_sign_in_wait_is_offered_with_its_link() {
+        let (d, slack, agent, clock) = flow_deps("sign-in-wait");
+        let (mut b, _fx) = Bridge::for_test(d);
+        running_thread(&mut b, &agent).await;
+        *agent.dialog.lock().unwrap() = Some(crate::agent::screen::Pane::new(SIGN_IN_SCREEN).dialog().unwrap());
+        clock.advance(120_000);
+        b.dialog_watch_at_ms = 0;
+        b.dialog_tick().await;
+        settle().await;
+        let calls = slack.calls();
+        let prompt = calls.iter().find(|c| c.contains("Sign in to claude.ai Plaud")).unwrap_or_else(|| panic!("{calls:?}"));
+        assert!(prompt.contains("[Signed in (Enter)]"), "{prompt}");
+        let snap = b.activity.lock().unwrap().snapshot(&ThreadKey::new("C1", ROOT), true, crate::clock::Clock::now_ms(&*clock));
+        assert_eq!(snap["state"], "waiting_for_person", "{snap}");
+    }
+
+    /// **A thread the Owner started that sits an hour mid-turn gets one line to the Owner**, and no
+    /// more until it moves. Before, nobody above it heard anything (2026-12-20: ten hours).
+    #[tokio::test]
+    async fn an_owner_thread_stuck_for_an_hour_tells_the_owner_once() {
+        let (d, slack, agent, clock) = flow_deps("owner-wait");
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.access.owner = "U_OWNER".into();
+        running_thread(&mut b, &agent).await;
+        let key = ThreadKey::new("C1", ROOT);
+        let now = crate::clock::Clock::now_ms(&*clock);
+        b.activity.lock().unwrap().tool_start(&key, "t1", "mcp__claude_ai_Plaud__authenticate", "", now);
+        let told = |s: &FakeChat| s.calls().iter().filter(|c| c.contains("<@U_OWNER>") && c.contains("no activity")).count();
+
+        clock.advance(59 * 60_000);
+        b.owner_wait_at_ms = 0;
+        b.stall_tick();
+        settle().await;
+        assert_eq!(told(&slack), 0, "too soon");
+
+        clock.advance(2 * 60_000);
+        b.owner_wait_at_ms = 0;
+        b.stall_tick();
+        settle().await;
+        assert_eq!(told(&slack), 1, "{:?}", slack.calls());
+        assert!(slack.calls().iter().any(|c| c.contains("mcp__claude_ai_Plaud__authenticate") && c.contains("`stop`")));
+
+        clock.advance(60 * 60_000);
+        b.owner_wait_at_ms = 0;
+        b.stall_tick();
+        settle().await;
+        assert_eq!(told(&slack), 1, "told twice for the same stop");
+
+        // `stop` then reaches the agent, though its request was answered long ago
+        b.ledger.disposed(&key, &b.ledger.pending(&key));
+        let before = agent.interrupted.lock().unwrap().len();
+        b.on_inbound(&in_thread("1782000000.000300", "stop")).await;
+        settle().await;
+        assert_eq!(agent.interrupted.lock().unwrap().len(), before + 1, "stop did nothing");
     }
 
     /// **A body still in the input box gets Enter pressed again, never typed again.** Every 20s, three

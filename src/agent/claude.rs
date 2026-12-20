@@ -719,6 +719,15 @@ impl Claude {
     /// A screen with no `❯` at all is refused too. Without a visible box we cannot say it was sent (an unknown modal).
     fn not_accepting_keys(pane: &str) -> Option<String> {
         let p = Pane::new(pane);
+        // **The sign-in wait covers the box and has no cancel hint.** Typed into, a message went
+        // nowhere and its Enter had Claude Code check the sign-in again (2026-12-20)
+        if let Some(d) = p.sign_in_wait() {
+            let name = d.sign_in().map(|(n, _)| n.to_string()).unwrap_or_default();
+            return Some(crate::t!(
+                "the agent is waiting for a sign-in to {name} — sign in, and this goes through",
+                "エージェントが {name} へのサインインを待っています。サインインが済むと、これはそのまま渡ります"
+            ));
+        }
         if let Some(footer) = p.modal_footer() {
             // **Written for the person waiting in the thread**, not for the log: they can act on
             // "answer the dialog", not on a window id or a footer string. The wording is the
@@ -737,6 +746,13 @@ impl Claude {
                 "エージェントの入力欄が画面に見当たりません"
             )
         })
+    }
+
+    /// Text sits unsent in the input box Claude Code is drawing now, with nothing over it. The `❯`
+    /// of a line already sent, left in the scrollback under a screen that covers the box, is not it.
+    fn box_holds_text(pane: &str) -> bool {
+        let p = Pane::new(pane);
+        Self::not_accepting_keys(pane).is_none() && p.input_box_drawn() && !p.input_box_empty()
     }
 
     /// The modal on this window's screen, if any. Reads it; presses nothing.
@@ -1808,8 +1824,44 @@ impl crate::agent::Agent for Claude {
     }
 
     fn input_left(&self, w: &Window) -> bool {
+        self.tmux.capture(w).is_ok_and(|pane| Self::box_holds_text(&pane))
+    }
+
+    /// Ctrl+C, measured on Claude Code 2.1.353 (2026-12-20): with text in the box and no turn
+    /// running it empties the box, several lines at once; Escape leaves the text where it is.
+    /// **Mid-turn it stops the turn and keeps the text**, so the caller says no turn is running.
+    /// With the box empty it starts "press again to exit", so it is pressed only on a full box.
+    fn clear_input(&self, w: &Window) -> bool {
+        // A turn just stopped with Escape takes a moment to show it: wait for the spinner to go
+        let mut pane = None;
+        for _ in 0..REDRAW_POLLS {
+            let Ok(p) = self.tmux.capture(w) else { return false };
+            if !Pane::new(&p).working() {
+                pane = Some(p);
+                break;
+            }
+            std::thread::sleep(DELIVER_SUBMIT_POLL);
+        }
+        let Some(pane) = pane else { return false };
+        if !Self::box_holds_text(&pane) {
+            return false;
+        }
+        if self.tmux.send_key(w, "C-c").is_err() {
+            return false;
+        }
+        for _ in 0..REDRAW_POLLS {
+            std::thread::sleep(DELIVER_SUBMIT_POLL);
+            if self.tmux.capture(w).is_ok_and(|p| Pane::new(&p).input_box_empty()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn covered(&self, w: &Window) -> bool {
         self.tmux.capture(w).is_ok_and(|pane| {
-            Self::not_accepting_keys(&pane).is_none() && !Pane::new(&pane).input_box_empty()
+            let p = Pane::new(&pane);
+            p.dialog().is_none() && Self::not_accepting_keys(&pane).is_none() && !p.input_box_drawn()
         })
     }
 
@@ -3220,6 +3272,24 @@ mod tests {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.iter().filter(|c| c.ends_with(" Escape")).count(), 1);
         assert_eq!(enters(&calls), 1, "no Enter into the wait");
+    }
+
+    /// **Nothing is typed into a sign-in wait**: the message stays queued and goes in once someone
+    /// has signed in or given up (2026-12-20: every message went into it, and its Enter only had
+    /// Claude Code check the sign-in again). Nor is Enter pressed on it for a body "left unsent".
+    #[test]
+    fn nothing_is_typed_into_a_sign_in_wait() {
+        use crate::agent::screen::tests::SIGN_IN_SCREEN;
+        let (calls, c) = deliver_probe(vec![SIGN_IN_SCREEN]);
+        let err = c.deliver(&Window::of("@42"), "hello").unwrap_err();
+        assert!(err.contains("claude.ai Plaud"), "{err}");
+        assert!(!calls.lock().unwrap().iter().any(|c| c.contains("hello")), "typed in");
+        let (calls, c) = deliver_probe(vec![SIGN_IN_SCREEN]);
+        assert!(c.submit_left_input(&Window::of("@42")).is_none());
+        assert!(!c.input_left(&Window::of("@42")));
+        assert_eq!(enters(&calls.lock().unwrap()), 0);
+        let (_, c) = deliver_probe(vec![SIGN_IN_SCREEN]);
+        assert!(c.dialog(&Window::of("@42")).and_then(|d| d.sign_in().map(|(n, _)| n.to_string())).as_deref() == Some("claude.ai Plaud"));
     }
 
     /// Other modals are still left for a person — only the usage-limit wait is answered.

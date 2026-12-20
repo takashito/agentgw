@@ -380,6 +380,19 @@ pub(super) fn foreign_reaction(
 
 // ── handling inbound messages ──
 
+/// What the screen showed when a message typed in never reached the agent: it decides what the
+/// thread is told to do about it.
+enum Unreceived {
+    /// A dialog took it (it is offered in the thread by the dialog watch).
+    Dialog,
+    /// It sits in the input box, unsent.
+    LeftInBox,
+    /// A screen this does not know covers the box; its last line, to say which.
+    Covered(String),
+    /// None of these: nothing on the screen says where it went.
+    NoTrace,
+}
+
 impl Bridge {
     /// The conversation a thread's agent `sid` continues from: Claude Code's own id for it when the
     /// conversation went on under another (copied to another account), else `sid` itself.
@@ -2504,24 +2517,44 @@ impl Bridge {
                 "bridge",
                 &format!("message_id={ts} was typed in but never reached the agent; screen: {screen}"),
             );
-            // **Still in the box, a resend only adds to it** — the next body lands behind this one and
-            // is not sent either. Stop clears the box (it sends Escape); after that a resend goes in
-            let stuck = self.deps.agent.input_left(&Window::of(&window));
+            // **What to do depends on what the screen shows**, and only what someone in the thread can
+            // do is said. Pressing stop was offered here for every case, and it did not help in any:
+            // Escape leaves text in the box (measured 2026-12-20), and the case that came up for real
+            // was a sign-in wait over the box, which Escape gives up without saying so
+            let w = Window::of(&window);
+            let shown = if self.deps.agent.dialog(&w).is_some() {
+                Unreceived::Dialog
+            } else if self.deps.agent.input_left(&w) {
+                Unreceived::LeftInBox
+            } else if self.deps.agent.covered(&w) {
+                Unreceived::Covered(
+                    self.deps.agent.screen_tail(&w).and_then(|s| s.lines().last().map(|l| l.trim().to_string())).unwrap_or_default(),
+                )
+            } else {
+                Unreceived::NoTrace
+            };
             // The agent that asked hears what happened, not "its turn failed": nothing was done with it
             let typed = owner_clock(now.saturating_sub(RECEIPT_GRACE_MS));
             self.tell_asker(
                 &key,
                 "undelivered",
-                if stuck {
-                    format!(
+                match &shown {
+                    Unreceived::Dialog => format!(
+                        "it was typed in at {typed}, but a confirmation on that agent's screen took it; the \
+                         confirmation is offered in that thread, and once it is answered the message has to be sent again"
+                    ),
+                    Unreceived::LeftInBox => format!(
                         "it was typed into that agent's input box at {typed} and is still sitting there unsent; \
-                         a resend would only pile up behind it until a person presses stop in that thread"
-                    )
-                } else {
-                    format!(
+                         `stop` in that thread empties the box, and then it can be sent again"
+                    ),
+                    Unreceived::Covered(_) => format!(
+                        "it was typed in at {typed}, but a screen that takes no messages covers that agent; \
+                         `stop` in that thread presses Escape to close it, and then it can be sent again"
+                    ),
+                    Unreceived::NoTrace => format!(
                         "it was typed in at {typed}, but nothing shows the agent took it in; send it again in \
                          the same thread if it still matters"
-                    )
+                    ),
                 },
             );
             self.settle_told(&key);
@@ -2530,21 +2563,32 @@ impl Bridge {
             };
             let lang = crate::bridge::thread_lang::current(&channel, &thread_ts);
             let _speak = crate::i18n::pin(lang);
-            self.post_error_frame(
-                channel,
-                thread_ts,
-                if stuck {
+            let text = match shown {
+                Unreceived::Dialog => crate::t!(
+                    "This didn't reach Claude: a confirmation on Claude's screen took it. Answer the confirmation posted in this thread, then send this again.",
+                    "これは Claude に届いていません。Claude の画面の確認に入ってしまいました。このスレッドに出る確認に答えてから、もう一度送ってください。"
+                ),
+                Unreceived::LeftInBox => crate::t!(
+                    "This didn't reach Claude: it is still in Claude's input box, unsent. Write `stop` in this thread to empty the box, then send this again.",
+                    "これは Claude に届いていません。Claude の入力欄に入ったまま、送られていません。このスレッドに `stop` と書くと入力欄を空にします。その後に、もう一度送ってください。"
+                ),
+                Unreceived::Covered(last) if !last.is_empty() => {
+                    let last = last.replace('`', "'");
                     crate::t!(
-                        "This never reached the agent — it is still sitting in the agent's input box, unsent. Sending it again would only add to it: press stop to clear the box, then send it again.",
-                        "これはエージェントに届いていません。エージェントの入力欄に残ったまま送信されていません。このまま送り直すと後ろに継ぎ足されるだけなので、停止ボタンで欄を空にしてから送り直してください。"
+                        "This didn't reach Claude: its screen shows something that takes no messages (its last line: `{last}`). Write `stop` in this thread to press Esc and close it, then send this again.",
+                        "これは Claude に届いていません。Claude の画面に、メッセージを受け付けない画面が出ています(いちばん下の行: `{last}`)。このスレッドに `stop` と書くと Esc を押して閉じます。その後に、もう一度送ってください。"
                     )
-                } else {
-                    crate::t!(
-                        "This never reached the agent — it was typed in, but nothing came back. Send it again if it still matters.",
-                        "これはエージェントに届きませんでした。入力は通りましたが、取り込まれた形跡がありません。必要なら送り直してください。"
-                    )
-                },
-            );
+                }
+                Unreceived::Covered(_) => crate::t!(
+                    "This didn't reach Claude: its screen shows something that takes no messages. Write `stop` in this thread to press Esc and close it, then send this again.",
+                    "これは Claude に届いていません。Claude の画面に、メッセージを受け付けない画面が出ています。このスレッドに `stop` と書くと Esc を押して閉じます。その後に、もう一度送ってください。"
+                ),
+                Unreceived::NoTrace => crate::t!(
+                    "This never reached the agent — it was typed in, but nothing came back. Send it again if it still matters.",
+                    "これはエージェントに届きませんでした。入力は通りましたが、取り込まれた形跡がありません。必要なら送り直してください。"
+                ),
+            };
+            self.post_error_frame(channel, thread_ts, text);
         }
     }
 

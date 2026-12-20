@@ -123,9 +123,55 @@ impl Bridge {
             .and_then(|s| self.workers.warm(s))
             .and_then(|h| h.window_id.clone());
         // Short-circuit in order — a stop with nothing unanswered doesn't go poke tmux
+        // **A turn still under way counts too**, with nothing unanswered: an agent that already replied
+        // and then stuck in a tool is what the Owner is told to `stop` (`owner_thread_waits`)
+        let in_turn = self.activity.lock().is_ok_and(|b| b.busy(key));
         let running = sid.is_some()
-            && !pending.is_empty()
+            && (!pending.is_empty() || in_turn)
             && self.deps.agent.pid_of(window_id.as_deref(), &name).is_some();
+        let alive = sid.is_some() && self.deps.agent.pid_of(window_id.as_deref(), &name).is_some();
+        let target = Window::of(window_id.as_deref().unwrap_or(&name));
+        // **Nothing unanswered, but a message that never got in is stuck on the screen**: the
+        // thread was told to write `stop` for it (`warn_unreceived`), so this is the key for it
+        if !running && alive {
+            if self.deps.agent.input_left(&target) {
+                let emptied = self.deps.agent.clear_input(&target);
+                ctx.info("bridge", &format!("user stop: unsent text in {target}'s input box — emptied={emptied}"));
+                self.post(
+                    &msg.channel,
+                    root_ts,
+                    if emptied {
+                        crate::t!(
+                            "Emptied Claude's input box. Send your message again.",
+                            "Claude の入力欄を空にしました。メッセージをもう一度送ってください。"
+                        )
+                    } else {
+                        crate::t!(
+                            "Couldn't empty Claude's input box. Someone has to clear it on the machine's screen.",
+                            "Claude の入力欄を空にできませんでした。マシンの画面で消す必要があります。"
+                        )
+                    },
+                    key,
+                );
+                return;
+            }
+            if self.deps.agent.covered(&target) {
+                match self.deps.agent.interrupt(&target) {
+                    Ok(()) => ctx.info("bridge", &format!("user stop: a screen covered {target} — sent ESC")),
+                    Err(e) => ctx.error("bridge", &format!("user stop: ESC to {target} failed: {e}")),
+                }
+                self.post(
+                    &msg.channel,
+                    root_ts,
+                    crate::t!(
+                        "Pressed Esc on Claude's screen to close what covered it. Send your message again.",
+                        "Claude の画面で Esc を押して、上に出ていた画面を閉じました。メッセージをもう一度送ってください。"
+                    ),
+                    key,
+                );
+                return;
+            }
+        }
         let Some(sid) = sid.as_deref().filter(|_| running) else {
             ctx.info(
                 "bridge",
@@ -155,7 +201,6 @@ impl Bridge {
         // Drop the ledger **first** — otherwise the turn cut by ESC ends still holding an unanswered message,
         // and the stop hook fires an "awaiting reply" re-prompt
         self.ledger.disposed(key, &pending);
-        let target = Window::of(window_id.as_deref().unwrap_or(&name));
         match self.deps.agent.interrupt(&target) {
             Ok(()) => ctx.info(
                 "bridge",
@@ -166,6 +211,12 @@ impl Bridge {
                 ),
             ),
             Err(e) => ctx.error("bridge", &format!("user stop: ESC to {target} failed: {e}")),
+        }
+        // **Escape leaves the input box as it is** (measured 2026-12-20): a message that never went
+        // in would sit there, and the next one would be typed in behind it
+        if self.deps.agent.input_left(&target) {
+            let emptied = self.deps.agent.clear_input(&target);
+            ctx.info("bridge", &format!("user stop: unsent text left in {target}'s input box — emptied={emptied}"));
         }
         self.sticky.on_interrupted(key);
         ctx.info(

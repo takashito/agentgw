@@ -351,7 +351,13 @@ impl Api {
             .take(DIALOG_BUTTON_CAP)
             .enumerate()
             .map(|(i, o)| {
-                let mut b = button(&button_label(o), &format!("dlg-{i}"));
+                // The sign-in wait's one row is a key, said in words
+                let label = if dialog.sign_in().is_some() {
+                    crate::t!("I've signed in", "サインインした")
+                } else {
+                    button_label(o)
+                };
+                let mut b = button(&label, &format!("dlg-{i}"));
                 // Where the cursor already is, on a dialog nobody chose to open. **Not on a
                 // question** -- there the cursor is only ever on the first row, and colouring
                 // it reads as a recommendation the agent never made
@@ -365,7 +371,14 @@ impl Api {
         // would read as backing out, and the screen already offers exiting as a row of its own
         if !esc_exits(dialog) {
             buttons.push(
-                button(&crate::t!("Cancel (Esc)", "取り消す (Esc)"), "dlg-cancel")
+                button(
+                    &if dialog.sign_in().is_some() {
+                        crate::t!("Don't sign in", "サインインしない")
+                    } else {
+                        crate::t!("Cancel (Esc)", "取り消す (Esc)")
+                    },
+                    "dlg-cancel",
+                )
                     .with_style(SlackBlockButtonStyle::Danger)
                     .into(),
             );
@@ -2653,6 +2666,9 @@ fn account_screen_note(d: &crate::agent::Dialog) -> Option<AccountNote> {
 }
 
 fn dialog_body(d: &crate::agent::Dialog, open: bool) -> String {
+    if let Some((name, url)) = d.sign_in() {
+        return sign_in_body(name, url, open);
+    }
     let account_note = account_screen_note(d);
     let rows: Vec<String> = d
         .options
@@ -2710,6 +2726,25 @@ fn dialog_body(d: &crate::agent::Dialog, open: bool) -> String {
         body.push_str(&format!("\n_{}_", d.footer));
     }
     body
+}
+
+/// The sign-in wait in words: what Claude is waiting for, the link, and what each button does.
+/// **Not the screen's own lines** -- "Use the URL below to sign in (c to copy)" names a key
+/// nobody in the thread can press. Settled, only what it was for stays.
+fn sign_in_body(name: &str, url: &str, open: bool) -> String {
+    if !open {
+        return crate::t!("**Sign-in to {name}**", "**{name} へのサインイン**");
+    }
+    crate::t!(
+        ":key: Claude is stopped, waiting for you to sign in to **{name}**.\n\
+         1. Open this link in your browser and sign in: {url}\n\
+         2. Then press \"I've signed in\". Claude goes on, and the messages waiting for it go through.\n\
+         Not signing in? Press \"Don't sign in\": Claude goes on without it.",
+        ":key: Claude が **{name}** へのサインインを待って止まっています。\n\
+         1. このリンクをブラウザーで開いて、サインインしてください: {url}\n\
+         2. 済んだら「サインインした」を押してください。Claude が続きを始め、待っているメッセージも渡ります。\n\
+         サインインしない時は「サインインしない」を押してください。Claude はサインインせずに続けます。"
+    )
 }
 
 /// The question form: for each question its title, then radio buttons (one choice) or
@@ -2832,9 +2867,11 @@ pub fn who(by: &str) -> String {
 }
 
 pub fn answered_dialog(d: &crate::agent::Dialog, chosen: Option<usize>, by: &str) -> String {
-    let what = match chosen.and_then(|i| d.options.get(i)) {
-        Some(label) => format!("\u{2705} {label}"),
-        None => format!("\u{1f6ab} {}", crate::t!("Cancelled", "取り消し")),
+    let what = match (chosen.and_then(|i| d.options.get(i)), d.sign_in().is_some()) {
+        (Some(_), true) => format!("\u{2705} {}", crate::t!("Signed in", "サインインした")),
+        (None, true) => format!("\u{1f6ab} {}", crate::t!("Not signed in", "サインインしない")),
+        (Some(label), false) => format!("\u{2705} {label}"),
+        (None, false) => format!("\u{1f6ab} {}", crate::t!("Cancelled", "取り消し")),
     };
     // **Under the question, not over it.** The answer read as a headline with the question
     // buried beneath it; what was asked comes first and the verdict closes it
@@ -3512,6 +3549,28 @@ mod tests {
         );
         let en = with(Lang::En, || super::dialog_body(&d, false));
         assert!(en.contains("What it wants to do (as Claude Code's screen shows it):"), "{en}");
+    }
+
+    /// The sign-in wait says what Claude waits for, the link whole, and what each button does —
+    /// not the screen's own lines, which name a key nobody in the thread can press.
+    #[test]
+    fn the_sign_in_wait_is_said_in_words_with_its_link() {
+        use crate::agent::screen::{tests::SIGN_IN_SCREEN, Pane};
+        use crate::i18n::{with, Lang};
+        let d = Pane::new(SIGN_IN_SCREEN).dialog().unwrap();
+        let url = d.sign_in().unwrap().1.to_string();
+        for lang in [Lang::Ja, Lang::En] {
+            let open = with(lang, || super::dialog_body(&d, true));
+            println!("--- {lang:?} open\n{open}");
+            assert!(open.contains(&url) && open.contains("claude.ai Plaud"), "{open}");
+            assert!(!open.contains("c to copy") && !open.contains("Signed in (Enter)"), "{open}");
+            let done = with(lang, || super::answered_dialog(&d, Some(0), "U1"));
+            let skipped = with(lang, || super::answered_dialog(&d, None, "U1"));
+            println!("--- {lang:?} answered\n{done}\n--- {lang:?} skipped\n{skipped}");
+            assert!(!done.contains(&url), "{done}");
+        }
+        let ja = with(Lang::Ja, || super::dialog_body(&d, true));
+        assert!(ja.contains("「サインインした」") && ja.contains("「サインインしない」"), "{ja}");
     }
 
     /// The two account screens of a resumed conversation, read off copies of the real screens,
