@@ -8480,7 +8480,7 @@ mod tests {
         b.stall_tick();
         settle().await;
         assert_eq!(told(&slack), 1, "{:?}", slack.calls());
-        assert!(slack.calls().iter().any(|c| c.contains("mcp__claude_ai_Plaud__authenticate") && c.contains("`stop`")));
+        assert!(slack.calls().iter().any(|c| c.contains("signing in to Plaud") && c.contains("`stop`") && !c.contains("mcp__")), "{:?}", slack.calls());
 
         clock.advance(60 * 60_000);
         b.owner_wait_at_ms = 0;

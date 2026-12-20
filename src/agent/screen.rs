@@ -316,9 +316,13 @@ impl<'a> Pane<'a> {
                 // **Not always last on its line.** A tool's permission screen goes on after it
                 // (`Esc to cancel · Tab to amend`): read as no modal, it sat unanswered on a real
                 // machine after its Slack prompt timed out, and nobody was told
-                [CANCEL_HINT, EXIT_HINT]
+                ([CANCEL_HINT, EXIT_HINT]
                     .iter()
                     .any(|h| t.ends_with(h) || t.contains(&format!("{h} \u{b7} ")))
+                    // **Esc that goes on without something** (`enter to confirm · esc to continue
+                    // without claude.ai Plaud`, the question before a connector's sign-in,
+                    // 2026-12-20): a modal all the same, with Enter and Esc named side by side
+                    || (t.starts_with("enter to ") && t.contains(" \u{b7} esc to ")))
                     // **Our own notice quotes a footer** ("the agent is waiting on a dialog
                     // (… · Esc to cancel · …)"), and that notice is relayed to other agents. Typed
                     // into a worker's box it was read as a modal: the envelope's lines went to
@@ -341,9 +345,12 @@ impl<'a> Pane<'a> {
     /// **The dialog is not looked up by name.** Modals we do not know are exactly the ones
     /// that get stuck, so everything shown comes off the screen itself.
     pub fn dialog(&self) -> Option<crate::agent::Dialog> {
-        let Some(footer) = self.modal_footer() else {
-            return self.sign_in_wait();
-        };
+        // **The sign-in wait first**: its foot reads as a modal's (`enter to check sign-in · esc to
+        // continue without …`), but it has no rows, and the `❯` above it is the prompt already sent
+        if let Some(d) = self.sign_in_wait() {
+            return Some(d);
+        }
+        let footer = self.modal_footer()?;
         let lines: Vec<&str> = self.0.split('\n').collect();
         let at = lines.iter().position(|l| *l == footer)?;
         let from = at.saturating_sub(DIALOG_LOOK_BACK);
@@ -1304,6 +1311,27 @@ pub(crate) mod tests {
         \u{26a0} Not signed in yet. Finish in your browser.\n  \
         Use the URL below to sign in (c to copy)\n\
         https://claude.ai/api/organizations/479723fc-8ef0-44df-980f-f5b341aeb5da/mcp/start-auth/mcpsrv_01NaPTnrmHLcj5q77PhN9EWf\n\n\n";
+
+    /// The real screens, captured whole from a test Claude Code (2.1.353, 150 by 45) on the account
+    /// whose Plaud sign-in had lapsed, 2026-12-20 11:32 JST: the question first, then the wait.
+    pub const SIGN_IN_ASK_REAL: &str = "\n \u{2590}\u{259b}\u{2588}\u{2588}\u{2588}\u{259b}\u{2588}   Claude Code v2.1.353\n\u{259d}\u{259c}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2580}  Opus 5.5 \u{b7} Claude Team\n \u{259d}\u{259d}   \u{259d}\u{259d}   /tmp/claude-1000/s/288600556345/scratchpad/probe\n\n\u{258e} Claim up to $500/month in API credits: https://clau.de/api-credits\n\n\u{276f} ToolSearch \u{3067} mcp__claude_ai_Plaud__authenticate \u{3092}\u{8aad}\u{307f}\u{8fbc}\u{307f}\u{3001}\u{5f15}\u{6570}\u{306a}\u{3057}\u{3067}1\u{56de}\u{3060}\u{3051}\u{547c}\u{3093}\u{3067}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}\u{307b}\u{304b}\u{306e}\u{64cd}\u{4f5c}\u{306f}\u{3057}\u{306a}\u{3044}\u{3067}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}\n\n\u{25cf} Calling Plaud \u{b7} 36s\u{2026}\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  Sign in to claude.ai Plaud?\n\n  Sign in with your browser. Claude then continues your request here.\n\n  \u{276f} Yes, sign in\n    Not now\n\n  enter to confirm \u{b7} esc to continue without claude.ai Plaud\n\n\n\n\n\n";
+    pub const SIGN_IN_WAIT_REAL: &str = "\n \u{2590}\u{259b}\u{2588}\u{2588}\u{2588}\u{259b}\u{2588}   Claude Code v2.1.353\n\u{259d}\u{259c}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2580}  Opus 5.5 \u{b7} Claude Team\n \u{259d}\u{259d}   \u{259d}\u{259d}   /tmp/claude-1000/s/288600556345/scratchpad/probe\n\n\u{258e} Claim up to $500/month in API credits: https://clau.de/api-credits\n\n\u{276f} ToolSearch \u{3067} mcp__claude_ai_Plaud__authenticate \u{3092}\u{8aad}\u{307f}\u{8fbc}\u{307f}\u{3001}\u{5f15}\u{6570}\u{306a}\u{3057}\u{3067}1\u{56de}\u{3060}\u{3051}\u{547c}\u{3093}\u{3067}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}\u{307b}\u{304b}\u{306e}\u{64cd}\u{4f5c}\u{306f}\u{3057}\u{306a}\u{3044}\u{3067}\u{304f}\u{3060}\u{3055}\u{3044}\u{3002}\n\n\u{25cf} Calling Plaud \u{b7} 54s\u{2026}\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  Sign in to claude.ai Plaud\n\n  \u{b7} Waiting for you to sign in with your browser\u{2026}\n\n  Use the URL below to sign in (c to copy)\n\nhttps://claude.ai/api/organizations/479723fc-8ef0-44df-980f-f5b341aeb5da/mcp/start-auth/mcpsrv_01NaPTnrmHLcj5q77PhN9EWf?product_surface=cli\n\n  Hold Shift (Option in iTerm2, Fn in Terminal.app) while selecting to use your terminal's native copy\n\n  enter to check sign-in \u{b7} esc to continue without claude.ai Plaud\n\n\n\n\n\n";
+
+    #[test]
+    fn the_real_sign_in_screens_are_read() {
+        let ask = Pane::new(SIGN_IN_ASK_REAL).dialog().expect("the question before the sign-in");
+        assert_eq!(ask.title, "Sign in to claude.ai Plaud?");
+        assert_eq!(ask.options, vec!["Yes, sign in", "Not now"]);
+        assert_eq!(ask.sign_in(), None);
+        let wait = Pane::new(SIGN_IN_WAIT_REAL).dialog().expect("the sign-in wait");
+        assert_eq!(
+            wait.sign_in(),
+            Some((
+                "claude.ai Plaud",
+                "https://claude.ai/api/organizations/479723fc-8ef0-44df-980f-f5b341aeb5da/mcp/start-auth/mcpsrv_01NaPTnrmHLcj5q77PhN9EWf?product_surface=cli"
+            ))
+        );
+    }
 
     #[test]
     fn the_sign_in_wait_reads_as_a_dialog_with_its_link() {

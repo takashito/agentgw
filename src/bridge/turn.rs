@@ -196,16 +196,44 @@ fn owner_wait_text(owner: &str, minutes: u64, since: String, waiting: bool, tool
             "{to}Claude が {since} から {minutes}分、このスレッドの答えを待っています。上の確認に答えると続きます。"
         );
     }
-    let doing = if tool.is_empty() {
-        String::new()
-    } else {
-        let tool = tool.replace('`', "'");
-        crate::t!(" It is still running `{tool}`.", "`{tool}` を実行したままです。")
+    let doing = match tool_in_words(tool) {
+        Some(what) => crate::t!(" It is still in the middle of {what}.", "{what}の途中のままです。"),
+        None => String::new(),
     };
     crate::t!(
         "{to}Claude has shown no activity for {minutes} minutes, since {since}.{doing} To stop it, write `stop` in this thread.",
         "{to}Claude が {since} から {minutes}分、動いていません。{doing}止めるなら、このスレッドに `stop` と書いてください。"
     )
+}
+
+/// A tool's name as the Owner would say what it does — **not the name itself**
+/// (`mcp__claude_ai_Plaud__authenticate` means nothing to someone reading the thread). `None` for a
+/// tool there are no plain words for: the notice then leaves it out.
+fn tool_in_words(tool: &str) -> Option<String> {
+    match tool {
+        "" => None,
+        "Bash" | "PowerShell" | "Monitor" => Some(crate::t!("running a command", "コマンドの実行")),
+        "Read" | "Grep" | "Glob" => Some(crate::t!("reading files", "ファイルの読み取り")),
+        "Edit" | "Write" | "NotebookEdit" => Some(crate::t!("editing a file", "ファイルの書き換え")),
+        "WebFetch" => Some(crate::t!("reading a web page", "Web のページの読み込み")),
+        "WebSearch" => Some(crate::t!("a web search", "Web の検索")),
+        "Agent" | "Task" => Some(crate::t!("work handed to a helper Claude", "補助の Claude に渡した作業")),
+        _ => {
+            // `mcp__<server>__<call>`: a connector, named as people know it (`claude_ai_Plaud` → Plaud)
+            let mut parts = tool.strip_prefix("mcp__")?.splitn(2, "__");
+            let server = parts.next()?;
+            let call = parts.next().unwrap_or_default();
+            let name = server.strip_prefix("claude_ai_").unwrap_or(server).replace('_', " ");
+            if name.is_empty() || name == "agentgw" {
+                return None;
+            }
+            Some(if call == "authenticate" {
+                crate::t!("signing in to {name}", "{name} へのサインイン")
+            } else {
+                crate::t!("an action through the {name} connection", "{name} の接続を使った操作")
+            })
+        }
+    }
 }
 
 /// A command or a screen line as it goes into a notice in another channel: secrets masked, on one
@@ -5441,6 +5469,24 @@ fn redacted_edit_input(name: &str, input: &serde_json::Value) -> serde_json::Val
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    #[test]
+    fn a_tool_is_named_by_what_it_does() {
+        use crate::i18n::{with, Lang};
+        let ja = |t: &str| with(Lang::Ja, || super::tool_in_words(t));
+        assert_eq!(ja("mcp__claude_ai_Plaud__authenticate").as_deref(), Some("Plaud へのサインイン"));
+        assert_eq!(ja("mcp__claude_ai_Google_Drive__search").as_deref(), Some("Google Drive の接続を使った操作"));
+        assert_eq!(ja("Bash").as_deref(), Some("コマンドの実行"));
+        assert_eq!(ja("mcp__agentgw__reply"), None);
+        assert_eq!(ja("SomethingNew"), None);
+        for lang in [Lang::Ja, Lang::En] {
+            let text = with(lang, || super::owner_wait_text("U1", 61, "01:12 JST".into(), false, "mcp__claude_ai_Plaud__authenticate"));
+            println!("COPY {text}");
+            assert!(!text.contains("mcp__"), "{text}");
+            let wait = with(lang, || super::owner_wait_text("U1", 61, "01:12 JST".into(), true, ""));
+            println!("COPY {wait}");
+        }
+    }
 
     #[test]
     fn only_work_that_goes_on_after_the_turn_counts_as_waiting() {
