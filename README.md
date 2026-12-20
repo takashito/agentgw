@@ -435,9 +435,27 @@ Times are in Japan time unless you name a time zone ("in London"). The `schedule
 - **Where:** a channel, a named machine and folder, or an existing thread (the run continues its conversation).
 - **Offline machine:** the run waits until the next run (at most 24 hours by default); if the machine is still offline, it is skipped and agentgw says so.
 - **Limit:** 3 runs that start Claude at once per machine. `AGENTGW_SCHEDULE_MAX` in the gateway's `.env` changes it (`5`, or `3,mymachine=1`).
-- **Files:** `schedules.json` and `schedule-runs.jsonl` (90 days) in the gateway's `~/.local/state/agentgw/`.
+- **Files:** `schedules.json` and `schedule-runs.jsonl` (90 days) in the gateway's `~/.local/state/agentgw/`. Tasks with a check program are kept in `schedule-checks.json` instead (see below).
 
 </details>
+
+### Check first, start Claude only when there is something new
+
+A repeating task can carry a **check program**: a small program that runs first at each time, on the task's machine and in its folder. Claude starts only when the program reports new items, so a time with nothing new uses no tokens, posts nothing, and leaves no run record. Example: look for new meeting recordings every 10 minutes, and start Claude only for a new one.
+
+- **Before it runs, the Owner allows it once.** When such a task is added, agentgw posts the machine, folder and command with **Allow** and **Don't add** buttons; the task does not run until the Owner presses Allow. Adding the same command in the same place again is not asked again. If the place it runs in changes, the task pauses and asks again. A change to the program's own contents is not asked about.
+- **The program's contract.** It writes one JSON object to standard output:
+  - something new — exit code 0 and `{"items": [{"id": "rec_123", "title": "Weekly meeting"}]}` (`id` is required and must not change; `title` is shown in Slack)
+  - nothing new — exit code 0 and `{"items": []}`
+  - anything else is a failure, an empty output included. To say why, exit non-zero and write `{"error": "…"}`.
+- **No item is handed twice.** agentgw remembers the IDs it gave to Claude, so the program can simply return everything not yet handled. When Claude's run fails, its items are handed again 10 minutes, 1 hour and 6 hours later; after that agentgw stops and says so (pause and resume the task to try again). At most 20 items go to one run.
+- **Failures are said once.** A failing check is tried again a minute later; if it still fails, agentgw says so once, then once a day while it goes on, and once when it works again.
+- **How it runs:** as the same user as agentgw, with no shell and no standard input, without agentgw's own `AGENTGW_` settings, stopped (with everything it started) after `timeout_seconds` (default 60, at most 300). Up to 4 check programs run at once per machine.
+- **Limits:** repeating times only, in a channel or a machine's folder (not an existing thread). The list (`schedules`) shows the command and the last check.
+
+```json
+"check": { "command": ["python3", "tools/find_new_recordings.py"], "timeout_seconds": 60 }
+```
 
 ## CLI
 
