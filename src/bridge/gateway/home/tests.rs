@@ -38,6 +38,7 @@ fn slack_takes(v: &Value) {
             ids.sort_unstable();
             ids.dedup();
             assert_eq!(ids.len(), all, "two buttons with one action_id: {v}");
+            assert!(all <= 5, "Slack hides the rest behind \"+ N more\": {v}");
         }
         // It shows an emoji there as `:its_name:`
         if v["type"] == "container" {
@@ -62,9 +63,22 @@ fn slack_takes(v: &Value) {
     check(&v["blocks"]);
 }
 
-/// The threads in the lists, in order. Each is a link.
+/// Every button and menu on the page, in order.
+fn pressable(blocks: &[Value]) -> Vec<Value> {
+    fn of(v: &Value) -> Vec<Value> {
+        match v {
+            Value::Array(a) => a.iter().flat_map(of).collect(),
+            Value::Object(o) if o.contains_key("action_id") => vec![v.clone()],
+            Value::Object(o) => o.values().flat_map(of).collect(),
+            _ => Vec::new(),
+        }
+    }
+    blocks.iter().flat_map(of).collect()
+}
+
+/// The threads at the top of the lists, in order. Each is a link.
 fn listed(blocks: &[Value]) -> Vec<String> {
-    let lists = blocks.iter().filter(|b| b["type"] == "rich_text").flat_map(|b| b["elements"].as_array().unwrap()).filter(|e| e["type"] == "rich_text_list");
+    let lists = blocks.iter().filter(|b| b["type"] == "rich_text").flat_map(|b| b["elements"].as_array().unwrap()).filter(|e| e["type"] == "rich_text_list" && e["indent"] == 0);
     lists
         .flat_map(|e| e["elements"].as_array().unwrap())
         .map(|l| {
@@ -226,6 +240,11 @@ fn many_threads_are_all_reachable_within_slacks_limits() {
                 assert_eq!(seen.len(), want, "{g:?}: each once");
             }
             pages(&scene, &Shown::default().press("done", ""));
+            for g in Group::ALL {
+                let open = Shown::default().press("group", g.code()).press("kids", &format!("{}C1", g.code()));
+                let seen: usize = pages(&scene, &open).iter().map(|(_, b)| listed(b).len()).sum();
+                assert_eq!(seen, f.roots_in(g, NOW).len(), "{g:?} with those below");
+            }
         });
     }
 }
@@ -278,6 +297,32 @@ async fn a_second_press_on_the_same_page_goes_on_from_the_first() {
     panic!("{:?}", homes(&api).last());
 }
 
+/// ＋ on a channel lists what is below its threads, with a link for each; pressed again, it closes.
+#[test]
+fn a_channel_opens_the_threads_below() {
+    let f = forest(
+        vec![row("1.1", State::Question, NOW), row("2.1", State::Idle, NOW), row("3.1", State::Working, NOW), row("4.1", State::Idle, NOW), Row { channel: "C2".into(), ..row("5.1", State::Question, NOW) }],
+        &[("2.1", ask("1.1", true, false, Some("done"))), ("3.1", ask("2.1", true, true, None))],
+    );
+    let plus = |b: &[Value]| -> Vec<(String, String)> {
+        pressable(b).iter().filter(|e| e["action_id"] == "home:kids").map(|e| (e["text"]["text"].as_str().unwrap().into(), e["value"].as_str().unwrap().into())).collect()
+    };
+    for s in [Shown::default(), Shown::default().press("group", "o")] {
+        let closed = draw(&f, &s);
+        assert_eq!(plus(&closed), [("＋".to_string(), "oC1".to_string())], "only a channel with threads below");
+        let open = s.clone().press("kids", "oC1");
+        let blocks = draw(&f, &open);
+        assert_eq!((plus(&blocks), listed(&blocks)), (vec![("－".to_string(), "oC1".to_string())], listed(&closed)));
+        let list = blocks.iter().find(|b| b["type"] == "rich_text").unwrap()["elements"].as_array().unwrap();
+        let steps: Vec<&Value> = list.iter().map(|l| &l["indent"]).collect();
+        assert_eq!(steps, [0, 1, 2]);
+        assert!(list[1..].iter().all(|l| l["elements"][0]["elements"][2]["type"] == "link"));
+        assert_eq!((&list[1]["elements"][0]["elements"][0]["name"], &list[2]["elements"][0]["elements"][0]["name"]), (&json!("large_yellow_circle"), &json!("large_blue_circle")));
+        assert_eq!(open.press("kids", "oC1"), s);
+    }
+    assert_eq!(Shown::default().press("kids", "oC1").press("done", "").kids, ["oC1"], "kept from screen to screen");
+}
+
 #[test]
 fn the_board_has_a_frame_for_each_group() {
     let rows = (0..25).map(|i| row(&format!("{i}.1"), State::Idle, NOW - i)).chain([row("50.1", State::Working, NOW), row("60.1", State::Done, NOW)]);
@@ -315,8 +360,7 @@ fn a_day_and_a_week_list_what_the_calendar_counts() {
     let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[] };
     let shown = Shown::default().press("done", "");
     let blocks = draw(&f, &shown);
-    let elements = |b: &[Value]| -> Vec<Value> { b.iter().filter(|b| b["type"] == "actions").flat_map(|b| b["elements"].as_array().unwrap().clone()).collect() };
-    let menu = elements(&blocks).into_iter().find(|e| e["type"] == "static_select").unwrap();
+    let menu = pressable(&blocks).into_iter().find(|e| e["type"] == "static_select").unwrap();
     assert!(menu["initial_option"].is_null());
     let total = |s: &Shown| -> usize { crate::i18n::with(Lang::Ja, || pages(&scene, s)).iter().map(|(_, b)| listed(b).len()).sum() };
     for o in menu["options"].as_array().unwrap() {
@@ -326,14 +370,14 @@ fn a_day_and_a_week_list_what_the_calendar_counts() {
         assert_eq!(total(&s), n, "{label}");
         assert_eq!(s.press("pick", "all"), shown);
     }
-    let days: Vec<Value> = elements(&blocks).into_iter().filter(|e| e["value"].as_str().is_some_and(|v| v.starts_with('d'))).collect();
+    let days: Vec<Value> = pressable(&blocks).into_iter().filter(|e| e["value"].as_str().is_some_and(|v| v.starts_with("d2"))).collect();
     // The last day of November is in the first week of December
     assert_eq!(days.len(), 24);
     for b in days {
         let label = b["text"]["text"].as_str().unwrap();
         let s = shown.clone().press("pick", b["value"].as_str().unwrap());
         assert_eq!(total(&s), label.split_once("日 ").unwrap().1.parse::<usize>().unwrap(), "{label}");
-        let again = elements(&draw(&f, &s)).into_iter().find(|e| e["text"]["text"] == label).unwrap();
+        let again = pressable(&draw(&f, &s)).into_iter().find(|e| e["text"]["text"] == label).unwrap();
         assert_eq!((&again["style"], &again["value"]), (&json!("primary"), &json!("all")), "pressed again: the whole month");
     }
 }
@@ -343,12 +387,17 @@ fn the_calendar_has_seven_buttons_a_week() {
     crate::clock::set_owner_zone("Asia/Tokyo");
     let f = forest((0..12).map(|i| row(&format!("{i}.1"), State::Done, NOW - i)).collect(), &[]);
     let blocks = draw(&f, &Shown::default().press("done", ""));
-    let weeks: Vec<&Vec<Value>> = blocks.iter().filter_map(|b| b["elements"].as_array().filter(|e| e.len() == 7)).collect();
-    assert_eq!(weeks.len(), 6, "the names of the days and five weeks");
-    let after = |s: &Shown| draw(&f, s).iter().filter(|b| b["elements"].as_array().is_some_and(|e| e.len() == 7)).count();
+    let weeks = |b: &[Value]| -> Vec<Vec<Value>> {
+        let rows = b.iter().filter(|b| b["type"] == "layout").flat_map(|b| b["rows"].as_array().unwrap().clone());
+        rows.map(|r| pressable(&[r])).collect()
+    };
+    let grid = weeks(&blocks);
+    assert!(grid.iter().all(|w| w.len() == 7));
+    assert_eq!(grid.len(), 6, "the names of the days and five weeks");
+    let after = |s: &Shown| weeks(&draw(&f, s)).len();
     let shown = Shown::default().press("done", "");
     assert_eq!((after(&shown.clone().press("pick", "d2026-12-01")), after(&shown.press("pick", "w2026-12-21"))), (6, 6), "whatever is chosen");
-    let of = |r: usize, d: usize| (weeks[r][d]["text"]["text"].as_str().unwrap(), weeks[r][d]["disabled"] == true);
+    let of = |r: usize, d: usize| (grid[r][d]["text"]["text"].as_str().unwrap(), grid[r][d]["disabled"] == true);
     assert_eq!((of(0, 0), of(1, 0), of(4, 2), of(4, 3)), (("月", true), ("30日", true), ("23日 12", false), ("24日", true)));
 }
 
@@ -531,7 +580,10 @@ fn draw_a_real_home() {
     let site = std::env::var("HOME_SITE").unwrap_or_else(|_| "https://w.slack.com".into());
     let scene = Scene { forest: &f, site: &site, now, read_at: now, silent: &[] };
     let lang = if std::env::var("HOME_LANG").is_ok_and(|l| l == "en") { Lang::En } else { Lang::Ja };
-    let list = Shown::default();
+    let every: std::collections::BTreeSet<String> = f.roots.iter().map(|i| format!("{}{}", f.nodes[*i].group.code(), f.nodes[*i].row.channel)).collect();
+    let opened = |s: Shown| Shown { kids: every.iter().cloned().collect(), ..s };
+    let first = f.roots_in(Group::Owner, now).into_iter().find(|i| !f.nodes[*i].kids.is_empty()).unwrap();
+    let list = Shown::default().press("kids", &format!("o{}", f.nodes[first].row.channel));
     let done = Shown::default().press("done", "");
     for (name, s) in [
         ("list", list.clone()),
@@ -556,6 +608,8 @@ fn draw_a_real_home() {
     let mut months: Vec<NaiveDate> = f.finished().iter().map(|(d, _)| first_of(*d)).collect();
     months.dedup();
     screens.extend(months.iter().map(|m| Shown::default().press("done", "").press("month", &m.to_string())));
+    let all_open: Vec<Shown> = screens.iter().cloned().map(opened).collect();
+    screens.extend(all_open);
     let mut n = 0;
     for s in screens {
         for (s, blocks) in crate::i18n::with(lang, || pages(&scene, &s)) {

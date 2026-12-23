@@ -5,7 +5,8 @@
 //! for the Owner, to be checked by the Owner, being worked on, finished — as a list or as a board with a
 //! frame per group, and by channel within each. The second has a month's calendar, a button for each day
 //! with the number finished on it; a day pressed, or a week picked from the menu over it, narrows the list
-//! under it. A thread another thread asked for is counted under the one that asked.
+//! under it. A thread another thread asked for is counted under the one that asked, and listed under it when
+//! its channel is opened with ＋.
 //!
 //! **That Slack takes a page does not say how it looks**: it shows a check box's words without their link,
 //! and only five buttons of a block (the rest behind "+ 2 more").
@@ -13,7 +14,7 @@
 //! **Read afresh each time it is opened**: every machine is asked how its threads stand
 //! ([`link::LinkFrame::ReadThreads`]); one that is away is shown as it last answered, and said to be
 //! ([`FILE`]). A press redraws from what was just read. What the screen is showing (which screen, page,
-//! day) travels in the view's own `private_metadata`, so nothing is kept here for it.
+//! day, opened channels) travels in the view's own `private_metadata`, so nothing is kept here for it.
 //!
 //! **Only the Owner sees it**: a Home is one person's, and anyone else in the workspace can open the
 //! bot's. They get a line saying so, with no thread named.
@@ -44,6 +45,10 @@ const FEW: usize = 12;
 const FEW_OWNER: usize = 40;
 const MANY: usize = 50;
 const COLUMN: usize = 6;
+/// Channels kept open at most: they are carried in the view's metadata (3,000 characters).
+const OPEN_MAX: usize = 100;
+/// Slack's limit on the rows of one `layout`.
+const LAYOUT_ROWS: usize = 5;
 /// How far back "finished" goes on the first screen (the second has them all).
 const RECENT_DAYS: u64 = 7;
 
@@ -360,6 +365,9 @@ struct Shown {
     /// By its Monday.
     #[serde(skip_serializing_if = "Option::is_none")]
     week: Option<NaiveDate>,
+    /// The channels showing the threads below theirs, each as its group's code and its id.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    kids: Vec<String>,
 }
 
 fn is_first(n: &usize) -> bool {
@@ -380,20 +388,29 @@ impl Shown {
     }
 
     /// What it shows after a press of `action` (without [`ACTION`]) with `value`.
-    fn press(self, action: &str, value: &str) -> Shown {
+    fn press(mut self, action: &str, value: &str) -> Shown {
         let date = value.parse::<NaiveDate>().ok();
         match action {
-            "done" => Shown { done: true, ..Default::default() },
-            "list" => Shown::default(),
-            "board" => Shown { board: true, ..Default::default() },
+            "done" => Shown { done: true, kids: self.kids, ..Default::default() },
+            "list" => Shown { kids: self.kids, ..Default::default() },
+            "board" => Shown { board: true, kids: self.kids, ..Default::default() },
             // It remembers whether it was opened from the board, which is where it goes back to
-            "group" => Shown { group: Some(value.to_string()), board: self.board, ..Default::default() },
+            "group" => Shown { group: Some(value.to_string()), board: self.board, kids: self.kids, ..Default::default() },
             "from" => Shown { from: value.parse().unwrap_or(0), ..self },
             "month" => Shown { month: date.map(first_of), day: None, week: None, from: 0, ..self },
             // `d2026-12-21`, the week `w2026-12-20`, or the whole month
             "pick" => {
                 let date = |c: char| value.strip_prefix(c).and_then(|d| d.parse::<NaiveDate>().ok());
                 Shown { day: date('d'), week: date('w').map(monday_of), from: 0, ..self }
+            }
+            "kids" => {
+                match self.kids.iter().position(|k| k == value) {
+                    Some(i) => drop(self.kids.remove(i)),
+                    None => self.kids.push(value.to_string()),
+                }
+                let over = self.kids.len().saturating_sub(OPEN_MAX);
+                self.kids.drain(..over);
+                self
             }
             _ => self,
         }
@@ -607,10 +624,33 @@ impl Scene<'_> {
         (time, (!more.is_empty()).then_some(more))
     }
 
-    /// Threads as a list: the title, which opens the thread, and its [`Scene::tail`].
-    fn bullets(&self, threads: &[usize], clock: bool) -> Value {
-        let item = |i: &usize| json!({"type": "rich_text_section", "elements": [self.title_link(self.node(*i)), words(self.tail(*i, clock))]});
-        json!({"type": "rich_text_list", "style": "bullet", "elements": threads.iter().map(item).collect::<Vec<_>>()})
+    /// Threads as a list: the title, which opens the thread, and its [`Scene::tail`]. With `kids`, those
+    /// below each are under it, one step in for each step down.
+    fn bullets(&self, threads: &[usize], clock: bool, kids: bool) -> Vec<Value> {
+        let mut out: Vec<(usize, Vec<Value>)> = Vec::new();
+        let mut add = |indent: usize, item: Value| match out.last_mut() {
+            Some((i, items)) if *i == indent => items.push(item),
+            _ => out.push((indent, vec![item])),
+        };
+        for i in threads {
+            add(0, json!({"type": "rich_text_section", "elements": [self.title_link(self.node(*i)), words(self.tail(*i, clock))]}));
+            for (depth, k) in self.forest.below(*i).into_iter().filter(|_| kids) {
+                let n = self.node(k);
+                let (time, why) = self.brief(n, false);
+                let why = why.map(|w| crate::t!(" · {w}", "・{w}")).unwrap_or_default();
+                add((depth + 1).min(6), json!({"type": "rich_text_section", "elements": [
+                    {"type": "emoji", "name": n.group.emoji()}, words(" ".into()), self.title_link(n), words("  ".into()),
+                    self.channel_name(&n.row.channel, false), words(format!("\u{2002}{time}{why}")),
+                ]}));
+            }
+        }
+        out.into_iter().map(|(indent, items)| json!({"type": "rich_text_list", "style": "bullet", "indent": indent, "elements": items})).collect()
+    }
+
+    /// What a channel's ＋ is known by: the same channel in another group has its own.
+    fn kids_key(&self, i: usize) -> String {
+        let n = self.node(i);
+        format!("{}{}", n.group.code(), n.row.channel)
     }
 
     /// The threads from `from` on, channel by channel: at most `limit` of them, and as many as fit in
@@ -622,7 +662,8 @@ impl Scene<'_> {
         let mut held = 0;
         for i in from_here.iter().take(limit) {
             let channel = self.node(*i).row.channel.as_str();
-            let size = self.bullets(&[*i], clock).to_string().len();
+            let kids = s.kids.contains(&self.kids_key(*i));
+            let size: usize = self.bullets(&[*i], clock, kids).iter().map(|l| l.to_string().len()).sum();
             let new = !channels.contains(&channel);
             // Two blocks for each channel: its heading and its threads
             if held > 0 && ((new && 2 * (channels.len() + 1) > room) || size > *bytes) {
@@ -636,8 +677,17 @@ impl Scene<'_> {
         }
         let mut out = Vec::new();
         for (_, says, here) in self.by_channel(&from_here[..held], threads) {
-            out.push(section(format!("*{}*{says}", self.place(&self.node(here[0]).row))));
-            out.push(json!({"type": "rich_text", "elements": [self.bullets(&here, clock)]}));
+            let key = self.kids_key(here[0]);
+            let open = s.kids.contains(&key);
+            let mut heading = section(format!("*{}*{says}", self.place(&self.node(here[0]).row)));
+            if here.iter().any(|i| !self.node(*i).kids.is_empty()) {
+                heading["accessory"] = match open {
+                    true => icon("－", crate::t!("Hide the threads below", "子スレッドを閉じる"), "kids", key),
+                    false => icon("＋", crate::t!("Show the threads below", "子スレッドを開く"), "kids", key),
+                };
+            }
+            out.push(heading);
+            out.push(json!({"type": "rich_text", "elements": self.bullets(&here, clock, open)}));
         }
         (out, held)
     }
@@ -750,7 +800,7 @@ impl Scene<'_> {
             for (channel, says, here) in self.by_channel(here, threads) {
                 let gap = if parts.is_empty() { "\u{200b}" } else { "\n\u{200b}" };
                 parts.push(json!({"type": "rich_text_section", "elements": [words(gap.into()), self.channel_name(channel, true), words(says)]}));
-                parts.push(self.bullets(&here, false));
+                parts.extend(self.bullets(&here, false, false));
             }
             let mut inside = vec![match parts.is_empty() {
                 true => context(crate::t!("None", "ありません")),
@@ -856,7 +906,9 @@ impl Scene<'_> {
 }
 
 /// A row of buttons for the names of the days, and one for each week: the date and the number finished on
-/// it. Seven just fit beside an open thread. A day with none cannot be pressed; the chosen one once more
+/// it. Each is three blocks side by side: Slack shows five buttons of a block and puts the rest behind
+/// "+ 2 more". They hold three, two and two, as the widths `wide` and `standard` are to each other, so that
+/// the seven just fit in a line beside an open thread. A day with none cannot be pressed; the chosen one once more
 /// shows the whole month.
 fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDate) -> usize) -> Vec<Value> {
     let dead = |text: String| {
@@ -865,7 +917,7 @@ fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDa
         b
     };
     let names = crate::t!("Mon Tue Wed Thu Fri Sat Sun", "月 火 水 木 金 土 日");
-    let mut out = vec![actions(names.split(' ').map(|d| dead(d.into())).collect())];
+    let mut weeks: Vec<Vec<Value>> = vec![names.split(' ').map(|d| dead(d.into())).collect()];
     for w in monday_of(month).iter_weeks().take_while(|w| *w <= last) {
         let day = |d: NaiveDate| {
             let (n, date) = (count(d), d.day());
@@ -880,9 +932,21 @@ fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDa
             b["accessibility_label"] = crate::t!("{name}: {n} done", "{name} 完了 {n}件").into();
             b
         };
-        out.push(actions(w.iter_days().take(7).map(day).collect()));
+        weeks.push(w.iter_days().take(7).map(day).collect());
     }
-    out
+    weeks
+        .chunks(LAYOUT_ROWS)
+        .map(|weeks| {
+            let row = |w: &Vec<Value>| {
+                let part = |width: &str, days: &[Value]| json!({"width": width, "block": actions(days.to_vec())});
+                json!({"items": [part("wide", &w[..3]), part("standard", &w[3..5]), part("standard", &w[5..])]})
+            };
+            // For a Slack that cannot lay it out, which takes no buttons there
+            let line = |w: &Vec<Value>| w.iter().filter_map(|b| b["text"]["text"].as_str()).collect::<Vec<_>>().join(" | ");
+            let fallback = section(weeks.iter().map(line).collect::<Vec<_>>().join("\n"));
+            json!({"type": "layout", "label": crate::t!("Calendar", "カレンダー"), "rows": weeks.iter().map(row).collect::<Vec<_>>(), "fallback": [fallback]})
+        })
+        .collect()
 }
 
 // ── opening and pressing ────────────────────────────────────────────────────
@@ -895,6 +959,9 @@ fn check_hint() -> Value {
 /// Slack refuses the whole page over two buttons of one block with the same `action_id`: a repeated one
 /// gets a number, which a press leaves out again ([`pressed`]).
 fn tell_apart(block: &mut Value) {
+    for row in block.get_mut("rows").and_then(|r| r.as_array_mut()).into_iter().flatten() {
+        row["items"].as_array_mut().into_iter().flatten().for_each(|i| tell_apart(&mut i["block"]));
+    }
     let mut seen: HashMap<String, usize> = HashMap::new();
     for b in block.get_mut("elements").and_then(|e| e.as_array_mut()).into_iter().flatten() {
         let Some(id) = b["action_id"].as_str().map(String::from) else { continue };

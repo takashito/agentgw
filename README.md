@@ -314,7 +314,7 @@ Click the bot under **Apps** in Slack and open its **Home** tab. The buttons at 
 - **Board:** the same groups in four frames, the newest six threads in each. **more →** shows the rest.
 - **Calendar:** the number of threads finished each day. Press a day, or pick a week from the menu above, to list only those; press the day again for the whole month. ← and → change the month.
 
-Press a title to open the thread. The number of threads it asked for (and the ones those asked) is next to the time.
+Press a title to open the thread. The number of threads it asked for (and the ones those asked) is next to the time; **＋** beside a channel lists them under their threads, and **－** hides them.
 
 - The page is read afresh each time you open it, and when you press **🔄**. It does not change by itself while it is open.
 - A thread gets its finish date from `done`. One you write in again leaves the calendar until its next `done`.
