@@ -724,27 +724,22 @@ impl Scene<'_> {
 
     fn draw(&self, s: &Shown) -> Vec<Value> {
         let (list, at) = (!s.done && s.group.is_none(), self.read_at_words());
-        // An `actions` block takes no words but those on its buttons, and the calendar's menu leaves no room
-        let (sign, says) = match s.done {
-            true => ("🔄".into(), crate::t!("Refresh", "更新")),
-            false => (format!("🔄 {at}"), crate::t!("Refresh. {at}", "更新。{at}")),
-        };
+        // An `actions` block takes no words but those on its buttons
         let mut top = vec![
             button(crate::t!("List", "一覧"), "list", "", list),
             button(crate::t!("Calendar", "カレンダー"), "done", "", s.done),
-            icon(&sign, says, "refresh", String::new()),
+            icon(&format!("🔄 {at}"), crate::t!("Refresh. {at}", "更新。{at}"), "refresh", String::new()),
         ];
-        let mut out = Vec::new();
         if s.done {
             top.push(self.period(s));
-            out.push(actions(top));
-            self.draw_done(s, &mut out)
-        } else {
-            out.push(actions(top));
-            self.draw_state(s, &mut out);
-            if !self.silent.is_empty() {
-                out.push(context(self.away().join("\n")));
-            }
+        }
+        let mut out = vec![actions(top)];
+        match s.done {
+            true => self.draw_done(s, &mut out),
+            false => self.draw_state(s, &mut out),
+        }
+        if !self.silent.is_empty() {
+            out.push(context(self.away().join("\n")));
         }
         out
     }
@@ -895,11 +890,6 @@ impl Scene<'_> {
         out.push(header(month_name(month)));
         out.push(weekdays());
         out.extend(calendar(month, last, s, count));
-        let as_of = [vec![self.read_at_words()], self.away()].concat().join(&crate::t!(" · ", "・"));
-        out.push(context(crate::t!(
-            "Next to each date: the threads done. {as_of}",
-            "数字は完了したスレッドの数。{as_of}"
-        )));
         let threads: Vec<usize> = finished.iter().filter(|(d, _)| (from..=to).contains(d)).map(|(_, i)| *i).collect();
         let n = threads.len();
         out.push(header(crate::t!("✅ Done{what}: {n}", "✅ {what}完了 {n}件")));
@@ -907,7 +897,8 @@ impl Scene<'_> {
             out.push(context(crate::t!("None", "ありません")));
             return;
         }
-        out.extend(self.page(&threads, MAX_BLOCKS - out.len(), s));
+        // One is left for the machines that are away
+        out.extend(self.page(&threads, MAX_BLOCKS - out.len() - 1, s));
     }
 }
 

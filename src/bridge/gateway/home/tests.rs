@@ -487,9 +487,10 @@ fn the_buttons_at_the_top_stay_in_place() {
     assert_eq!((&a[0]["type"], &b[0]["type"]), (&json!("actions"), &json!("actions")));
     assert_eq!(ids(&a[0]), ["home:list", "home:done", "home:refresh"]);
     assert_eq!(ids(&b[0]), ["home:list", "home:done", "home:refresh", "home:pick"]);
-    let words = |b: &Value, i: usize| b["elements"][i]["text"]["text"].as_str().unwrap().to_string();
-    assert!(words(&a[0], 2).starts_with("🔄 ") && words(&a[0], 2).ends_with(" 時点"), "the list says when it was read there");
-    assert_eq!((words(&b[0], 2), &a[1]["type"]), ("🔄".into(), &json!("header")));
+    let refresh = a[0]["elements"][2]["text"]["text"].as_str().unwrap();
+    assert!(refresh.starts_with("🔄 ") && refresh.ends_with(" 時点"), "when it was read is on the button: {refresh}");
+    assert_eq!((refresh, &a[1]["type"]), (b[0]["elements"][2]["text"]["text"].as_str().unwrap(), &json!("header")));
+    assert_eq!(b[2 + weeks(&b).len() + 1]["type"], "header", "the list is right under the calendar");
     assert_eq!(b[1]["type"], "header", "the month is right under them");
     // Then the days of the week, one over each column, which cannot be pressed
     assert_eq!(b[2]["elements"].as_array().unwrap().len(), weeks(&b)[0].len());
@@ -648,6 +649,9 @@ async fn a_machine_that_is_away_is_shown_as_it_last_answered() {
     f.draw_home("U_OWNER", Shown::default(), true, f.next_turn("U_OWNER")).await;
     let last = homes(&api).pop().unwrap();
     assert!(last.contains("thread 2.1") && last.contains("mac is offline"), "{last}");
+    // The calendar says so too
+    f.draw_home("U_OWNER", Shown::default().press("done", ""), true, f.next_turn("U_OWNER")).await;
+    assert!(homes(&api).pop().unwrap().contains("mac is offline"));
 }
 
 /// A row may remember a message that was deleted, or one agentgw never posted.
