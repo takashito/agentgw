@@ -338,6 +338,8 @@ pub struct Envelope {
     /// asking the agent to write everything shown there in it — what it writes between steps
     /// included, since that is copied to the thread that asked. `None` leaves both out.
     pub thread_language: Option<&'static str>,
+    /// A post here can go into the Owner's To-do list: say when to mark one ([`OWNER_TODO_NOTE`]).
+    pub owner_todos: bool,
     /// Set when this came from an agent in another channel: where it came from, and the line that
     /// tells the agent what that means (its reply goes back, or this is the answer to its ask).
     pub from_agent: Option<EnvelopeAgent>,
@@ -488,6 +490,13 @@ pub const NOTICE_NOTE: &str = "This is a notice from agentgw about a thread you 
 pub const LANGUAGE_NOTE: &str = "People in this thread write in the language below: write everything shown in this thread \
     in it, the words you write between steps included (they are copied to the thread that asked you). Language:";
 
+/// The line on a delivery to a thread whose posts can go into the Owner's To-do list. Said with every
+/// message, not only in the tool's description: a conversation that goes on keeps the description it
+/// started with until it is compacted, so a changed rule would not reach it.
+pub const OWNER_TODO_NOTE: &str = "Owner's To-do list: when your reply in this thread leaves the Owner something to answer, decide, \
+    check (finished work to look at included) or do, pass owner_todo: true to reply, with every request still open at \
+    its start. Not for progress or news that needs nothing from the Owner.";
+
 /// The source Claude Code uses when drawing a push notification. Using the same value makes
 /// the injected first message byte-identical to a pushed one.
 ///
@@ -514,6 +523,7 @@ impl Envelope {
             Some(l) => (format!(" thread_language=\"{l}\""), format!("{} {l}.\n", LANGUAGE_NOTE)),
             None => (String::new(), String::new()),
         };
+        let todo_note = if e.owner_todos { format!("{OWNER_TODO_NOTE}\n") } else { String::new() };
         // Attachments were downloaded on receipt. Successes give
         // file_count/file_paths, failures give file_errors. Missing ones leave the attribute out entirely
         let files = if e.file_paths.is_empty() {
@@ -566,7 +576,7 @@ impl Envelope {
         let text = if e.from_agent.is_some() || e.scheduled.is_some() { escape_envelope_tags(&e.text) } else { e.text.clone() };
         format!(
             "<channel source=\"{CHANNEL_SOURCE}\" channel_id=\"{}\" message_id=\"{}\" user=\"{}\" \
-             user_id=\"{}\" ts=\"{}\"{thread_ts}{thread_title}{thread_language}{files}{file_errors}{loop_guard}{agent}{scheduled}>\n{language_note}{note}{quotes}{text}\n</channel>",
+             user_id=\"{}\" ts=\"{}\"{thread_ts}{thread_title}{thread_language}{files}{file_errors}{loop_guard}{agent}{scheduled}>\n{language_note}{todo_note}{note}{quotes}{text}\n</channel>",
             e.channel_id, e.message_id, e.user, e.user, e.ts
         )
     }
@@ -1458,6 +1468,7 @@ mod tests {
             loop_guard: None,
             thread_title: None,
             thread_language: Some("Japanese"),
+            owner_todos: false,
             from_agent: None,
             note: None,
         };
@@ -1481,6 +1492,7 @@ mod tests {
             loop_guard: None,
             thread_title: None,
             thread_language: None,
+            owner_todos: false,
             from_agent: None,
             note: None,
         };
@@ -1510,6 +1522,7 @@ mod tests {
                 loop_guard: None,
                 thread_title: Some(t.into()),
                 thread_language: None,
+                owner_todos: false,
                 from_agent: None,
                 note: None,
             }
@@ -1534,6 +1547,7 @@ mod tests {
             loop_guard: None,
             thread_title: None,
             thread_language: None,
+            owner_todos: false,
             from_agent: Some(EnvelopeAgent {
                 channel: "C1".into(),
                 thread_ts: "1.1".into(),
@@ -1561,6 +1575,7 @@ mod tests {
             loop_guard: None,
             thread_title: None,
             thread_language: None,
+            owner_todos: false,
             from_agent: Some(EnvelopeAgent {
                 channel: "C2".into(),
                 thread_ts: "2.1".into(),
@@ -1606,6 +1621,7 @@ mod tests {
             loop_guard: None,
             thread_title: None,
             thread_language: None,
+            owner_todos: false,
             from_agent: None,
             note: None,
         };
@@ -1664,6 +1680,7 @@ mod tests {
             loop_guard: None,
             thread_title: None,
             thread_language: None,
+            owner_todos: false,
             from_agent: None,
             note: None,
         }
@@ -1686,6 +1703,7 @@ mod tests {
                 loop_guard: guard.map(str::to_string),
                 thread_title: None,
                 thread_language: None,
+                owner_todos: false,
                 from_agent: None,
                 note: None,
             }

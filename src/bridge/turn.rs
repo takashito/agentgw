@@ -633,6 +633,21 @@ impl Bridge {
         });
     }
 
+    /// Whether a post in this thread can go into the Owner's To-do list: they are on for the channel, and
+    /// no other channel's agent asked for the thread.
+    pub(super) fn owner_todo_thread(&self, channel: &str, root: &str) -> bool {
+        self.owner_todos.as_ref().is_some_and(|t| t.on_in(channel))
+            && self.threads.get(root).is_none_or(|e| e.asked_from.is_none())
+    }
+
+    /// A question or a sign-in posted for the Owner was answered with its buttons: everything put into
+    /// their To-dos from this thread up to now is done.
+    fn owner_todo_answered(&self, p: &DialogPending) {
+        let now = self.deps.clock.now_ms();
+        let now_ts = format!("{}.{:06}", now / 1000, (now % 1000) * 1000);
+        self.owner_todo_owner_wrote(&p.channel, &p.thread_ts, &now_ts);
+    }
+
     /// The Owner wrote `ts` in a thread: the To-dos this put there before it are done.
     pub(super) fn owner_todo_owner_wrote(&self, channel: &str, root: &str, ts: &str) {
         let Some(todos) = self.owner_todos.clone() else { return };
@@ -2154,6 +2169,7 @@ impl Bridge {
         let done = match &typed {
             Ok(()) => {
                 self.delivery_trouble.remove(&p.window);
+                self.owner_todo_answered(&p);
                 ctx.info(
                     "bridge",
                     &format!(
@@ -2873,10 +2889,10 @@ impl Bridge {
                 d.options.len()
             ),
         );
-        // **A sign-in is the Owner's to do**: it goes into the Owner's To-do list where those are on,
-        // like a post an agent marks for the Owner. Answering it, or the next word of the Owner in
-        // the thread, checks it off
-        if d.sign_in().is_some() && self.owner_todos.as_ref().is_some_and(|t| t.on_in(channel)) {
+        // **A sign-in is the Owner's to do, and an agent's question is theirs to answer**: it goes into
+        // the Owner's To-do list where those are on, like a post an agent marks for the Owner. Answering
+        // it, or the next word of the Owner in the thread, checks it off
+        if (d.sign_in().is_some() || !questions.is_empty()) && self.owner_todo_thread(channel, thread_ts) {
             self.owner_todo_add(channel, thread_ts, &prompt_ts, thread_ts, ToolAnswer::default(), ctx);
         }
         // A screen dialog holds the agent before or between turns, where nobody may be looking
@@ -2942,11 +2958,8 @@ impl Bridge {
             Ok(()) => {
                 self.delivery_trouble.remove(&p.window);
                 self.dialog_pressed.insert(p.thread_ts.clone(), self.deps.clock.now_ms());
-                // The sign-in's To-do is done once it is answered: everything put there up to now
                 if p.dialog.sign_in().is_some() {
-                    let now = self.deps.clock.now_ms();
-                    let now_ts = format!("{}.{:06}", now / 1000, (now % 1000) * 1000);
-                    self.owner_todo_owner_wrote(&p.channel, &p.thread_ts, &now_ts);
+                    self.owner_todo_answered(&p);
                 }
                 ctx.info(
                     "bridge",

@@ -12,6 +12,7 @@ in [README.md](README.md#release-notes).
 - When Claude marks a post for the Owner's Slack To-do list and the post does not go in, Claude is told so and why.
 
 ### Changed
+- Questions, decisions and finished work for the Owner to check now go into the Owner's To-do list too, not only things to do. A question with buttons goes in when it is posted and is checked off when it is answered.
 - A thread that Claude in another channel asked for no longer adds to the Owner's To-do list. Only the thread that asked does, so the same request is not listed twice.
 - Up to 60 posts an hour can go into the Owner's To-do list. Before, it was 20.
 

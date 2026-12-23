@@ -6865,6 +6865,7 @@ mod tests {
         let (d, slack, agent, _clock) = flow_deps("question");
         let (mut b, _fx) = Bridge::for_test(d);
         let sid = running_thread(&mut b, &agent).await;
+        let web = with_owner_todos(&mut b);
         // What the agent's screen will show once the tool is allowed to run
         *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
             title: "Which one next?".into(),
@@ -6926,8 +6927,32 @@ mod tests {
             *agent.answered_questions.lock().unwrap(),
             vec![vec![crate::agent::Answer::Pick(1)]]
         );
+        // The question was in the Owner's To-dos until it was answered
+        settle().await;
+        let calls = todo_calls(&web);
+        assert_eq!(calls.iter().map(|(c, _)| *c).collect::<Vec<_>>(), [owner_todos::Call::Add, owner_todos::Call::Complete], "{calls:?}");
     }
 
+    /// Every message to a thread whose posts can go into the Owner's To-dos says when to mark one, the
+    /// answers of agents it asked included. A thread another channel's agent asked for is not told so.
+    #[tokio::test]
+    async fn a_thread_that_adds_owner_todos_is_told_when_to_mark_one() {
+        let (d, _slack, agent, _clock) = flow_deps("owner-todo-note");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let _web = with_owner_todos(&mut b);
+        let _sid = running_thread(&mut b, &agent).await;
+        let note = crate::agent::OWNER_TODO_NOTE;
+        assert!(!b.owner_todo_thread("C_ELSEWHERE", ROOT) && b.owner_todo_thread("C1", ROOT));
+        b.on_inbound(&in_thread("1782000000.000700", "and this?")).await;
+        settle().await;
+        let last = agent.delivered.lock().unwrap().last().cloned().unwrap().1;
+        assert!(last.contains(note) && last.contains("and this?"), "{last}");
+        b.threads.entries.get_mut(ROOT).unwrap().asked_from =
+            serde_json::from_value(serde_json::json!({ "channel": "C_UP", "thread_ts": "5.0", "state": "approved" })).unwrap();
+        assert!(!b.owner_todo_thread("C1", ROOT));
+        let plain = crate::bridge::inbound::envelope_guarded(&in_thread("1782000000.000800", "one more"), ROOT, None, None, None, false, 0);
+        assert!(!plain.contains(note), "{plain}");
+    }
 
     #[tokio::test]
     async fn the_agent_renames_the_thread_unless_a_person_named_it() {
