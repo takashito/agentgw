@@ -1033,18 +1033,18 @@ fn calendar(name: String, month: NaiveDate, last: NaiveDate, s: &Shown, count: i
         let day = |d: NaiveDate| {
             let (n, date) = (count(d), d.day());
             let chosen = s.day == Some(d);
-            let b = if n == 0 && !chosen {
-                let mut b = button(crate::t!("{date}", "{date}日"), "pick", "all", false);
-                b["disabled"] = true.into();
-                b
-            } else {
-                let value = if chosen { "all".into() } else { format!("d{d}") };
-                let mut b = button(crate::t!("{date} ({n})", "{date}日 {n}"), "pick", value, chosen || s.week == Some(w));
-                let name = date_words(d, true);
-                b["accessibility_label"] = crate::t!("{name}: {n} done", "{name} 完了 {n}件").into();
-                b
-            };
-            json!({"type": "action_cell", "fallback": {"type": "raw_text", "text": b["text"]["text"]}, "element": b})
+            if n == 0 && !chosen {
+                return json!({"type": "raw_text", "text": crate::t!("{date}", "{date}日")});
+            }
+            let value = if chosen { "all".into() } else { format!("d{d}") };
+            // A column is 120px at least: one width for every day, and most of the cell. The spaces that
+            // stand for missing digits are as wide as a digit
+            let blank = |n: usize| "\u{2007}".repeat(2usize.saturating_sub(n.to_string().len()));
+            let gap = format!("{}\u{3000}{}", blank(date as usize), blank(n));
+            let mut b = button(crate::t!("{date}{gap}({n})", "{date}日{gap}{n}件"), "pick", value, chosen || s.week == Some(w));
+            let name = date_words(d, true);
+            b["accessibility_label"] = crate::t!("{name}: {n} done", "{name} 完了 {n}件").into();
+            json!({"type": "action_cell", "fallback": {"type": "raw_text", "text": crate::t!("{date} ({n})", "{date}日 {n}件")}, "element": b})
         };
         rows.push(w.iter_days().take(7).map(day).collect());
     }
@@ -1059,14 +1059,20 @@ fn check_hint() -> Value {
     context(crate::t!("Claude's work is over. Write `done` in a thread to mark it done.", "Claude の作業は終わっています。スレッドに `done` と書くと完了になります。"))
 }
 
-/// Slack refuses the whole page over two buttons of one block with the same `action_id`: a repeated one
-/// gets a number, which a press leaves out again ([`pressed`]).
+/// Slack refuses the whole page over two buttons of one block with the same `action_id`, and takes a table
+/// with them but does not send on the presses: a repeated one gets a number, which a press leaves out
+/// again ([`pressed`]).
 fn tell_apart(block: &mut Value) {
     for row in block.get_mut("rows").and_then(|r| r.as_array_mut()).into_iter().flatten() {
         row.get_mut("items").and_then(|i| i.as_array_mut()).into_iter().flatten().for_each(|i| tell_apart(&mut i["block"]));
     }
+    let (cells, elements) = match block["type"].as_str() {
+        Some("data_table") => (block["rows"].as_array_mut(), None),
+        _ => (None, block.get_mut("elements").and_then(|e| e.as_array_mut())),
+    };
+    let cells = cells.into_iter().flatten().filter_map(|row| row.as_array_mut()).flatten().filter_map(|c| c.get_mut("element"));
     let mut seen: HashMap<String, usize> = HashMap::new();
-    for b in block.get_mut("elements").and_then(|e| e.as_array_mut()).into_iter().flatten() {
+    for b in cells.chain(elements.into_iter().flatten()) {
         let Some(id) = b["action_id"].as_str().map(String::from) else { continue };
         let n = seen.entry(id.clone()).or_default();
         *n += 1;
@@ -1120,15 +1126,19 @@ impl Fleet {
     /// Whether `action` was pressed on the Home. When it was, it is answered (off the event loop).
     pub(crate) fn take_home_press(self: &Arc<Self>, action: &Value, body: &Value) -> bool {
         let Some(name) = action["action_id"].as_str().and_then(pressed) else {
+            if body["view"]["type"] == "home" {
+                rlog("warn", &format!("home: a press on something that is not ours: {}", action["action_id"]));
+            }
             return false;
         };
         let view = &body["view"];
         let user = body["user"]["id"].as_str().unwrap_or_default().to_string();
-        if let Some((at, came)) = action["action_ts"].as_str().and_then(|t| t.parse::<f64>().ok()).zip(body["came_ms"].as_u64()) {
+        let timing = action["action_ts"].as_str().and_then(|t| t.parse::<f64>().ok()).zip(body["came_ms"].as_u64()).map(|(at, came)| {
             let on_the_way = came as i64 - (at * 1000.0) as i64;
             let answered = body["answered_us"].as_u64().unwrap_or_default();
-            rlog("info", &format!("home: press {name}: came {on_the_way} ms after its action_ts, answered {answered} us later, taken up {} ms later", now_ms().saturating_sub(came)));
-        }
+            format!("came {on_the_way} ms after its action_ts, answered {answered} us later, taken up {} ms later", now_ms().saturating_sub(came))
+        });
+        rlog("info", &format!("home: press {name}: {}", timing.as_deref().unwrap_or("no times on it")));
         let shown = {
             let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
             // Pressed again before the page was drawn anew: it goes on from the press before

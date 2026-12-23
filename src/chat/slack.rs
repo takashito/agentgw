@@ -1840,6 +1840,9 @@ async fn on_interaction_event(
         .map(|u| u.id.to_string())
         .unwrap_or_default();
     let actions: Vec<_> = ev.actions.clone().into_iter().flatten().collect();
+    if actions.is_empty() {
+        LogCtx::default().error("slack", &format!("a press by {by} came with no action in it"));
+    }
     {
         let guard = state.read().await;
         if let Some(fleet) = guard.get_user_state::<tokio::sync::mpsc::Sender<FleetEvent>>() {
