@@ -308,14 +308,15 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 
 ## The bot's Home: every thread at a glance
 
-Click the bot under **Apps** in Slack and open its **Home** tab. The buttons at the top switch between two screens:
+Click the bot under **Apps** in Slack and open its **Home** tab. The buttons at the top switch between three screens:
 
-- **Status:** the threads of every channel and machine in four groups: 🔴 waiting for you, 🟡 ready for your check (the work is over, but not marked `done` yet), 🔵 working, ✅ done in the last 7 days. Show them as a **list** or as a **board** with one column per group.
-- **Done by day:** a calendar with the number of threads finished each day. Press a day or a week to list only those.
+- **List:** the threads of every channel and machine in four groups: 🔴 waiting for you, 🟡 ready for your check (the work is over, but not marked `done` yet), 🔵 working, ✅ done in the last 7 days. Each group is sorted by channel.
+- **Board:** the same groups side by side.
+- **Calendar:** the number of threads finished each day. Pick a day or a week from the menu above the calendar to list only those; ← and → change the month.
 
-Press a title to open the thread. ➕ opens the threads it asked for, and the ones those asked. The board shows only their number.
+Press a title to open the thread. In the list and the calendar, **＋** opens the threads it asked for, and the ones those asked.
 
-- The page is read afresh each time you open it, and when you press **Refresh**. It does not change by itself while it is open.
+- The page is read afresh each time you open it, and when you press **↻**. It does not change by itself while it is open.
 - A thread gets its finish date from `done`. One you write in again leaves the calendar until its next `done`.
 - A machine that is offline is shown as it last answered, with the time.
 - Only the Owner sees the threads. Anyone else gets a line saying so.

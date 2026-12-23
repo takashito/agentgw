@@ -1,10 +1,11 @@
 //! The bot's Home in Slack: every thread by what it waits for, and the finished ones by day.
 //!
-//! Slack gives an app one Home tab and no way to name more, so the two screens are switched by the
-//! buttons on top. The first lists the threads in four groups — waiting for the Owner, to be checked
-//! by the Owner, being worked on, finished — as a list or as a board with one column per group. The
-//! second has a month's calendar with the number finished on each day; a day or a week narrows the
-//! list under it. In both, a thread another thread asked for is under the one that asked (➕).
+//! Slack gives an app one Home tab and no way to name more, so the screens are switched by the
+//! buttons on top, in words; what acts on a screen is an icon. The first lists the threads in four groups — waiting for the Owner, to be checked
+//! by the Owner, being worked on, finished — as a list or as a board with one column per group, and
+//! by channel within each. The
+//! second has a month's calendar with the number finished on each day; a day or a week picked from the
+//! menu over it narrows the list under it. In both, a thread another thread asked for is under the one that asked (＋).
 //!
 //! **Read afresh each time it is opened**: every machine is asked how its threads stand
 //! ([`link::LinkFrame::ReadThreads`]); one that is away is shown as it last answered, and said to be
@@ -30,12 +31,18 @@ const FRESH_MS: u64 = 60_000;
 const WAIT: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(200) } else { std::time::Duration::from_secs(4) };
 /// How often the machines are read with nobody looking, so one that goes away is not shown as of days ago.
 const ROUND: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-/// Slack's limit on a Home's blocks.
+/// Slack's limit on a Home's blocks (it does not count those inside a `layout`).
 const MAX_BLOCKS: usize = 100;
-/// Threads of each group on the first page of the list, of one group's own page, and of a column.
-const FEW: usize = 8;
-const MANY: usize = 25;
-const COLUMN: usize = 10;
+/// The lists of one page, in bytes. Slack takes a view of 250 KB.
+const BYTES_MAX: usize = 150_000;
+/// Threads of each group on the first page of the list (more of those waiting for the Owner), on a page
+/// of its own, and in a column of the board.
+const FEW: usize = 12;
+const FEW_OWNER: usize = 40;
+const MANY: usize = 50;
+const COLUMN: usize = 20;
+/// Slack's limit on the rows of one `layout`.
+const LAYOUT_ROWS: usize = 5;
 /// Slack's limit on one section's text, in characters, with room to spare.
 const SECTION_MAX: usize = 2_800;
 /// Rows kept open at most: they are carried in the view's metadata (3,000 characters).
@@ -340,7 +347,7 @@ struct Shown {
     /// By its Sunday.
     #[serde(skip_serializing_if = "Option::is_none")]
     week: Option<NaiveDate>,
-    /// The threads opened with ➕, the latest last.
+    /// The threads opened with ＋, the latest last.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     open: Vec<String>,
 }
@@ -366,20 +373,17 @@ impl Shown {
     fn press(mut self, action: &str, value: &str) -> Shown {
         let date = value.parse::<NaiveDate>().ok();
         match action {
-            "state" => Shown { board: self.board, open: self.open, ..Default::default() },
-            "done" => Shown { done: true, board: self.board, open: self.open, ..Default::default() },
+            "done" => Shown { done: true, open: self.open, ..Default::default() },
             "list" => Shown { open: self.open, ..Default::default() },
             "board" => Shown { board: true, open: self.open, ..Default::default() },
             "group" => Shown { group: Some(value.to_string()), open: self.open, ..Default::default() },
             "from" => Shown { from: value.parse().unwrap_or(0), ..self },
             "month" => Shown { month: date.map(first_of), day: None, week: None, from: 0, ..self },
-            // A second press on the chosen day or week takes the choice back
-            "day" => Shown { day: date.filter(|d| self.day != Some(*d)), week: None, month: date.map(first_of).or(self.month), from: 0, ..self },
-            "week" => {
-                let week = date.map(sunday_of).filter(|w| self.week != Some(*w));
-                Shown { week, day: None, from: 0, ..self }
+            // `d2026-12-21`, the week `w2026-12-20`, or the whole month
+            "pick" => {
+                let date = |c: char| value.strip_prefix(c).and_then(|d| d.parse::<NaiveDate>().ok());
+                Shown { day: date('d'), week: date('w').map(sunday_of), from: 0, ..self }
             }
-            "all" => Shown { day: None, week: None, from: 0, ..self },
             "open" => {
                 match self.open.iter().position(|t| t == value) {
                     Some(i) => drop(self.open.remove(i)),
@@ -423,6 +427,13 @@ fn button(text: String, action: &str, value: impl Into<String>, chosen: bool) ->
     b
 }
 
+/// A button that is only a sign, with what it does said to a screen reader.
+fn icon(sign: &str, says: String, action: &str, value: String) -> Value {
+    let mut b = button(sign.into(), action, value, false);
+    b["accessibility_label"] = says.into();
+    b
+}
+
 fn actions(elements: Vec<Value>) -> Value {
     json!({"type": "actions", "elements": elements})
 }
@@ -433,6 +444,10 @@ fn header(text: String) -> Value {
 
 fn section(text: String) -> Value {
     json!({"type": "section", "text": {"type": "mrkdwn", "text": text}})
+}
+
+fn words(text: String) -> Value {
+    json!({"type": "text", "text": text})
 }
 
 fn context(text: String) -> Value {
@@ -507,9 +522,10 @@ fn time_words(ms: u64, now: u64) -> String {
     if day == today {
         return t;
     }
-    let year = if day.year() == today.year() { String::new() } else { crate::t!(", {}", "{}年", day.year()) };
-    let d = date_words(day, false);
-    crate::t!("{d}{year} {t}", "{year}{d} {t}")
+    // In one piece: a list's lines are short, and a date cut in two is hard to read
+    let year = if day.year() == today.year() { String::new() } else { crate::t!(", {}", "{}/", day.year()) };
+    let (en, m, d) = (day.format("%b %-d"), day.month(), day.day());
+    crate::t!("{en}{year} {t}", "{year}{m}/{d} {t}").replace(' ', "\u{a0}")
 }
 
 impl Scene<'_> {
@@ -524,21 +540,29 @@ impl Scene<'_> {
         if at == r.ts { base } else { format!("{base}?thread_ts={}&cid={}", r.ts, r.channel) }
     }
 
-    fn place(&self, r: &Row) -> String {
-        if crate::chat::slack::SlackId::is_dm(&r.channel) { crate::t!("Direct message", "DM") } else { format!("<#{}>", r.channel) }
-    }
-
     /// Why and since when.
     fn standing(&self, n: &Node) -> String {
         let t = time_words(n.row.since, self.now);
         let why = n.why.text();
-        let mut s = match n.why {
+        let s = match n.why {
             Why::Done => crate::t!("done {t}", "{t} に完了"),
             Why::Over => crate::t!("work finished {t}", "{t} に作業終了"),
             Why::Ended => crate::t!("ended with exit {t}", "{t} に途中で終了"),
             Why::Answered => crate::t!("answered {t}", "{t} に返事済み"),
             _ => crate::t!("{why} since {t}", "{why}・{t} から"),
         };
+        self.with_age(n, s)
+    }
+
+    /// The same under the group's own heading, which already says the usual reason: only the time then.
+    fn when(&self, n: &Node) -> String {
+        match n.why {
+            Why::Question | Why::Over | Why::Working | Why::Done => self.with_age(n, time_words(n.row.since, self.now)),
+            _ => self.standing(n),
+        }
+    }
+
+    fn with_age(&self, n: &Node, mut s: String) -> String {
         if let Some(at) = n.as_of.filter(|_| n.why != Why::Done) {
             let at = time_words(at, self.now);
             s.push_str(&crate::t!(" · machine offline (as of {at})", "・マシンがオフライン({at} の記録)"));
@@ -546,69 +570,134 @@ impl Scene<'_> {
         s
     }
 
-    /// A thread's rows in a list: itself, and when opened, those below it.
-    fn thread(&self, i: usize, open: bool) -> Vec<Value> {
-        let n = self.node(i);
-        let below = self.forest.below(i);
-        let title = esc(&plain_title(&n.row.title));
-        let meta = format!("{}{}{}", self.place(&n.row), crate::t!(" · ", "・"), self.standing(n));
-        let mut row = section(format!("*<{}|{title}>*\n{meta}", self.link(&n.row)));
-        if below.is_empty() {
-            return vec![row];
-        }
-        let count = below.len();
-        let label = if open { crate::t!("➖ Close", "➖ 閉じる") } else { crate::t!("➕ Asked {count}", "➕ 依頼先 {count}") };
-        row["accessory"] = button(label, "open", &n.row.ts, false);
-        let mut out = vec![row];
-        if open {
-            let mut text = String::new();
-            for (depth, k) in below {
-                let n = self.node(k);
-                let line = format!(
-                    "{}┗ {} <{}|{}>  {}{}{}\n",
-                    "\u{2003}".repeat(depth.min(6)),
-                    n.group.dot(),
-                    self.link(&n.row),
-                    esc(&plain_title(&n.row.title)),
-                    self.place(&n.row),
-                    crate::t!(" · ", "・"),
-                    self.standing(n)
-                );
-                if text.chars().count() + line.chars().count() > SECTION_MAX {
-                    out.push(section(std::mem::take(&mut text)));
-                }
-                text.push_str(&line);
+    /// Those of `all` that are shown, channel by channel (the channel with the newest first), and what
+    /// each channel's heading says: how many it has, and how many of them are here when not all are.
+    fn by_channel(&self, shown: &[usize], all: &[usize]) -> Vec<(&str, String, Vec<usize>)> {
+        let channel = |i: &usize| self.node(*i).row.channel.as_str();
+        let mut out: Vec<(&str, String, Vec<usize>)> = Vec::new();
+        for i in shown {
+            match out.iter_mut().find(|(c, ..)| *c == channel(i)) {
+                Some((.., v)) => v.push(*i),
+                None => out.push((channel(i), String::new(), vec![*i])),
             }
-            out.push(section(text));
+        }
+        for (c, says, here) in &mut out {
+            let (n, all) = (here.len(), all.iter().filter(|i| channel(i) == *c).count());
+            *says = if n == all { crate::t!("  {n}", "  {n}件") } else { crate::t!("  {n} of {all}", "  {all}件中{n}件") };
         }
         out
     }
 
-    /// The threads from `from` on, at most `limit` and as many as fit in `room` blocks (always one, cut
-    /// to fit), and the buttons to the rest.
-    fn page(&self, threads: &[usize], from: usize, limit: usize, room: usize, open: &[String]) -> Vec<Value> {
-        let from = if from < threads.len() { from } else { 0 };
-        let mut out: Vec<Value> = Vec::new();
-        let mut next = from;
-        for i in threads.iter().skip(from).take(limit) {
-            let mut rows = self.thread(*i, open.contains(&self.node(*i).row.ts));
-            if out.len() + rows.len() > room {
-                if next > from {
-                    break;
-                }
-                rows.truncate(room.saturating_sub(1));
-                rows.push(context(crate::t!("The rest does not fit here. Open the thread to see it.", "残りはここに入りきりません。スレッドを開いて見てください。")));
-            }
-            out.extend(rows);
-            next += 1;
+    fn channel_name(&self, channel: &str, heading: bool) -> Value {
+        let mut v = match crate::chat::slack::SlackId::is_dm(channel) {
+            true => words(crate::t!("Direct message", "DM")),
+            false => json!({"type": "channel", "channel_id": channel}),
+        };
+        if heading {
+            v["style"] = json!({"bold": true});
         }
+        v
+    }
+
+    fn title_link(&self, n: &Node) -> Value {
+        json!({"type": "link", "url": self.link(&n.row), "text": plain_title(&n.row.title)})
+    }
+
+    fn place(&self, r: &Row) -> String {
+        if crate::chat::slack::SlackId::is_dm(&r.channel) { crate::t!("Direct message", "DM") } else { format!("<#{}>", r.channel) }
+    }
+
+    /// A thread's rows in a list: the button to those below it on the left, then its title and, when
+    /// opened, those below it.
+    fn thread(&self, i: usize, open: bool) -> Vec<Value> {
+        let row = |left: Value, text: String| {
+            let words = json!({"type": "section", "expand": true, "text": {"type": "mrkdwn", "text": text}});
+            json!({"items": [{"width": "narrow", "block": left}, {"width": "wide", "block": words}]})
+        };
+        // Slack takes no empty text
+        let blank = || context("\u{200b}".into());
+        let n = self.node(i);
+        let below = self.forest.below(i);
+        let count = below.len();
+        let mut left = blank();
+        if count > 0 {
+            let mut b = button(if open { "－".into() } else { format!("＋ {count}") }, "open", &n.row.ts, false);
+            b["accessibility_label"] = match open {
+                true => crate::t!("Close the threads it asked", "依頼先を閉じる"),
+                false => crate::t!("Show the {count} threads it asked", "依頼先の {count} 件を開く"),
+            }
+            .into();
+            left = actions(vec![b]);
+        }
+        let mut text = format!("*<{}|{}>*  {}", self.link(&n.row), esc(&plain_title(&n.row.title)), self.when(n));
+        let mut out = Vec::new();
+        for (depth, k) in below.into_iter().filter(|_| open) {
+            let n = self.node(k);
+            let line = format!(
+                "\n{}┗ {} <{}|{}>  {}{}{}",
+                "\u{2003}".repeat(depth.min(6)),
+                n.group.dot(),
+                self.link(&n.row),
+                esc(&plain_title(&n.row.title)),
+                self.place(&n.row),
+                crate::t!(" · ", "・"),
+                self.standing(n)
+            );
+            if text.chars().count() + line.chars().count() > SECTION_MAX {
+                out.push(row(std::mem::replace(&mut left, blank()), std::mem::take(&mut text)));
+            }
+            text.push_str(&line);
+        }
+        out.push(row(left, text));
+        out
+    }
+
+    /// The threads from `from` on, channel by channel: at most `limit` of them, and as many as fit in
+    /// `room` blocks and `bytes` (always one). Also how many of them are in it.
+    fn list(&self, threads: &[usize], from: usize, limit: usize, room: usize, bytes: &mut usize, open: &[String]) -> (Vec<Value>, usize) {
+        let from_here = &threads[from.min(threads.len())..];
+        let mut of: HashMap<usize, Vec<Value>> = HashMap::new();
+        let mut in_channel: HashMap<&str, usize> = HashMap::new();
+        for i in from_here.iter().take(limit) {
+            let n = self.node(*i);
+            let rows = self.thread(*i, open.contains(&n.row.ts));
+            // Twice: the rows, and what an older Slack shows in their place
+            let size = 2 * rows.iter().map(|r| r.to_string().len()).sum::<usize>();
+            let mut after = in_channel.clone();
+            *after.entry(n.row.channel.as_str()).or_default() += rows.len();
+            let blocks: usize = after.values().map(|r| 1 + r.div_ceil(LAYOUT_ROWS)).sum();
+            if !of.is_empty() && (blocks > room || size > *bytes) {
+                break;
+            }
+            *bytes = bytes.saturating_sub(size);
+            in_channel = after;
+            of.insert(*i, rows);
+        }
+        let held = of.len();
+        let mut out = Vec::new();
+        for (_, says, here) in self.by_channel(&from_here[..held], threads) {
+            out.push(section(format!("*{}*{says}", self.place(&self.node(here[0]).row))));
+            let rows: Vec<Value> = here.iter().flat_map(|i| of.remove(i).unwrap_or_default()).collect();
+            for rows in rows.chunks(LAYOUT_ROWS) {
+                let fallback: Vec<&Value> = rows.iter().map(|r| &r["items"][1]["block"]).collect();
+                out.push(json!({"type": "layout", "label": crate::t!("Threads", "スレッド"), "rows": rows, "fallback": fallback}));
+            }
+        }
+        (out, held)
+    }
+
+    /// One page of a long list, and the buttons to the rest.
+    fn page(&self, threads: &[usize], from: usize, room: usize, open: &[String]) -> Vec<Value> {
+        let from = if from < threads.len() { from } else { 0 };
+        let (mut out, held) = self.list(threads, from, MANY, room - 1, &mut BYTES_MAX.clone(), open);
+        let next = from + held;
         let mut nav = Vec::new();
         if from > 0 {
-            nav.push(button(crate::t!("← Previous", "← 前へ"), "from", from.saturating_sub(limit).to_string(), false));
+            nav.push(icon("←", crate::t!("Previous", "前へ"), "from", from.saturating_sub(MANY).to_string()));
         }
         if next < threads.len() {
             let left = threads.len() - next;
-            nav.push(button(crate::t!("{left} more →", "次へ(残り {left} 件)→"), "from", next.to_string(), false));
+            nav.push(button(crate::t!("{left} more →", "残り {left} 件 →"), "from", next.to_string(), false));
         }
         if !nav.is_empty() {
             out.push(actions(nav));
@@ -617,11 +706,14 @@ impl Scene<'_> {
     }
 
     fn draw(&self, s: &Shown) -> Vec<Value> {
+        // On one group's own page, "List" is the way back
+        let list = !s.done && !s.board && s.group.is_none();
         let mut out = vec![actions(vec![
-            button(crate::t!("Status", "状態"), "state", "", !s.done),
-            button(crate::t!("Done by day", "完了した日"), "done", "", s.done),
-            button(crate::t!("Refresh", "更新"), "refresh", "", false),
+            button(crate::t!("List", "一覧"), "list", "", list),
+            button(crate::t!("Board", "カンバン"), "board", "", s.board && !s.done),
+            button(crate::t!("Calendar", "カレンダー"), "done", "", s.done),
         ])];
+        out.push(self.as_of());
         if s.done { self.draw_done(s, &mut out) } else { self.draw_state(s, &mut out) }
         out
     }
@@ -630,7 +722,7 @@ impl Scene<'_> {
     fn as_of(&self) -> Value {
         let (t, zone) = (WallClock::here(self.read_at).hhmm(), crate::clock::zone_abbrev_at(self.read_at));
         let day = date_words(day_of(self.read_at), false);
-        let mut s = crate::t!("As of {day} {t} {zone}", "{day} {t} {zone} の状態");
+        let mut s = crate::t!("As of {day} {t} {zone}", "{day} {t} {zone} 時点");
         for (m, at) in self.silent {
             let m = esc(m);
             s.push_str(&match at {
@@ -641,15 +733,11 @@ impl Scene<'_> {
                 }
             });
         }
-        context(s)
+        let again = icon("↻", crate::t!("Refresh", "更新"), "refresh", String::new());
+        json!({"type": "section", "text": {"type": "mrkdwn", "text": s}, "accessory": again})
     }
 
     fn draw_state(&self, s: &Shown, out: &mut Vec<Value>) {
-        out.push(actions(vec![
-            button(crate::t!("List", "一覧"), "list", "", !s.board),
-            button(crate::t!("Board", "カンバン"), "board", "", s.board),
-        ]));
-        out.push(self.as_of());
         let groups: Vec<(Group, Vec<usize>)> = Group::ALL.iter().map(|g| (*g, self.forest.roots_in(*g, self.now))).collect();
         if s.board {
             self.draw_board(&groups, s.from, out);
@@ -657,15 +745,18 @@ impl Scene<'_> {
         }
         // One group's own page
         if let Some((g, threads)) = s.group.as_deref().and_then(|c| groups.iter().find(|(g, _)| g.code() == c)) {
-            out.push(actions(vec![button(crate::t!("← All statuses", "← 全部の状態"), "list", "", false)]));
             out.push(header(group_title(*g, threads.len())));
             if *g == Group::Check {
                 out.push(check_hint());
             }
-            let room = MAX_BLOCKS - out.len() - 1;
-            out.extend(self.page(threads, s.from, MANY, room, &s.open));
+            if threads.is_empty() {
+                out.push(context(crate::t!("None", "ありません")));
+                return;
+            }
+            out.extend(self.page(threads, s.from, MAX_BLOCKS - out.len(), &s.open));
             return;
         }
+        let mut bytes = BYTES_MAX;
         for (n, (g, threads)) in groups.iter().enumerate() {
             out.push(header(group_title(*g, threads.len())));
             if threads.is_empty() {
@@ -675,66 +766,67 @@ impl Scene<'_> {
             if *g == Group::Check {
                 out.push(check_hint());
             }
-            // What the groups after this one need at least: a heading, a thread and a button each
-            let later = (Group::ALL.len() - n - 1) * (FEW / 2 + 3);
-            let room = (MAX_BLOCKS - out.len()).saturating_sub(later + 1);
-            let mut shown = 0;
-            let start = out.len();
-            for i in threads.iter().take(FEW) {
-                let rows = self.thread(*i, s.open.contains(&self.node(*i).row.ts));
-                if out.len() - start + rows.len() > room {
-                    break;
-                }
-                out.extend(rows);
-                shown += 1;
-            }
-            if shown < threads.len() {
-                let left = threads.len() - shown;
-                out.push(actions(vec![button(crate::t!("See {left} more", "残り {left} 件を見る"), "group", g.code(), false)]));
+            // Some room is left for the groups after this one
+            let later = (Group::ALL.len() - n - 1) * (FEW + 4);
+            let limit = if *g == Group::Owner { FEW_OWNER } else { FEW };
+            let room = MAX_BLOCKS - out.len() - later - 1;
+            let (list, held) = self.list(threads, 0, limit, room, &mut bytes, &s.open);
+            out.extend(list);
+            if held < threads.len() {
+                let left = threads.len() - held;
+                out.push(actions(vec![button(crate::t!("{left} more →", "残り {left} 件 →"), "group", g.code(), false)]));
             }
         }
     }
 
-    /// One column per group, a thread in each cell.
+    /// Side by side, a column for each group. Slack puts three things in a row at most, so what is being
+    /// worked on (mostly little) and what is finished share the last. Not a `table`: a press on a link in
+    /// one opens the table larger instead of the thread.
     fn draw_board(&self, groups: &[(Group, Vec<usize>)], from: usize, out: &mut Vec<Value>) {
         let most = groups.iter().map(|(_, t)| t.len()).max().unwrap_or(0);
         let from = if from < most { from } else { 0 };
-        let rich = |els: Vec<Value>| json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": els}]});
-        let text = |t: String| json!({"type": "text", "text": t});
-        let mut rows = vec![Value::Array(
-            groups
-                .iter()
-                .map(|(g, t)| rich(vec![json!({"type": "text", "text": group_title(*g, t.len()), "style": {"bold": true}})]))
-                .collect(),
-        )];
-        for at in from..most.min(from + COLUMN) {
-            rows.push(Value::Array(
-                groups
+        let stack = |threads: &[usize]| {
+            let here: Vec<usize> = threads.iter().skip(from).take(COLUMN).copied().collect();
+            let mut parts: Vec<Value> = Vec::new();
+            for (channel, says, here) in self.by_channel(&here, threads) {
+                let gap = if parts.is_empty() { "\u{200b}" } else { "\n\u{200b}" };
+                parts.push(json!({"type": "rich_text_section", "elements": [words(gap.into()), self.channel_name(channel, true), words(says)]}));
+                let items: Vec<Value> = here
                     .iter()
-                    .map(|(_, threads)| {
-                        let Some(i) = threads.get(at) else { return rich(vec![text(" ".into())]) };
-                        let n = self.node(*i);
-                        let place = match crate::chat::slack::SlackId::is_dm(&n.row.channel) {
-                            true => text(crate::t!("Direct message", "DM")),
-                            false => json!({"type": "channel", "channel_id": n.row.channel}),
-                        };
-                        let mut tail = format!("\n{}", self.standing(n));
-                        let below = self.forest.below(*i).len();
-                        if below > 0 {
-                            tail.push_str(&crate::t!("\nAsked {below}", "\n依頼先 {below}"));
-                        }
-                        rich(vec![json!({"type": "link", "url": self.link(&n.row), "text": plain_title(&n.row.title)}), text("\n".into()), place, text(tail)])
-                    })
-                    .collect(),
-            ));
+                    .map(|i| self.node(*i))
+                    .map(|n| json!({"type": "rich_text_section", "elements": [self.title_link(n), words(format!("  {}", self.when(n)))]}))
+                    .collect();
+                parts.push(json!({"type": "rich_text_list", "style": "bullet", "elements": items}));
+            }
+            match parts.is_empty() {
+                true if threads.is_empty() => context(crate::t!("None", "ありません")),
+                true => context(crate::t!("No more", "続きはありません")),
+                false => json!({"type": "rich_text", "elements": parts}),
+            }
+        };
+        let mut columns: Vec<Value> = Vec::new();
+        let mut fallback: Vec<Value> = Vec::new();
+        for (g, threads) in groups {
+            let (title, stack) = (group_title(*g, threads.len()), stack(threads));
+            fallback.extend([header(title.clone()), stack.clone()]);
+            match columns.get_mut(2).and_then(|c| c["block"]["child_blocks"].as_array_mut()) {
+                Some(last) => last.extend([header(title), stack]),
+                None => columns.push(json!({"block": {
+                    "type": "container",
+                    "width": "full",
+                    "title": {"type": "plain_text", "text": title, "emoji": true},
+                    "child_blocks": [stack],
+                }})),
+            }
         }
-        out.push(json!({"type": "table", "rows": rows, "column_settings": vec![json!({"is_wrapped": true}); groups.len()]}));
+        out.push(json!({"type": "layout", "label": crate::t!("Board", "カンバン"), "rows": [{"items": columns}], "fallback": fallback}));
         let mut nav = Vec::new();
         if from > 0 {
-            nav.push(button(crate::t!("← Previous", "← 前へ"), "from", from.saturating_sub(COLUMN).to_string(), false));
+            nav.push(icon("←", crate::t!("Previous", "前へ"), "from", from.saturating_sub(COLUMN).to_string()));
         }
         if from + COLUMN < most {
-            nav.push(button(crate::t!("Next {COLUMN} rows →", "次の {COLUMN} 行 →"), "from", (from + COLUMN).to_string(), false));
+            let left = most - from - COLUMN;
+            nav.push(button(crate::t!("{left} more →", "残り {left} 件 →"), "from", (from + COLUMN).to_string(), false));
         }
         if !nav.is_empty() {
             out.push(actions(nav));
@@ -751,103 +843,95 @@ impl Scene<'_> {
             let (y, mo) = (m.year(), m.month());
             crate::t!("{en}", "{y}年{mo}月")
         };
-        let mut nav = vec![button(format!("← {}", month_name(before)), "month", before.to_string(), false)];
-        if month != this {
-            nav.push(button(crate::t!("This month", "今月"), "month", this.to_string(), false));
-        }
-        if month < this {
-            nav.push(button(format!("{} →", month_name(after)), "month", after.to_string(), false));
-        }
-        out.push(self.as_of());
-        out.push(header(month_name(month)));
-        out.push(actions(nav));
-        out.push(self.calendar(&finished, month, s));
-        out.push(context(crate::t!(
-            "In brackets: threads done that day, not counting the ones they asked. Press a day or a week to list only those.",
-            "( ) は、その日に完了した件数(依頼先は数えません)。日付や週を押すと、その分だけの一覧になります。"
-        )));
-
-        // Works where the calendar's buttons do not
         let last = after - Days::new(1);
-        let mut pick = json!({
-            "type": "datepicker",
-            "action_id": format!("{ACTION}day"),
-            "placeholder": {"type": "plain_text", "text": crate::t!("Pick a day", "日付を選ぶ")},
-        });
-        if let Some(d) = s.day {
-            pick["initial_date"] = d.to_string().into();
-        }
         let week_words = |w: NaiveDate| {
             let (a, b) = (date_words(w, false), date_words(w + Days::new(6), false));
             crate::t!("{a} – {b}", "{a}〜{b}")
         };
-        let option = |w: NaiveDate| json!({"text": {"type": "plain_text", "text": week_words(w)}, "value": w.to_string()});
-        let mut weeks: Vec<NaiveDate> = sunday_of(month).iter_weeks().take_while(|w| *w <= last).collect();
-        weeks.extend(s.week.filter(|w| !weeks.contains(w)));
-        let mut week = json!({
+        // One menu for a week, a day, or neither, with the number each would list
+        let count = |a: NaiveDate, b: NaiveDate| finished.iter().filter(|(d, _)| (a..=b).contains(d)).count();
+        let option = |words: String, n: usize, value: String| {
+            json!({"text": {"type": "plain_text", "text": crate::t!("{words}: {n}", "{words} {n}件")}, "value": value})
+        };
+        let whole = option(crate::t!("Whole month", "月全体"), count(month, last), "all".into());
+        let weeks: Vec<(NaiveDate, Value)> = (sunday_of(month).iter_weeks().take_while(|w| *w <= last))
+            .map(|w| (w, count(w, w + Days::new(6))))
+            .filter(|(w, n)| *n > 0 || s.week == Some(*w))
+            .map(|(w, n)| (w, option(week_words(w), n, format!("w{w}"))))
+            .collect();
+        let days: Vec<(NaiveDate, Value)> = (month.iter_days().take_while(|d| *d <= last))
+            .map(|d| (d, count(d, d)))
+            .filter(|(d, n)| *n > 0 || s.day == Some(*d))
+            .map(|(d, n)| (d, option(date_words(d, true), n, format!("d{d}"))))
+            .collect();
+        let chosen = match (s.day, s.week) {
+            (Some(d), _) => days.iter().find(|(x, _)| *x == d),
+            (None, Some(w)) => weeks.iter().find(|(x, _)| *x == w),
+            (None, None) => None,
+        };
+        let chosen = chosen.map_or(&whole, |(_, o)| o).clone();
+        let mut option_groups = vec![json!({"label": {"type": "plain_text", "text": crate::t!("All", "全体")}, "options": [whole]})];
+        for (label, options) in [(crate::t!("Week", "週"), weeks), (crate::t!("Day", "日"), days)] {
+            if !options.is_empty() {
+                let options: Vec<Value> = options.into_iter().map(|(_, o)| o).collect();
+                option_groups.push(json!({"label": {"type": "plain_text", "text": label}, "options": options}));
+            }
+        }
+        let mut nav = vec![icon("←", month_name(before), "month", before.to_string())];
+        if month < this {
+            nav.push(icon("→", month_name(after), "month", after.to_string()));
+        }
+        nav.push(json!({
             "type": "static_select",
-            "action_id": format!("{ACTION}week"),
-            "placeholder": {"type": "plain_text", "text": crate::t!("Pick a week", "週を選ぶ")},
-            "options": weeks.iter().map(|w| option(*w)).collect::<Vec<_>>(),
-        });
-        if let Some(w) = s.week {
-            week["initial_option"] = option(w);
-        }
-        let mut row = vec![pick, week];
-        if s.day.is_some() || s.week.is_some() {
-            row.push(button(crate::t!("Show the whole month", "絞り込みを解く"), "all", "", false));
-        }
-        out.push(json!({"type": "actions", "elements": row}));
+            "action_id": format!("{ACTION}pick"),
+            "placeholder": {"type": "plain_text", "text": crate::t!("Pick a week or a day", "週か日を選ぶ")},
+            "option_groups": option_groups,
+            "initial_option": chosen,
+        }));
+        out.push(header(month_name(month)));
+        out.push(actions(nav));
 
         let (what, first, last) = match (s.day, s.week) {
-            (Some(d), _) => (date_words(d, true), d, d),
-            (None, Some(w)) => (week_words(w), w, w + Days::new(6)),
-            (None, None) => (month_name(month), month, last),
+            (Some(d), _) => (crate::t!(" {}", "{} ", date_words(d, true)), d, d),
+            (None, Some(w)) => (crate::t!(" {}", "{} ", week_words(w)), w, w + Days::new(6)),
+            (None, None) => (String::new(), month, last),
         };
+        out.push(self.calendar(&finished, month, (s.day.is_some() || s.week.is_some()).then_some((first, last))));
+        out.push(context(crate::t!("In brackets: threads done that day, not counting the ones they asked.", "( ) は、その日に完了した件数です(依頼先は数えません)。")));
         let threads: Vec<usize> = finished.iter().filter(|(d, _)| (first..=last).contains(d)).map(|(_, i)| *i).collect();
         let n = threads.len();
-        out.push(header(crate::t!("✅ Done, {what}: {n}", "✅ {what}に完了 {n}件")));
+        out.push(header(crate::t!("✅ Done{what}: {n}", "✅ {what}完了 {n}件")));
         if threads.is_empty() {
             out.push(context(crate::t!("None", "ありません")));
             return;
         }
-        let room = MAX_BLOCKS - out.len() - 1;
-        out.extend(self.page(&threads, s.from, MANY, room, &s.open));
+        out.extend(self.page(&threads, s.from, MAX_BLOCKS - out.len(), &s.open));
     }
 
-    /// The month as a table: a week a row, a button on each day something was finished.
-    fn calendar(&self, finished: &[(NaiveDate, usize)], month: NaiveDate, s: &Shown) -> Value {
-        let cell = |t: String| json!({"type": "raw_text", "text": t});
-        let press = |b: Value| {
-            let text = b["text"]["text"].clone();
-            json!({"type": "action_cell", "element": b, "fallback": {"type": "raw_text", "text": text}})
-        };
-        let count = |d: NaiveDate| finished.iter().filter(|(x, _)| *x == d).count();
-        let days = match crate::i18n::lang() {
-            crate::i18n::Lang::Ja => ["週", "日", "月", "火", "水", "木", "金", "土"],
-            crate::i18n::Lang::En => ["Week", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
-        };
-        let mut rows = vec![Value::Array(days.iter().map(|d| cell(d.to_string())).collect())];
+    /// The month in letters of one width, with the number finished under each date and the chosen dates in
+    /// `[ ]`. Not a table: Slack gives each column of one 120 px at least, so seven do not fit beside an
+    /// open thread or on a phone.
+    fn calendar(&self, finished: &[(NaiveDate, usize)], month: NaiveDate, chosen: Option<(NaiveDate, NaiveDate)>) -> Value {
+        let mut text = String::new();
+        for (i, d) in crate::t!("Su Mo Tu We Th Fr Sa", "日 月 火 水 木 金 土").split(' ').enumerate() {
+            // A Japanese letter is a third of a letter short of two others
+            let short = if d.is_ascii() || i % 3 != 2 { "" } else { " " };
+            text.push_str(&format!("  {d} {short}"));
+        }
         let end = month + Months::new(1);
         for w in sunday_of(month).iter_weeks().take_while(|w| *w < end) {
-            let (m, d) = (w.month(), w.day());
-            let mut row = vec![press(button(crate::t!("{m}/{d}–", "{m}/{d}〜"), "week", w.to_string(), s.week == Some(w)))];
+            let (mut dates, mut counts) = (String::new(), String::new());
             for day in w.iter_days().take(7) {
-                // A neighbouring month's days say which month, so a week's row adds up to its list
-                let d = if day.month() == month.month() { day.day().to_string() } else { format!("{}/{}", day.month(), day.day()) };
-                row.push(match count(day) {
-                    0 => cell(d),
-                    n => press(button(format!("{d} ({n})"), "day", day.to_string(), s.day == Some(day))),
+                let (l, r) = if chosen.is_some_and(|(a, b)| (a..=b).contains(&day)) { ('[', ']') } else { (' ', ' ') };
+                dates.push_str(&format!(" {l}{:>2}{r}", day.day()));
+                counts.push_str(&match finished.iter().filter(|(d, _)| *d == day).count() {
+                    0 => " ".repeat(5),
+                    n => format!("{:>5}", format!("({n})")),
                 });
             }
-            rows.push(Value::Array(row));
+            text.push_str(&format!("\n{}\n{}\n", dates.trim_end(), counts.trim_end()));
         }
-        json!({
-            "type": "data_table",
-            "caption": crate::t!("Threads done on each day", "日付ごとの完了件数"),
-            "page_size": rows.len() - 1,
-            "rows": rows,
-        })
+        json!({"type": "rich_text", "elements": [{"type": "rich_text_preformatted", "elements": [words(text.trim_end().into())]}]})
     }
 }
 
@@ -858,7 +942,27 @@ fn check_hint() -> Value {
     context(crate::t!("Claude's work is over. Write `done` in a thread to mark it done.", "Claude の作業は終わっています。スレッドに `done` と書くと完了になります。"))
 }
 
-fn view(blocks: Vec<Value>, shown: &Shown) -> Value {
+/// Slack refuses the whole page over two buttons of one block with the same `action_id`: a repeated one
+/// gets a number, which a press leaves out again ([`pressed`]).
+fn tell_apart(block: &mut Value) {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for b in block.get_mut("elements").and_then(|e| e.as_array_mut()).into_iter().flatten() {
+        let Some(id) = b["action_id"].as_str().map(String::from) else { continue };
+        let n = seen.entry(id.clone()).or_default();
+        *n += 1;
+        if *n > 1 {
+            b["action_id"] = format!("{id}:{n}").into();
+        }
+    }
+}
+
+/// Which of the Home's buttons was pressed. `None` = not one of them.
+fn pressed(action_id: &str) -> Option<&str> {
+    action_id.strip_prefix(ACTION)?.split(':').next()
+}
+
+fn view(mut blocks: Vec<Value>, shown: &Shown) -> Value {
+    blocks.iter_mut().for_each(tell_apart);
     json!({
         "type": "home",
         "private_metadata": serde_json::to_string(shown).unwrap_or_default(),
@@ -878,7 +982,7 @@ fn chosen(action: &Value) -> String {
 impl Fleet {
     /// Whether `action` was pressed on the Home. When it was, it is answered (off the event loop).
     pub(crate) fn take_home_press(self: &Arc<Self>, action: &Value, body: &Value) -> bool {
-        let Some(name) = action["action_id"].as_str().and_then(|a| a.strip_prefix(ACTION)) else {
+        let Some(name) = action["action_id"].as_str().and_then(pressed) else {
             return false;
         };
         let shown = Shown::of(body["view"]["private_metadata"].as_str().unwrap_or_default()).press(name, &chosen(action));
