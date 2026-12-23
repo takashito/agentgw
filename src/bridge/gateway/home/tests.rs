@@ -878,3 +878,55 @@ fn a_weekends_words_are_in_the_middle() {
         }
     });
 }
+
+/// Whatever the pages can say, they say it in English to who writes in English: only titles stay as they are.
+#[test]
+fn the_english_pages_have_no_japanese_in_them() {
+    crate::clock::set_owner_zone("Asia/Tokyo");
+    let states = [State::Question, State::Permission, State::Choice, State::Idle, State::Ended, State::Working, State::Failed, State::Done];
+    let mut rows: Vec<Row> = (0..160).map(|i| row(&format!("{i}.1"), states[i % 8], NOW - i as u64 * DAY / 3)).collect();
+    rows.push(Row { title: String::new(), ..row("900.1", State::Idle, NOW) });
+    rows.push(Row { channel: "D1".into(), ..row("901.1", State::Idle, NOW - 400 * DAY) });
+    let f = forest(rows, &[]);
+    let silent = [("pve".to_string(), 0), ("nucbox".to_string(), NOW - DAY)];
+    let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &silent, posts: none(), unsure: Default::default() };
+    let mut pages = vec![Shown::default(), whole_month(), Shown::calendar_at(NOW)];
+    pages.extend(["o", "c", "w", "d"].map(|g| Shown::default().press("group", g)));
+    pages.extend(["d2026-12-21", "d2026-12-19", "w2026-11-30", "m2026-11-01", "m2026-02-01"].map(|p| whole_month().press("pick", p)));
+    let japanese = |s: &str| s.chars().any(|c| matches!(c, '\u{3000}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}'));
+    crate::i18n::with(Lang::En, || {
+        for s in &pages {
+            let v = view(scene.draw(s), s);
+            slack_takes(&v);
+            assert!(!japanese(&v.to_string()), "{v}");
+        }
+        for why in [Why::Permission, Why::Choice, Why::Failed, Why::Ended, Why::BelowAsks, Why::Answered, Why::AskedBack] {
+            assert!(!japanese(&why.text().unwrap()), "{why:?}");
+        }
+        let week = |d: &str| week_words(d.parse().unwrap());
+        assert_eq!([week("2026-12-21"), week("2026-11-30"), week("2026-12-28")], ["Dec 21–27", "Nov 30–Dec 6", "Dec 28–Jan 3"]);
+    });
+}
+
+/// The Home speaks the language its Owner last wrote in; requests between agents, and other people, do not
+/// change it.
+#[tokio::test]
+async fn the_home_is_in_the_language_the_owner_last_wrote_in() {
+    use crate::bridge::thread_lang::{note, note_person};
+    let (f, api) = fleet("language");
+    let drawn = async || {
+        f.draw_home("U_OWNER", Shown::default(), true, f.next_turn("U_OWNER")).await;
+        homes(&api).last().unwrap().contains("Waiting for you")
+    };
+    let later = async || tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    note_person("C1", "1.1", Some("U_OWNER"), "ok, lets try english then");
+    later().await;
+    note("C2", "2.1", "これを調べてください");
+    note_person("C3", "3.1", Some("U_OTHER"), "日本語で書きます");
+    assert!(drawn().await, "a request and someone else in Japanese leave it in English");
+    later().await;
+    note_person("C1", "1.1", Some("U_OWNER"), "日本語に戻してみる");
+    later().await;
+    note("C2", "2.1", "Please look into this one for me");
+    assert!(!drawn().await, "and the other way round");
+}

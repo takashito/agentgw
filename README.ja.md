@@ -487,7 +487,7 @@ agentgw notify --from <チャンネル>:<スレッド> --text <1行>   # 依頼�
 agentgw --version
 ```
 
-- 🌐 **言語:** agentgw は、スレッドで人が使っている言語(日本語か英語)で書きます。スレッドの外の知らせ、CLI、インストーラは英語です。`.env` に `AGENTGW_LANG=ja` を書くと、CLI とインストーラが日本語になります。
+- 🌐 **言語:** agentgw は、スレッドで人が使っている言語(日本語か英語)で書きます。bot のホームは、自分が最後に書いた言語で出ます。スレッドの外の知らせ、CLI、インストーラは英語です。`.env` に `AGENTGW_LANG=ja` を書くと、CLI とインストーラが日本語になります。
 - 🕘 **タイムゾーン:** Slack に出る時刻は、Owner が Slack のプロフィールに設定したタイムゾーンで、名前を付けて出します(`Resets Nov 29, 6:40pm (Asia/Tokyo)`)。マシンの `.env` の `TZ=Europe/Paris` などが優先します。
 
 <details>

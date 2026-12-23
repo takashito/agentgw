@@ -860,7 +860,7 @@ impl Scene<'_> {
         }
         let group = |label: String, options: Vec<Value>| json!({"label": {"type": "plain_text", "text": label}, "options": options});
         let groups = vec![group(crate::t!("Another month", "月を移る"), months), group(crate::t!("Weeks of {}", "{}の週", name(month)), weeks)];
-        let mut menu = menu(crate::t!("Pick a month or week", "月・週で選ぶ"), "pick", ("option_groups", groups));
+        let mut menu = menu(crate::t!("Month or week", "月・週で選ぶ"), "pick", ("option_groups", groups));
         if let Some(o) = chosen {
             menu["initial_option"] = o;
         }
@@ -909,14 +909,21 @@ impl Scene<'_> {
 }
 
 fn week_words(w: NaiveDate) -> String {
-    let (a, b) = (date_words(w, false), date_words(w + Days::new(6), false));
-    crate::t!("{a} – {b}", "{a}〜{b}")
+    let (a, b, en) = (date_words(w, false), date_words(w + Days::new(6), false), week_en(w));
+    crate::t!("{en}", "{a}〜{b}")
+}
+
+/// `Dec 21–27`, with the second month only when it is another one.
+fn week_en(w: NaiveDate) -> String {
+    let b = w + Days::new(6);
+    let to = if w.month() == b.month() { b.day().to_string() } else { b.format("%b %-d").to_string() };
+    format!("{}–{to}", w.format("%b %-d"))
 }
 
 /// The same for the menu, which cuts what it shows as chosen at about 145 pixels, the number after it included.
 fn week_in_menu(w: NaiveDate) -> String {
     let (a, b) = (w, w + Days::new(6));
-    let en = format!("{}–{}", a.format("%b %-d"), b.format("%b %-d"));
+    let en = week_en(w);
     let ja = format!("{}/{}〜{}/{}", a.month(), a.day(), b.month(), b.day());
     crate::t!("{en}", "{ja}")
 }
@@ -1115,7 +1122,7 @@ impl Fleet {
         if !latest() {
             return;
         }
-        let lang = crate::bridge::thread_lang::usual();
+        let lang = crate::bridge::thread_lang::person(user);
         if self.owner().as_deref() != Some(user) {
             let said = crate::i18n::with(lang, || crate::t!("Only the Owner of this agentgw can see its threads here.", "ここにスレッドが出るのは、この agentgw の Owner だけです。"));
             return self.publish(user, view(vec![section(said)], &Shown::default()), "").await;

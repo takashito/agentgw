@@ -138,7 +138,13 @@ fn save(b: &Book) {
 /// The language people last wrote in, in any thread: the fallback for a thread where nothing says
 /// (a bare command like `account` has no words to go by). English when nobody wrote anything yet.
 pub fn usual() -> Lang {
-    book().rows.values().filter(|r| !r.read).max_by_key(|r| r.at).map(|r| r.lang).unwrap_or(Lang::En)
+    persons(None).unwrap_or(Lang::En)
+}
+
+/// The language `user` last wrote in, in any thread: what is shown to them alone (their Home, a direct
+/// message to them) is in it. [`usual`] when they wrote nothing yet.
+pub fn person(user: &str) -> Lang {
+    persons(Some(user)).unwrap_or(Lang::En)
 }
 
 /// What the book says, without reading Slack.
@@ -190,7 +196,8 @@ fn put(channel: &str, thread_ts: &str, lang: Lang, read: bool) {
         return;
     }
     if b.rows.len() > MAX {
-        let mut ages: Vec<(String, u64)> = b.rows.iter().map(|(k, r)| (k.clone(), r.at)).collect();
+        // A person is kept however long ago they wrote: threads are what there are many of
+        let mut ages: Vec<(String, u64)> = b.rows.iter().filter(|(k, _)| !is_person(k)).map(|(k, r)| (k.clone(), r.at)).collect();
         ages.sort_by_key(|(_, at)| *at);
         for (k, _) in ages.into_iter().take(b.rows.len() - MAX) {
             b.rows.remove(&k);
@@ -227,13 +234,20 @@ const OWN_CHARS: usize = 280;
 const OWN_LINES: usize = 3;
 
 /// The language `user` writes in: their last post taken as their own words, else the language people
-/// last wrote in anywhere. `None` when nobody wrote anything yet.
+/// last wrote in anywhere. **Not the newest thread's**: a request between agents says what its thread is
+/// in, but no person wrote it. Only where no person is on record (a machine whose threads are all
+/// requests) is that all there is to go by. `None` when nobody wrote anything yet.
 fn persons(user: Option<&str>) -> Option<Lang> {
     let b = book();
     if let Some(r) = user.filter(|u| !u.is_empty()).and_then(|u| b.rows.get(&key(USER, u))) {
         return Some(r.lang);
     }
-    b.rows.values().filter(|r| !r.read).max_by_key(|r| r.at).map(|r| r.lang)
+    let newest = |people: bool| b.rows.iter().filter(|(k, r)| !r.read && is_person(k) == people).max_by_key(|(_, r)| r.at).map(|(_, r)| r.lang);
+    newest(true).or_else(|| newest(false))
+}
+
+fn is_person(key: &str) -> bool {
+    key.strip_prefix(USER).is_some_and(|rest| rest.starts_with(':'))
 }
 
 /// Whether a person's post in `lang` speaks for the language they write in. **A long post in a language
@@ -630,5 +644,36 @@ mod tests {
         });
         let got = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the second read hung");
         assert_eq!(got, Lang::Ja);
+    }
+
+    /// What no thread says goes by what people wrote, not by requests between agents.
+    #[test]
+    fn a_request_between_agents_is_not_how_people_write() {
+        note("C_TL_U1", "1.1", "これを調べてください");
+        assert_eq!(usual(), Lang::Ja, "nobody wrote yet: all there is to go by");
+        note_person("C_TL_U2", "2.1", Some("U1"), "please make it english now");
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        note("C_TL_U1", "1.2", "これも調べてください");
+        assert_eq!((usual(), person("U1"), person("U2")), (Lang::En, Lang::En, Lang::En));
+        assert_eq!(recorded("C_TL_U1", "1.2"), Some(Lang::Ja), "its thread still is");
+    }
+
+    /// The book holds so many threads: a person who has not written for long is not dropped for a newer one,
+    /// and is still known after a restart.
+    #[test]
+    fn a_person_stays_in_a_full_book_and_over_a_restart() {
+        let dir = std::env::temp_dir().join("thread-lang-people");
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = || Arc::new(crate::chat::fake::FakeChat::default()) as Arc<dyn Chat>;
+        open(Some(dir.clone()), api(), None);
+        note_person("C_TL_F", "0.1", Some("U1"), "please make it english now");
+        for i in 0..MAX {
+            book().rows.insert(key("C_TL_F", &format!("{i}.2")), Row { lang: Lang::Ja, at: now_ms() + 10 + i as u64, read: false });
+        }
+        set("C_TL_F", "9.9", Lang::Ja);
+        assert!(book().rows.len() <= MAX);
+        *book() = Book::default();
+        open(Some(dir), api(), None);
+        assert_eq!((usual(), person("U1")), (Lang::En, Lang::En));
     }
 }

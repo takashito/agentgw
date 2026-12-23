@@ -486,7 +486,7 @@ agentgw notify --from <channel>:<thread> --text <line>   # post to the top of a 
 agentgw --version
 ```
 
-- 🌐 **Language:** agentgw writes in each thread's language (Japanese or English), following the people in it. Notices outside threads, the CLI and the installer are in English; `AGENTGW_LANG=ja` in `.env` switches the CLI and installer.
+- 🌐 **Language:** agentgw writes in each thread's language (Japanese or English), following the people in it. The bot's Home is in the language you last wrote in. Notices outside threads, the CLI and the installer are in English; `AGENTGW_LANG=ja` in `.env` switches the CLI and installer.
 - 🕘 **Time zone:** times in Slack use the Owner's Slack profile time zone and name it (`Resets Nov 29, 6:40pm (Asia/Tokyo)`). `TZ=Europe/Paris` in a machine's `.env` overrides it.
 
 <details>

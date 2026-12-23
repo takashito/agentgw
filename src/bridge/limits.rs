@@ -224,8 +224,8 @@ impl Bridge {
         self.accounts.dm_told.insert((name.to_string(), reset));
         let channels: Vec<String> = channels.iter().map(|c| format!("<#{c}>")).collect();
         let email = self.accounts.emails.get(name).cloned().unwrap_or_default();
-        // The Owner's DM is in the language they usually write in (it is no thread's)
-        let lang = crate::bridge::thread_lang::usual();
+        // The Owner's DM is in the language they last wrote in (it is no thread's)
+        let lang = crate::bridge::thread_lang::person(&self.access.owner);
         let text = crate::i18n::with(lang, || limit_dm_text(&self.machine_name, name, &email, &channels, reset));
         LogCtx::default().info("bridge", &format!("usage limit: telling the Owner {name} is at its limit until {reset}"));
         let (slack, owner) = (self.deps.slack.clone(), self.access.owner.clone());
@@ -371,7 +371,7 @@ impl Bridge {
         }
         LogCtx::default().info("bridge", &format!("sign-in watch: account {name} is signed out"));
         let email = self.accounts.emails.get(&name).cloned().unwrap_or_default();
-        let lang = crate::bridge::thread_lang::usual();
+        let lang = crate::bridge::thread_lang::person(&self.access.owner);
         let text = crate::i18n::with(lang, || signed_out_dm_text(&self.machine_name, &name, &email));
         self.post_owner_dm(&text).await;
     }
