@@ -31,7 +31,7 @@ fn whole_month() -> Shown {
 }
 
 fn draw(f: &Forest, s: &Shown) -> Vec<Value> {
-    let scene = Scene { forest: f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default() };
+    let scene = Scene { forest: f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default(), bare: Default::default() };
     let blocks = crate::i18n::with(Lang::Ja, || scene.draw(s));
     assert!(blocks.len() <= MAX_BLOCKS, "{} blocks", blocks.len());
     assert!(serde_json::to_string(s).unwrap().len() <= 3_000, "Slack's limit on metadata");
@@ -312,7 +312,7 @@ fn many_threads_are_all_reachable_within_slacks_limits() {
     assert_eq!(f.roots.len(), 300);
     {
         draw(&f, &Shown::default());
-        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default() };
+        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default(), bare: Default::default() };
         crate::i18n::with(Lang::Ja, || {
             for g in Group::ALL {
                 let s = Shown::default().press("group", g.code());
@@ -451,7 +451,7 @@ fn a_day_and_a_week_list_what_the_calendar_counts() {
     let mut asked = row("100.1", State::Done, NOW);
     asked.title = "asked".into();
     let f = forest([done, vec![asked]].concat(), &[("100.1", ask("0.1", false, false, None))]);
-    let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default() };
+    let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default(), bare: Default::default() };
     let shown = whole_month();
     let blocks = draw(&f, &shown);
     let menu = pressable(&blocks).into_iter().find(|e| e["type"] == "static_select").unwrap();
@@ -494,7 +494,7 @@ fn the_calendar_opens_on_this_week() {
         for rows in [vec![], vec![row("1.1", State::Done, now)]] {
             let n = rows.len();
             let f = Forest::of(rows.into_iter().map(|r| (r, None)).collect(), &HashMap::new(), now);
-            let scene = Scene { forest: &f, site: "https://w.slack.com", now, read_at: now, silent: &[], posts: none(), unsure: Default::default() };
+            let scene = Scene { forest: &f, site: "https://w.slack.com", now, read_at: now, silent: &[], posts: none(), unsure: Default::default(), bare: Default::default() };
             let v = view(crate::i18n::with(Lang::Ja, || scene.draw(&s)), &s);
             slack_takes(&v);
             let blocks = v["blocks"].as_array().unwrap();
@@ -617,7 +617,7 @@ fn a_link_opens_the_thread_at_its_newest_message_that_slack_has() {
     let mut r = row("1.5", State::Idle, NOW);
     let link = |r: &Row, gone: &[&str]| {
         let posts: Posts = gone.iter().map(|ts| (("C1".to_string(), ts.to_string()), false)).collect();
-        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: &posts, unsure: Default::default() };
+        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: &posts, unsure: Default::default(), bare: Default::default() };
         let link = scene.link(r);
         (link, scene.unsure.into_inner().into_iter().map(|(_, ts)| ts).collect::<Vec<_>>())
     };
@@ -745,6 +745,64 @@ async fn no_title_links_to_a_message_slack_does_not_have() {
     assert!(!then.contains("/p61") && then.contains("/p51?thread_ts=5.1"), "{then}");
 }
 
+/// A thread Slack has no message of is neither listed nor counted, and its channel's heading goes with it. One
+/// that Slack did not say so of stays.
+#[tokio::test]
+async fn a_thread_with_nothing_left_in_slack_is_not_listed_or_counted() {
+    let (f, api) = fleet("gone");
+    let _ = std::fs::remove_file(f.dir.join(GONE));
+    let on = |ts: &str, channel: &str, state| Row { channel: channel.into(), ..row(ts, state, now_ms()) };
+    let rows = vec![on("7.1", "D7", State::Done), on("8.1", "C8", State::Done), on("9.1", "C9", State::Done)];
+    f.home.lock().unwrap().answers = Some([("mac".to_string(), Answer { at: NOW, rows })].into());
+    // Neither has its messages on record any more. Of the second, Slack does not say that nothing is left
+    api.no_link.lock().unwrap().extend(["7.1".to_string(), "8.1".into()]);
+    api.gone_roots.lock().unwrap().push("7.1".into());
+    let drawn = async |s: Shown| {
+        f.draw_home("U_OWNER", s, false, f.next_turn("U_OWNER")).await;
+        homes(&api).pop().unwrap()
+    };
+    let list = drawn(Shown::default()).await;
+    assert!(!list.contains("thread 7.1") && !list.contains("Direct message"), "{list}");
+    assert!(list.contains("thread 8.1") && list.contains("thread 9.1") && list.contains("Done in the last 7 days: 2"), "{list}");
+    let month = drawn(whole_month()).await;
+    assert!(!month.contains("thread 7.1") && month.contains(": 2\""), "{month}");
+    let asked = |ts: &str| api.calls().iter().filter(|c| c.starts_with("thread_root_gone") && c.ends_with(ts)).count();
+    assert_eq!(asked("7.1"), 1, "gone is for good");
+    // Another process, before it asked Slack anything
+    let kept: Threads = serde_json::from_str(&std::fs::read_to_string(f.dir.join(GONE)).unwrap()).unwrap();
+    assert_eq!(kept, [("D7".to_string(), "7.1".to_string())].into());
+}
+
+/// Every thread is asked about ahead of a press: the numbers on the calendar count more than a page lists.
+#[tokio::test]
+async fn threads_gone_from_slack_are_known_ahead_of_a_press() {
+    let (f, api) = fleet("gone-ahead");
+    let _ = std::fs::remove_file(f.dir.join(GONE));
+    let old = row("7.1", State::Done, now_ms() - 80 * DAY);
+    f.home.lock().unwrap().answers = Some([("mac".to_string(), Answer { at: NOW, rows: vec![old] })].into());
+    api.no_link.lock().unwrap().push("7.1".into());
+    api.gone_roots.lock().unwrap().push("7.1".into());
+    f.get_ready().await;
+    assert!(f.home.lock().unwrap().gone.contains(&("C1".to_string(), "7.1".to_string())));
+}
+
+/// What a thread that is gone asked for: under the thread above it, or listed itself while it is not done.
+#[test]
+fn a_thread_asked_for_by_one_that_is_gone_is_not_lost() {
+    let rows = ["1.1", "2.1", "3.1", "4.1", "5.1", "6.1"].map(|ts| {
+        let state = if ts == "3.1" || ts == "5.1" { State::Permission } else { State::Done };
+        (row(ts, if ts == "1.1" { State::Idle } else { state }, NOW), None)
+    });
+    // 1 asked 2 (gone), which asked 3. 4 (gone) asked 5 and 6
+    let asks = [("2.1", ask("1.1", true, false, None)), ("3.1", ask("2.1", true, false, None)), ("5.1", ask("4.1", true, false, None)), ("6.1", ask("4.1", true, false, None))];
+    let gone: Threads = ["2.1", "4.1"].map(|t| ("C1".to_string(), t.to_string())).into();
+    let f = Forest::without(&gone, rows.into(), &asks.into_iter().map(|(t, a)| (t.to_string(), a)).collect(), NOW);
+    let mut top: Vec<&str> = f.roots.iter().map(|i| f.nodes[*i].row.ts.as_str()).collect();
+    top.sort_unstable();
+    assert_eq!(top, ["1.1", "5.1"]);
+    assert_eq!(place(&f, "1.1"), (Group::Owner, Why::BelowAsks), "still says that 3 waits");
+}
+
 /// A page the library can read comes through its types: what was pressed must still be all there.
 #[test]
 fn a_press_survives_the_librarys_types() {
@@ -753,7 +811,7 @@ fn a_press_survives_the_librarys_types() {
         &[("2.1", ask("1.1", false, false, None)), ("4.1", ask("3.1", false, false, None))],
     );
     let through = |s: &Shown, action: Value| -> Shown {
-        let mut v = view(crate::i18n::with(Lang::Ja, || Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default() }.draw(s)), s);
+        let mut v = view(crate::i18n::with(Lang::Ja, || Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default(), bare: Default::default() }.draw(s)), s);
         name_afresh(&mut v, 1);
         // Slack sends the page back with a name for every block
         for (i, b) in v["blocks"].as_array_mut().unwrap().iter_mut().enumerate() {
@@ -825,7 +883,7 @@ fn draw_a_real_home() {
     let titles: Vec<_> = f.nodes.iter().map(|n| plain_title(&n.row.title)).map(|t| (link_words(&t), t)).collect();
     std::fs::write(out.join("titles.json"), serde_json::to_string(&titles).unwrap()).unwrap();
     let site = std::env::var("HOME_SITE").unwrap_or_else(|_| "https://w.slack.com".into());
-    let scene = Scene { forest: &f, site: &site, now, read_at: now, silent: &[], posts: none(), unsure: Default::default() };
+    let scene = Scene { forest: &f, site: &site, now, read_at: now, silent: &[], posts: none(), unsure: Default::default(), bare: Default::default() };
     let lang = if std::env::var("HOME_LANG").is_ok_and(|l| l == "en") { Lang::En } else { Lang::Ja };
     let list = Shown::default();
     let done = whole_month();
@@ -889,7 +947,7 @@ fn the_english_pages_have_no_japanese_in_them() {
     rows.push(Row { channel: "D1".into(), ..row("901.1", State::Idle, NOW - 400 * DAY) });
     let f = forest(rows, &[]);
     let silent = [("pve".to_string(), 0), ("nucbox".to_string(), NOW - DAY)];
-    let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &silent, posts: none(), unsure: Default::default() };
+    let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &silent, posts: none(), unsure: Default::default(), bare: Default::default() };
     let mut pages = vec![Shown::default(), whole_month(), Shown::calendar_at(NOW)];
     pages.extend(["o", "c", "w", "d"].map(|g| Shown::default().press("group", g)));
     pages.extend(["d2026-12-21", "d2026-12-19", "w2026-11-30", "m2026-11-01", "m2026-02-01"].map(|p| whole_month().press("pick", p)));

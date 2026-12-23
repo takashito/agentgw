@@ -8,7 +8,8 @@
 //! the one that asked stands for it, and moves to the group its work puts it in.
 //!
 //! **A title links only to a message Slack still has** ([`Posts`]): the newest one on record may have been
-//! deleted since, or be a notice that agentgw gave the agent and never posted.
+//! deleted since, or be a notice that agentgw gave the agent and never posted. **A thread with no message
+//! left is not listed or counted** ([`GONE`]), and only Slack saying so makes it one.
 //!
 //! **That Slack takes a page does not say how it looks**: it shows a check box's words without their link,
 //! only five buttons of a block (the rest behind "+ 2 more"), and no button smaller than 80 by 36 pixels.
@@ -29,6 +30,8 @@ use serde_json::{Value, json};
 
 /// What each machine last answered, for when it is away.
 const FILE: &str = "home-threads.json";
+/// The threads (channel, ts) that Slack said it has no message of. That is for good, so it is asked once.
+const GONE: &str = "home-gone.json";
 /// Every button and menu here has an `action_id` starting with this.
 pub const ACTION: &str = "home:";
 /// How long a press may be answered from the last reading.
@@ -48,9 +51,8 @@ const FEW_OWNER: usize = 40;
 const MANY: usize = 50;
 /// Links looked up in Slack at a time.
 const ASKS: usize = 20;
-/// The same ahead of a press, with nobody waiting; and for how long back.
+/// The same ahead of a press, with nobody waiting.
 const READY_ASKS: usize = 4;
-const READY_DAYS: u64 = 35;
 /// How far back "finished" goes on the first screen (the second has them all).
 const RECENT_DAYS: u64 = 7;
 
@@ -113,7 +115,11 @@ pub struct HomeBook {
     /// `https://<workspace>.slack.com`, once a link told it.
     site: Option<String>,
     posts: Posts,
+    /// [`GONE`], read with the answers.
+    gone: Threads,
 }
+
+type Threads = std::collections::HashSet<(String, String)>;
 
 /// (channel, ts) → whether Slack has a message there to link to. Asked of Slack when the page first
 /// links to it, and again once a message there was deleted.
@@ -232,7 +238,15 @@ struct Forest {
 }
 
 impl Forest {
+    #[cfg(test)]
     fn of(rows: Vec<(Row, Option<u64>)>, asks: &HashMap<String, (String, AskedFrom)>, now: u64) -> Forest {
+        Forest::without(&Threads::new(), rows, asks, now)
+    }
+
+    /// The threads but for those `gone` from Slack. What such a thread asked for stands under the thread
+    /// above it. With none above, it is listed itself while it is not finished: it may be waiting for the
+    /// Owner. Finished, it stays out, as it was.
+    fn without(gone: &Threads, rows: Vec<(Row, Option<u64>)>, asks: &HashMap<String, (String, AskedFrom)>, now: u64) -> Forest {
         // A conversation that moved may still be on record where it was: the one that moved last is it
         let mut latest: BTreeMap<(String, String), (Row, Option<u64>)> = BTreeMap::new();
         for (row, as_of) in rows {
@@ -243,7 +257,8 @@ impl Forest {
         }
         let index: HashMap<(String, String), usize> = latest.keys().cloned().enumerate().map(|(i, k)| (k, i)).collect();
         let ask_of = |row: &Row| asks.get(&row.ts).filter(|(ch, _)| *ch == row.channel).map(|(_, a)| a);
-        let parents: Vec<Option<usize>> = latest
+        let is_gone: Vec<bool> = latest.keys().map(|k| gone.contains(k)).collect();
+        let mut parents: Vec<Option<usize>> = latest
             .values()
             .map(|(row, _)| {
                 let by = ask_of(row).map(|a| (a.channel.clone(), a.thread_ts.clone())).or_else(|| row.asked_by.clone())?;
@@ -255,7 +270,20 @@ impl Forest {
             let (group, why) = own_place(&row, ask_of(&row), now);
             f.nodes.push(Node { row, group, why, as_of, kids: Vec::new() });
         }
+        let recorded = parents.clone();
+        for p in parents.iter_mut() {
+            for _ in 0..recorded.len() {
+                match *p {
+                    Some(above) if is_gone[above] => *p = recorded[above],
+                    _ => break,
+                }
+            }
+        }
         for (i, parent) in parents.iter().enumerate() {
+            let orphan = parent.is_none() && recorded[i].is_some();
+            if is_gone[i] || (orphan && f.nodes[i].group == Group::Done) {
+                continue;
+            }
             // Records that loop back on themselves would hide every thread in the loop
             let mut up = *parent;
             let mut steps = 0;
@@ -455,7 +483,9 @@ struct Scene<'a> {
     silent: &'a [(String, u64)],
     posts: &'a Posts,
     /// The messages this drawing linked to without knowing whether Slack has them.
-    unsure: std::cell::RefCell<std::collections::HashSet<(String, String)>>,
+    unsure: std::cell::RefCell<Threads>,
+    /// The threads shown with nothing to link to.
+    bare: std::cell::RefCell<Threads>,
 }
 
 fn button(text: String, action: &str, value: impl Into<String>, chosen: bool) -> Value {
@@ -641,7 +671,11 @@ impl Scene<'_> {
         let at = links_to(r, self.posts).unwrap_or_else(|post| {
             self.unsure.borrow_mut().insert(post.clone());
             Some(post.1)
-        })?;
+        });
+        let Some(at) = at else {
+            self.bare.borrow_mut().insert((r.channel.clone(), r.ts.clone()));
+            return None;
+        };
         Some(format!("{}/archives/{}/p{}?thread_ts={}&cid={}", self.site, r.channel, at.replace('.', ""), r.ts, r.channel))
     }
 
@@ -1185,40 +1219,86 @@ impl Fleet {
         let now = now_ms();
         let (rows, silent, read_at) = self.threads();
         let site = self.site(rows.first().map(|(r, _)| r)).await;
-        let forest = Forest::of(rows, &asks, now);
-        let mut posts = self.home.lock().unwrap_or_else(|e| e.into_inner()).posts.clone();
-        // Drawn until every link is known to open: once, then with the first message where the newest is gone
+        let (mut posts, mut gone) = {
+            let b = self.home.lock().unwrap_or_else(|e| e.into_inner());
+            (b.posts.clone(), b.gone.clone())
+        };
+        let mut forest = Forest::without(&gone, rows.clone(), &asks, now);
+        let mut asked = Threads::new();
+        // Drawn until every link is known to open: once, then with the first message where the newest is
+        // gone, then without the threads that have neither
         let mut v = loop {
-            let scene = Scene { forest: &forest, site: &site, now, read_at, silent: &silent, posts: &posts, unsure: Default::default() };
+            let scene = Scene { forest: &forest, site: &site, now, read_at, silent: &silent, posts: &posts, unsure: Default::default(), bare: Default::default() };
             let v = view(crate::i18n::with(lang, || scene.draw(shown)), shown);
-            let unsure = scene.unsure.into_inner();
-            if unsure.is_empty() {
+            let (unsure, bare) = (scene.unsure.into_inner(), scene.bare.into_inner());
+            if !unsure.is_empty() {
+                posts.extend(self.look_for(unsure, &forest, ASKS).await);
+                continue;
+            }
+            let bare: Threads = bare.difference(&asked).cloned().collect();
+            if bare.is_empty() {
                 break v;
             }
-            posts.extend(self.look_for(unsure, &forest, ASKS).await);
+            asked.extend(bare.iter().cloned());
+            let found = self.look_for_gone(bare, ASKS).await;
+            if !found.is_empty() {
+                gone.extend(found);
+                forest = Forest::without(&gone, rows.clone(), &asks, now);
+            }
         };
         name_afresh(&mut v, NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         v
     }
 
-    /// Learn ahead of a press what a page needs from Slack: whether the threads under way or finished lately
-    /// can be linked to.
+    /// Learn ahead of a press what a page needs from Slack: whether the threads can be linked to, and which
+    /// are gone. All of them, for the calendar counts more than it lists.
     async fn get_ready(&self) {
         self.read_threads(true).await;
         let now = now_ms();
         let (rows, ..) = self.threads();
         self.site(rows.first().map(|(r, _)| r)).await;
         let asks = self.asks.lock().await.clone();
-        let forest = Forest::of(rows, &asks, now);
+        let gone = self.home.lock().unwrap_or_else(|e| e.into_inner()).gone.clone();
+        let forest = Forest::without(&gone, rows, &asks, now);
         // Only those at the top are listed
-        let lately = |r: &&Row| now.saturating_sub(r.since) < READY_DAYS * 86_400_000;
-        let rows: Vec<&Row> = forest.roots.iter().map(|i| &forest.nodes[*i].row).filter(lately).collect();
+        let rows: Vec<&Row> = forest.roots.iter().map(|i| &forest.nodes[*i].row).collect();
         // The newest message, then the first one where that is gone
         for _ in 0..2 {
             let posts = self.home.lock().unwrap_or_else(|e| e.into_inner()).posts.clone();
             let unsure = rows.iter().filter_map(|r| links_to(r, &posts).err()).collect();
             self.look_for(unsure, &forest, READY_ASKS).await;
         }
+        let posts = self.home.lock().unwrap_or_else(|e| e.into_inner()).posts.clone();
+        let bare = rows.iter().filter(|r| links_to(r, &posts) == Ok(None)).map(|r| (r.channel.clone(), r.ts.clone())).collect();
+        self.look_for_gone(bare, READY_ASKS).await;
+    }
+
+    /// Those of `threads` that Slack says it has no message of, kept in [`GONE`]. The two messages on record
+    /// being deleted does not mean that: others may be left. Nor does no answer, or a channel out of reach.
+    async fn look_for_gone(&self, threads: Threads, at_once: usize) -> Threads {
+        use futures_util::StreamExt;
+        let found: Threads = futures_util::stream::iter(threads)
+            .map(|(c, ts)| async move {
+                let gone = tokio::time::timeout(WAIT, self.api.thread_root_gone(&c, &ts)).await == Ok(true);
+                gone.then_some((c, ts))
+            })
+            .buffer_unordered(at_once)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
+        if !found.is_empty() {
+            for (c, ts) in &found {
+                rlog("info", &format!("home: {c}:{ts} has no message left in Slack, so it is not listed"));
+            }
+            let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
+            b.gone.extend(found.iter().cloned());
+            if let Ok(text) = serde_json::to_string(&b.gone)
+                && let Err(e) = crate::state_dir::write_atomic_mode(&self.dir.join(GONE), &text, Some(0o600))
+            {
+                rlog("error", &format!("home: {GONE} save failed: {e}"));
+            }
+        }
+        found
     }
 
     /// The workspace's address, which every link starts with. Asked of Slack once, for one message.
@@ -1243,7 +1323,7 @@ impl Fleet {
 
     /// Whether Slack has these messages. When it does not say in time, the first message of a thread is
     /// taken to be there and any other not to be, for this once.
-    async fn look_for(&self, posts: std::collections::HashSet<(String, String)>, forest: &Forest, at_once: usize) -> Posts {
+    async fn look_for(&self, posts: Threads, forest: &Forest, at_once: usize) -> Posts {
         use futures_util::StreamExt;
         let asked = futures_util::stream::iter(posts)
             .map(|(c, ts)| async move {
@@ -1273,8 +1353,11 @@ impl Fleet {
     /// A message was deleted: whether Slack still has something there is asked again. (The first message
     /// of a thread with answers leaves a mark that can be linked to.)
     pub(crate) fn post_deleted(&self, event: &Value) {
-        if let (Some(c), Some(ts)) = (event["channel"].as_str(), event["deleted_ts"].as_str()) {
-            self.home.lock().unwrap_or_else(|e| e.into_inner()).posts.remove(&(c.to_string(), ts.to_string()));
+        let Some(c) = event["channel"].as_str() else { return };
+        let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
+        // That mark goes with the last of the answers
+        for ts in [&event["deleted_ts"], &event["previous_message"]["thread_ts"]].into_iter().filter_map(|v| v.as_str()) {
+            b.posts.remove(&(c.to_string(), ts.to_string()));
         }
     }
 
@@ -1284,6 +1367,8 @@ impl Fleet {
             let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
             if b.answers.is_none() {
                 b.answers = Some(std::fs::read_to_string(self.dir.join(FILE)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default());
+                let gone: Threads = std::fs::read_to_string(self.dir.join(GONE)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+                b.gone.extend(gone);
             }
             if !afresh && now_ms().saturating_sub(b.read_at) < FRESH_MS {
                 return;

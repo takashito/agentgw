@@ -6168,7 +6168,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_reply_into_a_deleted_thread_is_suppressed_but_still_disposes() {
         let (mut api, dir, tx, mut rx) = harness();
-        api.gone_roots = vec!["1.0".into()];
+        api.gone_roots = vec!["1.0".into()].into();
         let out = execute_tool(
                 &api,
                 &dir,
