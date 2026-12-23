@@ -57,10 +57,6 @@ fn slack_takes(v: &Value) {
             assert_eq!(ids.len(), buttons.len(), "two buttons with one action_id: {v}");
             assert!(buttons.iter().all(|b| b["disabled"].is_null()), "{v}");
         }
-        // It shows an emoji there as `:its_name:`
-        if v["type"] == "container" {
-            assert!(v["title"].is_null(), "a container needs a rich_text_title");
-        }
         if v["type"] == "static_select" {
             let groups = v["option_groups"].as_array().cloned().unwrap_or_else(|| vec![json!({"options": v["options"]})]);
             assert!((1..=100).contains(&groups.len()), "{v}");
@@ -70,9 +66,6 @@ fn slack_takes(v: &Value) {
                 assert!((1..=100).contains(&options.len()), "{g}");
                 assert!(options.iter().all(|o| (1..=75).contains(&o["text"]["text"].as_str().unwrap().chars().count())), "{g}");
             }
-        }
-        if v["type"] == "layout" {
-            assert!((1..=5).contains(&v["rows"].as_array().unwrap().len()));
         }
         // It takes a check box's words with a link in them, but shows no link
         assert!(v["type"] != "checkboxes");
@@ -421,28 +414,26 @@ fn threads_of_one_name_are_told_apart() {
 }
 
 #[test]
-fn the_board_has_a_frame_for_each_group() {
-    let rows = (0..25).map(|i| row(&format!("{i}.1"), State::Idle, NOW - i)).chain([row("50.1", State::Working, NOW), row("60.1", State::Done, NOW)]);
-    let f = forest(rows.collect(), &[("60.1", ask("0.1", false, false, None))]);
-    let s = Shown::default().press("board", "");
-    let blocks = draw(&f, &s);
-    let board = blocks.iter().find(|b| b["type"] == "layout").unwrap();
-    let frames: Vec<usize> = board["rows"].as_array().unwrap().iter().map(|r| r["items"].as_array().unwrap().len()).collect();
-    assert_eq!(frames, [2, 2]);
-    let t = text(&blocks);
-    assert!(t.contains("🟡 確認待ち 25件") && t.contains("✅ 完了(最近7日) 0件"), "{t}");
-    assert!(t.contains("\u{2060}・\u{2060}子\u{a0}1\u{2060}件") && t.contains("thread 5.1") && !t.contains("thread 6.1"), "{t}");
-    assert!(!blocks.iter().any(|b| b["type"] == "table"), "a link in a table opens the table");
-    // The rest of one group, and the way back to where it was opened from
-    assert!(t.contains("残り 19 件 →"));
-    let rest = s.press("group", "c");
-    let blocks = draw(&f, &rest);
+fn a_group_has_a_page_of_its_own() {
+    let f = forest((0..25).map(|i| row(&format!("{i}.1"), State::Idle, NOW - i)).collect(), &[]);
+    let blocks = draw(&f, &Shown::default());
+    assert!(text(&blocks).contains("残り 13 件 →"));
+    let blocks = draw(&f, &Shown::default().press("group", "c"));
     assert_eq!(listed(&blocks).len(), 25);
-    let back = |b: &[Value]| b[2]["elements"][0].clone();
-    assert_eq!((&back(&blocks)["text"]["text"], &back(&blocks)["action_id"]), (&json!("← カンバンに戻る"), &json!("home:board")));
-    assert_eq!(rest.press("board", ""), Shown::default().press("board", ""));
-    let from_list = draw(&f, &Shown::default().press("group", "c"));
-    assert_eq!((&back(&from_list)["text"]["text"], &back(&from_list)["action_id"]), (&json!("← 一覧に戻る"), &json!("home:list")));
+    let back = &blocks[2]["elements"][0];
+    assert_eq!((&back["text"]["text"], &back["action_id"]), (&json!("← 一覧に戻る"), &json!("home:list")));
+}
+
+/// A page drawn when there was a board: what it was showing, and its button, are the list now.
+#[test]
+fn the_board_that_was_is_the_list() {
+    let old = Shown::of(r#"{"board":true,"kids":["1.1"]}"#);
+    assert_eq!(old, Shown { kids: vec!["1.1".into()], ..Default::default() });
+    assert_eq!(Shown::of(r#"{"board":true,"group":"c"}"#).press("list", ""), Shown::default());
+    assert_eq!(Shown::default().press("done", "").press("pick", "d2026-12-21").press("board", ""), Shown::default());
+    let f = forest(vec![row("1.1", State::Idle, NOW)], &[]);
+    let top = draw(&f, &old)[0]["elements"].as_array().unwrap().iter().map(|b| b["text"]["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(top, ["一覧", "カレンダー", "🔄"]);
 }
 
 /// What the menu says a week, a day or the month has is what is listed when it is chosen, and the days'
@@ -756,8 +747,6 @@ fn draw_a_real_home() {
     for (name, s) in [
         ("list", list.clone()),
         ("check", list.press("group", "c")),
-        ("board", Shown::default().press("board", "")),
-        ("rest", Shown::default().press("board", "").press("group", "c")),
         ("done", done.clone()),
         ("day", done.clone().press("pick", "d2026-12-21")),
         ("week", done.clone().press("pick", "w2026-12-21")),
@@ -773,7 +762,7 @@ fn draw_a_real_home() {
     let all = out.join("all");
     let _ = std::fs::remove_dir_all(&all);
     std::fs::create_dir_all(&all).unwrap();
-    let mut screens = vec![Shown::default(), Shown::default().press("board", "")];
+    let mut screens = vec![Shown::default()];
     screens.extend(Group::ALL.iter().map(|g| Shown::default().press("group", g.code())));
     let mut months: Vec<NaiveDate> = f.finished().iter().map(|(d, _)| first_of(*d)).collect();
     months.dedup();
