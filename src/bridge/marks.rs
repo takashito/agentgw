@@ -173,6 +173,16 @@ pub fn asks_person(text: &str) -> bool {
     })
 }
 
+/// Whether all a reply asks of the person is to look at finished work.
+pub fn only_to_check(text: &str) -> bool {
+    const LOOK: [&str; 4] = ["確認してください", "ご確認ください", "見てください", "ご覧ください"];
+    const LOOK_EN: [&str; 4] = ["please check", "please review", "please take a look", "ready for your check"];
+    let looks: usize = LOOK.iter().map(|w| text.matches(w).count()).sum();
+    let lower = text.to_lowercase();
+    let english = LOOK_EN.iter().any(|w| lower.contains(w));
+    (looks > 0 || english) && looks == text.matches("ください").count() && !asks_person(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,6 +206,16 @@ mod tests {
             "",
         ] {
             assert!(!asks_person(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_check_of_finished_work_is_told_from_a_request() {
+        for t in ["レポートができました。見てください。", "直しました。ご確認ください。", "The page is up. Please take a look."] {
+            assert!(only_to_check(t), "{t}");
+        }
+        for t in ["設定の Save を押してください。", "できました。見てください。次に Save を押してください。", "見てください。\nこれでよいですか?", "Please sign in."] {
+            assert!(!only_to_check(t), "{t}");
         }
     }
 

@@ -10,9 +10,13 @@ in [README.md](README.md#release-notes).
 
 ### Added
 - The bot's Home tab in Slack shows all your threads on every machine: waiting for you, ready for your check, working and done, as a list or as a board. A second screen shows a calendar with the number of threads finished each day; press a day or a week to see only those. Threads that one thread asked for open under it. Only the Owner sees them. For an existing Slack app, turn on **App Home → Home Tab** in its settings.
+- When Claude marks a post for the Owner's Slack To-do list and the post does not go in, Claude is told so and why.
 
 ### Changed
 - When Claude ends its reply with a question to you, Slack now marks the thread as waiting for you until you answer.
+- Questions, decisions and finished work for the Owner to check now go into the Owner's To-do list too, not only things to do. A question with buttons goes in when it is posted and is checked off when it is answered.
+- A thread that Claude in another channel asked for no longer adds to the Owner's To-do list. Only the thread that asked does, so the same request is not listed twice.
+- Up to 60 posts an hour can go into the Owner's To-do list. Before, it was 20.
 
 ## [0.85.0] - 2026-12-21
 

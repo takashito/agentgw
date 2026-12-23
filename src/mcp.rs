@@ -38,7 +38,7 @@ pub trait ToolExecutor: Send + Sync + 'static {
 }
 
 /// `reply`'s `owner_todo`.
-pub const OWNER_TODO_DESCRIPTION: &str = "Set true when this post asks the Owner to do something themselves (an operation, a setting, pasting something in), or to answer a question or make a choice. The post itself then goes into the Owner's Slack To-do list, and is checked off when the Owner writes in this thread after it, or the thread ends. A thread keeps only one To-do: when this post goes in, the earlier To-dos agentgw added in this thread are checked off. So start this post with every request to the Owner in this thread that is still open, not only the new one. needs_human alone does not put it there: when the Owner must answer or act, pass both. Not for Claude Code's own permission checks (the ones with buttons). Works only in the channels where Owner To-dos are on; elsewhere it does nothing.";
+pub const OWNER_TODO_DESCRIPTION: &str = "Set true when this post leaves the Owner something to do: to answer a question, make a decision or a choice, check something (finished work they should look at included), or do something themselves (an operation, a setting, pasting something in). Not for progress or news that needs nothing from the Owner. The post itself then goes into the Owner's Slack To-do list, and is checked off when the Owner writes in this thread after it, or the thread ends. A thread keeps only one To-do: when this post goes in, the earlier To-dos agentgw added in this thread are checked off. So start this post with every request to the Owner in this thread that is still open, not only the new one. needs_human alone does not put it there: when the Owner must answer or act, pass both. Not for Claude Code's own permission checks (the ones with buttons). Works only in the channels where Owner To-dos are on, and only in a thread no other channel's Claude asked for: in an asked thread, report what the Owner must do to the Claude that asked (needs_human), and that thread adds the To-do. The result says whether the post went in: when it did not, the Owner has not been reminded.";
 
 /// The MCP endpoint: tool definitions, and writing the config file handed to agents.
 pub struct Mcp;
@@ -937,7 +937,7 @@ mod tests {
         let d = reply["inputSchema"]["properties"]["owner_todo"]["description"].as_str().unwrap();
         assert!(d.contains("needs_human alone does not put it there"), "{d}");
         // Questions the Owner answers go in too; Claude Code's own permission checks do not
-        assert!(d.contains("answer a question") && d.contains("permission checks"), "{d}");
+        assert!(d.contains("answer a question") && d.contains("make a decision") && d.contains("finished work they should look at") && d.contains("Not for progress") && d.contains("permission checks"), "{d}");
         assert!(!d.contains("Not for an approval or a decision"), "{d}");
         let edit = Mcp::tool_definitions().into_iter().find(|t| t["name"] == "edit_message").unwrap();
         assert!(edit["inputSchema"]["properties"]["owner_todo"].is_null());

@@ -2224,7 +2224,7 @@ pub struct Disposition {
 #[derive(Clone, Debug)]
 pub struct TitleAsk {
     pub name: String,
-    pub answer: TitleAnswer,
+    pub answer: ToolAnswer,
     /// `Some` = a name made from a request's title, not the agent's own ask: given only to a thread
     /// with **no name yet**. `Some(false)` only logs the name it would have given (`observe`).
     pub auto: Option<bool>,
@@ -2233,21 +2233,30 @@ pub struct TitleAsk {
 impl TitleAsk {
     /// A rename with no one waiting on its outcome.
     pub fn unanswered(name: &str) -> Self {
-        Self { name: name.to_string(), answer: TitleAnswer::default(), auto: None }
+        Self { name: name.to_string(), answer: ToolAnswer::default(), auto: None }
     }
 
     /// A name from a request's title ([`crate::chat::AutoTitle`]).
     pub fn auto(t: &crate::chat::AutoTitle) -> Self {
-        Self { name: t.name.clone(), answer: TitleAnswer::default(), auto: Some(t.apply) }
+        Self { name: t.name.clone(), answer: ToolAnswer::default(), auto: Some(t.apply) }
     }
 }
 
-/// The one-shot answer to a [`TitleAsk`]. Cloneable because [`Disposition`] is; only the first
-/// `send` arrives.
+/// The one-shot answer to a tool call that waits for the main side: a [`TitleAsk`], or a reply's
+/// `owner_todo`. Cloneable because [`Disposition`] is; only the first `send` arrives.
 #[derive(Clone, Debug, Default)]
-pub struct TitleAnswer(std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<String>>>>);
+pub struct ToolAnswer(std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<String>>>>);
 
-impl TitleAnswer {
+/// Two are the same only when they answer the same call.
+impl PartialEq for ToolAnswer {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ToolAnswer {}
+
+impl ToolAnswer {
     pub fn new() -> (Self, tokio::sync::oneshot::Receiver<String>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         (Self(std::sync::Arc::new(std::sync::Mutex::new(Some(tx)))), rx)
@@ -2272,6 +2281,8 @@ pub struct DispoBody {
     pub kind: String,
     /// The agent marked the post `owner_todo`: it asks the Owner to do something ([`crate::bridge::owner_todos`]).
     pub owner_todo: bool,
+    /// Where the agent is told whether that went in (its `reply` call waits for it).
+    pub todo_answer: ToolAnswer,
     /// The agent marked the post `holds_done`: it says what is left instead of ending the thread
     /// ([`crate::bridge::done_check`]).
     pub holds_done: Option<crate::bridge::done_check::Holds>,

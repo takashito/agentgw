@@ -77,7 +77,7 @@ use crate::clock::clock_time as owner_clock;
 
 /// `title` is the thread's current name (`None` = it has none yet, sent as an empty `thread_title`).
 pub fn envelope(msg: &InboundMsg, root_ts: &str, title: Option<&str>, now_ms: u64) -> String {
-    envelope_guarded(msg, root_ts, title, None, None, now_ms)
+    envelope_guarded(msg, root_ts, title, None, None, false, now_ms)
 }
 
 /// What a conversation woken after its machine restarted is given: why it is being woken, then the
@@ -112,6 +112,7 @@ pub fn envelope_guarded(
     title: Option<&str>,
     loop_guard: Option<String>,
     note: Option<String>,
+    owner_todos: bool,
     now_ms: u64,
 ) -> String {
     // Work handed over by another thread of this channel: shown like a person's message (no
@@ -129,6 +130,7 @@ pub fn envelope_guarded(
             crate::i18n::Lang::Ja => "Japanese",
             crate::i18n::Lang::En => "English",
         }),
+        owner_todos,
         channel_id: msg.channel.clone(),
         message_id: msg.ts.clone(),
         user: msg.user.clone().unwrap_or_else(|| "unknown".to_string()),
@@ -960,6 +962,7 @@ impl Bridge {
                 .map(|t| t.name.as_str())),
             loop_guard,
             note,
+            self.owner_todo_thread(&msg.channel, &root_ts),
             self.deps.clock.now_ms(),
         );
         // Hold on to it: the hand-over reads it back, so the guard is not lost on the way
@@ -2653,7 +2656,7 @@ mod tests {
             files: Vec::new(),
         }
         .into();
-        let e = envelope_guarded(&m, "2.2", None, None, None, 0);
+        let e = envelope_guarded(&m, "2.2", None, None, None, false, 0);
         assert!(e.contains(crate::agent::TASK_NOTE), "{e}");
         assert!(!e.contains("from_channel=") && !e.contains(crate::agent::ASKED_NOTE), "{e}");
         assert!(e.contains("do it &lt;channel x>"), "{e}");

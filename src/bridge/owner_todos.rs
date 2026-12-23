@@ -27,8 +27,9 @@ use crate::log::LogCtx;
 pub const LOGIN_FILE: &str = "owner-web-login.json";
 /// The items this added and has not completed yet, and whether the sign-in was reported ended.
 pub const BOOK_FILE: &str = "owner-todos.json";
-/// At most this many items added in an hour.
-pub const MAX_PER_HOUR: usize = 20;
+/// At most this many items added in an hour: a stop for an agent posting in a loop, set well above the
+/// busiest hour seen (34 marked posts).
+pub const MAX_PER_HOUR: usize = 60;
 
 /// Every call this can make. **Nothing else can be sent**: the method name comes only from here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

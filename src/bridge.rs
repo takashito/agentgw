@@ -6981,6 +6981,7 @@ mod tests {
         let (d, slack, agent, _clock) = flow_deps("question");
         let (mut b, _fx) = Bridge::for_test(d);
         let sid = running_thread(&mut b, &agent).await;
+        let web = with_owner_todos(&mut b);
         // What the agent's screen will show once the tool is allowed to run
         *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
             title: "Which one next?".into(),
@@ -7042,8 +7043,32 @@ mod tests {
             *agent.answered_questions.lock().unwrap(),
             vec![vec![crate::agent::Answer::Pick(1)]]
         );
+        // The question was in the Owner's To-dos until it was answered
+        settle().await;
+        let calls = todo_calls(&web);
+        assert_eq!(calls.iter().map(|(c, _)| *c).collect::<Vec<_>>(), [owner_todos::Call::Add, owner_todos::Call::Complete], "{calls:?}");
     }
 
+    /// Every message to a thread whose posts can go into the Owner's To-dos says when to mark one, the
+    /// answers of agents it asked included. A thread another channel's agent asked for is not told so.
+    #[tokio::test]
+    async fn a_thread_that_adds_owner_todos_is_told_when_to_mark_one() {
+        let (d, _slack, agent, _clock) = flow_deps("owner-todo-note");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let _web = with_owner_todos(&mut b);
+        let _sid = running_thread(&mut b, &agent).await;
+        let note = crate::agent::OWNER_TODO_NOTE;
+        assert!(!b.owner_todo_thread("C_ELSEWHERE", ROOT) && b.owner_todo_thread("C1", ROOT));
+        b.on_inbound(&in_thread("1782000000.000700", "and this?")).await;
+        settle().await;
+        let last = agent.delivered.lock().unwrap().last().cloned().unwrap().1;
+        assert!(last.contains(note) && last.contains("and this?"), "{last}");
+        b.threads.entries.get_mut(ROOT).unwrap().asked_from =
+            serde_json::from_value(serde_json::json!({ "channel": "C_UP", "thread_ts": "5.0", "state": "approved" })).unwrap();
+        assert!(!b.owner_todo_thread("C1", ROOT));
+        let plain = crate::bridge::inbound::envelope_guarded(&in_thread("1782000000.000800", "one more"), ROOT, None, None, None, false, 0);
+        assert!(!plain.contains(note), "{plain}");
+    }
 
     #[tokio::test]
     async fn the_agent_renames_the_thread_unless_a_person_named_it() {
@@ -7105,7 +7130,7 @@ mod tests {
         settle().await; // the opening status goes out off the loop
         slack.sessionless.store(true, std::sync::atomic::Ordering::SeqCst);
         let ask = |title: &str| {
-            let (answer, rx) = bridge::TitleAnswer::new();
+            let (answer, rx) = bridge::ToolAnswer::new();
             let d = bridge::Disposition {
                 kind: "title",
                 channel_id: String::new(),
@@ -7148,7 +7173,7 @@ mod tests {
         let (mut b, _fx) = Bridge::for_test(d);
         let sid = running_thread(&mut b, &agent).await;
         slack.rename_refused.store(true, std::sync::atomic::Ordering::SeqCst);
-        let (answer, rx) = bridge::TitleAnswer::new();
+        let (answer, rx) = bridge::ToolAnswer::new();
         b.on_disposition(bridge::Disposition {
             kind: "title",
             channel_id: "C1".into(),
@@ -9279,6 +9304,62 @@ mod tests {
         b.agent_exit("C1", &key, ROOT, true, &LogCtx::default()).await;
         settle().await;
         assert_eq!(todo_calls(&web).last().cloned(), Some((Call::Complete, "1782000000.000500".to_string())));
+    }
+
+    /// The agent hears whether its post went into the To-dos, and why when it did not.
+    #[tokio::test]
+    async fn the_agent_hears_whether_the_owner_todo_went_in() {
+        let (d, _slack, agent, _clock) = flow_deps("owner-todo-answer");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let web = with_owner_todos(&mut b);
+        let sid = running_thread(&mut b, &agent).await;
+        assert_eq!(todo_said(&mut b, &sid, "C1", Some(ROOT), "1782000000.000500").await, "It is in the Owner's To-do list.");
+        // Slack refuses it
+        *web.answer.lock().unwrap() = Some(crate::bridge::owner_todos::WebError::Failed("ratelimited".into()));
+        let said = todo_said(&mut b, &sid, "C1", Some(ROOT), "1782000000.000600").await;
+        assert!(said.contains("NOT in the Owner's To-do list") && said.contains("ratelimited"), "{said}");
+        // A channel they are not on for, and a Bridge without them
+        let said = todo_said(&mut b, &sid, "C_ELSEWHERE", Some(ROOT), "1782000000.000700").await;
+        assert!(said.contains("not on for this channel"), "{said}");
+        b.owner_todos = None;
+        let said = todo_said(&mut b, &sid, "C1", Some(ROOT), "1782000000.000800").await;
+        assert!(said.contains("not on for this channel"), "{said}");
+    }
+
+    /// Only the thread at the top adds To-dos: a post in a thread another channel's agent asked for does
+    /// not go in, nor does one that thread's agent starts a thread with. The agent is told why. What it
+    /// writes into the asking thread is a post there.
+    #[tokio::test]
+    async fn an_asked_thread_adds_no_owner_todo() {
+        use crate::bridge::owner_todos::Call;
+        let (d, _slack, agent, _clock) = flow_deps("owner-todo-asked");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let web = with_owner_todos(&mut b);
+        let sid = running_thread(&mut b, &agent).await;
+        for state in ["approved", "ended"] {
+            b.threads.entries.get_mut(ROOT).unwrap().asked_from =
+                serde_json::from_value(serde_json::json!({ "channel": "C1", "thread_ts": "1781000000.000100", "state": state })).unwrap();
+            for thread in [Some(ROOT), None] {
+                let said = todo_said(&mut b, &sid, "C1", thread, "1782000000.000500").await;
+                assert!(said.contains("only the thread that asked adds To-dos"), "{state} {thread:?}: {said}");
+            }
+        }
+        assert!(todo_calls(&web).is_empty(), "{:?}", todo_calls(&web));
+        b.threads.entries.get_mut(ROOT).unwrap().asked_from.as_mut().unwrap().state = bridge::AskState::Approved;
+        let said = todo_said(&mut b, &sid, "C1", Some("1781000000.000100"), "1782000000.000600").await;
+        assert_eq!(said, "It is in the Owner's To-do list.");
+        assert_eq!(todo_calls(&web), vec![(Call::Add, "1782000000.000600".to_string())]);
+    }
+
+    /// Posts a reply marked `owner_todo` and returns what the agent is told.
+    async fn todo_said(b: &mut Bridge, sid: &str, channel: &str, thread: Option<&str>, ts: &str) -> String {
+        let (answer, rx) = bridge::ToolAnswer::new();
+        let mut d = reply_dispo(sid, ts, false, true);
+        d.channel_id = channel.into();
+        d.thread_ts = thread.map(str::to_string);
+        d.body.as_mut().unwrap().todo_answer = answer;
+        b.on_disposition(d).await;
+        turn::todo_outcome(rx, Duration::from_secs(2)).await
     }
 
     /// Off (the default): a marked post changes nothing.

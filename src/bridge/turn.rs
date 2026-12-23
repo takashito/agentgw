@@ -6,7 +6,7 @@ use super::{Bridge, DialogPending, DialogScan, Host, ProbeDone, StickyPosted};
 use crate::agent::Window;
 use crate::agent::{Dialog, HookEvent, ProbeErr, SessionId};
 use crate::bridge::state as bridge;
-use crate::bridge::state::{DispoBody, Disposition};
+use crate::bridge::state::{DispoBody, Disposition, ToolAnswer};
 use super::command::CmdFx;
 use crate::log::LogCtx;
 use crate::chat::{Chat, FetchedMsg, ThreadKey};
@@ -608,16 +608,49 @@ impl Bridge {
     }
 
     /// The agent posted `ts` marked `owner_todo`: put it into the Owner's To-do list (off the loop).
-    pub(super) fn owner_todo_add(&self, channel: &str, root: &str, ts: &str, ctx: &LogCtx) {
+    /// `answer` hears how it went: `added`, or why it is not there.
+    ///
+    /// **Only the thread at the top adds one.** A thread another channel's agent asked for (`from`, the
+    /// thread the post comes from) does not: its request reaches the Owner through the thread that
+    /// asked, and would be in the list twice.
+    pub(super) fn owner_todo_add(&self, channel: &str, root: &str, ts: &str, from: &str, answer: ToolAnswer, ctx: &LogCtx) {
+        if self.threads.get(from).is_some_and(|e| e.asked_from.is_some()) {
+            ctx.info("bridge", "owner_todo ignored: another channel's agent asked for this thread, and only the asking thread adds To-dos");
+            answer.send(TODO_ASKED_THREAD.into());
+            return;
+        }
         let Some(todos) = self.owner_todos.clone() else {
             ctx.info("bridge", "owner_todo ignored: Owner To-dos are off on this Bridge");
+            answer.send("Owner To-dos are not on for this channel".into());
             return;
         };
-        let item = crate::bridge::owner_todos::Item { channel: channel.into(), thread_ts: root.into(), ts: ts.into() };
+        let item = crate::bridge::owner_todos::Item {
+            channel: channel.into(),
+            thread_ts: root.into(),
+            ts: ts.into(),
+        };
         let now = self.deps.clock.now_ms();
         tokio::spawn(async move {
-            let _ = todos.add(item, now).await;
+            answer.send(match todos.add(item, now).await {
+                Ok(()) => TODO_ADDED.into(),
+                Err(why) => why,
+            });
         });
+    }
+
+    /// Whether a post in this thread can go into the Owner's To-do list: they are on for the channel, and
+    /// no other channel's agent asked for the thread.
+    pub(super) fn owner_todo_thread(&self, channel: &str, root: &str) -> bool {
+        self.owner_todos.as_ref().is_some_and(|t| t.on_in(channel))
+            && self.threads.get(root).is_none_or(|e| e.asked_from.is_none())
+    }
+
+    /// A question or a sign-in posted for the Owner was answered with its buttons: everything put into
+    /// their To-dos from this thread up to now is done.
+    fn owner_todo_answered(&self, p: &DialogPending) {
+        let now = self.deps.clock.now_ms();
+        let now_ts = format!("{}.{:06}", now / 1000, (now % 1000) * 1000);
+        self.owner_todo_owner_wrote(&p.channel, &p.thread_ts, &now_ts);
     }
 
     /// The Owner wrote `ts` in a thread: the To-dos this put there before it are done.
@@ -2141,6 +2174,7 @@ impl Bridge {
         let done = match &typed {
             Ok(()) => {
                 self.delivery_trouble.remove(&p.window);
+                self.owner_todo_answered(&p);
                 ctx.info(
                     "bridge",
                     &format!(
@@ -2860,11 +2894,11 @@ impl Bridge {
                 d.options.len()
             ),
         );
-        // **A sign-in is the Owner's to do**: it goes into the Owner's To-do list where those are on,
-        // like a post an agent marks for the Owner. Answering it, or the next word of the Owner in
-        // the thread, checks it off
-        if d.sign_in().is_some() && self.owner_todos.as_ref().is_some_and(|t| t.on_in(channel)) {
-            self.owner_todo_add(channel, thread_ts, &prompt_ts, ctx);
+        // **A sign-in is the Owner's to do, and an agent's question is theirs to answer**: it goes into
+        // the Owner's To-do list where those are on, like a post an agent marks for the Owner. Answering
+        // it, or the next word of the Owner in the thread, checks it off
+        if (d.sign_in().is_some() || !questions.is_empty()) && self.owner_todo_thread(channel, thread_ts) {
+            self.owner_todo_add(channel, thread_ts, &prompt_ts, thread_ts, ToolAnswer::default(), ctx);
         }
         // A screen dialog holds the agent before or between turns, where nobody may be looking
         match questions.first() {
@@ -2929,11 +2963,8 @@ impl Bridge {
             Ok(()) => {
                 self.delivery_trouble.remove(&p.window);
                 self.dialog_pressed.insert(p.thread_ts.clone(), self.deps.clock.now_ms());
-                // The sign-in's To-do is done once it is answered: everything put there up to now
                 if p.dialog.sign_in().is_some() {
-                    let now = self.deps.clock.now_ms();
-                    let now_ts = format!("{}.{:06}", now / 1000, (now % 1000) * 1000);
-                    self.owner_todo_owner_wrote(&p.channel, &p.thread_ts, &now_ts);
+                    self.owner_todo_answered(&p);
                 }
                 ctx.info(
                     "bridge",
@@ -4007,7 +4038,10 @@ impl Bridge {
             // The thread the post is in, which the Owner writes in to check it off: not the session's
             let channel = if posted_channel.is_empty() { &d.channel_id } else { &posted_channel };
             let thread = posted_thread.as_deref().unwrap_or(&b.ts);
-            self.owner_todo_add(channel, thread, &b.ts, &ctx);
+            // An answer written into the asking thread is a post of that thread; one that starts a
+            // thread of its own still comes from the session's
+            let from = if posted_in_asker { thread } else { &root };
+            self.owner_todo_add(channel, thread, &b.ts, from, b.todo_answer.clone(), &ctx);
         }
         let before = self.ledger.pending(&key).len();
         if d.message_ids.is_empty() {
@@ -4039,8 +4073,12 @@ impl Bridge {
     /// opened, a question goes to that agent: only a reply marked for a person waits for one.
     fn asks_the_person(&self, root: &str, d: &Disposition) -> bool {
         let Some(b) = d.body.as_ref().filter(|b| d.kind == "reply" && !b.ts.is_empty()) else { return false };
-        if b.needs_human || b.owner_todo {
+        if b.needs_human {
             return true;
+        }
+        // Finished work to look at goes on the person's list too, and holds nothing up
+        if b.owner_todo {
+            return b.kind == "question" || !crate::bridge::marks::only_to_check(&b.text);
         }
         let asked_by_agent = self.threads.get(root).is_some_and(|e| e.asked_from.is_some());
         !asked_by_agent
@@ -4836,6 +4874,30 @@ pub(super) async fn title_outcome(
     }
 }
 
+/// What the main side answers when a post marked `owner_todo` went into the Owner's To-do list.
+const TODO_ADDED: &str = "added";
+/// Why a post in an asked thread did not go in.
+const TODO_ASKED_THREAD: &str = "another channel's Claude asked for this thread, and only the thread that asked adds To-dos";
+/// How long a `reply` marked `owner_todo` waits to hear whether it went in (one call to Slack takes
+/// 20 seconds at most).
+const TODO_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// What `reply` tells the agent about the Owner's To-do list. The post itself is in Slack either way,
+/// so this is never an error: an agent that saw one would post again.
+pub(super) async fn todo_outcome(outcome: tokio::sync::oneshot::Receiver<String>, wait: std::time::Duration) -> String {
+    let why = match tokio::time::timeout(wait, outcome).await {
+        Ok(Ok(o)) if o == TODO_ADDED => return "It is in the Owner's To-do list.".into(),
+        Ok(Ok(o)) => o,
+        Ok(Err(_)) => "the bridge dropped the request".into(),
+        Err(_) => return "Whether it went into the Owner's To-do list is unknown: Slack has not answered yet.".into(),
+    };
+    format!(
+        "It is NOT in the Owner's To-do list ({why}). The post itself is in Slack; do not post it again. The Owner sees \
+         it only by opening this thread, so do not say it is in their To-dos. If another channel's Claude asked for \
+         this thread, tell it what the Owner must do (reply with needs_human: true) unless this post already did."
+    )
+}
+
 /// The implementation plugged into the MCP endpoint.
 pub struct ToolExec {
     pub slack: crate::chat::ChatRef,
@@ -5238,6 +5300,8 @@ pub async fn execute_tool(
                         if ids.is_empty() { " (UNSPECIFIED)" } else { "" }
                     ),
                 );
+                let owner_todo = flag_arg(args, "owner_todo", &c);
+                let (todo_answer, todo) = ToolAnswer::new();
                 let d = Disposition {
                     kind: "reply",
                     channel_id: s("channel_id"),
@@ -5250,13 +5314,17 @@ pub async fn execute_tool(
                         ts: ts.clone(),
                         needs_human: args["needs_human"].as_bool().unwrap_or(false),
                         kind: reply_kind(&args),
-                        owner_todo: flag_arg(&args, "owner_todo", &c),
+                        owner_todo,
+                        todo_answer,
                         holds_done,
                         files: uploaded,
                     }),
                 };
                 notify(dispo, d, &c).await;
-                Ok(format!("posted ts={ts}"))
+                if !owner_todo {
+                    return Ok(format!("posted ts={ts}"));
+                }
+                Ok(format!("posted ts={ts}\n{}", todo_outcome(todo, TODO_WAIT).await))
             }
             .await
         }
@@ -5354,6 +5422,7 @@ pub async fn execute_tool(
                                 needs_human: args["needs_human"].as_bool().unwrap_or(false),
                                 kind: reply_kind(&args),
                                 owner_todo: false,
+                                todo_answer: ToolAnswer::default(),
                                 holds_done: None,
                                 files: Vec::new(),
                             }),
@@ -5440,7 +5509,7 @@ pub async fn execute_tool(
             let c = dctx(thread.as_deref());
             let title = s("title");
             c.info("bridge", &format!("disposition=title thread={} title=\"{title}\"", thread.as_deref().unwrap_or("-")));
-            let (answer, outcome) = bridge::TitleAnswer::new();
+            let (answer, outcome) = bridge::ToolAnswer::new();
             let d = Disposition {
                 kind: "title",
                 channel_id: s("channel_id"),

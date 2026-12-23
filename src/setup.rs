@@ -745,6 +745,12 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "prints the link for the READMEs"]
+    fn print_slack_app_url() {
+        println!("{}", SlackApp::create_url());
+    }
+
+    #[test]
     fn tokens_must_look_like_slack_tokens() {
         assert!(
             Tokens {
