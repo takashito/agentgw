@@ -459,21 +459,17 @@ fn the_calendar_has_seven_buttons_a_week() {
     crate::clock::set_owner_zone("Asia/Tokyo");
     let f = forest((0..12).map(|i| row(&format!("{i}.1"), State::Done, NOW - i)).collect(), &[]);
     let blocks = draw(&f, &Shown::default().press("done", ""));
-    let weeks = |b: &[Value]| -> Vec<Vec<Value>> {
-        let rows = b.iter().filter(|b| b["type"] == "layout").flat_map(|b| b["rows"].as_array().unwrap().clone());
-        rows.map(|r| pressable(&[r])).collect()
-    };
+    let table = |b: &[Value]| b.iter().find(|b| b["type"] == "data_table").unwrap().clone();
+    let weeks = |b: &[Value]| -> Vec<Vec<Value>> { table(b)["rows"].as_array().unwrap()[1..].iter().map(|r| pressable(std::slice::from_ref(r))).collect() };
     let grid = weeks(&blocks);
     assert!(grid.iter().all(|w| w.len() == 7));
-    let row = &blocks.iter().find(|b| b["type"] == "layout").unwrap()["rows"][1]["items"];
-    let parts: Vec<_> = row.as_array().unwrap().iter().map(|i| (i["block"]["elements"].as_array().unwrap().len(), i["horizontal_alignment"].as_str().unwrap())).collect();
-    assert_eq!(parts, [(5, "start"), (2, "start")], "the working days and the weekend");
-    assert_eq!(grid.len(), 6, "the names of the days and five weeks");
+    let t = table(&blocks);
+    assert_eq!((grid.len(), &t["page_size"], &t["caption"], &t["rows"][0][0]["text"]), (5, &json!(5), &json!("2026年12月"), &json!("月")));
     let after = |s: &Shown| weeks(&draw(&f, s)).len();
     let shown = Shown::default().press("done", "");
-    assert_eq!((after(&shown.clone().press("pick", "d2026-12-01")), after(&shown.press("pick", "w2026-12-21"))), (6, 6), "whatever is chosen");
+    assert_eq!((after(&shown.clone().press("pick", "d2026-12-01")), after(&shown.press("pick", "w2026-12-21"))), (5, 5), "whatever is chosen");
     let of = |r: usize, d: usize| (grid[r][d]["text"]["text"].as_str().unwrap(), grid[r][d]["disabled"] == true);
-    assert_eq!((of(0, 0), of(1, 0), of(4, 2), of(4, 3)), (("月", true), ("30日", true), ("23日 12", false), ("24日", true)));
+    assert_eq!((of(0, 0), of(3, 2), of(3, 3)), (("30日", true), ("23日 12", false), ("24日", true)));
 }
 
 #[test]

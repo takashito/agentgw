@@ -57,8 +57,6 @@ const COLUMN: usize = 6;
 const OPEN_MAX: usize = 100;
 /// The words of one line of a menu. Slack takes 75.
 const LINE_MAX: usize = 70;
-/// Rows of one `layout`. Slack takes five.
-const LAYOUT_ROWS: usize = 5;
 /// How far back "finished" goes on the first screen (the second has them all).
 const RECENT_DAYS: u64 = 7;
 
@@ -1003,7 +1001,6 @@ impl Scene<'_> {
             weeks["initial_option"] = o;
         }
         nav.push(weeks);
-        out.push(header(month_name(month)));
         out.push(actions(nav));
 
         let (what, from, to) = match (s.day, s.week) {
@@ -1011,7 +1008,7 @@ impl Scene<'_> {
             (None, Some(w)) => (crate::t!(" {}", "{} ", week_words(w)), w, w + Days::new(6)),
             (None, None) => (crate::t!(" in {}", "{} ", month_name(month)), month, last),
         };
-        out.extend(calendar(month, last, s, |d| count(d, d)));
+        out.push(calendar(month_name(month), month, last, s, |d| count(d, d)));
         out.push(context(crate::t!("Next to each date: the threads done that day.", "日付の右の数字は、その日に完了したスレッドの件数です。")));
         let threads: Vec<usize> = finished.iter().filter(|(d, _)| (from..=to).contains(d)).map(|(_, i)| *i).collect();
         let n = threads.len();
@@ -1024,49 +1021,35 @@ impl Scene<'_> {
     }
 }
 
-/// A row of buttons for the names of the days, and one for each week: the date and the number finished on
-/// it. Each is two blocks side by side, since Slack shows five buttons of a block and puts the rest behind
-/// "+ 2 more". They hold the five working days and the weekend, from the left edge. While a press is on its
-/// way, Slack turns a wheel at the end of the block and takes 24 pixels for it from the buttons, which move or
-/// fall to the next line when there is no room: these widths leave the most on either side. A day with none cannot be pressed; the chosen one once more
-/// shows the whole month.
-fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDate) -> usize) -> Vec<Value> {
-    let dead = |text: String| {
-        let mut b = button(text, "pick", "all", false);
-        b["disabled"] = true.into();
-        b
-    };
+/// A table under the month's name, a row for each week: a button with the date and the number finished on
+/// it. Slack makes no column narrower than 120 pixels, so the last days are behind a sideways scroll where
+/// the page is narrower than 840. The other days are buttons too, which cannot be pressed: a press on the name
+/// of a day offers to sort, and only a column of nothing but buttons stays as it is. The chosen one pressed
+/// once more shows the whole month.
+fn calendar(name: String, month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDate) -> usize) -> Value {
     let names = crate::t!("Mon Tue Wed Thu Fri Sat Sun", "月 火 水 木 金 土 日");
-    let mut weeks: Vec<Vec<Value>> = vec![names.split(' ').map(|d| dead(d.into())).collect()];
+    let mut rows: Vec<Vec<Value>> = vec![names.split(' ').map(|d| json!({"type": "raw_text", "text": d})).collect()];
     for w in monday_of(month).iter_weeks().take_while(|w| *w <= last) {
         let day = |d: NaiveDate| {
             let (n, date) = (count(d), d.day());
             let chosen = s.day == Some(d);
-            if n == 0 && !chosen {
-                return dead(crate::t!("{date}", "{date}日"));
-            }
-            let in_week = s.week == Some(w);
-            let value = if chosen { "all".into() } else { format!("d{d}") };
-            let mut b = button(crate::t!("{date} ({n})", "{date}日 {n}"), "pick", value, chosen || in_week);
-            let name = date_words(d, true);
-            b["accessibility_label"] = crate::t!("{name}: {n} done", "{name} 完了 {n}件").into();
-            b
-        };
-        weeks.push(w.iter_days().take(7).map(day).collect());
-    }
-    weeks
-        .chunks(LAYOUT_ROWS)
-        .map(|weeks| {
-            let row = |w: &Vec<Value>| {
-                let part = |width: &str, side: &str, days: &[Value]| json!({"width": width, "horizontal_alignment": side, "block": actions(days.to_vec())});
-                json!({"items": [part("wide", "start", &w[..5]), part("narrow", "start", &w[5..])]})
+            let b = if n == 0 && !chosen {
+                let mut b = button(crate::t!("{date}", "{date}日"), "pick", "all", false);
+                b["disabled"] = true.into();
+                b
+            } else {
+                let value = if chosen { "all".into() } else { format!("d{d}") };
+                let mut b = button(crate::t!("{date} ({n})", "{date}日 {n}"), "pick", value, chosen || s.week == Some(w));
+                let name = date_words(d, true);
+                b["accessibility_label"] = crate::t!("{name}: {n} done", "{name} 完了 {n}件").into();
+                b
             };
-            // For a Slack that cannot lay it out, which takes no buttons there
-            let line = |w: &Vec<Value>| w.iter().filter_map(|b| b["text"]["text"].as_str()).collect::<Vec<_>>().join(" | ");
-            let fallback = section(weeks.iter().map(line).collect::<Vec<_>>().join("\n"));
-            json!({"type": "layout", "label": crate::t!("Calendar", "カレンダー"), "rows": weeks.iter().map(row).collect::<Vec<_>>(), "fallback": [fallback]})
-        })
-        .collect()
+            json!({"type": "action_cell", "fallback": {"type": "raw_text", "text": b["text"]["text"]}, "element": b})
+        };
+        rows.push(w.iter_days().take(7).map(day).collect());
+    }
+    // Every week on one page: Slack shows five rows unless told
+    json!({"type": "data_table", "caption": name, "page_size": rows.len() - 1, "rows": rows})
 }
 
 // ── opening and pressing ────────────────────────────────────────────────────
@@ -1080,7 +1063,7 @@ fn check_hint() -> Value {
 /// gets a number, which a press leaves out again ([`pressed`]).
 fn tell_apart(block: &mut Value) {
     for row in block.get_mut("rows").and_then(|r| r.as_array_mut()).into_iter().flatten() {
-        row["items"].as_array_mut().into_iter().flatten().for_each(|i| tell_apart(&mut i["block"]));
+        row.get_mut("items").and_then(|i| i.as_array_mut()).into_iter().flatten().for_each(|i| tell_apart(&mut i["block"]));
     }
     let mut seen: HashMap<String, usize> = HashMap::new();
     for b in block.get_mut("elements").and_then(|e| e.as_array_mut()).into_iter().flatten() {
@@ -1105,7 +1088,7 @@ static NAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// what was chosen there instead of what this page says.
 fn name_afresh(view: &mut Value, page: u64) {
     let now = now_ms();
-    for (i, b) in view["blocks"].as_array_mut().into_iter().flatten().enumerate().filter(|(_, b)| b["type"] == "actions") {
+    for (i, b) in view["blocks"].as_array_mut().into_iter().flatten().enumerate().filter(|(_, b)| b["type"] == "actions" || b["type"] == "data_table") {
         b["block_id"] = format!("{now}-{page}-{i}").into();
     }
 }
