@@ -1903,8 +1903,16 @@ fn on_listener_error(
 ) -> HttpStatusCode {
     // The bot's Home holds blocks the library has no model for, so every press there lands here
     let body = err.downcast_ref::<slack_morphism::errors::SlackClientProtocolError>().and_then(|e| e.json_body.as_deref());
-    let ours = body.map(home_events_of).unwrap_or_default();
+    let (start, came) = (std::time::Instant::now(), crate::clock::now_ms());
+    let mut ours = body.map(home_events_of).unwrap_or_default();
     if !ours.is_empty() {
+        // Slack is answered as soon as this returns
+        for item in &mut ours {
+            if let FleetEvent::Action { body, .. } = item {
+                body["came_ms"] = came.into();
+                body["answered_us"] = (start.elapsed().as_micros() as u64).into();
+            }
+        }
         tokio::spawn(async move {
             let fleet = state.read().await.get_user_state::<tokio::sync::mpsc::Sender<FleetEvent>>().cloned();
             for item in ours {

@@ -49,6 +49,9 @@ const FEW_OWNER: usize = 40;
 const MANY: usize = 50;
 /// Links looked up in Slack at a time.
 const ASKS: usize = 20;
+/// The same ahead of a press, with nobody waiting; and for how long back.
+const READY_ASKS: usize = 4;
+const READY_DAYS: u64 = 35;
 const COLUMN: usize = 6;
 /// Threads kept open at most: they are carried in the view's metadata (3,000 characters).
 const OPEN_MAX: usize = 100;
@@ -125,6 +128,20 @@ pub struct HomeBook {
 /// (channel, ts) → whether Slack has a message there to link to. Asked of Slack when the page first
 /// links to it, and again once a message there was deleted.
 type Posts = HashMap<(String, String), bool>;
+
+/// The message a thread's link opens: the newest that Slack has, `None` when it has none. The one to ask
+/// Slack about when that is not known yet.
+fn links_to(r: &Row, posts: &Posts) -> Result<Option<String>, (String, String)> {
+    for at in r.last_ts.iter().chain([&r.ts]) {
+        let post = (r.channel.clone(), at.clone());
+        match posts.get(&post) {
+            Some(true) => return Ok(Some(post.1)),
+            Some(false) => {}
+            None => return Err(post),
+        }
+    }
+    Ok(None)
+}
 
 // ── the threads, by group and by who asked whom ─────────────────────────────
 
@@ -618,12 +635,9 @@ impl Scene<'_> {
     /// The thread's link: its newest message from a person, so a long thread opens where the talk is, or
     /// its first one. `None` when Slack has neither.
     fn link(&self, r: &Row) -> Option<String> {
-        let at = r.last_ts.iter().chain([&r.ts]).find(|at| {
-            let post = (r.channel.clone(), at.to_string());
-            self.posts.get(&post).copied().unwrap_or_else(|| {
-                self.unsure.borrow_mut().insert(post);
-                true
-            })
+        let at = links_to(r, self.posts).unwrap_or_else(|post| {
+            self.unsure.borrow_mut().insert(post.clone());
+            Some(post.1)
         })?;
         Some(format!("{}/archives/{}/p{}?thread_ts={}&cid={}", self.site, r.channel, at.replace('.', ""), r.ts, r.channel))
     }
@@ -1127,6 +1141,11 @@ impl Fleet {
         };
         let view = &body["view"];
         let user = body["user"]["id"].as_str().unwrap_or_default().to_string();
+        if let Some((at, came)) = action["action_ts"].as_str().and_then(|t| t.parse::<f64>().ok()).zip(body["came_ms"].as_u64()) {
+            let on_the_way = came as i64 - (at * 1000.0) as i64;
+            let answered = body["answered_us"].as_u64().unwrap_or_default();
+            rlog("info", &format!("home: press {name}: came {on_the_way} ms after its action_ts, answered {answered} us later, taken up {} ms later", now_ms().saturating_sub(came)));
+        }
         let shown = {
             let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
             // Pressed again before the page was drawn anew: it goes on from the press before
@@ -1164,43 +1183,74 @@ impl Fleet {
         if user.is_empty() {
             return;
         }
+        let latest = || self.home.lock().unwrap_or_else(|e| e.into_inner()).turns.get(user) == Some(&turn);
         let gate = self.home.lock().unwrap_or_else(|e| e.into_inner()).gate.clone();
-        let _one = gate.lock().await;
-        if self.home.lock().unwrap_or_else(|e| e.into_inner()).turns.get(user) != Some(&turn) {
+        let one = gate.lock().await;
+        if !latest() {
             return;
         }
         let lang = crate::bridge::thread_lang::usual();
-        let start = std::time::Instant::now();
-        let view = if self.owner().as_deref() == Some(user) {
-            self.home_view(&shown, afresh, lang).await
-        } else {
+        if self.owner().as_deref() != Some(user) {
             let said = crate::i18n::with(lang, || crate::t!("Only the Owner of this agentgw can see its threads here.", "ここにスレッドが出るのは、この agentgw の Owner だけです。"));
-            view(vec![section(said)], &Shown::default())
-        };
+            return self.publish(user, view(vec![section(said)], &Shown::default()), "").await;
+        }
+        let start = std::time::Instant::now();
+        // A press is answered with what is known. When that is old, the machines are asked after it
+        let read_at = self.home.lock().unwrap_or_else(|e| e.into_inner()).read_at;
+        let old = !afresh && read_at != 0 && now_ms().saturating_sub(read_at) >= FRESH_MS;
+        if !old {
+            self.read_threads(afresh).await;
+        }
+        let read = start.elapsed().as_millis();
+        let page = self.home_view(&shown, lang).await;
+        self.publish(user, page, &format!("read {read} ms, made {} ms, ", start.elapsed().as_millis() - read)).await;
+        drop(one);
+        if !old {
+            return;
+        }
+        let before = self.known();
+        self.read_threads(true).await;
+        let _one = gate.lock().await;
+        if self.known() != before && latest() {
+            let page = self.home_view(&shown, lang).await;
+            self.publish(user, page, "again with what the machines say now, ").await;
+        }
+    }
+
+    /// What the machines said last, without when.
+    fn known(&self) -> (BTreeMap<String, Vec<Row>>, Vec<String>) {
+        let b = self.home.lock().unwrap_or_else(|e| e.into_inner());
+        (b.answers.iter().flatten().map(|(m, a)| (m.clone(), a.rows.clone())).collect(), b.silent.clone())
+    }
+
+    async fn publish(&self, user: &str, view: Value, took: &str) {
         let blocks = view["blocks"].as_array().map_or(0, Vec::len);
+        let start = std::time::Instant::now();
         match self.api.publish_home(user, view).await {
-            Ok(()) => rlog("info", &format!("home: drawn for {user} ({blocks} blocks, {} ms)", start.elapsed().as_millis())),
+            Ok(()) => rlog("info", &format!("home: drawn for {user} ({blocks} blocks, {took}sent {} ms)", start.elapsed().as_millis())),
             Err(e) => rlog("error", &format!("home: Slack refused the page for {user}: {e}")),
         }
     }
 
-    async fn home_view(&self, shown: &Shown, afresh: bool, lang: crate::i18n::Lang) -> Value {
-        self.read_threads(afresh).await;
+    /// The threads as last read, those of machines that did not answer, and when that was.
+    fn threads(&self) -> (Vec<(Row, Option<u64>)>, Vec<(String, u64)>, u64) {
+        let b = self.home.lock().unwrap_or_else(|e| e.into_inner());
+        let answers = b.answers.clone().unwrap_or_default();
+        let silent: Vec<(String, u64)> = b.silent.iter().map(|m| (m.clone(), answers.get(m).map_or(0, |a| a.at))).collect();
+        let rows = answers
+            .into_iter()
+            .flat_map(|(m, a)| {
+                let as_of = b.silent.contains(&m).then_some(a.at);
+                a.rows.into_iter().map(move |r| (r, as_of))
+            })
+            .collect();
+        (rows, silent, b.read_at)
+    }
+
+    async fn home_view(&self, shown: &Shown, lang: crate::i18n::Lang) -> Value {
         let asks = self.asks.lock().await.clone();
         let now = now_ms();
-        let (rows, silent, read_at) = {
-            let b = self.home.lock().unwrap_or_else(|e| e.into_inner());
-            let answers = b.answers.clone().unwrap_or_default();
-            let silent: Vec<(String, u64)> = b.silent.iter().map(|m| (m.clone(), answers.get(m).map_or(0, |a| a.at))).collect();
-            let rows: Vec<(Row, Option<u64>)> = answers
-                .into_iter()
-                .flat_map(|(m, a)| {
-                    let as_of = b.silent.contains(&m).then_some(a.at);
-                    a.rows.into_iter().map(move |r| (r, as_of))
-                })
-                .collect();
-            (rows, silent, b.read_at)
-        };
+        let (rows, silent, read_at) = self.threads();
         let site = self.site(rows.first().map(|(r, _)| r)).await;
         let names = self.names().await;
         let forest = Forest::of(rows, &asks, now);
@@ -1213,10 +1263,31 @@ impl Fleet {
             if unsure.is_empty() {
                 break v;
             }
-            posts.extend(self.look_for(unsure, &forest).await);
+            posts.extend(self.look_for(unsure, &forest, ASKS).await);
         };
         name_afresh(&mut v, NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         v
+    }
+
+    /// Learn ahead of a press what a page needs from Slack: the channels' names, and whether the threads
+    /// under way or finished lately can be linked to.
+    async fn get_ready(&self) {
+        self.read_threads(true).await;
+        self.read_names().await;
+        let now = now_ms();
+        let (rows, ..) = self.threads();
+        self.site(rows.first().map(|(r, _)| r)).await;
+        let asks = self.asks.lock().await.clone();
+        let forest = Forest::of(rows, &asks, now);
+        // The threads below others are only listed once opened, and there are many
+        let lately = |r: &&Row| now.saturating_sub(r.since) < READY_DAYS * 86_400_000;
+        let rows: Vec<&Row> = forest.roots.iter().map(|i| &forest.nodes[*i].row).filter(lately).collect();
+        // The newest message, then the first one where that is gone
+        for _ in 0..2 {
+            let posts = self.home.lock().unwrap_or_else(|e| e.into_inner()).posts.clone();
+            let unsure = rows.iter().filter_map(|r| links_to(r, &posts).err()).collect();
+            self.look_for(unsure, &forest, READY_ASKS).await;
+        }
     }
 
     /// The workspace's address, which every link starts with. Asked of Slack once, for one message.
@@ -1241,14 +1312,14 @@ impl Fleet {
 
     /// Whether Slack has these messages. When it does not say in time, the first message of a thread is
     /// taken to be there and any other not to be, for this once.
-    async fn look_for(&self, posts: std::collections::HashSet<(String, String)>, forest: &Forest) -> Posts {
+    async fn look_for(&self, posts: std::collections::HashSet<(String, String)>, forest: &Forest, at_once: usize) -> Posts {
         use futures_util::StreamExt;
         let asked = futures_util::stream::iter(posts)
             .map(|(c, ts)| async move {
                 let got = tokio::time::timeout(WAIT, self.api.has_message(&c, &ts)).await.ok().flatten();
                 ((c, ts), got)
             })
-            .buffer_unordered(ASKS)
+            .buffer_unordered(at_once)
             .collect::<Vec<_>>()
             .await;
         let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
@@ -1346,10 +1417,12 @@ impl Fleet {
     }
 
     pub async fn drive_home(self: Arc<Self>) {
+        // The machines connect again in the first seconds after a start
+        let mut wait = std::time::Duration::from_secs(5);
         loop {
-            tokio::time::sleep(ROUND).await;
-            self.read_threads(true).await;
-            self.read_names().await;
+            tokio::time::sleep(wait).await;
+            self.get_ready().await;
+            wait = ROUND;
         }
     }
 }

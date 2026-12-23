@@ -549,6 +549,32 @@ fn homes(api: &crate::chat::fake::FakeChat) -> Vec<String> {
     api.calls().into_iter().filter(|c| c.starts_with("home ")).collect()
 }
 
+/// A press shows its page at once from what is known, and once more only when the machines say otherwise.
+#[tokio::test]
+async fn a_press_does_not_wait_for_the_machines() {
+    let (mut f, api) = fleet("press");
+    let titles = Arc::new(std::sync::Mutex::new("thread 1.1".to_string()));
+    let (now, said) = (titles.clone(), api.clone());
+    let drawn_when_read = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = drawn_when_read.clone();
+    Arc::get_mut(&mut f).unwrap().threads_here = Some(Arc::new(move || {
+        seen.lock().unwrap().push(homes(&said).len());
+        json!({"rows": [Row { title: now.lock().unwrap().clone(), ..row("1.1", State::Question, NOW) }]})
+    }));
+    let old = || f.home.lock().unwrap().read_at = 1;
+    f.draw_home("U_OWNER", Shown::default(), false, f.next_turn("U_OWNER")).await;
+    old();
+    f.draw_home("U_OWNER", Shown::default(), false, f.next_turn("U_OWNER")).await;
+    assert_eq!(homes(&api).len(), 2, "nothing changed: not drawn again");
+    old();
+    *titles.lock().unwrap() = "renamed".into();
+    f.draw_home("U_OWNER", Shown::default(), false, f.next_turn("U_OWNER")).await;
+    let got = homes(&api);
+    assert_eq!(got.len(), 4);
+    assert!(got[2].contains("thread 1.1") && got[3].contains("renamed"));
+    assert_eq!(*drawn_when_read.lock().unwrap(), [0, 2, 3], "read after the page went out");
+}
+
 #[tokio::test]
 async fn only_the_owner_sees_threads() {
     let (f, api) = fleet("owner");
