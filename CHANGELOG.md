@@ -8,6 +8,13 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Added
+- When Claude marks a post for the Owner's Slack To-do list and the post does not go in, Claude is told so and why.
+
+### Changed
+- A thread that Claude in another channel asked for no longer adds to the Owner's To-do list. Only the thread that asked does, so the same request is not listed twice.
+- Up to 60 posts an hour can go into the Owner's To-do list. Before, it was 20.
+
 ## [0.85.0] - 2026-12-21
 
 ### Added
