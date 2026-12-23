@@ -1012,8 +1012,9 @@ impl Scene<'_> {
 
 /// A row of buttons for the names of the days, and one for each week: the date and the number finished on
 /// it. Each is two blocks side by side, since Slack shows five buttons of a block and puts the rest behind
-/// "+ 2 more". They hold four and three, drawn to where they meet, so that what is left of the width goes
-/// to the ends of the line and not between two days. A day with none cannot be pressed; the chosen one once more
+/// "+ 2 more". They hold the five working days and the weekend, from the left edge. While a press is on its
+/// way, Slack turns a wheel at the end of the block and takes 24 pixels for it from the buttons, which move or
+/// fall to the next line when there is no room: these widths leave the most on either side. A day with none cannot be pressed; the chosen one once more
 /// shows the whole month.
 fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDate) -> usize) -> Vec<Value> {
     let dead = |text: String| {
@@ -1044,7 +1045,7 @@ fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDa
         .map(|weeks| {
             let row = |w: &Vec<Value>| {
                 let part = |width: &str, side: &str, days: &[Value]| json!({"width": width, "horizontal_alignment": side, "block": actions(days.to_vec())});
-                json!({"items": [part("wide", "end", &w[..4]), part("standard", "start", &w[4..])]})
+                json!({"items": [part("wide", "start", &w[..5]), part("narrow", "start", &w[5..])]})
             };
             // For a Slack that cannot lay it out, which takes no buttons there
             let line = |w: &Vec<Value>| w.iter().filter_map(|b| b["text"]["text"].as_str()).collect::<Vec<_>>().join(" | ");

@@ -467,7 +467,7 @@ fn the_calendar_has_seven_buttons_a_week() {
     assert!(grid.iter().all(|w| w.len() == 7));
     let row = &blocks.iter().find(|b| b["type"] == "layout").unwrap()["rows"][1]["items"];
     let parts: Vec<_> = row.as_array().unwrap().iter().map(|i| (i["block"]["elements"].as_array().unwrap().len(), i["horizontal_alignment"].as_str().unwrap())).collect();
-    assert_eq!(parts, [(4, "end"), (3, "start")], "the two parts meet");
+    assert_eq!(parts, [(5, "start"), (2, "start")], "the working days and the weekend");
     assert_eq!(grid.len(), 6, "the names of the days and five weeks");
     let after = |s: &Shown| weeks(&draw(&f, s)).len();
     let shown = Shown::default().press("done", "");
