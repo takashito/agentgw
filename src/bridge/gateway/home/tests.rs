@@ -246,9 +246,6 @@ fn many_threads_are_all_reachable_within_slacks_limits() {
                 seen.dedup();
                 assert_eq!(seen.len(), want, "{g:?}: each once");
             }
-            // The middle pages have both buttons
-            let board = pages(&scene, &Shown::default().press("board", ""));
-            assert!(board.len() > 2);
             pages(&scene, &Shown { open: open.clone(), ..Default::default() }.press("done", ""));
         });
     }
@@ -328,18 +325,28 @@ async fn a_second_press_on_the_same_page_goes_on_from_the_first() {
 }
 
 #[test]
-fn the_board_has_a_column_for_each_group() {
-    let f = forest((0..25).map(|i| row(&format!("{i}.1"), State::Idle, NOW - i)).chain([row("50.1", State::Working, NOW)]).collect(), &[]);
+fn the_board_has_a_frame_for_each_group() {
+    let rows = (0..25).map(|i| row(&format!("{i}.1"), State::Idle, NOW - i)).chain([row("50.1", State::Working, NOW), row("60.1", State::Done, NOW)]);
+    let f = forest(rows.collect(), &[("60.1", ask("0.1", false, false, None))]);
     let s = Shown::default().press("board", "");
     let blocks = draw(&f, &s);
     let board = blocks.iter().find(|b| b["type"] == "layout").unwrap();
-    assert_eq!(board["rows"][0]["items"].as_array().unwrap().len(), 3, "Slack takes three in a row");
-    assert_eq!(board["fallback"].as_array().unwrap().len(), 8);
+    let frames: Vec<usize> = board["rows"].as_array().unwrap().iter().map(|r| r["items"].as_array().unwrap().len()).collect();
+    assert_eq!(frames, [2, 2]);
     let t = text(&blocks);
     assert!(t.contains("🟡 確認待ち 25件") && t.contains("✅ 完了(最近7日) 0件"), "{t}");
+    assert!(t.contains("\u{2060}・\u{2060}子\u{a0}1\u{2060}件") && t.contains("thread 5.1") && !t.contains("thread 6.1"), "{t}");
     assert!(!blocks.iter().any(|b| b["type"] == "table"), "a link in a table opens the table");
-    let t = text(&draw(&f, &s.press("from", "20")));
-    assert!(t.contains("thread 24.1") && !t.contains("thread 3.1\""), "{t}");
+    // The rest of one group, and the way back to where it was opened from
+    assert!(t.contains("残り 19 件 →"));
+    let rest = s.press("group", "c");
+    let blocks = draw(&f, &rest);
+    assert_eq!(listed(&blocks).len(), 25);
+    let back = |b: &[Value]| b[2]["elements"][0].clone();
+    assert_eq!((&back(&blocks)["text"]["text"], &back(&blocks)["action_id"]), (&json!("← カンバンに戻る"), &json!("home:board")));
+    assert_eq!(rest.press("board", ""), Shown::default().press("board", ""));
+    let from_list = draw(&f, &Shown::default().press("group", "c"));
+    assert_eq!((&back(&from_list)["text"]["text"], &back(&from_list)["action_id"]), (&json!("← 一覧に戻る"), &json!("home:list")));
 }
 
 /// What the menu says a week, a day or the month has is what is listed when it is chosen, and the days'
@@ -587,6 +594,7 @@ fn draw_a_real_home() {
         ("list", list.clone()),
         ("check", list.press("group", "c")),
         ("board", Shown::default().press("board", "")),
+        ("rest", Shown::default().press("board", "").press("group", "c")),
         ("done", done.clone()),
         ("day", done.clone().press("pick", "d2026-12-21")),
         ("week", done.press("pick", "w2026-12-20")),

@@ -2,7 +2,7 @@
 //!
 //! Slack gives an app one Home tab and no way to name more, so the screens are switched by the
 //! buttons on top, in words; what acts on a screen is an icon. The first lists the threads in four groups — waiting for the Owner, to be checked
-//! by the Owner, being worked on, finished — as a list or as a board with one column per group, and
+//! by the Owner, being worked on, finished — as a list or as a board with a frame per group, and
 //! by channel within each. The
 //! second has a month's calendar, a button for each day with the number finished on it; a day pressed, or a
 //! week picked from the menu over it, narrows the list under it. In both, the box left of a title opens the
@@ -41,7 +41,7 @@ const BYTES_MAX: usize = 150_000;
 const FEW: usize = 12;
 const FEW_OWNER: usize = 40;
 const MANY: usize = 50;
-const COLUMN: usize = 20;
+const COLUMN: usize = 6;
 /// Slack's limits on a group of check boxes, and on the words of one (characters, its link included).
 const BOXES: usize = 10;
 const BOX_MAX: usize = 150;
@@ -394,7 +394,8 @@ impl Shown {
             "done" => Shown { done: true, open: self.open, ..Default::default() },
             "list" => Shown { open: self.open, ..Default::default() },
             "board" => Shown { board: true, open: self.open, ..Default::default() },
-            "group" => Shown { group: Some(value.to_string()), open: self.open, ..Default::default() },
+            // It remembers whether it was opened from the board, which is where it goes back to
+            "group" => Shown { group: Some(value.to_string()), board: self.board, open: self.open, ..Default::default() },
             "from" => Shown { from: value.parse().unwrap_or(0), ..self },
             "month" => Shown { month: date.map(first_of), day: None, week: None, from: 0, ..self },
             // `d2026-12-21`, the week `w2026-12-20`, or the whole month
@@ -657,28 +658,6 @@ impl Scene<'_> {
         if at == r.ts { base } else { format!("{base}?thread_ts={}&cid={}", r.ts, r.channel) }
     }
 
-    /// Why and since when.
-    fn standing(&self, n: &Node) -> String {
-        let t = time_words(n.row.since, self.now);
-        let why = n.why.text();
-        let s = match n.why {
-            Why::Done => crate::t!("done {t}", "{t} に完了"),
-            Why::Over => crate::t!("work finished {t}", "{t} に作業終了"),
-            Why::Ended => crate::t!("ended with exit {t}", "{t} に途中で終了"),
-            Why::Answered => crate::t!("answered {t}", "{t} に返事済み"),
-            _ => crate::t!("{why} since {t}", "{why}・{t} から"),
-        };
-        self.with_age(n, s)
-    }
-
-    /// The same under the group's own heading, which already says the usual reason: only the time then.
-    fn when(&self, n: &Node) -> String {
-        match n.why {
-            Why::Question | Why::Over | Why::Working | Why::Done => self.with_age(n, time_words(n.row.since, self.now)),
-            _ => self.standing(n),
-        }
-    }
-
     fn with_age(&self, n: &Node, mut s: String) -> String {
         if let Some(at) = n.as_of.filter(|_| n.why != Why::Done) {
             let at = time_words(at, self.now);
@@ -837,15 +816,14 @@ impl Scene<'_> {
     }
 
     fn draw(&self, s: &Shown) -> Vec<Value> {
-        // On one group's own page, "List" is the way back
         let list = !s.done && !s.board && s.group.is_none();
         let mut out = vec![actions(vec![
             button(crate::t!("List", "一覧"), "list", "", list),
-            button(crate::t!("Board", "カンバン"), "board", "", s.board && !s.done),
+            button(crate::t!("Board", "カンバン"), "board", "", s.board && s.group.is_none()),
             button(crate::t!("Calendar", "カレンダー"), "done", "", s.done),
             icon("🔄", crate::t!("Refresh", "更新"), "refresh", String::new()),
         ])];
-        out.push(self.as_of(!s.done && !s.board));
+        out.push(self.as_of(!s.done && (!s.board || s.group.is_some())));
         if s.done { self.draw_done(s, &mut out) } else { self.draw_state(s, &mut out) }
         out
     }
@@ -873,12 +851,12 @@ impl Scene<'_> {
 
     fn draw_state(&self, s: &Shown, out: &mut Vec<Value>) {
         let groups: Vec<(Group, Vec<usize>)> = Group::ALL.iter().map(|g| (*g, self.forest.roots_in(*g, self.now))).collect();
-        if s.board {
-            self.draw_board(&groups, s.from, out);
-            return;
-        }
         // One group's own page
         if let Some((g, threads)) = s.group.as_deref().and_then(|c| groups.iter().find(|(g, _)| g.code() == c)) {
+            out.push(actions(vec![match s.board {
+                true => button(crate::t!("← Back to the board", "← カンバンに戻る"), "board", "", false),
+                false => button(crate::t!("← Back to the list", "← 一覧に戻る"), "list", "", false),
+            }]));
             out.push(header(group_title(*g, threads.len())));
             if *g == Group::Check {
                 out.push(check_hint());
@@ -888,6 +866,10 @@ impl Scene<'_> {
                 return;
             }
             out.extend(self.page(threads, MAX_BLOCKS - out.len(), s));
+            return;
+        }
+        if s.board {
+            out.push(self.board(&groups));
             return;
         }
         let mut bytes = BYTES_MAX;
@@ -913,63 +895,58 @@ impl Scene<'_> {
         }
     }
 
-    /// Side by side, a column for each group. Slack puts three things in a row at most, so what is being
-    /// worked on (mostly little) and what is finished share the last. Not a `table`: a press on a link in
-    /// one opens the table larger instead of the thread.
-    fn draw_board(&self, groups: &[(Group, Vec<usize>)], from: usize, out: &mut Vec<Value>) {
-        let most = groups.iter().map(|(_, t)| t.len()).max().unwrap_or(0);
-        let from = if from < most { from } else { 0 };
-        let stack = |threads: &[usize]| {
-            let here: Vec<usize> = threads.iter().skip(from).take(COLUMN).copied().collect();
-            let mut parts: Vec<Value> = Vec::new();
-            for (channel, says, here) in self.by_channel(&here, threads) {
-                let gap = if parts.is_empty() { "\u{200b}" } else { "\n\u{200b}" };
-                parts.push(json!({"type": "rich_text_section", "elements": [words(gap.into()), self.channel_name(channel, true), words(says)]}));
-                let items: Vec<Value> = here
-                    .iter()
-                    .map(|i| self.node(*i))
-                    .map(|n| json!({"type": "rich_text_section", "elements": [self.title_link(n), words(format!("  {}", self.when(n)))]}))
-                    .collect();
-                parts.push(json!({"type": "rich_text_list", "style": "bullet", "elements": items}));
-            }
-            match parts.is_empty() {
-                true if threads.is_empty() => context(crate::t!("None", "ありません")),
-                true => context(crate::t!("No more", "続きはありません")),
-                false => json!({"type": "rich_text", "elements": parts}),
-            }
-        };
-        let mut columns: Vec<Value> = Vec::new();
+    /// A frame for each group, two by two: that is what fits beside an open thread, and the names of all
+    /// four are on the first screen. Not a `table`: a press on a link in one opens the table larger instead
+    /// of the thread.
+    fn board(&self, groups: &[(Group, Vec<usize>)]) -> Value {
+        let mut frames: Vec<Value> = Vec::new();
         let mut fallback: Vec<Value> = Vec::new();
         for (g, threads) in groups {
-            let (title, stack) = (group_title(*g, threads.len()), stack(threads));
+            let here = &threads[..threads.len().min(COLUMN)];
+            let mut parts: Vec<Value> = Vec::new();
+            for (channel, says, here) in self.by_channel(here, threads) {
+                let gap = if parts.is_empty() { "\u{200b}" } else { "\n\u{200b}" };
+                parts.push(json!({"type": "rich_text_section", "elements": [words(gap.into()), self.channel_name(channel, true), words(says)]}));
+                let items: Vec<Value> =
+                    here.iter().map(|i| json!({"type": "rich_text_section", "elements": [self.title_link(self.node(*i)), words(self.tail(*i))]})).collect();
+                parts.push(json!({"type": "rich_text_list", "style": "bullet", "elements": items}));
+            }
+            let mut inside = vec![match parts.is_empty() {
+                true => context(crate::t!("None", "ありません")),
+                false => json!({"type": "rich_text", "elements": parts}),
+            }];
+            if here.len() < threads.len() {
+                let left = threads.len() - here.len();
+                inside.push(actions(vec![button(crate::t!("{left} more →", "残り {left} 件 →"), "group", g.code(), false)]));
+            }
+            let title = group_title(*g, threads.len());
             // Slack shows an emoji in a container's plain title as its name (`:red_circle:`)
             let name = title.trim_start_matches(g.dot()).to_string();
             let heading = json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [
                 {"type": "emoji", "name": g.emoji()}, {"type": "text", "text": name, "style": {"bold": true}},
             ]}]});
-            fallback.extend([header(title.clone()), stack.clone()]);
-            match columns.get_mut(2).and_then(|c| c["block"]["child_blocks"].as_array_mut()) {
-                Some(last) => last.extend([header(title), stack]),
-                None => columns.push(json!({"block": {
-                    "type": "container",
-                    "width": "full",
-                    "rich_text_title": heading,
-                    "child_blocks": [stack],
-                }})),
-            }
+            fallback.push(header(title));
+            // Slack takes no buttons there
+            fallback.push(inside[0].clone());
+            frames.push(json!({"block": {"type": "container", "width": "full", "rich_text_title": heading, "child_blocks": inside}}));
         }
-        out.push(json!({"type": "layout", "label": crate::t!("Board", "カンバン"), "rows": [{"items": columns}], "fallback": fallback}));
-        let mut nav = Vec::new();
-        if from > 0 {
-            nav.push(icon("←", crate::t!("Previous", "前へ"), "from", from.saturating_sub(COLUMN).to_string()));
+        let rows: Vec<Value> = frames.chunks(2).map(|f| json!({"items": f})).collect();
+        json!({"type": "layout", "label": crate::t!("Board", "カンバン"), "rows": rows, "fallback": fallback})
+    }
+
+    /// What follows a title on the board: when, how many threads are below it (never apart from the time),
+    /// and why.
+    fn tail(&self, i: usize) -> String {
+        let (time, why) = self.brief(self.node(i), false);
+        let mut s = format!("\u{2002}{time}");
+        let below = self.forest.below(i).len();
+        if below > 0 {
+            s.push_str(&crate::t!("\u{a0}·\u{a0}{below}\u{a0}below", "\u{2060}・\u{2060}子\u{a0}{below}\u{2060}件"));
         }
-        if from + COLUMN < most {
-            let left = most - from - COLUMN;
-            nav.push(button(crate::t!("{left} more →", "残り {left} 件 →"), "from", (from + COLUMN).to_string(), false));
+        if let Some(why) = why {
+            s.push_str(&crate::t!(" · {why}", "・{why}"));
         }
-        if !nav.is_empty() {
-            out.push(actions(nav));
-        }
+        s
     }
 
     fn draw_done(&self, s: &Shown, out: &mut Vec<Value>) {
