@@ -39,6 +39,10 @@ fn slack_takes(v: &Value) {
             ids.dedup();
             assert_eq!(ids.len(), all, "two buttons with one action_id: {v}");
         }
+        // It shows an emoji there as `:its_name:`
+        if v["type"] == "container" {
+            assert!(v["title"].is_null(), "a container needs a rich_text_title");
+        }
         if v["type"] == "layout" {
             assert!((1..=LAYOUT_ROWS).contains(&v["rows"].as_array().unwrap().len()));
         }

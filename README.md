@@ -316,7 +316,7 @@ Click the bot under **Apps** in Slack and open its **Home** tab. The buttons at 
 
 Press a title to open the thread. In the list and the calendar, **＋** opens the threads it asked for, and the ones those asked.
 
-- The page is read afresh each time you open it, and when you press **↻**. It does not change by itself while it is open.
+- The page is read afresh each time you open it, and when you press **🔄**. It does not change by itself while it is open.
 - A thread gets its finish date from `done`. One you write in again leaves the calendar until its next `done`.
 - A machine that is offline is shown as it last answered, with the time.
 - Only the Owner sees the threads. Anyone else gets a line saying so.

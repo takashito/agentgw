@@ -126,6 +126,16 @@ impl Group {
         }
     }
 
+    /// The same dot by its name in Slack.
+    fn emoji(self) -> &'static str {
+        match self {
+            Group::Owner => "red_circle",
+            Group::Check => "large_yellow_circle",
+            Group::Working => "large_blue_circle",
+            Group::Done => "white_check_mark",
+        }
+    }
+
     fn name(self) -> String {
         match self {
             Group::Owner => crate::t!("Waiting for you", "Owner の返事・許可待ち"),
@@ -712,6 +722,7 @@ impl Scene<'_> {
             button(crate::t!("List", "一覧"), "list", "", list),
             button(crate::t!("Board", "カンバン"), "board", "", s.board && !s.done),
             button(crate::t!("Calendar", "カレンダー"), "done", "", s.done),
+            icon("🔄", crate::t!("Refresh", "更新"), "refresh", String::new()),
         ])];
         out.push(self.as_of());
         if s.done { self.draw_done(s, &mut out) } else { self.draw_state(s, &mut out) }
@@ -733,8 +744,7 @@ impl Scene<'_> {
                 }
             });
         }
-        let again = icon("↻", crate::t!("Refresh", "更新"), "refresh", String::new());
-        json!({"type": "section", "text": {"type": "mrkdwn", "text": s}, "accessory": again})
+        context(s)
     }
 
     fn draw_state(&self, s: &Shown, out: &mut Vec<Value>) {
@@ -808,13 +818,18 @@ impl Scene<'_> {
         let mut fallback: Vec<Value> = Vec::new();
         for (g, threads) in groups {
             let (title, stack) = (group_title(*g, threads.len()), stack(threads));
+            // Slack shows an emoji in a container's plain title as its name (`:red_circle:`)
+            let name = title.trim_start_matches(g.dot()).to_string();
+            let heading = json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [
+                {"type": "emoji", "name": g.emoji()}, {"type": "text", "text": name, "style": {"bold": true}},
+            ]}]});
             fallback.extend([header(title.clone()), stack.clone()]);
             match columns.get_mut(2).and_then(|c| c["block"]["child_blocks"].as_array_mut()) {
                 Some(last) => last.extend([header(title), stack]),
                 None => columns.push(json!({"block": {
                     "type": "container",
                     "width": "full",
-                    "title": {"type": "plain_text", "text": title, "emoji": true},
+                    "rich_text_title": heading,
                     "child_blocks": [stack],
                 }})),
             }
