@@ -453,7 +453,7 @@ fn a_day_and_a_week_list_what_the_calendar_counts() {
     let menu = pressable(&blocks).into_iter().find(|e| e["type"] == "static_select").unwrap();
     assert!(menu["initial_option"].is_null());
     let total = |s: &Shown| -> usize { crate::i18n::with(Lang::Ja, || pages(&scene, s)).iter().map(|(_, b)| listed(b).len()).sum() };
-    for o in menu["options"].as_array().unwrap() {
+    for o in menu["option_groups"][1]["options"].as_array().unwrap() {
         let label = o["text"]["text"].as_str().unwrap();
         let n: usize = label.rsplit_once(' ').unwrap().1.trim_end_matches('件').parse().unwrap();
         let s = shown.clone().press("pick", o["value"].as_str().unwrap());
@@ -470,6 +470,55 @@ fn a_day_and_a_week_list_what_the_calendar_counts() {
         let again = pressable(&draw(&f, &s)).into_iter().find(|e| e["text"]["text"] == label).unwrap();
         assert_eq!((&again["style"], &again["value"]), (&json!("primary"), &json!("all")), "pressed again: the whole month");
     }
+}
+
+/// One line at the top: the screens at the left, and at the right one menu that goes to the months next to
+/// the one shown and back to this one.
+#[test]
+fn the_menu_at_the_right_goes_from_month_to_month() {
+    crate::clock::set_owner_zone("Asia/Tokyo");
+    let f = forest(vec![row("1.1", State::Done, NOW)], &[]);
+    let menu_of = |s: &Shown| {
+        let blocks = draw(&f, s);
+        assert_eq!(blocks.iter().filter(|b| b["type"] == "actions").count(), 0, "no row of its own: {blocks:?}");
+        let items = blocks[0]["rows"][0]["items"].as_array().unwrap();
+        assert_eq!((items.len(), &items[1]["horizontal_alignment"]), (2, &json!("end")));
+        items[1]["block"]["elements"][0].clone()
+    };
+    let lines = |s: &Shown| -> Vec<(String, String)> {
+        let of = |v: &Value| v.as_str().unwrap().to_string();
+        menu_of(s)["option_groups"][0]["options"].as_array().unwrap().iter().map(|o| (of(&o["text"]["text"]), of(&o["value"]))).collect()
+    };
+    let words = |s: &Shown| lines(s).into_iter().map(|(w, _)| w).collect::<Vec<_>>();
+    let go = |s: &Shown, start: &str| s.clone().press("pick", &lines(s).into_iter().find(|(w, _)| w.starts_with(start)).unwrap().1);
+    let december = Shown::default().press("done", "");
+    assert_eq!(words(&december), ["← 前の月(11月)"]);
+    let november = go(&december, "←");
+    assert_eq!(words(&november), ["← 前の月(10月)", "→ 次の月(今月)"]);
+    let back = go(&go(&november, "←").press("pick", "w2026-10-05"), "→");
+    assert_eq!((back.month, back.week), (november.month, None));
+    let october = go(&november, "←");
+    assert_eq!(words(&october), ["← 前の月(9月)", "→ 次の月(11月)", "今月に戻る(12月)"]);
+    assert_eq!(draw(&f, &go(&october, "今月")), draw(&f, &december));
+    let week = menu_of(&october.press("pick", "w2026-10-05"));
+    assert_eq!((&week["option_groups"][1]["label"]["text"], &week["initial_option"]["value"]), (&json!("10月の週"), &json!("w2026-10-05")));
+    assert!(pressable(&draw(&f, &Shown::default())).iter().all(|e| e["action_id"] != "home:pick"), "not on the list");
+}
+
+/// The rows side by side have names of their own too, by which a press tells which drawing it was on.
+#[test]
+fn a_row_beside_another_is_named_like_the_rest() {
+    crate::clock::set_owner_zone("Asia/Tokyo");
+    let f = forest(vec![row("1.1", State::Done, NOW)], &[]);
+    let shown = Shown::default().press("done", "");
+    let mut v = view(draw(&f, &shown), &shown);
+    name_afresh(&mut v, 7);
+    let items = &v["blocks"][0]["rows"][0]["items"];
+    let table = v["blocks"].as_array().unwrap().iter().find(|b| b["type"] == "data_table").unwrap();
+    let ids = [&items[0]["block"], &items[1]["block"], table];
+    let distinct: std::collections::BTreeSet<&str> = ids.iter().map(|b| b["block_id"].as_str().unwrap()).collect();
+    assert_eq!(distinct.len(), 3);
+    assert!(ids.iter().all(|b| page_of(b).is_some_and(|p| p.ends_with("-7"))), "{ids:?}");
 }
 
 #[test]

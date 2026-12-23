@@ -432,10 +432,14 @@ impl Shown {
             "list" | "board" => screen(self),
             "group" => Shown { group: Some(value.to_string()), ..screen(self) },
             "from" => Shown { from: value.parse().unwrap_or(0), ..self },
+            // A button on pages drawn before the menu held the months
             "month" => Shown { month: date.map(first_of), day: None, week: None, from: 0, ..self },
-            // `d2026-12-21`, the week `w2026-12-20`, or the whole month
+            // `d2026-12-21`, the week `w2026-12-20`, another month `m2026-11-01`, or the whole month
             "pick" => {
                 let date = |c: char| value.strip_prefix(c).and_then(|d| d.parse::<NaiveDate>().ok());
+                if let Some(m) = date('m') {
+                    return self.press("month", &m.to_string());
+                }
                 Shown { day: date('d'), week: date('w').map(monday_of), from: 0, ..self }
             }
             "kids" if value == "all" || value == "none" => Shown { every: value == "all", kids: Vec::new(), ..self },
@@ -516,6 +520,13 @@ fn option(text: String, value: String) -> Value {
 
 fn actions(elements: Vec<Value>) -> Value {
     json!({"type": "actions", "elements": elements})
+}
+
+/// Two rows of buttons on one line, the second at its right end. Slack makes it no wider than 716 pixels,
+/// and puts the second under the first on a phone.
+fn side_by_side(label: String, left: Value, right: Value) -> Value {
+    let item = |block: Value, to: &str| json!({"block": block, "width": "standard", "horizontal_alignment": to});
+    json!({"type": "layout", "label": label, "rows": [{"items": [item(left, "start"), item(right, "end")]}]})
 }
 
 fn header(text: String) -> Value {
@@ -818,13 +829,20 @@ impl Scene<'_> {
 
     fn draw(&self, s: &Shown) -> Vec<Value> {
         let list = !s.done && s.group.is_none();
-        let mut out = vec![actions(vec![
+        let top = actions(vec![
             button(crate::t!("List", "一覧"), "list", "", list),
             button(crate::t!("Calendar", "カレンダー"), "done", "", s.done),
             icon("🔄", crate::t!("Refresh", "更新"), "refresh", String::new()),
-        ])];
-        out.push(self.as_of());
-        if s.done { self.draw_done(s, &mut out) } else { self.draw_state(s, &mut out) }
+        ]);
+        let mut out = Vec::new();
+        if s.done {
+            let label = crate::t!("Screen, and month or week", "画面と、月・週");
+            out.extend([side_by_side(label, top, actions(vec![self.period(s)])), self.as_of()]);
+            self.draw_done(s, &mut out)
+        } else {
+            out.extend([top, self.as_of()]);
+            self.draw_state(s, &mut out)
+        }
         out
     }
 
@@ -909,45 +927,62 @@ impl Scene<'_> {
         }
     }
 
-    fn draw_done(&self, s: &Shown, out: &mut Vec<Value>) {
+    /// The menu of the calendar: the months next to the one shown, the way back to this one, and its weeks.
+    fn period(&self, s: &Shown) -> Value {
         let finished = self.forest.finished();
+        let (this, month, last) = self.month(s);
+        let count = |a: NaiveDate, b: NaiveDate| finished.iter().filter(|(d, _)| (a..=b).contains(d)).count();
+        let name = |m: NaiveDate| {
+            let (en, mo) = (m.format("%B"), m.month());
+            crate::t!("{en}", "{mo}月")
+        };
+        let to = |words: String, m: NaiveDate| option(words, format!("m{m}"));
+        let (before, after) = (month - Months::new(1), month + Months::new(1));
+        let mut months = vec![to(crate::t!("← Previous month ({})", "← 前の月({})", name(before)), before)];
+        if after < this {
+            months.push(to(crate::t!("→ Next month ({})", "→ 次の月({})", name(after)), after));
+            months.push(to(crate::t!("Back to this month ({})", "今月に戻る({})", name(this)), this));
+        } else if after == this {
+            months.push(to(crate::t!("→ Next month (this month)", "→ 次の月(今月)"), after));
+        }
+
+        let line = |words: String, n: usize, value: String| option(crate::t!("{words}: {n}", "{words} {n}件"), value);
+        let mut weeks = vec![line(crate::t!("Whole month", "月全体"), count(month, last), "all".into())];
+        let mut chosen = None;
+        for w in monday_of(month).iter_weeks().take_while(|w| *w <= last) {
+            let (n, here) = (count(w, w + Days::new(6)), s.week == Some(w));
+            if n > 0 || here {
+                weeks.push(line(week_words(w), n, format!("w{w}")));
+            }
+            if here {
+                chosen = weeks.last().cloned();
+            }
+        }
+        let group = |label: String, options: Vec<Value>| json!({"label": {"type": "plain_text", "text": label}, "options": options});
+        let groups = vec![group(crate::t!("Another month", "月を移る"), months), group(crate::t!("Weeks of {}", "{}の週", name(month)), weeks)];
+        let mut menu = menu(crate::t!("Pick a month or week", "月・週で選ぶ"), "pick", ("option_groups", groups));
+        if let Some(o) = chosen {
+            menu["initial_option"] = o;
+        }
+        menu
+    }
+
+    /// The first days of this month and of the one shown, and the last day of the one shown.
+    fn month(&self, s: &Shown) -> (NaiveDate, NaiveDate, NaiveDate) {
         let this = first_of(day_of(self.now));
         let month = s.month.unwrap_or(this);
-        let (before, after) = (month - Months::new(1), month + Months::new(1));
+        (this, month, month + Months::new(1) - Days::new(1))
+    }
+
+    fn draw_done(&self, s: &Shown, out: &mut Vec<Value>) {
+        let finished = self.forest.finished();
+        let (_, month, last) = self.month(s);
         let month_name = |m: NaiveDate| {
             let en = m.format("%B %Y").to_string();
             let (y, mo) = (m.year(), m.month());
             crate::t!("{en}", "{y}年{mo}月")
         };
-        let last = after - Days::new(1);
-        let week_words = |w: NaiveDate| {
-            let (a, b) = (date_words(w, false), date_words(w + Days::new(6), false));
-            crate::t!("{a} – {b}", "{a}〜{b}")
-        };
         let count = |a: NaiveDate, b: NaiveDate| finished.iter().filter(|(d, _)| (a..=b).contains(d)).count();
-        let line = |words: String, n: usize, value: String| option(crate::t!("{words}: {n}", "{words} {n}件"), value);
-        let mut lines = vec![line(crate::t!("Whole month", "月全体"), count(month, last), "all".into())];
-        let mut chosen = None;
-        for w in monday_of(month).iter_weeks().take_while(|w| *w <= last) {
-            let (n, here) = (count(w, w + Days::new(6)), s.week == Some(w));
-            if n > 0 || here {
-                lines.push(line(week_words(w), n, format!("w{w}")));
-            }
-            if here {
-                chosen = lines.last().cloned();
-            }
-        }
-        let mut nav = vec![icon("←", month_name(before), "month", before.to_string())];
-        if month < this {
-            nav.push(icon("→", month_name(after), "month", after.to_string()));
-        }
-        let mut weeks = menu(crate::t!("Pick a week", "週で選ぶ"), "pick", ("options", lines));
-        if let Some(o) = chosen {
-            weeks["initial_option"] = o;
-        }
-        nav.push(weeks);
-        out.push(actions(nav));
-
         let (what, from, to) = match (s.day, s.week) {
             (Some(d), _) => (crate::t!(" {}", "{} ", date_words(d, true)), d, d),
             (None, Some(w)) => (crate::t!(" {}", "{} ", week_words(w)), w, w + Days::new(6)),
@@ -964,6 +999,11 @@ impl Scene<'_> {
         }
         out.extend(self.page(&threads, MAX_BLOCKS - out.len(), s));
     }
+}
+
+fn week_words(w: NaiveDate) -> String {
+    let (a, b) = (date_words(w, false), date_words(w + Days::new(6), false));
+    crate::t!("{a} – {b}", "{a}〜{b}")
 }
 
 /// A table under the month's name, a row for each week: a button with the date and the number finished on
@@ -1010,6 +1050,9 @@ fn check_hint() -> Value {
 /// with them but does not send on the presses: a repeated one gets a number, which a press leaves out
 /// again ([`pressed`]).
 fn tell_apart(block: &mut Value) {
+    if block["type"] == "layout" {
+        return side_blocks(block).for_each(tell_apart);
+    }
     let (cells, elements) = match block["type"].as_str() {
         Some("data_table") => (block["rows"].as_array_mut(), None),
         _ => (None, block.get_mut("elements").and_then(|e| e.as_array_mut())),
@@ -1026,6 +1069,12 @@ fn tell_apart(block: &mut Value) {
     }
 }
 
+/// The blocks a `layout` holds. None in any other block.
+fn side_blocks(block: &mut Value) -> impl Iterator<Item = &mut Value> {
+    let rows = if block["type"] == "layout" { block["rows"].as_array_mut() } else { None };
+    rows.into_iter().flatten().filter_map(|r| r["items"].as_array_mut()).flatten().map(|i| &mut i["block"])
+}
+
 /// Which of the Home's buttons was pressed. `None` = not one of them.
 fn pressed(action_id: &str) -> Option<&str> {
     action_id.strip_prefix(ACTION)?.split(':').next()
@@ -1038,8 +1087,16 @@ static NAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// what was chosen there instead of what this page says.
 fn name_afresh(view: &mut Value, page: u64) {
     let now = now_ms();
-    for (i, b) in view["blocks"].as_array_mut().into_iter().flatten().enumerate().filter(|(_, b)| b["type"] == "actions" || b["type"] == "data_table") {
-        b["block_id"] = format!("{now}-{page}-{i}").into();
+    let mut i = 0;
+    let mut name = |b: &mut Value| {
+        if b["type"] == "actions" || b["type"] == "data_table" {
+            b["block_id"] = format!("{now}-{page}-{i}").into();
+            i += 1;
+        }
+    };
+    for b in view["blocks"].as_array_mut().into_iter().flatten() {
+        name(b);
+        side_blocks(b).for_each(&mut name);
     }
 }
 

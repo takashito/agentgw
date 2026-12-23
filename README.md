@@ -311,7 +311,7 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 Click the bot under **Apps** in Slack and open its **Home** tab. The buttons at the top switch between two screens:
 
 - **List:** the threads of every channel and machine in four groups: 🔵 working, 🔴 waiting for you, 🟡 ready for your check (the work is over, but not marked `done` yet), ✅ done in the last 7 days. Each group is sorted by channel.
-- **Calendar:** the number of threads finished each day. Press a day, or pick a week from the menu above, to list only those; press the day again for the whole month. ← and → change the month.
+- **Calendar:** the number of threads finished each day. Press a day, or pick a week from the menu at the top right, to list only those; press the day again for the whole month. The same menu changes the month.
 
 Press a title to open the thread; a thread with no message left in Slack is listed without a link. The number of threads it asked for (and the ones those asked) is next to the time; pick the thread from the **Show threads below** menu above the list to see them under it, and once more to hide them. **Show all** and **Hide all** do it for every thread.
 
