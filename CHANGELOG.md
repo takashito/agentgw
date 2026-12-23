@@ -9,12 +9,15 @@ in [README.md](README.md#release-notes).
 ## [Unreleased]
 
 ### Added
-- The bot's Home tab in Slack shows your threads on every machine: waiting for you, ready for your check, working and done. Threads that another thread asked for are not listed; the one that asked shows when they are working or waiting for you. A second screen shows a calendar with the number of threads finished each day; it opens on this week, and you can pick a day or another week to see only those. Only the Owner sees them. For an existing Slack app, turn on **App Home → Home Tab** in its settings.
-- When Claude marks a post for the Owner's Slack To-do list and the post does not go in, Claude is told so and why.
+- The bot's Home tab in Slack lists your threads from every channel and machine in four groups: working, waiting for you, ready for your check, and done in the last 7 days. Only the Owner sees them.
+- The Home tab also has a calendar with the number of threads finished each day. Press a day, or pick a week, to list those threads.
+- To get the Home tab in a Slack app you already have, turn on **App Home → Home Tab** in the app's settings.
+- A repeating scheduled task can run a small program of yours first, and start Claude only when the program finds something new. When there is nothing new, no tokens are used and nothing is posted. The Owner allows the program once with a button before it runs.
+- If a post meant for the Owner's Slack To-do list does not go in, Claude is told why.
 
 ### Changed
 - When Claude ends its reply with a question to you, Slack now marks the thread as waiting for you until you answer.
-- Questions, decisions and finished work for the Owner to check now go into the Owner's To-do list too, not only things to do. A question with buttons goes in when it is posted and is checked off when it is answered.
+- Questions, decisions and finished work to check now go into the Owner's To-do list too, not only things to do. A question with buttons goes in when it is posted and is checked off when it is answered.
 - A thread that Claude in another channel asked for no longer adds to the Owner's To-do list. Only the thread that asked does, so the same request is not listed twice.
 - Up to 60 posts an hour can go into the Owner's To-do list. Before, it was 20.
 
@@ -22,6 +25,7 @@ in [README.md](README.md#release-notes).
 - `done` is no longer lost when agentgw restarts around the time you write it. The thread ends as it should.
 - If Claude is closed because nobody answered a question on its screen, a `done` you wrote in the meantime now ends the thread.
 - After a restart, messages from Claude in other channels and notices from agentgw are no longer treated as if a person wrote them.
+- Direct messages about usage limits and sign-in now stay in the language you write in. Before, a request between two Claudes in another language could change it.
 
 ## [0.85.0] - 2026-12-21
 

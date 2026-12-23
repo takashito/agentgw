@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="296" viewBox="0 0 900 296" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="932" height="320" viewBox="-16 -12 932 320" role="img" aria-labelledby="title desc">
 <title id="title">定期タスクの実行が Slack にどう出るか</title><desc id="desc">3通りの出し方。thread: 実行の見出しの下に Claude の返事が付く新しいスレッド。result: 結果の投稿1つ。none: 何も出さず、結果は schedule_runs で読む。</desc>
 <style>
 text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans CJK JP", "Yu Gothic UI", Helvetica, Arial, sans-serif; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.mode { fill: #1f2328; font-size: 16px; font-weight: 700; }
-.tag { fill: #59636e; font-size: 12px; }
+.mode { fill: #ffffff; font-size: 16px; font-weight: 700; }
+.tag { fill: #ababad; font-size: 12px; }
 .name { fill: #ffffff; font-size: 13px; font-weight: 700; }
 .app { fill: #ababad; font-size: 9px; font-weight: 700; }
 .time { fill: #ababad; font-size: 11px; }
@@ -14,9 +14,10 @@ text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino San
 .link { fill: #1d9bd1; font-size: 12px; font-weight: 700; }
 .chan { fill: #ababad; font-size: 12px; font-weight: 700; }
 .quiet { fill: #ababad; font-size: 13px; }
-.foot { fill: #59636e; font-size: 12.5px; }
+.foot { fill: #ababad; font-size: 12.5px; }
 </style>
-<rect x="2" y="6" width="20" height="14" rx="4" fill="#2f81f7"/><path d="M6 20 l0 5 l5 -5 z" fill="#2f81f7"/><rect x="11" y="14" width="17" height="12" rx="4" fill="#8ec5ff" stroke="#fff" stroke-width="1.5"/>
+<rect x="-15.5" y="-11.5" width="931" height="319" rx="12" fill="#26292e" stroke="#35373b"/>
+<rect x="2" y="6" width="20" height="14" rx="4" fill="#2f81f7"/><path d="M6 20 l0 5 l5 -5 z" fill="#2f81f7"/><rect x="11" y="14" width="17" height="12" rx="4" fill="#8ec5ff" stroke="#26292e" stroke-width="1.5"/>
 <text x="36" y="24" class="mode">新しいスレッド</text>
 <text x="36" y="42" class="tag"><tspan class="mono">thread</tspan> · 既定</text>
 <rect x="0.5" y="54.5" width="283" height="210" rx="10" fill="#1a1d21" stroke="#35373b"/>
@@ -48,7 +49,7 @@ text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino San
 <text x="364" y="171" class="body">Issue が4件閉じ、2件増えました。</text>
 <text x="364" y="188" class="body">今日、手が要る物はありません。</text>
 <text x="354" y="212" class="dim">[定期タスク・実行 ID S12-R5]</text>
-<path d="M630 7 c-5 0 -7 4 -7 8 v5 l-3 4 h20 l-3 -4 v-5 c0 -4 -2 -8 -7 -8 z" fill="#8c959f"/><circle cx="630" cy="26.5" r="2.6" fill="#8c959f"/><line x1="620" y1="27" x2="640" y2="7" stroke="#fff" stroke-width="4" stroke-linecap="round"/><line x1="620" y1="27" x2="640" y2="7" stroke="#cf222e" stroke-width="2.2" stroke-linecap="round"/>
+<path d="M630 7 c-5 0 -7 4 -7 8 v5 l-3 4 h20 l-3 -4 v-5 c0 -4 -2 -8 -7 -8 z" fill="#8c959f"/><circle cx="630" cy="26.5" r="2.6" fill="#8c959f"/><line x1="620" y1="27" x2="640" y2="7" stroke="#26292e" stroke-width="4" stroke-linecap="round"/><line x1="620" y1="27" x2="640" y2="7" stroke="#cf222e" stroke-width="2.2" stroke-linecap="round"/>
 <text x="652" y="24" class="mode">出さない</text>
 <text x="652" y="42" class="tag"><tspan class="mono">none</tspan></text>
 <rect x="616.5" y="54.5" width="283" height="210" rx="10" fill="#1a1d21" stroke="#35373b"/>
