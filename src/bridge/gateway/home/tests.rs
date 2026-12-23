@@ -700,7 +700,14 @@ fn draw_a_real_home() {
     println!("logs read in {:?}", t.elapsed());
     let now = now_ms();
     let t = std::time::Instant::now();
-    let rows: Vec<Row> = serde_json::from_value(crate::bridge::threads_here(&dir, None, &book, now)["rows"].clone()).unwrap();
+    // What every machine said last, as the page itself has it. This machine's own alone counts too few
+    let rows: Vec<Row> = match std::fs::read_to_string(dir.join(FILE)) {
+        Ok(text) => serde_json::from_str::<BTreeMap<String, Answer>>(&text).unwrap().into_values().flat_map(|a| a.rows).collect(),
+        Err(_) => {
+            println!("no {FILE} in the copy: the other machines' threads are missing");
+            serde_json::from_value(crate::bridge::threads_here(&dir, None, &book, now)["rows"].clone()).unwrap()
+        }
+    };
     let asks = crate::bridge::state::Threads::load(&dir).asked();
     let f = Forest::of(rows.into_iter().map(|r| (r, None)).collect(), &asks, now);
     println!("{} threads, {} at the top, in {:?}", f.nodes.len(), f.roots.len(), t.elapsed());
