@@ -145,7 +145,7 @@ fn listed(blocks: &[Value]) -> Vec<String> {
         .map(|l| {
             let title = &l["elements"][0];
             assert!(title["type"] == "link" && title["url"].as_str().unwrap().starts_with("https://w.slack.com/archives/"), "{l}");
-            title["text"].as_str().unwrap().to_string()
+            title["text"].as_str().unwrap().replace('\u{2060}', "")
         })
         .collect()
 }
@@ -172,7 +172,29 @@ fn place(f: &Forest, ts: &str) -> (Group, Why) {
 }
 
 fn text(blocks: &[Value]) -> String {
-    serde_json::to_string(blocks).unwrap()
+    serde_json::to_string(blocks).unwrap().replace('\u{2060}', "")
+}
+
+/// Slack asks about a link whose words look like another address: no title is one to it, and all look the same.
+#[test]
+fn a_title_with_an_address_in_it_is_not_one_to_slack() {
+    let j = "\u{2060}";
+    for (title, says) in [
+        ("move example.com to a new host", format!("move example.{j}com to a new host")),
+        ("fix NOTES.md. Then a.b.c", format!("fix NOTES.{j}md. Then a.{j}b.{j}c")),
+        ("ask bob@example.com", format!("ask bob@{j}example.{j}com")),
+        ("https://example.com/x", format!("https:{j}//example.{j}com/x")),
+        ("plain words: none", "plain words: none".into()),
+        ("a\u{200b}b\u{feff} c\u{202f}d", "ab c d".into()),
+    ] {
+        assert_eq!(link_words(title), says);
+    }
+    let named = Row { title: "move example.com".into(), ..row("1.1", State::Done, NOW) };
+    let f = forest(vec![named], &[]);
+    for s in [Shown::default(), whole_month()] {
+        let sent = serde_json::to_string(&draw(&f, &s)).unwrap();
+        assert!(sent.contains("move example.\u{2060}com") && !sent.contains("example.com"), "{sent}");
+    }
 }
 
 #[test]
@@ -623,7 +645,7 @@ fn fleet(name: &str) -> (Arc<Fleet>, Arc<crate::chat::fake::FakeChat>) {
 }
 
 fn homes(api: &crate::chat::fake::FakeChat) -> Vec<String> {
-    api.calls().into_iter().filter(|c| c.starts_with("home ")).collect()
+    api.calls().into_iter().filter(|c| c.starts_with("home ")).map(|h| h.replace('\u{2060}', "")).collect()
 }
 
 /// A press shows its page at once from what is known, and once more only when the machines say otherwise.
@@ -799,6 +821,8 @@ fn draw_a_real_home() {
         let n = &f.nodes[*i];
         println!("OWNER {} {} {} | {:?} | {}", n.row.channel, n.row.ts, time_words(n.row.since, now), n.why, plain_title(&n.row.title));
     }
+    let titles: Vec<_> = f.nodes.iter().map(|n| plain_title(&n.row.title)).map(|t| (link_words(&t), t)).collect();
+    std::fs::write(out.join("titles.json"), serde_json::to_string(&titles).unwrap()).unwrap();
     let site = std::env::var("HOME_SITE").unwrap_or_else(|_| "https://w.slack.com".into());
     let scene = Scene { forest: &f, site: &site, now, read_at: now, silent: &[], posts: none(), unsure: Default::default() };
     let lang = if std::env::var("HOME_LANG").is_ok_and(|l| l == "en") { Lang::En } else { Lang::Ja };

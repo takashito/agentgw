@@ -518,6 +518,26 @@ fn context(text: String) -> Value {
     json!({"type": "context", "elements": [{"type": "mrkdwn", "text": text}]})
 }
 
+/// `title` as the words of a link, looking the same. Slack asks "Double-check this link" when a link's words
+/// name a site other than the one it goes to (and takes `notes.md` for a site), or hold a character it knows
+/// from forged addresses. A word joiner — which is not one of those, and shows as nothing — keeps the words
+/// from being read as an address; the unseen ones Slack asks about are left out.
+fn link_words(title: &str) -> String {
+    let mut out = String::new();
+    let mut chars = title
+        .chars()
+        .filter(|c| !matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{feff}'))
+        .map(|c| if matches!(c, '\u{2009}' | '\u{200a}' | '\u{202f}') { ' ' } else { c })
+        .peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if matches!(c, '.' | ':' | '@' | '\u{ff0e}' | '\u{3002}' | '\u{ff61}') && chars.peek().is_some_and(|n| !n.is_whitespace()) {
+            out.push('\u{2060}');
+        }
+    }
+    out
+}
+
 /// A thread's name as plain words: Slack's markup for people and links is not shown raw.
 fn plain_title(raw: &str) -> String {
     let mut out = String::new();
@@ -639,7 +659,7 @@ impl Scene<'_> {
     fn title_link(&self, n: &Node) -> Value {
         let title = plain_title(&n.row.title);
         match self.link(&n.row) {
-            Some(url) => json!({"type": "link", "url": url, "text": title}),
+            Some(url) => json!({"type": "link", "url": url, "text": link_words(&title)}),
             None => words(title),
         }
     }
