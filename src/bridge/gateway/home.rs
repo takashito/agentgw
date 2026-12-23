@@ -392,6 +392,7 @@ struct Shown {
     /// The calendar's month, by its first day. `None` = this month.
     #[serde(skip_serializing_if = "Option::is_none")]
     month: Option<NaiveDate>,
+    /// A Saturday stands for its weekend.
     #[serde(skip_serializing_if = "Option::is_none")]
     day: Option<NaiveDate>,
     /// By its Monday.
@@ -417,6 +418,15 @@ fn monday_of(d: NaiveDate) -> NaiveDate {
     d - Days::new(u64::from(d.weekday().num_days_from_monday()))
 }
 
+/// The days one button of the calendar stands for, first and last: Saturday and Sunday share one.
+fn days_of(d: NaiveDate) -> (NaiveDate, NaiveDate) {
+    match d.weekday().num_days_from_monday() {
+        5 => (d, d + Days::new(1)),
+        6 => (d - Days::new(1), d),
+        _ => (d, d),
+    }
+}
+
 impl Shown {
     fn of(metadata: &str) -> Shown {
         serde_json::from_str(metadata).unwrap_or_default()
@@ -440,7 +450,7 @@ impl Shown {
                 if let Some(m) = date('m') {
                     return self.press("month", &m.to_string());
                 }
-                Shown { day: date('d'), week: date('w').map(monday_of), from: 0, ..self }
+                Shown { day: date('d').map(|d| days_of(d).0), week: date('w').map(monday_of), from: 0, ..self }
             }
             "kids" if value == "all" || value == "none" => Shown { every: value == "all", kids: Vec::new(), ..self },
             "kids" => {
@@ -454,6 +464,11 @@ impl Shown {
             }
             _ => self,
         }
+    }
+
+    /// Whether every finished thread listed is of one day, so that the time alone says when.
+    fn is_one_day(&self) -> bool {
+        self.done && self.day.is_some_and(|d| days_of(d).0 == days_of(d).1)
     }
 
     /// Whether the thread shows those below it.
@@ -732,7 +747,7 @@ impl Scene<'_> {
     /// are none below. A line says what the thread's own line in the list does, under the same
     /// channel, but the time comes first: the menu cuts a long line at its end.
     fn opener(&self, lists: &[&[usize]], s: &Shown) -> Option<Value> {
-        let clock = s.done && s.day.is_some();
+        let clock = s.is_one_day();
         let (mut some, mut open) = (0, 0);
         let mut groups = Vec::new();
         for list in lists {
@@ -782,7 +797,7 @@ impl Scene<'_> {
     /// `room` blocks and `bytes` (always one). Also how many of them are in it.
     fn list(&self, threads: &[usize], from: usize, limit: usize, room: usize, bytes: &mut usize, s: &Shown) -> (Vec<Value>, usize) {
         let from_here = &threads[from.min(threads.len())..];
-        let clock = s.done && s.day.is_some();
+        let clock = s.is_one_day();
         let mut channels: Vec<&str> = Vec::new();
         let mut held = 0;
         for i in from_here.iter().take(limit) {
@@ -984,12 +999,21 @@ impl Scene<'_> {
         };
         let count = |a: NaiveDate, b: NaiveDate| finished.iter().filter(|(d, _)| (a..=b).contains(d)).count();
         let (what, from, to) = match (s.day, s.week) {
-            (Some(d), _) => (crate::t!(" {}", "{} ", date_words(d, true)), d, d),
+            (Some(d), _) => {
+                let (a, b) = days_of(d);
+                let (first, last) = (date_words(a, true), date_words(b, true));
+                let what = if a == b { first } else { crate::t!("{first} and {last}", "{first}・{last}") };
+                (crate::t!(" {what}", "{what} "), a, b)
+            }
             (None, Some(w)) => (crate::t!(" {}", "{} ", week_words(w)), w, w + Days::new(6)),
             (None, None) => (crate::t!(" in {}", "{} ", month_name(month)), month, last),
         };
-        out.push(calendar(month_name(month), month, last, s, |d| count(d, d)));
-        out.push(context(crate::t!("Next to each date: the threads done that day.", "日付の右の数字は、その日に完了したスレッドの件数です。")));
+        out.push(header(month_name(month)));
+        out.extend(calendar(month, last, s, count));
+        out.push(context(crate::t!(
+            "Monday to Friday, then the weekend. Next to each date: the threads done then.",
+            "左から、月・火・水・木・金・土日です。日付の右は、完了したスレッドの件数です。"
+        )));
         let threads: Vec<usize> = finished.iter().filter(|(d, _)| (from..=to).contains(d)).map(|(_, i)| *i).collect();
         let n = threads.len();
         out.push(header(crate::t!("✅ Done{what}: {n}", "✅ {what}完了 {n}件")));
@@ -1006,37 +1030,33 @@ fn week_words(w: NaiveDate) -> String {
     crate::t!("{a} – {b}", "{a}〜{b}")
 }
 
-/// A table under the month's name, a row for each week: a button with the date and the number finished on
-/// it. Slack makes no column narrower than 120 pixels, so the last days are behind a sideways scroll where
-/// the page is narrower than 840. A day with nothing finished is only its date. The chosen one pressed once
-/// more shows the whole month.
-fn calendar(name: String, month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDate) -> usize) -> Value {
-    let names = crate::t!("Mon Tue Wed Thu Fri Sat Sun", "月 火 水 木 金 土 日");
-    let mut rows: Vec<Vec<Value>> = vec![names.split(' ').map(|d| json!({"type": "raw_text", "text": d})).collect()];
-    for w in monday_of(month).iter_weeks().take_while(|w| *w <= last) {
-        let day = |d: NaiveDate| {
-            let (n, date) = (count(d), d.day());
-            let chosen = s.day == Some(d);
-            // One width for every day without a gap in its words: a space as wide as a digit stands for each
-            // missing one, before the date and after the number, and two narrow ones are at both ends. A day
-            // without a button is as many letters, by which Slack shares out the width among the columns
-            let blank = |n: usize| "\u{2007}".repeat(2usize.saturating_sub(n.to_string().len()));
-            let (edge, before, after) = ("\u{a0}\u{a0}", blank(date as usize), blank(n));
-            if n == 0 && !chosen {
-                let nothing = crate::t!("\u{2007}\u{2007}\u{a0}\u{a0}", "\u{2007}\u{2007}\u{3000}");
-                return json!({"type": "raw_text", "text": crate::t!("{edge}{before}{date}\u{a0}{nothing}{edge}", "{edge}{before}{date}日\u{a0}{nothing}{edge}")});
-            }
-            let value = if chosen { "all".into() } else { format!("d{d}") };
-            let text = crate::t!("{edge}{before}{date} ({n}){after}{edge}", "{edge}{before}{date}日 {n}件{after}{edge}");
-            let mut b = button(text, "pick", value, chosen || s.week == Some(w));
-            let name = date_words(d, true);
-            b["accessibility_label"] = crate::t!("{name}: {n} done", "{name} 完了 {n}件").into();
-            json!({"type": "action_cell", "fallback": {"type": "raw_text", "text": crate::t!("{date} ({n})", "{date}日 {n}件")}, "element": b})
+/// A row of buttons for each week, with the date and the number finished on each. Saturday and Sunday are on
+/// one: Slack hides all but five buttons of a row that has seven, and its table has no column narrower than
+/// 120 pixels. A day with nothing finished says only its date. The chosen one pressed once more shows the
+/// whole month.
+fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDate, NaiveDate) -> usize) -> Vec<Value> {
+    // A space as wide as a digit for each one missing: the buttons under each other are of one width
+    let blank = |n: usize| "\u{2007}".repeat(2usize.saturating_sub(n.to_string().len()));
+    let day = |d: NaiveDate, w: NaiveDate| {
+        let (a, b) = days_of(d);
+        let (n, chosen) = (count(a, b), s.day.is_some_and(|d| days_of(d).0 == a));
+        let two = |d: NaiveDate| blank(d.day() as usize);
+        let dates = match a == b {
+            true => format!("{}{}", two(a), a.day()),
+            false => crate::t!("{}{}{}–{}", "{}{}{}・{}", two(a), two(b), a.day(), b.day()),
         };
-        rows.push(w.iter_days().take(7).map(day).collect());
-    }
-    // Every week on one page: Slack shows five rows unless told
-    json!({"type": "data_table", "caption": name, "page_size": rows.len() - 1, "rows": rows})
+        let number = match n {
+            0 => crate::t!("\u{2007}\u{2007}\u{a0}\u{a0}", "\u{2007}\u{2007}\u{3000}"),
+            _ => crate::t!("({n}){}", "{n}件{}", blank(n)),
+        };
+        let value = if chosen { "all".into() } else { format!("d{a}") };
+        let mut button = button(crate::t!("{dates} {number}", "{dates}日 {number}"), "pick", value, chosen || s.week == Some(w));
+        let name = if a == b { date_words(a, true) } else { crate::t!("{} and {}", "{}と{}", date_words(a, true), date_words(b, true)) };
+        button["accessibility_label"] = crate::t!("{name}: {n} done", "{name} 完了 {n}件").into();
+        button
+    };
+    let weeks = monday_of(month).iter_weeks().take_while(|w| *w <= last);
+    weeks.map(|w| actions(w.iter_days().take(6).map(|d| day(d, w)).collect())).collect()
 }
 
 // ── opening and pressing ────────────────────────────────────────────────────
@@ -1046,20 +1066,15 @@ fn check_hint() -> Value {
     context(crate::t!("Claude's work is over. Write `done` in a thread to mark it done.", "Claude の作業は終わっています。スレッドに `done` と書くと完了になります。"))
 }
 
-/// Slack refuses the whole page over two buttons of one block with the same `action_id`, and takes a table
-/// with them but does not send on the presses: a repeated one gets a number, which a press leaves out
-/// again ([`pressed`]).
+/// Slack refuses the whole page over two buttons of one block with the same `action_id`: a repeated one gets
+/// a number, which a press leaves out again ([`pressed`]).
 fn tell_apart(block: &mut Value) {
     if block["type"] == "layout" {
         return side_blocks(block).for_each(tell_apart);
     }
-    let (cells, elements) = match block["type"].as_str() {
-        Some("data_table") => (block["rows"].as_array_mut(), None),
-        _ => (None, block.get_mut("elements").and_then(|e| e.as_array_mut())),
-    };
-    let cells = cells.into_iter().flatten().filter_map(|row| row.as_array_mut()).flatten().filter_map(|c| c.get_mut("element"));
+    let elements = block.get_mut("elements").and_then(|e| e.as_array_mut());
     let mut seen: HashMap<String, usize> = HashMap::new();
-    for b in cells.chain(elements.into_iter().flatten()) {
+    for b in elements.into_iter().flatten() {
         let Some(id) = b["action_id"].as_str().map(String::from) else { continue };
         let n = seen.entry(id.clone()).or_default();
         *n += 1;
@@ -1089,7 +1104,7 @@ fn name_afresh(view: &mut Value, page: u64) {
     let now = now_ms();
     let mut i = 0;
     let mut name = |b: &mut Value| {
-        if b["type"] == "actions" || b["type"] == "data_table" {
+        if b["type"] == "actions" {
             b["block_id"] = format!("{now}-{page}-{i}").into();
             i += 1;
         }

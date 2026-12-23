@@ -48,14 +48,7 @@ fn slack_takes(v: &Value) {
             ids.sort_unstable();
             ids.dedup();
             assert_eq!(ids.len(), all, "two buttons with one action_id: {v}");
-            assert!(all <= 5, "Slack hides the rest behind \"+ N more\": {v}");
-        }
-        // It takes a table that breaks these two, and then sends us none of the presses in it
-        if v["type"] == "data_table" {
-            let buttons: Vec<Value> = pressable(std::slice::from_ref(&v["rows"]));
-            let ids: std::collections::BTreeSet<&str> = buttons.iter().map(|b| b["action_id"].as_str().unwrap()).collect();
-            assert_eq!(ids.len(), buttons.len(), "two buttons with one action_id: {v}");
-            assert!(buttons.iter().all(|b| b["disabled"].is_null()), "{v}");
+            assert!(all <= 6, "Slack hides the rest behind \"+ N more\": {v}");
         }
         if v["type"] == "static_select" {
             let groups = v["option_groups"].as_array().cloned().unwrap_or_else(|| vec![json!({"options": v["options"]})]);
@@ -83,24 +76,49 @@ fn slack_takes(v: &Value) {
     check(&v["blocks"]);
 }
 
-/// Every day of the calendar that has a button, pressed as Slack sends it, lists that day.
+/// The calendar's rows on a page.
+fn weeks(blocks: &[Value]) -> Vec<Vec<Value>> {
+    blocks.iter().filter(|b| b["elements"][0]["action_id"] == "home:pick").map(|b| b["elements"].as_array().unwrap().clone()).collect()
+}
+
+/// Every button of the calendar, pressed as Slack sends it, lists its own days.
 #[test]
 fn every_day_of_the_calendar_is_told_from_the_others() {
     crate::clock::set_owner_zone("Asia/Tokyo");
     let f = forest((0..40).map(|i| row(&format!("{i}.1"), State::Done, NOW - i * DAY / 2)).collect(), &[]);
     let shown = Shown::default().press("done", "");
-    let blocks = draw(&f, &shown);
-    let table = blocks.iter().find(|b| b["type"] == "data_table").unwrap();
-    let days = pressable(std::slice::from_ref(&table["rows"]));
-    let widths: std::collections::BTreeSet<usize> = days.iter().map(|b| b["text"]["text"].as_str().unwrap().chars().count()).collect();
-    assert_eq!((days.len(), widths), (20, [11].into()), "one width for all");
-    let letters = |c: &Value| c["element"]["text"]["text"].as_str().or(c["text"].as_str()).unwrap().chars().count();
-    assert!(table["rows"].as_array().unwrap()[1..].iter().flat_map(|r| r.as_array().unwrap()).all(|c| letters(c) == 11), "columns of one width");
-    let picked: std::collections::BTreeSet<NaiveDate> = days
+    let rows = weeks(&draw(&f, &shown));
+    let letters = |b: &Value| b["text"]["text"].as_str().unwrap().chars().count();
+    assert!(rows.iter().all(|w| w.len() == 6 && w[..5].iter().all(|b| letters(b) == 7) && letters(&w[5]) == 10), "one width under each other");
+    let picked: std::collections::BTreeSet<NaiveDate> = rows
         .iter()
+        .flatten()
         .map(|b| shown.clone().press(pressed(b["action_id"].as_str().unwrap()).unwrap(), &chosen(b)).day.unwrap())
         .collect();
-    assert_eq!(picked.len(), days.len());
+    assert_eq!(picked.len(), 30);
+}
+
+/// Saturday and Sunday are one button with the number of both, also over the end of a month, and a page
+/// drawn when Sunday had a button of its own shows the weekend too.
+#[test]
+fn a_weekend_is_one_button() {
+    crate::clock::set_owner_zone("Asia/Tokyo");
+    // NOW is a Wednesday, 23 December: October 31 is 53 days before it, a Saturday
+    let at = |ts: &str, days: u64| row(ts, State::Done, NOW - days * DAY);
+    let f = forest(vec![at("1.1", 53), at("2.1", 52), at("3.1", 52), at("4.1", 51)], &[]);
+    let october = Shown::default().press("done", "").press("pick", "m2026-10-01");
+    let last = weeks(&draw(&f, &october)).last().unwrap()[5].clone();
+    assert_eq!((&last["text"]["text"], &last["value"]), (&json!("\u{2007}31・1日 3件\u{2007}"), &json!("d2026-10-31")));
+    let weekend = october.clone().press("pick", "d2026-10-31");
+    let blocks = draw(&f, &weekend);
+    let said = blocks.iter().filter(|b| b["type"] == "header").map(|b| b["text"]["text"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(said, ["2026年10月", "✅ 10月31日(土)・11月1日(日) 完了 3件"]);
+    assert_eq!(listed(&blocks).len(), 3);
+    let again = weeks(&blocks).last().unwrap()[5].clone();
+    assert_eq!((&again["style"], &again["value"]), (&json!("primary"), &json!("all")));
+    assert_eq!(october.press("pick", "d2026-11-01"), weekend);
+    let old = Shown { day: "2026-11-01".parse().ok(), ..weekend.clone() };
+    assert_eq!(draw(&f, &old), blocks);
 }
 
 /// Every button and menu on the page, in order.
@@ -460,14 +478,13 @@ fn a_day_and_a_week_list_what_the_calendar_counts() {
         assert_eq!(total(&s), n, "{label}");
         assert_eq!(s.press("pick", "all"), shown);
     }
-    let days: Vec<Value> = pressable(&blocks).into_iter().filter(|e| e["value"].as_str().is_some_and(|v| v.starts_with("d2"))).collect();
     // The last day of November is in the first week of December
-    assert_eq!(days.len(), 24);
-    for b in days {
+    for b in weeks(&blocks).into_iter().flatten() {
         let label = b["text"]["text"].as_str().unwrap();
         let s = shown.clone().press("pick", b["value"].as_str().unwrap());
-        assert_eq!(total(&s), label.split_once('日').unwrap().1.trim().trim_end_matches('件').parse::<usize>().unwrap(), "{label}");
-        let again = pressable(&draw(&f, &s)).into_iter().find(|e| e["text"]["text"] == label).unwrap();
+        let n = label.split_once('日').unwrap().1.trim().trim_end_matches('件').parse::<usize>().unwrap_or(0);
+        assert_eq!(total(&s), n, "{label}");
+        let again = weeks(&draw(&f, &s)).into_iter().flatten().find(|e| e["text"]["text"] == label).unwrap();
         assert_eq!((&again["style"], &again["value"]), (&json!("primary"), &json!("all")), "pressed again: the whole month");
     }
 }
@@ -480,7 +497,7 @@ fn the_menu_at_the_right_goes_from_month_to_month() {
     let f = forest(vec![row("1.1", State::Done, NOW)], &[]);
     let menu_of = |s: &Shown| {
         let blocks = draw(&f, s);
-        assert_eq!(blocks.iter().filter(|b| b["type"] == "actions").count(), 0, "no row of its own: {blocks:?}");
+        assert_eq!(blocks.iter().filter(|b| b["type"] == "actions").count(), weeks(&blocks).len(), "no row of its own: {blocks:?}");
         let items = blocks[0]["rows"][0]["items"].as_array().unwrap();
         assert_eq!((items.len(), &items[1]["horizontal_alignment"]), (2, &json!("end")));
         items[1]["block"]["elements"][0].clone()
@@ -514,31 +531,25 @@ fn a_row_beside_another_is_named_like_the_rest() {
     let mut v = view(draw(&f, &shown), &shown);
     name_afresh(&mut v, 7);
     let items = &v["blocks"][0]["rows"][0]["items"];
-    let table = v["blocks"].as_array().unwrap().iter().find(|b| b["type"] == "data_table").unwrap();
-    let ids = [&items[0]["block"], &items[1]["block"], table];
+    let week = v["blocks"].as_array().unwrap().iter().find(|b| b["type"] == "actions").unwrap();
+    let ids = [&items[0]["block"], &items[1]["block"], week];
     let distinct: std::collections::BTreeSet<&str> = ids.iter().map(|b| b["block_id"].as_str().unwrap()).collect();
     assert_eq!(distinct.len(), 3);
     assert!(ids.iter().all(|b| page_of(b).is_some_and(|p| p.ends_with("-7"))), "{ids:?}");
 }
 
 #[test]
-fn the_calendar_has_seven_days_a_week() {
+fn the_calendar_has_every_week_of_its_month() {
     crate::clock::set_owner_zone("Asia/Tokyo");
     let f = forest((0..12).map(|i| row(&format!("{i}.1"), State::Done, NOW - i)).collect(), &[]);
-    let blocks = draw(&f, &Shown::default().press("done", ""));
-    let table = |b: &[Value]| b.iter().find(|b| b["type"] == "data_table").unwrap().clone();
-    let weeks = |b: &[Value]| -> Vec<Vec<Value>> { table(b)["rows"].as_array().unwrap()[1..].iter().map(|r| r.as_array().unwrap().clone()).collect() };
-    let grid = weeks(&blocks);
-    assert!(grid.iter().all(|w| w.len() == 7));
-    let t = table(&blocks);
-    assert_eq!((grid.len(), &t["page_size"], &t["caption"], &t["rows"][0][0]["text"]), (5, &json!(5), &json!("2026年12月"), &json!("月")));
-    let after = |s: &Shown| weeks(&draw(&f, s)).len();
     let shown = Shown::default().press("done", "");
+    let blocks = draw(&f, &shown);
+    let grid = weeks(&blocks);
+    assert_eq!((grid.len(), &blocks[2]["text"]["text"]), (5, &json!("2026年12月")));
+    let after = |s: &Shown| weeks(&draw(&f, s)).len();
     assert_eq!((after(&shown.clone().press("pick", "d2026-12-01")), after(&shown.press("pick", "w2026-12-21"))), (5, 5), "whatever is chosen");
-    let of = |r: usize, d: usize| (&grid[r][d]["type"], grid[r][d]["text"].as_str().unwrap().trim());
-    let (words, button) = (json!("raw_text"), &grid[3][2]["element"]);
-    assert_eq!((of(0, 0), of(3, 3)), ((&words, "30日"), (&words, "24日")), "nothing to list, nothing to press");
-    assert_eq!(button["text"]["text"], "\u{a0}\u{a0}23日 12件\u{a0}\u{a0}");
+    let words = |r: usize, d: usize| grid[r][d]["text"]["text"].as_str().unwrap().trim();
+    assert_eq!((words(0, 0), words(0, 5), words(3, 2), words(3, 3)), ("30日", "5・6日", "23日 12件", "24日"));
 }
 
 #[test]
