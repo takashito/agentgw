@@ -138,11 +138,12 @@ impl Marks {
 const DONE_KNOWN_FROM_MS: u64 = 1_794_985_893_000;
 
 /// Raised when the logs are read for something new, so they are read once more.
-const BACKFILL: u32 = 2;
+const BACKFILL: u32 = 3;
 
-/// Read back when older threads were finished, from the log each thread has under `logs/by-thread`.
+/// Read back when older threads were finished, from the log each thread has under `logs/by-thread`,
+/// and which of the others wait for a person, from their conversations.
 /// Once per state directory; slow with many logs, so it is run off the loop.
-pub fn backfill(dir: &crate::state_dir::StateDir, book: &crate::bridge::activity::ActivityRef) {
+pub fn backfill(dir: &crate::state_dir::StateDir, agent: &crate::agent::AgentRef, book: &crate::bridge::activity::ActivityRef) {
     if book.lock().map(|b| b.marks.logs_read >= BACKFILL).unwrap_or(true) {
         return;
     }
@@ -164,11 +165,87 @@ pub fn backfill(dir: &crate::state_dir::StateDir, book: &crate::bridge::activity
         }
         found.insert(k, m);
     }
+    let mut waiting = 0;
+    for (ts, e) in &threads.entries {
+        let (Some(sid), Some(ch)) = (&e.agent_id, &e.channel_id) else { continue };
+        let key = ThreadKey::new(ch, ts);
+        // Ended, or known from its own replies already
+        if found.contains_key(&key.to_string()) || crate::chat::is_quiet(ch) || book.lock().is_ok_and(|b| b.marks.get(&key) != Mark::default()) {
+            continue;
+        }
+        // A conversation copied to another account goes on in a record of its own
+        let records: Vec<String> = [Some(sid), e.claude_session.as_ref()].into_iter().flatten().filter_map(|s| agent.read_session(s)).collect();
+        if let Some(t) = asked_in(&records, &key, e.asked_from.is_some()) {
+            found.insert(key.to_string(), Mark { asked: Some(t), ..Default::default() });
+            waiting += 1;
+        }
+    }
     let (n, back) = (found.len(), kept.len());
     if let Ok(mut b) = book.lock() {
         b.marks.fill(found, kept);
     }
-    crate::log::LogCtx::default().info("bridge", &format!("read back how {n} older thread(s) ended from their logs; {back} no longer on record are kept, {lost} asked for by a thread unknown now are left out"));
+    crate::log::LogCtx::default().info("bridge", &format!("read back how {n} older thread(s) stand; {back} no longer on record are kept, {lost} asked for by a thread unknown now are left out; {waiting} wait for a person"));
+}
+
+/// When a thread was last asked something nobody has answered, from the records of its conversation.
+fn asked_in(records: &[String], key: &ThreadKey, opened_by_agent: bool) -> Option<u64> {
+    let (channel, thread) = key.split();
+    let mut rows: Vec<(u64, serde_json::Value)> = records
+        .iter()
+        .flat_map(|r| r.lines())
+        // The records are long, and nearly all of it is neither
+        .filter(|l| l.contains("mcp__agentgw__reply") || l.contains("<channel source="))
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| Some((crate::clock::WallClock::parse_iso8601_ms(v["timestamp"].as_str()?)?, v)))
+        .collect();
+    rows.sort_by_key(|(t, _)| *t);
+    let mut asked = None;
+    for (t, v) in rows {
+        let content = &v["message"]["content"];
+        match v["type"].as_str() {
+            Some("assistant") => {
+                for c in content.as_array().into_iter().flatten().filter(|c| c["type"] == "tool_use" && c["name"] == "mcp__agentgw__reply") {
+                    let input = &c["input"];
+                    let here = input["channel_id"].as_str().is_none_or(|c| c == channel) && input["thread_ts"].as_str() == thread.as_deref();
+                    let yes = |k: &str| input[k].as_bool().unwrap_or(input[k] == "true");
+                    let kind = input["kind"].as_str().unwrap_or_default();
+                    if here && reply_waits(input["text"].as_str().unwrap_or_default(), kind, yes("needs_human") || yes("owner_todo"), opened_by_agent) {
+                        asked = Some(t);
+                    }
+                }
+            }
+            // Given between turns, or while one was running
+            Some("user") if answers(&words_of(content), opened_by_agent) => asked = None,
+            Some("attachment") if v["attachment"]["type"] == "queued_command" && answers(&words_of(&v["attachment"]["prompt"]), opened_by_agent) => asked = None,
+            _ => {}
+        }
+    }
+    asked
+}
+
+fn words_of(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => s.clone(),
+        v => v.as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n"),
+    }
+}
+
+/// Whether what was handed to the agent holds a message that settles its question: a person's, or in
+/// a thread an agent opened, that agent's.
+fn answers(text: &str, opened_by_agent: bool) -> bool {
+    text.lines().filter(|l| l.trim_start().starts_with("<channel source=")).any(|l| opened_by_agent || !l.contains(" from_channel="))
+}
+
+/// Whether a reply leaves its thread waiting for a person. `marked`: for a person, or for their To-do
+/// list. In a thread another agent opened, a question goes to that agent: only a marked reply counts.
+pub fn reply_waits(text: &str, kind: &str, marked: bool, opened_by_agent: bool) -> bool {
+    marked
+        || !opened_by_agent
+            && match kind {
+                "question" => true,
+                "progress" => false,
+                _ => asks_person(text),
+            }
 }
 
 /// Whether the thread was opened by a request from another channel's agent: its first message is then
@@ -229,16 +306,6 @@ pub fn asks_person(text: &str) -> bool {
     })
 }
 
-/// Whether all a reply asks of the person is to look at finished work.
-pub fn only_to_check(text: &str) -> bool {
-    const LOOK: [&str; 4] = ["確認してください", "ご確認ください", "見てください", "ご覧ください"];
-    const LOOK_EN: [&str; 4] = ["please check", "please review", "please take a look", "ready for your check"];
-    let looks: usize = LOOK.iter().map(|w| text.matches(w).count()).sum();
-    let lower = text.to_lowercase();
-    let english = LOOK_EN.iter().any(|w| lower.contains(w));
-    (looks > 0 || english) && looks == text.matches("ください").count() && !asks_person(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,16 +329,6 @@ mod tests {
             "",
         ] {
             assert!(!asks_person(t), "{t}");
-        }
-    }
-
-    #[test]
-    fn a_check_of_finished_work_is_told_from_a_request() {
-        for t in ["レポートができました。見てください。", "直しました。ご確認ください。", "The page is up. Please take a look."] {
-            assert!(only_to_check(t), "{t}");
-        }
-        for t in ["設定の Save を押してください。", "できました。見てください。次に Save を押してください。", "見てください。\nこれでよいですか?", "Please sign in."] {
-            assert!(!only_to_check(t), "{t}");
         }
     }
 
@@ -311,6 +368,41 @@ mod tests {
         assert!(ended("2026-12-10").ended.is_some());
     }
 
+    /// Threads that were asked something before this was kept: their conversations still say so.
+    #[test]
+    fn a_conversation_says_whether_its_person_was_asked_and_answered() {
+        let key = ThreadKey::new("C1", "1.5");
+        let reply = |sec: u32, input: serde_json::Value| {
+            let mut input = input;
+            input["channel_id"] = "C1".into();
+            input["thread_ts"] = "1.5".into();
+            serde_json::json!({"type": "assistant", "timestamp": format!("2026-12-01T00:00:{sec:02}.000Z"),
+                "message": {"content": [{"type": "tool_use", "name": "mcp__agentgw__reply", "input": input}]}}).to_string()
+        };
+        let told = |sec: u32, kind: &str, more: &str| {
+            let text = format!("intro\n<channel source=\"plugin:agentgw:agentgw\" channel_id=\"C1\"{more}>\nhi\n</channel>");
+            let at = format!("2026-12-01T00:00:{sec:02}.000Z");
+            match kind {
+                "user" => serde_json::json!({"type": "user", "timestamp": at, "message": {"content": text}}),
+                _ => serde_json::json!({"type": "attachment", "timestamp": at, "attachment": {"type": "queued_command", "prompt": text}}),
+            }
+            .to_string()
+        };
+        let at = |lines: &[String], by_agent: bool| asked_in(&[lines.join("\n")], &key, by_agent).map(|t| (t - 1_796_083_200_000) / 1000);
+        let please = reply(2, serde_json::json!({"text": "Please send the mail.", "owner_todo": true}));
+        let from_agent = " from_channel=\"C2\"";
+        assert_eq!(at(&[told(1, "user", ""), please.clone()], false), Some(2));
+        assert_eq!(at(&[please.clone(), told(3, "user", from_agent), reply(4, serde_json::json!({"text": "Noted."}))], false), Some(2), "another channel's answer is not the person's");
+        assert_eq!(at(&[please.clone(), told(3, "user", "")], false), None);
+        assert_eq!(at(&[please.clone(), told(3, "attachment", "")], false), None, "written while it was working");
+        assert_eq!(at(&[told(3, "user", ""), please.clone()], false), None, "in the order of time, whatever the order in the files");
+        assert_eq!(at(&[reply(2, serde_json::json!({"text": "Shall I go on?"}))], false), Some(2));
+        assert_eq!(at(&[reply(2, serde_json::json!({"text": "Shall I go on?"}))], true), None, "asked of the agent that opened the thread");
+        assert_eq!(at(&[please.clone(), told(3, "user", from_agent)], true), None, "that agent brings the answer");
+        let elsewhere = please.replace("1.5", "7.7");
+        assert_eq!(at(&[elsewhere], false), None, "a post in another thread");
+    }
+
     /// Claude Code deletes old conversations, and the thread's record goes with it. The day it was
     /// finished stays, with its name.
     #[test]
@@ -346,7 +438,8 @@ mod tests {
         let book = crate::bridge::activity::ActivityRef::default();
         book.lock().unwrap().marks = Marks::load(&dir);
         book.lock().unwrap().marks.ended(&ThreadKey::new("C1", "2.5"), true, 7);
-        backfill(&dir, &book);
+        let agent: crate::agent::AgentRef = std::sync::Arc::new(crate::agent::fake::FakeAgent::default());
+        backfill(&dir, &agent, &book);
         let again = Marks::load(&dir);
         assert_eq!(again.logs_read, BACKFILL);
         assert_eq!(again.get(&ThreadKey::new("C1", "1.5")).done, Some(1_796_083_200_000));

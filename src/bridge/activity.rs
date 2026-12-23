@@ -319,6 +319,8 @@ impl ActivityBook {
                 let state = if r.permission.is_some() { State::Permission } else { State::Choice };
                 return (state, Some(r.last_activity_ms));
             }
+            // Nothing but the person's words ends this wait: not another thread's answer, nor the turn it starts
+            _ if mark.asked.is_some() && mark.ended.is_none() => return (State::Question, mark.asked),
             _ if dialog && alive => return (State::Choice, row.map(|r| r.last_activity_ms)),
             Some(r) if (r.in_turn || !r.running.is_empty()) && !r.session_ended => {
                 return if alive && !r.lost { (State::Working, started(r)) } else { (State::Failed, Some(r.last_activity_ms.min(now))) };
@@ -327,9 +329,6 @@ impl ActivityBook {
         }
         if let Some(t) = mark.ended {
             return (State::Ended, Some(t));
-        }
-        if let Some(t) = mark.asked {
-            return (State::Question, Some(t));
         }
         match row {
             Some(r) if r.turn_failed.is_some() || r.lost => (State::Failed, r.turn_ended_ms.or(Some(r.last_activity_ms))),

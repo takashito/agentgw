@@ -801,8 +801,8 @@ impl Bridge {
         t.lap("restore_pending");
         #[cfg(not(test))]
         {
-            let (dir, book) = (self.deps.dir.clone(), self.activity.clone());
-            tokio::task::spawn_blocking(move || marks::backfill(&dir, &book));
+            let (dir, agent, book) = (self.deps.dir.clone(), self.deps.agent.clone(), self.activity.clone());
+            tokio::task::spawn_blocking(move || marks::backfill(&dir, &agent, &book));
         }
         // Re-deliver requests that never got handed over (start an agent to hand them to if there is none)
         self.resume_pending_from_disk().await;
@@ -6840,6 +6840,17 @@ mod tests {
         b.activity.lock().unwrap().turn_end(&key, 0);
         let standing = |b: &Bridge| b.activity.lock().unwrap().standing(&key, true, false, 0).0;
         assert_eq!(standing(&b), crate::bridge::gateway::home::State::Question);
+
+        // Another thread's answer sets it to work, and is not what it waits for
+        let mut other = agent_msg(ROOT, "1782000000.000650", "done here", crate::chat::DeliveryKind::Reply);
+        other.channel = "C1".into();
+        b.on_inbound(&other).await;
+        b.activity.lock().unwrap().turn_start(&key, 0);
+        settle().await;
+        assert_eq!(standing(&b), crate::bridge::gateway::home::State::Question, "still the person's to answer");
+        b.on_disposition(say("受け取りました。", "progress")).await;
+        settle().await;
+        assert_eq!(last(&slack), format!("status C1 {ROOT} waiting"));
 
         let mut yes = channel_msg("1782000000.000700", "U_OWNER", "<@B0> yes");
         yes.thread_ts = Some(ROOT.into());

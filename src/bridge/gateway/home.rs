@@ -165,7 +165,7 @@ impl Why {
         match self {
             Why::Permission => crate::t!("needs a permission", "許可待ち"),
             Why::Choice => crate::t!("needs a choice", "選択待ち"),
-            Why::Question => crate::t!("asked a question", "質問に返事待ち"),
+            Why::Question => crate::t!("waiting for your reply", "返事待ち"),
             Why::Failed => crate::t!("stopped by a failure", "失敗して停止"),
             Why::Ended => crate::t!("ended with exit", "途中で終了"),
             Why::Over => crate::t!("work finished", "作業は終了"),

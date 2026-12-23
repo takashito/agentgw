@@ -4018,9 +4018,15 @@ impl Bridge {
         // An answer came = the turn is over. The reason goes; anything else still holding the
         // thread (a command running beside it) keeps it busy on its own.
         self.stall.remove(&key);
-        if !posted_in_asker && self.asks_the_person(&root, &d) {
-            self.note_activity(|b, now| b.marks.asked(&key, now));
-            self.presence_add(&key, Reason::Question);
+        // Where the person reads it: an answer written into the asking thread waits for them there
+        let read_in = match (&posted_thread, posted_in_asker) {
+            (Some(t), true) => ThreadKey::new(&posted_channel, t),
+            _ => key.clone(),
+        };
+        let read_root = read_in.split().1.unwrap_or_default();
+        if self.threads.get(&read_root).is_some_and(|e| e.agent_id.is_some()) && self.asks_the_person(&read_root, &d, posted_in_asker) {
+            self.note_activity(|b, now| b.marks.asked(&read_in, now));
+            self.presence_add(&read_in, Reason::Question);
         }
         self.presence_remove(&key, &Reason::Turn);
         // An answer to a request from another channel's agent goes back to it
@@ -4071,22 +4077,11 @@ impl Bridge {
 
     /// Whether this reply leaves the thread waiting for a person's words. In a thread another agent
     /// opened, a question goes to that agent: only a reply marked for a person waits for one.
-    fn asks_the_person(&self, root: &str, d: &Disposition) -> bool {
+    fn asks_the_person(&self, root: &str, d: &Disposition, by_asked: bool) -> bool {
         let Some(b) = d.body.as_ref().filter(|b| d.kind == "reply" && !b.ts.is_empty()) else { return false };
-        if b.needs_human {
-            return true;
-        }
-        // Finished work to look at goes on the person's list too, and holds nothing up
-        if b.owner_todo {
-            return b.kind == "question" || !crate::bridge::marks::only_to_check(&b.text);
-        }
-        let asked_by_agent = self.threads.get(root).is_some_and(|e| e.asked_from.is_some());
-        !asked_by_agent
-            && match b.kind.as_str() {
-                "question" => true,
-                "progress" => false,
-                _ => crate::bridge::marks::asks_person(&b.text),
-            }
+        // A question an asked agent writes to the one that asked is that agent's to answer, too
+        let opened_by_agent = by_asked || self.threads.get(root).is_some_and(|e| e.asked_from.is_some());
+        crate::bridge::marks::reply_waits(&b.text, &b.kind, b.needs_human || b.owner_todo, opened_by_agent)
     }
 
     /// Takes a progress message down, off the loop (a failure only costs a stray message).

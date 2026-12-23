@@ -349,7 +349,7 @@ fn draw_a_real_home() {
     crate::clock::set_owner_zone("Asia/Tokyo");
     let book: crate::bridge::activity::ActivityRef = Arc::new(std::sync::Mutex::new(crate::bridge::activity::ActivityBook::load(&dir)));
     let t = std::time::Instant::now();
-    crate::bridge::marks::backfill(&dir, &book);
+    crate::bridge::marks::backfill(&dir, &(Arc::new(crate::agent::claude::Claude::new(crate::agent::tmux::Tmux::real())) as crate::agent::AgentRef), &book);
     println!("logs read in {:?}", t.elapsed());
     let now = now_ms();
     let t = std::time::Instant::now();
@@ -359,6 +359,10 @@ fn draw_a_real_home() {
     println!("{} threads, {} at the top, in {:?}", f.nodes.len(), f.roots.len(), t.elapsed());
     for g in Group::ALL {
         println!("{g:?}: {}", f.roots.iter().filter(|i| f.nodes[**i].group == g).count());
+    }
+    for i in f.roots.iter().filter(|i| f.nodes[**i].group == Group::Owner) {
+        let n = &f.nodes[*i];
+        println!("OWNER {} {} {} | {} | {}", n.row.channel, n.row.ts, time_words(n.row.since, now), n.why.text(), plain_title(&n.row.title));
     }
     let site = std::env::var("HOME_SITE").unwrap_or_else(|_| "https://w.slack.com".into());
     let scene = Scene { forest: &f, site: &site, now, read_at: now, silent: &[] };
