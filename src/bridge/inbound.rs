@@ -1660,7 +1660,8 @@ impl Bridge {
         // Slack still shows these as waiting for the person: only remembered, nothing is sent
         let asking = self.activity.lock().map(|b| b.marks.asking()).unwrap_or_default();
         if let Ok(mut book) = self.presence.lock() {
-            for key in asking {
+            let opened_by_agent = |k: &ThreadKey| k.split().1.and_then(|ts| self.threads.get(&ts)).is_some_and(|e| e.asked_from.is_some());
+            for key in asking.into_iter().filter(|k| !opened_by_agent(k)) {
                 let _ = book.add(&key, Reason::Question);
             }
         }

@@ -293,6 +293,8 @@ fn own_place(row: &Row, ask: Option<&AskedFrom>, now: u64) -> (Group, Why) {
         _ if closed => (Group::Done, Why::Done),
         State::Permission => (Group::Owner, Why::Permission),
         State::Choice => (Group::Owner, Why::Choice),
+        // Asked of the thread on top, which takes it to the Owner if it must
+        State::Question if ask.is_some() => (Group::Check, Why::AskedBack),
         State::Question => (Group::Owner, Why::Question),
         State::Failed => (Group::Owner, Why::Failed),
         State::Ended => (Group::Check, Why::Ended),

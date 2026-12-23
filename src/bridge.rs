@@ -6863,8 +6863,8 @@ mod tests {
         assert_eq!(last(&slack), format!("status C1 {ROOT} idle"));
     }
 
-    /// In a thread another agent opened, a question is that agent's to answer; only a reply marked
-    /// for a person waits for one.
+    /// In a thread another agent opened, whatever a reply asks is that agent's to answer or to take to
+    /// the person: the person is asked in the thread on top, and only waited for there.
     #[tokio::test]
     async fn a_question_to_the_asking_agent_waits_for_no_person() {
         let (mut b, _up, sid) = asked_thread("asked-back").await;
@@ -6876,7 +6876,7 @@ mod tests {
         let mut d = dispo("reply", &[ROOT], Some("Please sign in."), &sid);
         d.body.as_mut().unwrap().needs_human = true;
         b.on_disposition(d).await;
-        assert!(b.activity.lock().unwrap().marks.get(&key).asked.is_some());
+        assert_eq!(b.activity.lock().unwrap().marks.get(&key).asked, None);
     }
 
     /// **The watch leaves a live question alone.** The hook carries the agent's rows; the screen

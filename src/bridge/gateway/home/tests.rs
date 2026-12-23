@@ -95,6 +95,9 @@ fn a_thread_below_that_needs_the_owner_brings_the_top_one_up() {
     assert_eq!(f.nodes[0].row.since, NOW - 5, "since the question");
     assert_eq!(place(&f, "3.1"), (Group::Done, Why::Done), "what is done stays done");
     assert_eq!(place(&f, "5.1"), (Group::Check, Why::Over), "a failure is told to the thread that asked");
+    // What it asks in words is for the thread on top, which asks the Owner itself
+    let f = forest(vec![row("1.1", State::Idle, NOW), row("2.1", State::Question, NOW)], &[("2.1", ask("1.1", true, false, None))]);
+    assert_eq!((place(&f, "1.1"), place(&f, "2.1")), ((Group::Check, Why::Over), (Group::Check, Why::AskedBack)));
 }
 
 #[test]

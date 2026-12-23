@@ -4075,13 +4075,14 @@ impl Bridge {
         }
     }
 
-    /// Whether this reply leaves the thread waiting for a person's words. In a thread another agent
-    /// opened, a question goes to that agent: only a reply marked for a person waits for one.
+    /// Whether this reply leaves the thread it is read in waiting for a person's words. `by_asked`: an
+    /// agent asked from that thread wrote it there.
     fn asks_the_person(&self, root: &str, d: &Disposition, by_asked: bool) -> bool {
         let Some(b) = d.body.as_ref().filter(|b| d.kind == "reply" && !b.ts.is_empty()) else { return false };
-        // A question an asked agent writes to the one that asked is that agent's to answer, too
-        let opened_by_agent = by_asked || self.threads.get(root).is_some_and(|e| e.asked_from.is_some());
-        crate::bridge::marks::reply_waits(&b.text, &b.kind, b.needs_human || b.owner_todo, opened_by_agent)
+        let opened_by_agent = self.threads.get(root).is_some_and(|e| e.asked_from.is_some());
+        let marked = b.needs_human || b.owner_todo;
+        // What an asked agent writes into the asking thread is for that agent, unless marked for the person
+        (marked || !by_asked) && crate::bridge::marks::reply_waits(&b.text, &b.kind, marked, opened_by_agent)
     }
 
     /// Takes a progress message down, off the loop (a failure only costs a stray message).
