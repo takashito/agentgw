@@ -299,20 +299,32 @@ fn a_long_title_is_cut_to_what_slack_takes() {
     assert_eq!(o["description"]["text"], "許可待ち");
 }
 
-/// The page says what is checked, so what a press leaves is read from the boxes themselves.
-#[test]
-fn the_boxes_on_the_screen_are_what_is_open() {
+/// Two boxes pressed in a row may both come from the page as it was before the first.
+#[tokio::test]
+async fn a_second_press_on_the_same_page_goes_on_from_the_first() {
+    let (f, api) = fleet("twice");
     let group = |id: &str, all: &[&str]| json!({"type": "actions", "block_id": id, "elements": [{"type": "checkboxes", "action_id": "home:open", "options": all.iter().map(|v| json!({"value": v})).collect::<Vec<_>>()}]});
-    let picked = |on: &[&str]| json!(on.iter().map(|v| json!({"value": v})).collect::<Vec<_>>());
-    let view = |second: &[&str]| json!({"blocks": [group("a", &["1", "2"]), group("b", &["3"])], "state": {"values": {"b": {"home:open": {"selected_options": picked(second)}}}}});
-    let press = |on: &[&str]| json!({"block_id": "a", "action_id": "home:open", "selected_options": picked(on)});
-    let was = Shown { open: vec!["1".into(), "9".into()], ..Default::default() };
-    // 3 was pressed just before, on the same page; 9 is on another one
-    let now = was.clone().with_boxes(&view(&["3"]), &press(&["1", "2"]));
-    assert_eq!(now.open, ["1", "9", "2", "3"]);
-    assert_eq!(now.with_boxes(&view(&[]), &press(&[])).open, ["9"], "pressed again: closed");
-    let refresh = json!({"block_id": "top", "action_id": "home:refresh"});
-    assert_eq!(was.clone().with_boxes(&view(&[]), &refresh).open, ["1", "9"], "nothing is said of a group: as it was");
+    let press = |block: &str, on: &[&str]| json!({"block_id": block, "action_id": "home:open", "selected_options": on.iter().map(|v| json!({"value": v})).collect::<Vec<_>>()});
+    let body = |page: &str| json!({"user": {"id": "U_OWNER"}, "view": {"type": "home", "private_metadata": "{\"open\":[\"1\",\"9\"]}", "blocks": [group(&format!("{page}-1"), &["1", "2"]), group(&format!("{page}-2"), &["3"])]}});
+    let left = || f.home.lock().unwrap().left.clone().unwrap().1.open;
+    f.take_home_press(&press("5-1-1", &["1", "2"]), &body("5-1"));
+    assert_eq!(left(), ["1", "9", "2"]);
+    f.take_home_press(&press("5-1-2", &["3"]), &body("5-1"));
+    assert_eq!(left(), ["1", "9", "2", "3"]);
+    f.take_home_press(&press("5-1-1", &[]), &body("5-1"));
+    assert_eq!(left(), ["9", "3"], "pressed again: closed");
+    f.take_home_press(&press("5-2-2", &["3"]), &body("5-2"));
+    assert_eq!(left(), ["1", "9", "3"], "a page drawn since says itself what is open");
+    // Only what was asked for last is drawn at the end
+    let last = json!({"block_id": "5-2-0", "action_id": "home:done"});
+    f.take_home_press(&last, &body("5-2"));
+    for _ in 0..200 {
+        if homes(&api).last().is_some_and(|h| h.contains("\\\"done\\\":true") || h.contains("\"done\":true")) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("{:?}", homes(&api).last());
 }
 
 #[test]
@@ -447,8 +459,8 @@ fn homes(api: &crate::chat::fake::FakeChat) -> Vec<String> {
 #[tokio::test]
 async fn only_the_owner_sees_threads() {
     let (f, api) = fleet("owner");
-    f.show_home("U_OTHER", Shown::default(), true).await;
-    f.show_home("U_OWNER", Shown::default(), true).await;
+    f.draw_home("U_OTHER", Shown::default(), true, f.next_turn("U_OTHER")).await;
+    f.draw_home("U_OWNER", Shown::default(), true, f.next_turn("U_OWNER")).await;
     let got = homes(&api);
     assert!(got[0].starts_with("home U_OTHER") && !got[0].contains("thread 1.1"), "{}", got[0]);
     assert!(got[1].starts_with("home U_OWNER") && got[1].contains("thread 1.1"), "{}", got[1]);
@@ -471,7 +483,7 @@ async fn a_machine_that_is_away_is_shown_as_it_last_answered() {
     let (tx, mut wire) = tokio::sync::mpsc::unbounded_channel::<String>();
     f.links.register("mac", Conn::new(tx));
     let g = f.clone();
-    let shown = tokio::spawn(async move { g.show_home("U_OWNER", Shown::default(), true).await });
+    let shown = tokio::spawn(async move { g.draw_home("U_OWNER", Shown::default(), true, g.next_turn("U_OWNER")).await });
     let raw = wire.recv().await.unwrap();
     let Some(link::LinkFrame::ReadThreads { req_id }) = link::decode(&raw) else { panic!("{raw}") };
     let activity = json!({"rows": [row("2.1", State::Working, NOW)]});
@@ -479,9 +491,65 @@ async fn a_machine_that_is_away_is_shown_as_it_last_answered() {
     shown.await.unwrap();
     assert!(homes(&api)[0].contains("thread 2.1") && !homes(&api)[0].contains("offline"), "{}", homes(&api)[0]);
     // It does not answer now
-    f.show_home("U_OWNER", Shown::default(), true).await;
+    f.draw_home("U_OWNER", Shown::default(), true, f.next_turn("U_OWNER")).await;
     let last = homes(&api).pop().unwrap();
     assert!(last.contains("thread 2.1") && last.contains("mac is offline"), "{last}");
+}
+
+/// A page the library can read comes through its types: what was pressed must still be all there.
+#[test]
+fn a_press_survives_the_librarys_types() {
+    let f = forest(
+        vec![row("1.1", State::Question, NOW), row("2.1", State::Idle, NOW), row("3.1", State::Idle, NOW - 1), row("4.1", State::Idle, NOW), row("5.1", State::Done, NOW)],
+        &[("2.1", ask("1.1", false, false, None)), ("4.1", ask("3.1", false, false, None))],
+    );
+    let through = |s: &Shown, action: Value, state: Value| -> Shown {
+        let mut v = view(crate::i18n::with(Lang::Ja, || Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[] }.draw(s)), s);
+        name_afresh(&mut v, 1);
+        // Slack sends the page back with a name for every block
+        for (i, b) in v["blocks"].as_array_mut().unwrap().iter_mut().enumerate() {
+            b["block_id"] = if b["block_id"].is_string() { b["block_id"].clone() } else { format!("x{i}").into() };
+        }
+        let find = |id: &str| v["blocks"].as_array().unwrap().iter().find(|b| b.to_string().contains(id)).unwrap()["block_id"].clone();
+        let mut action = action;
+        action["block_id"] = find(action["find"].as_str().unwrap());
+        action["action_ts"] = "1.2".into();
+        let mut values = json!({});
+        for (id, picked) in state.as_object().unwrap() {
+            values[find(id).as_str().unwrap()] = json!({"home:open": {"type": "checkboxes", "selected_options": picked}});
+        }
+        for (k, x) in [("id", json!("V1")), ("team_id", json!("T1")), ("state", json!({"values": values})), ("hash", json!("1.a")), ("callback_id", json!("")),
+            ("previous_view_id", Value::Null), ("root_view_id", json!("V1")), ("app_id", json!("A1")), ("external_id", json!("")), ("bot_id", json!("B1")),
+            ("title", json!({"type": "plain_text", "text": "View Title", "emoji": true})), ("clear_on_close", json!(false)), ("notify_on_close", json!(false)), ("close", Value::Null), ("submit", Value::Null)] {
+            v[k] = x;
+        }
+        let body = json!({"type": "block_actions", "user": {"id": "U1", "username": "u", "name": "u", "team_id": "T1"}, "api_app_id": "A1", "token": "t",
+            "container": {"type": "view", "view_id": "V1"}, "trigger_id": "1.2.a", "team": {"id": "T1", "domain": "d"}, "enterprise": null,
+            "is_enterprise_install": false, "view": v, "actions": [action]});
+        let (action, body) = match serde_json::from_value::<slack_morphism::prelude::SlackInteractionEvent>(body.clone()) {
+            Ok(slack_morphism::prelude::SlackInteractionEvent::BlockActions(ev)) => {
+                (serde_json::to_value(&ev.actions.as_ref().unwrap()[0]).unwrap(), serde_json::to_value(&ev).unwrap())
+            }
+            _ => (body["actions"][0].clone(), body),
+        };
+        let view = &body["view"];
+        let name = pressed(action["action_id"].as_str().unwrap()).unwrap().to_string();
+        Shown::of(view["private_metadata"].as_str().unwrap()).with_boxes(view, &action).press(&name, &chosen(&action))
+    };
+    let picked = |v: &str| json!([{"text": {"type": "mrkdwn", "text": "x", "verbatim": false}, "value": v}]);
+    let press = json!({"type": "checkboxes", "action_id": "home:open", "find": "p11", "selected_options": picked("1.1")});
+    let one = through(&Shown::default(), press.clone(), json!({"p11": picked("1.1"), "p31": []}));
+    assert_eq!(one.open, ["1.1"]);
+    let clear = json!({"type": "checkboxes", "action_id": "home:open", "find": "p11", "selected_options": []});
+    assert_eq!(through(&one, clear, json!({"p11": []})).open, Vec::<String>::new());
+    let refresh = json!({"type": "button", "action_id": "home:refresh", "find": "home:refresh", "text": {"type": "plain_text", "text": "x"}});
+    assert_eq!(through(&one, refresh, json!({"p11": picked("1.1")})), one);
+    crate::clock::set_owner_zone("Asia/Tokyo");
+    let calendar = Shown::default().press("done", "");
+    let day = json!({"type": "button", "action_id": "home:pick:4", "find": "d2026-12-23", "value": "d2026-12-23", "text": {"type": "plain_text", "text": "x"}});
+    assert_eq!(through(&calendar, day, json!({})).day.unwrap().to_string(), "2026-12-23");
+    let week = json!({"type": "static_select", "action_id": "home:pick", "find": "w2026-12-20", "selected_option": {"text": {"type": "plain_text", "text": "x", "emoji": true}, "value": "w2026-12-20"}});
+    assert_eq!(through(&calendar, week, json!({})).week.unwrap().to_string(), "2026-12-20");
 }
 
 /// Draws the pages from a copy of a real state directory (`HOME_COPY`) into `HOME_OUT`, to look at them:

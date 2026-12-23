@@ -102,6 +102,12 @@ pub struct HomeBook {
     /// The machines that did not answer the last reading.
     silent: Vec<String>,
     read_at: u64,
+    /// The page last pressed on, and what that press left it showing.
+    left: Option<(String, Shown)>,
+    /// Person → how many times their page was to be drawn. Only the latest is.
+    turns: HashMap<String, u64>,
+    /// Pages go to Slack one at a time, so that an older one does not land on a newer.
+    gate: Arc<tokio::sync::Mutex<()>>,
     /// `https://<workspace>.slack.com`, once a link told it.
     site: Option<String>,
 }
@@ -400,27 +406,20 @@ impl Shown {
         }
     }
 
-    /// With what the boxes on the screen say, all of them: two pressed in a row may both come from the
-    /// page as it was before the first.
+    /// With the boxes of the pressed group as they are now.
     fn with_boxes(mut self, view: &Value, action: &Value) -> Shown {
         let values = |options: &Value| -> Vec<String> {
             options.as_array().into_iter().flatten().filter_map(|o| Some(o["value"].as_str()?.to_string())).collect()
         };
-        for block in view["blocks"].as_array().into_iter().flatten() {
-            for e in block["elements"].as_array().into_iter().flatten().filter(|e| e["type"] == "checkboxes") {
-                let (Some(b), Some(a)) = (block["block_id"].as_str(), e["action_id"].as_str()) else { continue };
-                let here = action["block_id"] == b && action["action_id"] == a;
-                let picked = if here { &action["selected_options"] } else { &view["state"]["values"][b][a]["selected_options"] };
-                if !picked.is_array() {
-                    continue;
-                }
-                let (offered, picked) = (values(&e["options"]), values(picked));
-                self.open.retain(|t| !offered.contains(t) || picked.contains(t));
-                for t in picked {
-                    if !self.open.contains(&t) {
-                        self.open.push(t);
-                    }
-                }
+        let blocks = view["blocks"].as_array().into_iter().flatten();
+        let Some(group) = blocks.filter(|b| b["block_id"] == action["block_id"]).map(|b| &b["elements"][0]).find(|e| e["type"] == "checkboxes") else {
+            return self;
+        };
+        let (offered, picked) = (values(&group["options"]), values(&action["selected_options"]));
+        self.open.retain(|t| !offered.contains(t) || picked.contains(t));
+        for t in picked {
+            if !self.open.contains(&t) {
+                self.open.push(t);
             }
         }
         let over = self.open.len().saturating_sub(OPEN_MAX);
@@ -1112,6 +1111,11 @@ fn name_afresh(view: &mut Value, page: u64) {
     }
 }
 
+/// Which drawing of the page a press was on, by the name of its block.
+fn page_of(action: &Value) -> Option<&str> {
+    Some(action["block_id"].as_str()?.rsplit_once('-')?.0)
+}
+
 fn view(mut blocks: Vec<Value>, shown: &Shown) -> Value {
     blocks.iter_mut().for_each(tell_apart);
     json!({
@@ -1137,10 +1141,19 @@ impl Fleet {
             return false;
         };
         let view = &body["view"];
-        let shown = Shown::of(view["private_metadata"].as_str().unwrap_or_default()).with_boxes(view, action).press(name, &chosen(action));
         let user = body["user"]["id"].as_str().unwrap_or_default().to_string();
-        let (fleet, afresh) = (self.clone(), name == "refresh");
-        tokio::spawn(async move { fleet.show_home(&user, shown, afresh).await });
+        let shown = {
+            let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
+            // Pressed again before the page was drawn anew: it goes on from the press before
+            let page = page_of(action).map(|p| format!("{user} {p}"));
+            let before = b.left.take().filter(|(p, _)| Some(p) == page.as_ref()).map(|(_, s)| s);
+            let shown = before.unwrap_or_else(|| Shown::of(view["private_metadata"].as_str().unwrap_or_default()));
+            let shown = shown.with_boxes(view, action).press(name, &chosen(action));
+            b.left = page.map(|p| (p, shown.clone()));
+            shown
+        };
+        let (fleet, afresh, turn) = (self.clone(), name == "refresh", self.next_turn(&user));
+        tokio::spawn(async move { fleet.draw_home(&user, shown, afresh, turn).await });
         true
     }
 
@@ -1151,12 +1164,24 @@ impl Fleet {
         }
         let shown = Shown { from: 0, group: None, ..Shown::of(event["view"]["private_metadata"].as_str().unwrap_or_default()) };
         let user = event["user"].as_str().unwrap_or_default().to_string();
-        let fleet = self.clone();
-        tokio::spawn(async move { fleet.show_home(&user, shown, true).await });
+        let (fleet, turn) = (self.clone(), self.next_turn(&user));
+        tokio::spawn(async move { fleet.draw_home(&user, shown, true, turn).await });
     }
 
-    async fn show_home(&self, user: &str, shown: Shown, afresh: bool) {
+    fn next_turn(&self, user: &str) -> u64 {
+        let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = b.turns.entry(user.to_string()).or_default();
+        *turn += 1;
+        *turn
+    }
+
+    async fn draw_home(&self, user: &str, shown: Shown, afresh: bool, turn: u64) {
         if user.is_empty() {
+            return;
+        }
+        let gate = self.home.lock().unwrap_or_else(|e| e.into_inner()).gate.clone();
+        let _one = gate.lock().await;
+        if self.home.lock().unwrap_or_else(|e| e.into_inner()).turns.get(user) != Some(&turn) {
             return;
         }
         let lang = crate::bridge::thread_lang::usual();
