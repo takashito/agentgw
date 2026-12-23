@@ -801,8 +801,8 @@ impl Bridge {
         t.lap("restore_pending");
         #[cfg(not(test))]
         {
-            let (logs, book) = (self.deps.dir.join("logs"), self.activity.clone());
-            tokio::task::spawn_blocking(move || marks::backfill(&logs, &book));
+            let (dir, book) = (self.deps.dir.clone(), self.activity.clone());
+            tokio::task::spawn_blocking(move || marks::backfill(&dir, &book));
         }
         // Re-deliver requests that never got handed over (start an agent to hand them to if there is none)
         self.resume_pending_from_disk().await;
@@ -2589,7 +2589,7 @@ pub(crate) fn threads_here(
         a.windows_known().then_some(names)
     });
     let Ok(book) = activity.lock() else { return serde_json::json!({"rows": []}) };
-    let rows: Vec<crate::bridge::gateway::home::Row> = threads
+    let mut rows: Vec<crate::bridge::gateway::home::Row> = threads
         .entries
         .iter()
         // A row that is only the gateway's note of who has the thread carries no agent of ours
@@ -2608,10 +2608,17 @@ pub(crate) fn threads_here(
                 title: e.title.clone().or_else(|| e.topic.clone()).or_else(|| e.last_text.clone()).unwrap_or_default(),
                 last_ts: e.last_ts.clone(),
                 state,
+                asked_by: e.asked_from.as_ref().map(|a| (a.channel.clone(), a.thread_ts.clone())),
                 since: since.unwrap_or_else(|| crate::bridge::gateway::board::ts_ms(e.last_ts.as_deref().unwrap_or(ts))),
             })
         })
         .collect();
+    for (key, kept) in book.marks.kept() {
+        let (channel, ts) = key.split();
+        let Some(ts) = ts.filter(|ts| !threads.entries.contains_key(ts)) else { continue };
+        let (state, Some(since)) = book.standing(&key, false, false, now) else { continue };
+        rows.push(crate::bridge::gateway::home::Row { channel, ts, title: kept.title.clone(), last_ts: None, state, asked_by: kept.asked_by.clone(), since });
+    }
     serde_json::json!({"rows": rows})
 }
 

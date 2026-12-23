@@ -3468,6 +3468,30 @@ fn posts_after(mut posts: Vec<serde_json::Value>, channel: &str, since: f64) -> 
 
 #[cfg(test)]
 mod tests {
+    /// What reaches us raw when the Home holds a block the library cannot read.
+    #[test]
+    fn the_homes_events_are_read_from_a_raw_frame() {
+        let names = |v: serde_json::Value| -> Vec<String> {
+            super::home_events_of(&v.to_string())
+                .into_iter()
+                .map(|e| match e {
+                    crate::chat::slack::FleetEvent::Event { name, event } => format!("{name} {} {}", event["user"], event["tab"]),
+                    crate::chat::slack::FleetEvent::Action { action, body } => format!("{} {} {}", action["action_id"], action["selected_date"], body["user"]["id"]),
+                    _ => "other".into(),
+                })
+                .collect()
+        };
+        let table = serde_json::json!({"type": "data_table"});
+        let opened = serde_json::json!({"envelope_id": "1", "type": "events_api", "payload": {"type": "event_callback",
+            "event": {"type": "app_home_opened", "user": "U1", "tab": "home", "view": {"type": "home", "blocks": [table]}}}});
+        assert_eq!(names(opened), ["app_home_opened \"U1\" \"home\""]);
+        let press = |kind: &str| serde_json::json!({"envelope_id": "2", "type": "interactive", "payload": {"type": "block_actions",
+            "user": {"id": "U1"}, "view": {"type": kind, "blocks": [table]}, "actions": [{"action_id": "home:day", "selected_date": "2026-12-21"}]}});
+        assert_eq!(names(press("home")), ["\"home:day\" \"2026-12-21\" \"U1\""]);
+        assert!(names(press("modal")).is_empty(), "not ours to read");
+        assert!(super::home_events_of("not json").is_empty());
+    }
+
 
     /// A read Slack refused for its rate limit is read again after the wait it asks for; any
     /// other error is not.

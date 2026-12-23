@@ -26,13 +26,26 @@ pub struct Mark {
     pub asked: Option<u64>,
 }
 
+/// What the Home needs of an ended thread once its record is dropped: `threads.json` forgets a thread
+/// when Claude Code has deleted the conversation, and the day it was finished must not go with it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Kept {
+    #[serde(default)]
+    pub title: String,
+    /// The thread that asked for it (channel, thread ts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<(String, String)>,
+}
+
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Marks {
     #[serde(default)]
     rows: BTreeMap<String, Mark>,
-    /// The logs of older threads have been read.
     #[serde(default)]
-    backfilled: bool,
+    kept: BTreeMap<String, Kept>,
+    /// Which reading of the older threads' logs was done ([`BACKFILL`]).
+    #[serde(default)]
+    logs_read: u32,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -72,6 +85,21 @@ impl Marks {
         self.set(key, Mark { asked: m.asked.filter(|_| !answered), ..Default::default() });
     }
 
+    /// These threads' records are being dropped: hold on to what the Home shows of the ended ones.
+    pub fn keep(&mut self, dropped: Vec<(ThreadKey, Kept)>) {
+        for (key, k) in dropped {
+            if self.rows.contains_key(&key.to_string()) {
+                self.kept.insert(key.to_string(), k);
+            }
+        }
+        self.save();
+    }
+
+    /// The ended threads whose records were dropped.
+    pub fn kept(&self) -> impl Iterator<Item = (ThreadKey, &Kept)> {
+        self.kept.iter().filter(|(k, _)| self.rows.contains_key(*k)).filter_map(|(k, v)| k.split_once(':').map(|(c, t)| (ThreadKey::new(c, t), v)))
+    }
+
     fn set(&mut self, key: &ThreadKey, m: Mark) {
         if self.get(key) == m {
             return;
@@ -94,11 +122,14 @@ impl Marks {
     }
 
     /// Take in what the logs said, leaving alone every thread already on record.
-    fn fill(&mut self, found: BTreeMap<String, Mark>) {
+    fn fill(&mut self, found: BTreeMap<String, Mark>, kept: BTreeMap<String, Kept>) {
         for (k, m) in found {
             self.rows.entry(k).or_insert(m);
         }
-        self.backfilled = true;
+        for (k, v) in kept {
+            self.kept.entry(k).or_insert(v);
+        }
+        self.logs_read = BACKFILL;
         self.save();
     }
 }
@@ -106,24 +137,49 @@ impl Marks {
 /// Until agentgw told `exit` from `done` (2026-11-18), ending a thread was the one way to finish it.
 const DONE_KNOWN_FROM_MS: u64 = 1_794_985_893_000;
 
+/// Raised when the logs are read for something new, so they are read once more.
+const BACKFILL: u32 = 2;
+
 /// Read back when older threads were finished, from the log each thread has under `logs/by-thread`.
 /// Once per state directory; slow with many logs, so it is run off the loop.
-pub fn backfill(logs: &Path, book: &crate::bridge::activity::ActivityRef) {
-    if book.lock().map(|b| b.marks.backfilled).unwrap_or(true) {
+pub fn backfill(dir: &crate::state_dir::StateDir, book: &crate::bridge::activity::ActivityRef) {
+    if book.lock().map(|b| b.marks.logs_read >= BACKFILL).unwrap_or(true) {
         return;
     }
-    let mut found = BTreeMap::new();
+    let threads = crate::bridge::state::Threads::load(dir);
+    let logs: &Path = &dir.join("logs");
+    let (mut found, mut kept, mut lost) = (BTreeMap::new(), BTreeMap::new(), 0);
     for e in std::fs::read_dir(logs.join("by-thread")).into_iter().flatten().flatten() {
         let Ok(raw) = std::fs::read(e.path().join("bridge.log")) else { continue };
-        if let Some((k, m)) = from_log(&String::from_utf8_lossy(&raw)) {
-            found.insert(k, m);
+        let log = String::from_utf8_lossy(&raw);
+        let Some((k, m)) = from_log(&log) else { continue };
+        let on_record = k.split_once(':').is_some_and(|(_, ts)| threads.entries.contains_key(ts));
+        if !on_record {
+            // Which thread asked is not in the log, and it would read as one the person started
+            if asked_by_an_agent(&log, &k) {
+                lost += 1;
+            } else {
+                kept.insert(k.clone(), Kept { title: title_in(&log), asked_by: None });
+            }
         }
+        found.insert(k, m);
     }
-    let n = found.len();
+    let (n, back) = (found.len(), kept.len());
     if let Ok(mut b) = book.lock() {
-        b.marks.fill(found);
+        b.marks.fill(found, kept);
     }
-    crate::log::LogCtx::default().info("bridge", &format!("read back how {n} older thread(s) ended from their logs"));
+    crate::log::LogCtx::default().info("bridge", &format!("read back how {n} older thread(s) ended from their logs; {back} no longer on record are kept, {lost} asked for by a thread unknown now are left out"));
+}
+
+/// Whether the thread was opened by a request from another channel's agent: its first message is then
+/// the bot's own post, which the log says was passed over.
+fn asked_by_an_agent(log: &str, key: &str) -> bool {
+    log.contains(&format!("dropped {key} — drop-bot-not-allowed"))
+}
+
+/// The last name the thread was given.
+fn title_in(log: &str) -> String {
+    log.lines().rev().find_map(|l| l.split_once("session renamed \"")).map(|(_, t)| t.trim_end_matches('"').to_string()).unwrap_or_default()
 }
 
 /// What one thread's log says of its last ending: `None` when it never ended, or went on after.
@@ -255,6 +311,29 @@ mod tests {
         assert!(ended("2026-12-10").ended.is_some());
     }
 
+    /// Claude Code deletes old conversations, and the thread's record goes with it. The day it was
+    /// finished stays, with its name.
+    #[test]
+    fn a_finished_thread_outlives_its_record() {
+        let (mut m, k, open) = (Marks::default(), ThreadKey::new("C1", "1.0"), ThreadKey::new("C1", "2.0"));
+        m.ended(&k, true, 9);
+        let kept = Kept { title: "report".into(), asked_by: Some(("C2".into(), "0.5".into())) };
+        m.keep(vec![(k.clone(), kept.clone()), (open, Kept::default())]);
+        assert_eq!(m.kept().collect::<Vec<_>>(), [(k.clone(), &kept)], "one that never ended has no day to show");
+        m.moved(&k, true);
+        assert_eq!(m.kept().count(), 0, "written in again: it has a record again");
+    }
+
+    #[test]
+    fn a_dropped_threads_log_gives_its_name_and_who_opened_it() {
+        let log = "x info bridge session renamed \"first\"\nx info bridge session renamed \"ABC-1 the \"report\" page\"\n";
+        assert_eq!(title_in(log), "ABC-1 the \"report\" page");
+        assert_eq!(title_in(""), "");
+        let own = "x info bridge dropped C1:1.5 — drop-bot-not-allowed";
+        assert!(asked_by_an_agent(own, "C1:1.5"));
+        assert!(!asked_by_an_agent(own, "C1:1.4"), "a later post of the bot's is not the first message");
+    }
+
     #[test]
     fn the_logs_are_read_once_and_what_is_on_record_wins() {
         let root = std::env::temp_dir().join("marks-backfill");
@@ -267,9 +346,9 @@ mod tests {
         let book = crate::bridge::activity::ActivityRef::default();
         book.lock().unwrap().marks = Marks::load(&dir);
         book.lock().unwrap().marks.ended(&ThreadKey::new("C1", "2.5"), true, 7);
-        backfill(&root.join("logs"), &book);
+        backfill(&dir, &book);
         let again = Marks::load(&dir);
-        assert!(again.backfilled);
+        assert_eq!(again.logs_read, BACKFILL);
         assert_eq!(again.get(&ThreadKey::new("C1", "1.5")).done, Some(1_796_083_200_000));
         assert_eq!(again.get(&ThreadKey::new("C1", "2.5")).done, Some(7));
     }

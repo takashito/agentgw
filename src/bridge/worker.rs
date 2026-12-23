@@ -1462,17 +1462,25 @@ impl Bridge {
         // One window list for the whole sweep. Asking tmux per record cost a process spawn each,
         // which on a real machine was 60 spawns at 0.27s — 16s added to every start-up
         let live = self.live_windows();
-        self.threads.entries.retain(|_, e| {
+        let mut gone = Vec::new();
+        self.threads.entries.retain(|ts, e| {
             let Some(sid) = e.agent_id.as_deref() else {
                 return true; // no agent yet — the thread is waiting for one
             };
             // Still owing another agent an answer: `restore_pending` tells that agent first
-            agent.session_history_exists(None, sid) || live.contains_key(sid) || !e.ask_owed.is_empty()
+            let stays = agent.session_history_exists(None, sid) || live.contains_key(sid) || !e.ask_owed.is_empty();
+            if !stays && let Some(ch) = &e.channel_id {
+                let title = e.title.clone().or_else(|| e.topic.clone()).or_else(|| e.last_text.clone()).unwrap_or_default();
+                let asked_by = e.asked_from.as_ref().map(|a| (a.channel.clone(), a.thread_ts.clone()));
+                gone.push((ThreadKey::new(ch, ts), crate::bridge::marks::Kept { title, asked_by }));
+            }
+            stays
         });
         let dropped = before - self.threads.entries.len();
         if dropped == 0 {
             return;
         }
+        self.note_activity(|b, _| b.marks.keep(gone));
         ctx.info(
             "bridge",
             &format!(

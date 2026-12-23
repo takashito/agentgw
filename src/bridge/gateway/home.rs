@@ -72,6 +72,9 @@ pub struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ts: Option<String>,
     pub state: State,
+    /// The thread that asked for it, as its machine remembers (the gateway's own record comes first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<(String, String)>,
     /// Since when (ms); for a finished thread, when it was finished.
     pub since: u64,
 }
@@ -207,7 +210,10 @@ impl Forest {
         let ask_of = |row: &Row| asks.get(&row.ts).filter(|(ch, _)| *ch == row.channel).map(|(_, a)| a);
         let parents: Vec<Option<usize>> = latest
             .values()
-            .map(|(row, _)| ask_of(row).and_then(|a| index.get(&(a.channel.clone(), a.thread_ts.clone())).copied()))
+            .map(|(row, _)| {
+                let by = ask_of(row).map(|a| (a.channel.clone(), a.thread_ts.clone())).or_else(|| row.asked_by.clone())?;
+                index.get(&by).copied()
+            })
             .collect();
         let mut f = Forest::default();
         for (row, as_of) in latest.into_values() {

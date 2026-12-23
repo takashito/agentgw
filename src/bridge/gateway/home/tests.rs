@@ -6,7 +6,7 @@ const DAY: u64 = 86_400_000;
 const NOW: u64 = 1_797_994_800_000;
 
 fn row(ts: &str, state: State, since: u64) -> Row {
-    Row { channel: "C1".into(), ts: ts.into(), title: format!("thread {ts}"), last_ts: None, state, since }
+    Row { channel: "C1".into(), ts: ts.into(), title: format!("thread {ts}"), last_ts: None, state, asked_by: None, since }
 }
 
 fn ask(parent: &str, open: bool, outstanding: bool, last_kind: Option<&str>) -> (String, AskedFrom) {
@@ -118,6 +118,14 @@ fn threads_that_asked_each_other_are_still_shown() {
     seen.extend(f.roots.iter().flat_map(|r| f.below(*r).into_iter().map(|(_, k)| k)));
     seen.sort();
     assert_eq!(seen, [0, 1, 2]);
+}
+
+/// Once the request is forgotten by the gateway, the thread's own machine still says who asked.
+#[test]
+fn a_machine_that_remembers_the_asker_is_believed() {
+    let kid = Row { asked_by: Some(("C1".into(), "1.1".into())), ..row("2.1", State::Done, NOW) };
+    let f = forest(vec![row("1.1", State::Done, NOW), kid], &[]);
+    assert_eq!((f.roots.len(), f.finished().len()), (1, 1));
 }
 
 #[test]
@@ -341,7 +349,7 @@ fn draw_a_real_home() {
     crate::clock::set_owner_zone("Asia/Tokyo");
     let book: crate::bridge::activity::ActivityRef = Arc::new(std::sync::Mutex::new(crate::bridge::activity::ActivityBook::load(&dir)));
     let t = std::time::Instant::now();
-    crate::bridge::marks::backfill(&dir.join("logs"), &book);
+    crate::bridge::marks::backfill(&dir, &book);
     println!("logs read in {:?}", t.elapsed());
     let now = now_ms();
     let t = std::time::Instant::now();
@@ -354,6 +362,7 @@ fn draw_a_real_home() {
     }
     let site = std::env::var("HOME_SITE").unwrap_or_else(|_| "https://w.slack.com".into());
     let scene = Scene { forest: &f, site: &site, now, read_at: now, silent: &[] };
+    let lang = if std::env::var("HOME_LANG").is_ok_and(|l| l == "en") { Lang::En } else { Lang::Ja };
     let first = f.roots.iter().find(|i| !f.nodes[**i].kids.is_empty()).map(|i| f.nodes[*i].row.ts.clone()).unwrap();
     let list = Shown::default().press("open", &first);
     let done = Shown::default().press("done", "");
@@ -365,7 +374,7 @@ fn draw_a_real_home() {
         ("day", done.clone().press("day", "2026-12-21")),
         ("week", done.press("week", "2026-12-20")),
     ] {
-        let blocks = crate::i18n::with(Lang::Ja, || scene.draw(&s));
+        let blocks = crate::i18n::with(lang, || scene.draw(&s));
         let v = view(blocks, &s);
         println!("{name}: {} blocks, {} bytes", v["blocks"].as_array().unwrap().len(), v.to_string().len());
         std::fs::write(out.join(format!("{name}.json")), serde_json::to_string_pretty(&v).unwrap()).unwrap();
