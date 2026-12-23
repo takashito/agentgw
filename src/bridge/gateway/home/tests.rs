@@ -19,18 +19,14 @@ fn forest(rows: Vec<Row>, asks: &[(&str, (String, AskedFrom))]) -> Forest {
     Forest::of(rows.into_iter().map(|r| (r, None)).collect(), &asks.iter().map(|(t, a)| (t.to_string(), a.clone())).collect(), NOW)
 }
 
-/// Leaked: a scene only borrows it.
-fn names() -> &'static HashMap<String, String> {
-    Box::leak(Box::new([("C1".to_string(), "one".to_string()), ("C2".to_string(), "two".to_string())].into()))
-}
-
 /// Nothing asked of Slack yet.
+/// Leaked: a scene only borrows it.
 fn none() -> &'static Posts {
     Box::leak(Box::default())
 }
 
 fn draw(f: &Forest, s: &Shown) -> Vec<Value> {
-    let scene = Scene { forest: f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names(), posts: none(), unsure: Default::default() };
+    let scene = Scene { forest: f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default() };
     let blocks = crate::i18n::with(Lang::Ja, || scene.draw(s));
     assert!(blocks.len() <= MAX_BLOCKS, "{} blocks", blocks.len());
     assert!(serde_json::to_string(s).unwrap().len() <= 3_000, "Slack's limit on metadata");
@@ -149,15 +145,6 @@ fn listed(blocks: &[Value]) -> Vec<String> {
         .collect()
 }
 
-/// The lines of the menu that opens threads: the heading each is under, its words, and its value.
-fn openers(blocks: &[Value]) -> Vec<(String, String, String)> {
-    let menu = pressable(blocks).into_iter().find(|e| e["type"] == "static_select" && e["action_id"] == "home:kids");
-    let groups = menu.map(|m| m["option_groups"].as_array().unwrap().clone()).unwrap_or_default();
-    let words = |v: &Value| v.as_str().unwrap().to_string();
-    let lines = |g: &Value| -> Vec<_> { g["options"].as_array().unwrap().iter().map(|o| (words(&g["label"]["text"]), words(&o["text"]["text"]), words(&o["value"]))).collect() };
-    groups.iter().flat_map(lines).collect()
-}
-
 /// Every page of what `s` shows, by its own "next" button.
 fn pages(scene: &Scene, s: &Shown) -> Vec<(Shown, Vec<Value>)> {
     let mut out: Vec<(Shown, Vec<Value>)> = Vec::new();
@@ -257,7 +244,7 @@ fn threads_that_asked_each_other_are_still_shown() {
         &[("1.1", ask("2.1", true, false, None)), ("2.1", ask("1.1", true, false, None)), ("3.1", ask("2.1", true, false, None))],
     );
     let mut seen: Vec<usize> = f.roots.clone();
-    seen.extend(f.roots.iter().flat_map(|r| f.below(*r).into_iter().map(|(_, k)| k)));
+    seen.extend(f.roots.iter().flat_map(|r| f.below(*r).into_iter()));
     seen.sort();
     assert_eq!(seen, [0, 1, 2]);
 }
@@ -279,7 +266,7 @@ fn a_moved_conversation_is_listed_once() {
     assert_eq!(f.nodes[0].row.state, State::Working);
 }
 
-/// Every thread can be reached by the buttons, however many there are and with all of them opened.
+/// Every thread can be reached by the buttons, however many there are.
 #[test]
 fn many_threads_are_all_reachable_within_slacks_limits() {
     let mut rows = Vec::new();
@@ -297,7 +284,7 @@ fn many_threads_are_all_reachable_within_slacks_limits() {
     assert_eq!(f.roots.len(), 300);
     {
         draw(&f, &Shown::default());
-        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names(), posts: none(), unsure: Default::default() };
+        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default() };
         crate::i18n::with(Lang::Ja, || {
             for g in Group::ALL {
                 let s = Shown::default().press("group", g.code());
@@ -308,22 +295,12 @@ fn many_threads_are_all_reachable_within_slacks_limits() {
                 seen.dedup();
                 assert_eq!(seen.len(), want, "{g:?}: each once");
             }
-            let every = Shown::default().press("kids", "all");
-            let mut screens = vec![Shown::default(), every.clone(), Shown::default().press("done", ""), every.clone().press("done", "")];
-            screens.extend(Group::ALL.iter().flat_map(|g| [Shown::default().press("group", g.code()), every.clone().press("group", g.code())]));
+            let mut screens = vec![Shown::default(), Shown::default().press("done", "")];
+            screens.extend(Group::ALL.iter().map(|g| Shown::default().press("group", g.code())));
             for s in screens {
                 let all = pages(&scene, &s);
                 if let Some(g) = Group::ALL.into_iter().find(|g| s.group.as_deref() == Some(g.code())) {
                     assert_eq!(all.iter().map(|(_, b)| listed(b).len()).sum::<usize>(), f.roots_in(g, NOW).len(), "{g:?}");
-                }
-                for (_, b) in all {
-                    // Whatever is on a page can be opened there
-                    let below = |t: &String| f.nodes.iter().any(|n| format!("thread {}", n.row.ts) == *t && !n.kids.is_empty());
-                    let mut want: Vec<String> = listed(&b).into_iter().filter(below).map(|t| t.replace("thread ", "")).collect();
-                    let mut got: Vec<String> = openers(&b).into_iter().map(|(.., v)| v).filter(|v| v != "all").collect();
-                    want.sort();
-                    got.sort();
-                    assert_eq!(got, want);
                 }
             }
         });
@@ -348,10 +325,10 @@ fn a_list_goes_by_channel() {
     );
     let blocks = draw(&f, &Shown::default());
     assert_eq!(listed(&blocks), ["thread 1.1", "thread 3.1", "thread 2.1"]);
-    let kinds: Vec<&str> = blocks[5..10].iter().map(|b| b["type"].as_str().unwrap()).collect();
+    let kinds: Vec<&str> = blocks[3..8].iter().map(|b| b["type"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["header", "section", "rich_text", "section", "rich_text"]);
-    assert_eq!((&blocks[6]["text"]["text"], &blocks[8]["text"]["text"]), (&json!("*<#C1>*  2件"), &json!("*<#C2>*  1件")));
-    let t = text(&blocks[7..8]);
+    assert_eq!((&blocks[4]["text"]["text"], &blocks[6]["text"]["text"]), (&json!("*<#C1>*  2件"), &json!("*<#C2>*  1件")));
+    let t = text(&blocks[5..6]);
     assert!(t.contains(&format!("\u{2002}{}\u{2060}・\u{2060}子\u{a0}1\u{2060}件\"", short_time(NOW - 1, NOW))) && t.contains("・許可待ち"), "{t}");
 }
 
@@ -378,48 +355,27 @@ async fn a_second_press_on_the_same_page_goes_on_from_the_first() {
     panic!("{:?}", homes(&api).last());
 }
 
-/// A thread picked from the menu lists those below it, with a link for each; picked again, it closes.
+/// Those below a thread are counted on its line, at any depth, and nothing on the page opens them. A page
+/// drawn when there was a menu for that still says which were open, and the menu may still be pressed.
 #[test]
-fn a_thread_opens_those_below_it() {
+fn threads_below_are_only_counted() {
     let f = forest(
-        vec![row("1.1", State::Question, NOW), row("2.1", State::Idle, NOW), row("3.1", State::Working, NOW), row("4.1", State::Question, NOW - 1), Row { channel: "C2".into(), ..row("5.1", State::Question, NOW) }, row("6.1", State::Idle, NOW), row("7.1", State::Question, NOW)],
-        &[("2.1", ask("1.1", true, false, Some("done"))), ("3.1", ask("2.1", true, true, None)), ("6.1", ("C1".into(), ask("5.1", true, false, None).1))],
+        vec![row("1.1", State::Question, NOW), row("2.1", State::Idle, NOW), row("3.1", State::Working, NOW)],
+        &[("2.1", ask("1.1", true, false, Some("done"))), ("3.1", ask("2.1", true, true, None))],
     );
-    // 5.1 is in another channel than the one its request names, so 6.1 stands alone
-    let steps = |b: &[Value]| -> Vec<u64> {
-        let list = b.iter().find(|b| b["type"] == "rich_text").unwrap()["elements"].as_array().unwrap().clone();
-        list.iter().map(|l| l["indent"].as_u64().unwrap()).collect()
-    };
-    let hide = |b: &[Value]| pressable(b).iter().any(|e| e["value"] == "none");
-    for s in [Shown::default(), Shown::default().press("group", "o")] {
-        let closed = draw(&f, &s);
-        let lines = openers(&closed);
-        assert_eq!(lines.iter().map(|(.., v)| v.as_str()).collect::<Vec<_>>(), ["all", "1.1"], "only a thread with some below");
-        assert_eq!(lines[1].0, "🔴 #one");
-        assert!(lines[1].1.ends_with("\u{2002}thread 1.1\u{2060}・\u{2060}子\u{a0}2\u{2060}件"), "{}", lines[1].1);
-        assert_eq!((steps(&closed), hide(&closed)), (vec![0], false));
-
-        let open = s.clone().press("kids", "1.1");
-        let blocks = draw(&f, &open);
-        assert_eq!(listed(&blocks), listed(&closed));
-        assert_eq!((steps(&blocks)[..3].to_vec(), hide(&blocks)), (vec![0, 1, 2], true));
-        assert!(openers(&blocks)[0].1.starts_with("✓ "), "all are open, so nothing to open them all");
-        let list = blocks.iter().find(|b| b["type"] == "rich_text").unwrap()["elements"].as_array().unwrap();
-        assert!(list[1..3].iter().all(|l| l["elements"][0]["elements"][2]["type"] == "link"));
-        assert_eq!((&list[1]["elements"][0]["elements"][0]["name"], &list[2]["elements"][0]["elements"][0]["name"]), (&json!("large_yellow_circle"), &json!("large_blue_circle")));
-        assert_eq!(open.clone().press("kids", "1.1"), s);
-        assert_eq!(open.press("kids", "none"), s);
-
-        let every = s.clone().press("kids", "all");
-        assert_eq!(draw(&f, &every)[3..], blocks[3..]);
-        assert_eq!(steps(&draw(&f, &every.clone().press("kids", "1.1"))), [0], "but for the one closed since");
-        assert_eq!(every.press("kids", "none"), s);
+    let old = Shown::of(r#"{"every":true,"kids":["1.1"]}"#);
+    for s in [old, Shown::default().press("kids", "1.1"), Shown::default().press("kids", "all"), Shown::default().press("kids", "none")] {
+        assert_eq!(s, Shown::default());
     }
-    let kept = Shown::default().press("kids", "1.1").press("done", "").press("group", "o");
-    assert_eq!(kept.kids, ["1.1"], "kept from screen to screen");
+    let done = Shown::default().press("done", "").press("pick", "d2026-12-21");
+    assert_eq!(done.clone().press("kids", "1.1"), done);
+    let blocks = draw(&f, &Shown::default());
+    assert_eq!(listed(&blocks), ["thread 1.1"]);
+    assert!(text(&blocks).contains("子\u{a0}2\u{2060}件"));
+    assert!(pressable(&blocks).iter().all(|e| e["type"] == "button"));
 }
 
-/// Threads of one name stand side by side: the time tells them apart, in the list and in the menu alike.
+/// Threads of one name stand side by side: the time tells them apart.
 #[test]
 fn threads_of_one_name_are_told_apart() {
     crate::clock::set_owner_zone("Asia/Tokyo");
@@ -429,10 +385,10 @@ fn threads_of_one_name_are_told_apart() {
         &[("4.1", ask("1.1", false, false, None)), ("5.1", ask("2.1", false, false, None)), ("6.1", ask("3.1", false, false, None))],
     );
     let blocks = draw(&f, &Shown::default());
-    let lines: Vec<String> = openers(&blocks).into_iter().skip(1).map(|(_, t, _)| t).collect();
-    assert!(lines[0].starts_with("12/22\u{a0}12:00\u{2002}") && lines[1].starts_with("12/22\u{a0}11:00\u{2002}") && lines[2].starts_with("12/20\u{2002}"), "{lines:?}");
     let list = text(&blocks);
-    assert!(lines.iter().all(|l| list.contains(&format!("\u{2002}{}\u{2060}", l.split('\u{2002}').next().unwrap()))), "the same words in both");
+    for time in ["12/22\u{a0}12:00", "12/22\u{a0}11:00", "12/20"] {
+        assert!(list.contains(&format!("\u{2002}{time}\u{2060}")), "{time}: {list}");
+    }
 }
 
 #[test]
@@ -442,7 +398,7 @@ fn a_group_has_a_page_of_its_own() {
     assert!(text(&blocks).contains("残り 13 件 →"));
     let blocks = draw(&f, &Shown::default().press("group", "c"));
     assert_eq!(listed(&blocks).len(), 25);
-    let back = &blocks[2]["elements"][0];
+    let back = &blocks[1]["elements"][0];
     assert_eq!((&back["text"]["text"], &back["action_id"]), (&json!("← 一覧に戻る"), &json!("home:list")));
 }
 
@@ -450,12 +406,12 @@ fn a_group_has_a_page_of_its_own() {
 #[test]
 fn the_board_that_was_is_the_list() {
     let old = Shown::of(r#"{"board":true,"kids":["1.1"]}"#);
-    assert_eq!(old, Shown { kids: vec!["1.1".into()], ..Default::default() });
+    assert_eq!(old, Shown::default());
     assert_eq!(Shown::of(r#"{"board":true,"group":"c"}"#).press("list", ""), Shown::default());
     assert_eq!(Shown::default().press("done", "").press("pick", "d2026-12-21").press("board", ""), Shown::default());
     let f = forest(vec![row("1.1", State::Idle, NOW)], &[]);
     let top = draw(&f, &old)[0]["elements"].as_array().unwrap().iter().map(|b| b["text"]["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-    assert_eq!(top, ["一覧", "カレンダー", "🔄"]);
+    assert_eq!((&top[..2], top[2].starts_with("🔄 12月")), (&["一覧".to_string(), "カレンダー".to_string()][..], true));
 }
 
 /// What the menu says a week, a day or the month has is what is listed when it is chosen, and the days'
@@ -467,7 +423,7 @@ fn a_day_and_a_week_list_what_the_calendar_counts() {
     let mut asked = row("100.1", State::Done, NOW);
     asked.title = "asked".into();
     let f = forest([done, vec![asked]].concat(), &[("100.1", ask("0.1", false, false, None))]);
-    let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names(), posts: none(), unsure: Default::default() };
+    let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default() };
     let shown = Shown::default().press("done", "");
     let blocks = draw(&f, &shown);
     let menu = pressable(&blocks).into_iter().find(|e| e["type"] == "static_select").unwrap();
@@ -531,6 +487,9 @@ fn the_buttons_at_the_top_stay_in_place() {
     assert_eq!((&a[0]["type"], &b[0]["type"]), (&json!("actions"), &json!("actions")));
     assert_eq!(ids(&a[0]), ["home:list", "home:done", "home:refresh"]);
     assert_eq!(ids(&b[0]), ["home:list", "home:done", "home:refresh", "home:pick"]);
+    let words = |b: &Value, i: usize| b["elements"][i]["text"]["text"].as_str().unwrap().to_string();
+    assert!(words(&a[0], 2).starts_with("🔄 ") && words(&a[0], 2).ends_with(" 時点"), "the list says when it was read there");
+    assert_eq!((words(&b[0], 2), &a[1]["type"]), ("🔄".into(), &json!("header")));
     assert_eq!(b[1]["type"], "header", "the month is right under them");
     // Then the days of the week, one over each column, which cannot be pressed
     assert_eq!(b[2]["elements"].as_array().unwrap().len(), weeks(&b)[0].len());
@@ -593,7 +552,7 @@ fn a_link_opens_the_thread_at_its_newest_message_that_slack_has() {
     let mut r = row("1.5", State::Idle, NOW);
     let link = |r: &Row, gone: &[&str]| {
         let posts: Posts = gone.iter().map(|ts| (("C1".to_string(), ts.to_string()), false)).collect();
-        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names(), posts: &posts, unsure: Default::default() };
+        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: &posts, unsure: Default::default() };
         let link = scene.link(r);
         (link, scene.unsure.into_inner().into_iter().map(|(_, ts)| ts).collect::<Vec<_>>())
     };
@@ -726,7 +685,7 @@ fn a_press_survives_the_librarys_types() {
         &[("2.1", ask("1.1", false, false, None)), ("4.1", ask("3.1", false, false, None))],
     );
     let through = |s: &Shown, action: Value| -> Shown {
-        let mut v = view(crate::i18n::with(Lang::Ja, || Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names(), posts: none(), unsure: Default::default() }.draw(s)), s);
+        let mut v = view(crate::i18n::with(Lang::Ja, || Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default() }.draw(s)), s);
         name_afresh(&mut v, 1);
         // Slack sends the page back with a name for every block
         for (i, b) in v["blocks"].as_array_mut().unwrap().iter_mut().enumerate() {
@@ -761,9 +720,6 @@ fn a_press_survives_the_librarys_types() {
     let picked = |id: &str, v: &str| json!({"type": "static_select", "action_id": id, "find": v, "selected_option": {"text": {"type": "plain_text", "text": "x", "emoji": true}, "value": v}});
     assert_eq!(through(&calendar, picked("home:pick", "d2026-12-23")).day.unwrap().to_string(), "2026-12-23");
     assert_eq!(through(&calendar, picked("home:pick:2", "w2026-12-21")).week.unwrap().to_string(), "2026-12-21");
-    let mut open = picked("home:kids", "1.1");
-    open["find"] = "home:kids".into();
-    assert_eq!(through(&Shown::default(), open).kids, ["1.1"]);
 }
 
 /// Draws the pages from a copy of a real state directory (`HOME_COPY`) into `HOME_OUT`, to look at them:
@@ -799,12 +755,9 @@ fn draw_a_real_home() {
         println!("OWNER {} {} {} | {} | {}", n.row.channel, n.row.ts, time_words(n.row.since, now), n.why.text(), plain_title(&n.row.title));
     }
     let site = std::env::var("HOME_SITE").unwrap_or_else(|_| "https://w.slack.com".into());
-    let names: HashMap<String, String> = std::env::var("HOME_NAMES").ok().and_then(|p| serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()).unwrap_or_default();
-    let scene = Scene { forest: &f, site: &site, now, read_at: now, silent: &[], names: &names, posts: none(), unsure: Default::default() };
+    let scene = Scene { forest: &f, site: &site, now, read_at: now, silent: &[], posts: none(), unsure: Default::default() };
     let lang = if std::env::var("HOME_LANG").is_ok_and(|l| l == "en") { Lang::En } else { Lang::Ja };
-    let opened = |s: Shown| s.press("kids", "all");
-    let first = f.roots_in(Group::Owner, now).into_iter().find(|i| !f.nodes[*i].kids.is_empty()).unwrap();
-    let list = Shown::default().press("kids", &f.nodes[first].row.ts);
+    let list = Shown::default();
     let done = Shown::default().press("done", "");
     for (name, s) in [
         ("list", list.clone()),
@@ -813,7 +766,6 @@ fn draw_a_real_home() {
         ("day", done.clone().press("pick", "d2026-12-21")),
         ("week", done.clone().press("pick", "w2026-12-21")),
         ("before", done.press("month", "2026-11-01")),
-        ("all", opened(Shown::default())),
     ] {
         let blocks = crate::i18n::with(lang, || scene.draw(&s));
         let v = view(blocks, &s);
@@ -829,22 +781,14 @@ fn draw_a_real_home() {
     let mut months: Vec<NaiveDate> = f.finished().iter().map(|(d, _)| first_of(*d)).collect();
     months.dedup();
     screens.extend(months.iter().map(|m| Shown::default().press("done", "").press("month", &m.to_string())));
-    let all_open: Vec<Shown> = screens.iter().cloned().map(opened).collect();
-    screens.extend(all_open);
-    let (mut n, mut most) = (0, 0);
+    let mut n = 0;
     for s in screens {
         for (s, blocks) in crate::i18n::with(lang, || pages(&scene, &s)) {
-            let mut lines: Vec<(String, String)> = openers(&blocks).into_iter().map(|(g, t, _)| (g, t)).collect();
-            most = most.max(lines.len());
-            lines.sort();
-            for pair in lines.windows(2).filter(|p| p[0] == p[1]) {
-                println!("ALIKE {:?}", pair[0]);
-            }
             std::fs::write(all.join(format!("{n:03}.json")), view(blocks, &s).to_string()).unwrap();
             n += 1;
         }
     }
-    println!("{n} pages in all, {most} lines in a menu at most");
+    println!("{n} pages in all");
 }
 
 /// The same blank at both sides, and one width for the whole column but for a pixel or two.

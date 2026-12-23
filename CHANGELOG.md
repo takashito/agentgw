@@ -9,7 +9,7 @@ in [README.md](README.md#release-notes).
 ## [Unreleased]
 
 ### Added
-- The bot's Home tab in Slack shows all your threads on every machine: waiting for you, ready for your check, working and done. A second screen shows a calendar with the number of threads finished each day; pick a day or a week to see only those. Threads that one thread asked for open under it. Only the Owner sees them. For an existing Slack app, turn on **App Home → Home Tab** in its settings.
+- The bot's Home tab in Slack shows all your threads on every machine: waiting for you, ready for your check, working and done. A second screen shows a calendar with the number of threads finished each day; pick a day or a week to see only those. Only the Owner sees them. For an existing Slack app, turn on **App Home → Home Tab** in its settings.
 - When Claude marks a post for the Owner's Slack To-do list and the post does not go in, Claude is told so and why.
 
 ### Changed
