@@ -4,8 +4,8 @@
 //! top, in words; what acts on a screen is an icon. The first lists the threads in four groups — being
 //! worked on, waiting for the Owner, to be checked by the Owner, finished — and by channel within each. The
 //! second has a month's calendar, a button for each day with the number finished on it; a day pressed, or a
-//! week picked from the menu over it, narrows the list under it. A thread another thread asked for is counted on the line
-//! of the one that asked.
+//! week picked from the menu over it, narrows the list under it. A thread another thread asked for is not listed:
+//! the one that asked stands for it, and moves to the group its work puts it in.
 //!
 //! **A title links only to a message Slack still has** ([`Posts`]): the newest one on record may have been
 //! deleted since, or be a notice that agentgw gave the agent and never posted.
@@ -197,21 +197,18 @@ enum Why {
 }
 
 impl Why {
-    fn text(self) -> String {
-        match self {
+    /// What the line says after the time. `None`: the heading over it says enough.
+    fn text(self) -> Option<String> {
+        Some(match self {
             Why::Permission => crate::t!("needs a permission", "許可待ち"),
             Why::Choice => crate::t!("needs a choice", "選択待ち"),
-            Why::Question => crate::t!("waiting for your reply", "返事待ち"),
             Why::Failed => crate::t!("stopped by a failure", "失敗して停止"),
             Why::Ended => crate::t!("ended with exit", "途中で終了"),
-            Why::Over => crate::t!("work finished", "作業は終了"),
-            Why::Working => crate::t!("working", "作業中"),
             Why::BelowAsks => crate::t!("a thread it asked needs you", "依頼先が返事・許可待ち"),
-            Why::Below => crate::t!("waiting for the threads it asked", "依頼先の返事待ち"),
-            Why::Done => crate::t!("done", "完了"),
             Why::Answered => crate::t!("answered", "返事済み"),
             Why::AskedBack => crate::t!("asked the thread above", "依頼元に質問中"),
-        }
+            Why::Question | Why::Over | Why::Working | Why::Below | Why::Done => return None,
+        })
     }
 }
 
@@ -616,14 +613,6 @@ impl Scene<'_> {
         Some(format!("{}/archives/{}/p{}?thread_ts={}&cid={}", self.site, r.channel, at.replace('.', ""), r.ts, r.channel))
     }
 
-    fn with_age(&self, n: &Node, mut s: String) -> String {
-        if let Some(at) = n.as_of.filter(|_| n.why != Why::Done) {
-            let at = time_words(at, self.now);
-            s.push_str(&crate::t!(" · machine offline (as of {at})", "・マシンがオフライン({at} の記録)"));
-        }
-        s
-    }
-
     /// Those of `all` that are shown, channel by channel (the channel with the newest first), and what
     /// each channel's heading says: how many it has, and how many of them are here when not all are.
     fn by_channel(&self, shown: &[usize], all: &[usize]) -> Vec<(&str, String, Vec<usize>)> {
@@ -654,18 +643,21 @@ impl Scene<'_> {
         if crate::chat::slack::SlackId::is_dm(&r.channel) { crate::t!("Direct message", "DM") } else { format!("<#{}>", r.channel) }
     }
 
-    /// When, in few letters, and why when the heading over it does not say. `clock`: the day is known.
-    fn brief(&self, i: usize, clock: bool) -> (String, Option<String>) {
+    /// What follows a title: when, in few letters, and why when the heading does not say. `clock`: the day
+    /// is known.
+    fn tail(&self, i: usize, clock: bool) -> String {
         let n = self.node(i);
         let time = match clock {
             true => WallClock::here(n.row.since).hhmm(),
             false if self.forest.twins.contains(&i) => time_words(n.row.since, self.now),
             false => short_time(n.row.since, self.now),
         };
-        let usual = matches!(n.why, Why::Question | Why::Over | Why::Working | Why::Done);
-        let more = (!usual).then(|| n.why.text()).unwrap_or_default();
-        let more = self.with_age(n, more).trim_start_matches([' ', '·', '・']).to_string();
-        (time, (!more.is_empty()).then_some(more))
+        let away = n.as_of.filter(|_| n.why != Why::Done).map(|at| {
+            let at = time_words(at, self.now);
+            crate::t!("machine offline (as of {at})", "マシンがオフライン({at} の記録)")
+        });
+        let more: String = [n.why.text(), away].into_iter().flatten().map(|m| crate::t!(" · {m}", "・{m}")).collect();
+        format!("\u{2002}{time}{more}")
     }
 
     /// Threads as a list: the title, which opens the thread, and its [`Scene::tail`].
@@ -800,24 +792,6 @@ impl Scene<'_> {
                 let left = threads.len() - held;
                 out.push(actions(vec![button(crate::t!("{left} more →", "残り {left} 件 →"), "group", g.code(), false)]));
             }
-        }
-    }
-
-    /// What follows a title: when, how many threads are below it, and why.
-    fn tail(&self, i: usize, clock: bool) -> String {
-        let why = self.brief(i, clock).1.map(|why| crate::t!(" · {why}", "・{why}"));
-        self.when(i, clock) + &why.unwrap_or_default()
-    }
-
-    /// When, and how many threads are below it (never apart from the time).
-    fn when(&self, i: usize, clock: bool) -> String {
-        format!("\u{2002}{}{}", self.brief(i, clock).0, self.count_below(i))
-    }
-
-    fn count_below(&self, i: usize) -> String {
-        match self.forest.below(i).len() {
-            0 => String::new(),
-            n => crate::t!("\u{a0}·\u{a0}{n}\u{a0}below", "\u{2060}・\u{2060}子\u{a0}{n}\u{2060}件"),
         }
     }
 

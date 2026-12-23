@@ -207,7 +207,7 @@ fn an_asked_thread_is_under_the_one_that_asked_and_keeps_it_working() {
     assert_eq!(place(&f, "2.1"), (Group::Check, Why::Answered));
 
     let t = text(&draw(&f, &Shown::default()));
-    assert!(t.contains("子\u{a0}2\u{2060}件") && !t.contains("thread 3.1"), "{t}");
+    assert!(!t.contains("子") && !t.contains("依頼先") && !t.contains("thread 3.1"), "{t}");
 }
 
 /// The red group is where the Owner looks first: a thread stopped further down brings the one on top there.
@@ -329,7 +329,7 @@ fn a_list_goes_by_channel() {
     assert_eq!(kinds, ["header", "section", "rich_text", "section", "rich_text"]);
     assert_eq!((&blocks[4]["text"]["text"], &blocks[6]["text"]["text"]), (&json!("*<#C1>*  2件"), &json!("*<#C2>*  1件")));
     let t = text(&blocks[5..6]);
-    assert!(t.contains(&format!("\u{2002}{}\u{2060}・\u{2060}子\u{a0}1\u{2060}件\"", short_time(NOW - 1, NOW))) && t.contains("・許可待ち"), "{t}");
+    assert!(t.contains(&format!("\u{2002}{}\"", short_time(NOW - 1, NOW))) && t.contains("・許可待ち"), "{t}");
 }
 
 /// Two buttons pressed in a row may both come from the page as it was before the first.
@@ -355,10 +355,10 @@ async fn a_second_press_on_the_same_page_goes_on_from_the_first() {
     panic!("{:?}", homes(&api).last());
 }
 
-/// Those below a thread are counted on its line, at any depth, and nothing on the page opens them. A page
+/// Those below a thread are not on the page, and nothing on it opens them. A page
 /// drawn when there was a menu for that still says which were open, and the menu may still be pressed.
 #[test]
-fn threads_below_are_only_counted() {
+fn threads_below_are_not_listed() {
     let f = forest(
         vec![row("1.1", State::Question, NOW), row("2.1", State::Idle, NOW), row("3.1", State::Working, NOW)],
         &[("2.1", ask("1.1", true, false, Some("done"))), ("3.1", ask("2.1", true, true, None))],
@@ -371,7 +371,7 @@ fn threads_below_are_only_counted() {
     assert_eq!(done.clone().press("kids", "1.1"), done);
     let blocks = draw(&f, &Shown::default());
     assert_eq!(listed(&blocks), ["thread 1.1"]);
-    assert!(text(&blocks).contains("子\u{a0}2\u{2060}件"));
+    assert!(!text(&blocks).contains("子"));
     assert!(pressable(&blocks).iter().all(|e| e["type"] == "button"));
 }
 
@@ -387,7 +387,7 @@ fn threads_of_one_name_are_told_apart() {
     let blocks = draw(&f, &Shown::default());
     let list = text(&blocks);
     for time in ["12/22\u{a0}12:00", "12/22\u{a0}11:00", "12/20"] {
-        assert!(list.contains(&format!("\u{2002}{time}\u{2060}")), "{time}: {list}");
+        assert!(list.contains(&format!("\u{2002}{time}\"")), "{time}: {list}");
     }
 }
 
@@ -756,7 +756,7 @@ fn draw_a_real_home() {
     }
     for i in f.roots.iter().filter(|i| f.nodes[**i].group == Group::Owner) {
         let n = &f.nodes[*i];
-        println!("OWNER {} {} {} | {} | {}", n.row.channel, n.row.ts, time_words(n.row.since, now), n.why.text(), plain_title(&n.row.title));
+        println!("OWNER {} {} {} | {:?} | {}", n.row.channel, n.row.ts, time_words(n.row.since, now), n.why, plain_title(&n.row.title));
     }
     let site = std::env::var("HOME_SITE").unwrap_or_else(|_| "https://w.slack.com".into());
     let scene = Scene { forest: &f, site: &site, now, read_at: now, silent: &[], posts: none(), unsure: Default::default() };
