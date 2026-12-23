@@ -530,8 +530,15 @@ fn link_words(title: &str) -> String {
         .map(|c| if matches!(c, '\u{2009}' | '\u{200a}' | '\u{202f}') { ' ' } else { c })
         .peekable();
     while let Some(c) = chars.next() {
+        // A Japanese full stop ends a sentence, and the space after it is the font's to set: only inside a name
+        let in_name = out.ends_with(|p: char| p.is_ascii_alphanumeric()) && chars.peek().is_some_and(char::is_ascii_alphanumeric);
         out.push(c);
-        if matches!(c, '.' | ':' | '@' | '\u{ff0e}' | '\u{3002}' | '\u{ff61}') && chars.peek().is_some_and(|n| !n.is_whitespace()) {
+        let parts = match c {
+            '.' | ':' | '@' | '\u{ff0e}' => chars.peek().is_some_and(|n| !n.is_whitespace()),
+            '\u{3002}' | '\u{ff61}' => in_name,
+            _ => false,
+        };
+        if parts {
             out.push('\u{2060}');
         }
     }

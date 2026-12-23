@@ -185,6 +185,7 @@ fn a_title_with_an_address_in_it_is_not_one_to_slack() {
         ("ask bob@example.com", format!("ask bob@{j}example.{j}com")),
         ("https://example.com/x", format!("https:{j}//example.{j}com/x")),
         ("plain words: none", "plain words: none".into()),
+        ("example\u{3002}com \u{3042}\u{3002}\u{300c}b", format!("example\u{3002}{j}com \u{3042}\u{3002}\u{300c}b")),
         ("a\u{200b}b\u{feff} c\u{202f}d", "ab c d".into()),
     ] {
         assert_eq!(link_words(title), says);
