@@ -18,6 +18,11 @@ in [README.md](README.md#release-notes).
 - A thread that Claude in another channel asked for no longer adds to the Owner's To-do list. Only the thread that asked does, so the same request is not listed twice.
 - Up to 60 posts an hour can go into the Owner's To-do list. Before, it was 20.
 
+### Fixed
+- `done` is no longer lost when agentgw restarts around the time you write it. The thread ends as it should.
+- If Claude is closed because nobody answered a question on its screen, a `done` you wrote in the meantime now ends the thread.
+- After a restart, messages from Claude in other channels and notices from agentgw are no longer treated as if a person wrote them.
+
 ## [0.85.0] - 2026-12-21
 
 ### Added
