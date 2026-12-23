@@ -16,7 +16,7 @@
 //! **Read afresh each time it is opened**: every machine is asked how its threads stand
 //! ([`link::LinkFrame::ReadThreads`]); one that is away is shown as it last answered, and said to be
 //! ([`FILE`]). A press redraws from what was just read. What the screen is showing (which screen, page,
-//! day, opened threads) travels in the view's own `private_metadata`, so nothing is kept here for it.
+//! month, day or week) travels in the view's own `private_metadata`, so nothing is kept here for it.
 //!
 //! **Only the Owner sees it**: a Home is one person's, and anyone else in the workspace can open the
 //! bot's. They get a line saying so, with no thread named.
@@ -1014,9 +1014,9 @@ fn view(mut blocks: Vec<Value>, shown: &Shown) -> Value {
     })
 }
 
-/// What a press chose: the button's value, the option of a menu, or the date of a date picker.
+/// What a press chose: the button's value, or the option of a menu.
 fn chosen(action: &Value) -> String {
-    [&action["value"], &action["selected_option"]["value"], &action["selected_date"]]
+    [&action["value"], &action["selected_option"]["value"]]
         .iter()
         .find_map(|v| v.as_str())
         .unwrap_or_default()

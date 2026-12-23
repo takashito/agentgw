@@ -3494,7 +3494,7 @@ mod tests {
                 .into_iter()
                 .map(|e| match e {
                     crate::chat::slack::FleetEvent::Event { name, event } => format!("{name} {} {}", event["user"], event["tab"]),
-                    crate::chat::slack::FleetEvent::Action { action, body } => format!("{} {} {}", action["action_id"], action["selected_date"], body["user"]["id"]),
+                    crate::chat::slack::FleetEvent::Action { action, body } => format!("{} {} {}", action["action_id"], action["value"], body["user"]["id"]),
                     _ => "other".into(),
                 })
                 .collect()
@@ -3504,8 +3504,8 @@ mod tests {
             "event": {"type": "app_home_opened", "user": "U1", "tab": "home", "view": {"type": "home", "blocks": [table]}}}});
         assert_eq!(names(opened), ["app_home_opened \"U1\" \"home\""]);
         let press = |kind: &str| serde_json::json!({"envelope_id": "2", "type": "interactive", "payload": {"type": "block_actions",
-            "user": {"id": "U1"}, "view": {"type": kind, "blocks": [table]}, "actions": [{"action_id": "home:day", "selected_date": "2026-12-21"}]}});
-        assert_eq!(names(press("home")), ["\"home:day\" \"2026-12-21\" \"U1\""]);
+            "user": {"id": "U1"}, "view": {"type": kind, "blocks": [table]}, "actions": [{"action_id": "home:pick", "value": "d2026-12-21"}]}});
+        assert_eq!(names(press("home")), ["\"home:pick\" \"d2026-12-21\" \"U1\""]);
         assert!(names(press("modal")).is_empty(), "not ours to read");
         assert!(super::home_events_of("not json").is_empty());
     }
