@@ -407,11 +407,16 @@ impl Shown {
         serde_json::from_str(metadata).unwrap_or_default()
     }
 
+    /// The calendar as it opens at `now`: this month, with this week chosen.
+    fn calendar_at(now: u64) -> Shown {
+        Shown { done: true, week: Some(monday_of(day_of(now))), ..Default::default() }
+    }
+
     /// What it shows after a press of `action` (without [`ACTION`]) with `value`.
     fn press(mut self, action: &str, value: &str) -> Shown {
         let date = value.parse::<NaiveDate>().ok();
         match action {
-            "done" => Shown { done: true, ..Default::default() },
+            "done" => Shown::calendar_at(now_ms()),
             // `board` is on pages drawn before that screen was taken away
             "list" | "board" => Shown::default(),
             "group" => Shown { group: Some(value.to_string()), ..Default::default() },

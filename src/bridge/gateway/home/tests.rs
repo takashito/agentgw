@@ -25,6 +25,11 @@ fn none() -> &'static Posts {
     Box::leak(Box::default())
 }
 
+/// The calendar with nothing chosen on it.
+fn whole_month() -> Shown {
+    Shown { done: true, ..Default::default() }
+}
+
 fn draw(f: &Forest, s: &Shown) -> Vec<Value> {
     let scene = Scene { forest: f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default() };
     let blocks = crate::i18n::with(Lang::Ja, || scene.draw(s));
@@ -82,7 +87,7 @@ fn weeks(blocks: &[Value]) -> Vec<Vec<Value>> {
 fn every_day_of_the_calendar_is_told_from_the_others() {
     crate::clock::set_owner_zone("Asia/Tokyo");
     let f = forest((0..40).map(|i| row(&format!("{i}.1"), State::Done, NOW - i * DAY / 2)).collect(), &[]);
-    let shown = Shown::default().press("done", "");
+    let shown = whole_month();
     let rows = weeks(&draw(&f, &shown));
     assert!(rows.iter().all(|w| w.len() == 6));
     let words = rows.iter().flatten().map(|b| b["text"]["text"].as_str().unwrap());
@@ -104,7 +109,7 @@ fn a_weekend_is_one_button() {
     // NOW is a Wednesday, 23 December: October 31 is 53 days before it, a Saturday
     let at = |ts: &str, days: u64| row(ts, State::Done, NOW - days * DAY);
     let f = forest(vec![at("1.1", 53), at("2.1", 52), at("3.1", 52), at("4.1", 51)], &[]);
-    let october = Shown::default().press("done", "").press("pick", "m2026-10-01");
+    let october = whole_month().press("pick", "m2026-10-01");
     let last = weeks(&draw(&f, &october)).last().unwrap()[5].clone();
     assert_eq!((&last["text"]["text"], &last["value"]), (&json!("\u{2007}31–1日 3\u{2007}"), &json!("d2026-10-31")));
     let weekend = october.clone().press("pick", "d2026-10-31");
@@ -295,7 +300,7 @@ fn many_threads_are_all_reachable_within_slacks_limits() {
                 seen.dedup();
                 assert_eq!(seen.len(), want, "{g:?}: each once");
             }
-            let mut screens = vec![Shown::default(), Shown::default().press("done", "")];
+            let mut screens = vec![Shown::default(), whole_month()];
             screens.extend(Group::ALL.iter().map(|g| Shown::default().press("group", g.code())));
             for s in screens {
                 let all = pages(&scene, &s);
@@ -343,7 +348,7 @@ async fn a_second_press_on_the_same_page_goes_on_from_the_first() {
     press("5-1", "pick", "d2026-11-03");
     assert_eq!((left().month.unwrap().to_string(), left().day.unwrap().to_string()), ("2026-11-01".into(), "2026-11-03".into()));
     press("5-2", "refresh", "");
-    assert_eq!(left(), Shown::default().press("done", ""), "a page drawn since says itself what it shows");
+    assert_eq!(left(), whole_month(), "a page drawn since says itself what it shows");
     // Only what was asked for last is drawn at the end
     press("5-2", "list", "");
     for _ in 0..200 {
@@ -367,7 +372,7 @@ fn threads_below_are_not_listed() {
     for s in [old, Shown::default().press("kids", "1.1"), Shown::default().press("kids", "all"), Shown::default().press("kids", "none")] {
         assert_eq!(s, Shown::default());
     }
-    let done = Shown::default().press("done", "").press("pick", "d2026-12-21");
+    let done = whole_month().press("pick", "d2026-12-21");
     assert_eq!(done.clone().press("kids", "1.1"), done);
     let blocks = draw(&f, &Shown::default());
     assert_eq!(listed(&blocks), ["thread 1.1"]);
@@ -408,7 +413,7 @@ fn the_board_that_was_is_the_list() {
     let old = Shown::of(r#"{"board":true,"kids":["1.1"]}"#);
     assert_eq!(old, Shown::default());
     assert_eq!(Shown::of(r#"{"board":true,"group":"c"}"#).press("list", ""), Shown::default());
-    assert_eq!(Shown::default().press("done", "").press("pick", "d2026-12-21").press("board", ""), Shown::default());
+    assert_eq!(whole_month().press("pick", "d2026-12-21").press("board", ""), Shown::default());
     let f = forest(vec![row("1.1", State::Idle, NOW)], &[]);
     let top = draw(&f, &old)[0]["elements"].as_array().unwrap().iter().map(|b| b["text"]["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!((&top[..2], top[2].starts_with("🔄 12月")), (&["一覧".to_string(), "カレンダー".to_string()][..], true));
@@ -424,7 +429,7 @@ fn a_day_and_a_week_list_what_the_calendar_counts() {
     asked.title = "asked".into();
     let f = forest([done, vec![asked]].concat(), &[("100.1", ask("0.1", false, false, None))]);
     let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default() };
-    let shown = Shown::default().press("done", "");
+    let shown = whole_month();
     let blocks = draw(&f, &shown);
     let menu = pressable(&blocks).into_iter().find(|e| e["type"] == "static_select").unwrap();
     assert!(menu["initial_option"].is_null());
@@ -447,6 +452,42 @@ fn a_day_and_a_week_list_what_the_calendar_counts() {
     }
 }
 
+/// The calendar opens on this week, with or without anything finished in it, and only when it is opened.
+#[test]
+fn the_calendar_opens_on_this_week() {
+    crate::clock::set_owner_zone("Asia/Tokyo");
+    let at = |day: &str| format!("{day}T00:30:00+09:00").parse::<chrono::DateTime<chrono::FixedOffset>>().unwrap().timestamp_millis() as u64;
+    // A Thursday, a Monday morning, the last Sunday of a week, and both ends of a week over two months
+    for (today, monday, month) in [
+        ("2026-12-24", "2026-12-21", "2026年12月"),
+        ("2026-12-28", "2026-12-28", "2026年12月"),
+        ("2026-12-27", "2026-12-21", "2026年12月"),
+        ("2026-11-30", "2026-11-30", "2026年11月"),
+        ("2026-12-01", "2026-11-30", "2026年12月"),
+        ("2027-01-01", "2026-12-28", "2027年1月"),
+    ] {
+        let (now, s) = (at(today), Shown::calendar_at(at(today)));
+        assert_eq!(s.week.unwrap().to_string(), monday);
+        for rows in [vec![], vec![row("1.1", State::Done, now)]] {
+            let n = rows.len();
+            let f = Forest::of(rows.into_iter().map(|r| (r, None)).collect(), &HashMap::new(), now);
+            let scene = Scene { forest: &f, site: "https://w.slack.com", now, read_at: now, silent: &[], posts: none(), unsure: Default::default() };
+            let v = view(crate::i18n::with(Lang::Ja, || scene.draw(&s)), &s);
+            slack_takes(&v);
+            let blocks = v["blocks"].as_array().unwrap();
+            assert_eq!((&blocks[1]["text"]["text"], listed(blocks).len()), (&json!(month), n), "{today}");
+            assert_eq!(blocks[0]["elements"][3]["initial_option"]["value"], format!("w{monday}"));
+            let green: Vec<Vec<Value>> = weeks(blocks).into_iter().filter(|w| w.iter().all(|b| b["style"] == "primary")).collect();
+            assert_eq!(green.len(), 1, "{today}: the week and no other");
+        }
+    }
+    let opened = Shown::default().press("done", "");
+    assert!(opened.done && opened.week.is_some() && opened.month.is_none());
+    let whole = opened.clone().press("pick", "all");
+    assert_eq!((whole.clone().press("refresh", ""), whole.week), (whole_month(), None), "does not go back to the week by itself");
+    assert_eq!(opened.press("pick", "m2026-11-01").week, None, "another month is shown whole");
+}
+
 /// The menu goes to the months next to the one shown and back to this one.
 #[test]
 fn the_menu_goes_from_month_to_month() {
@@ -463,7 +504,7 @@ fn the_menu_goes_from_month_to_month() {
     };
     let words = |s: &Shown| lines(s).into_iter().map(|(w, _)| w).collect::<Vec<_>>();
     let go = |s: &Shown, start: &str| s.clone().press("pick", &lines(s).into_iter().find(|(w, _)| w.starts_with(start)).unwrap().1);
-    let december = Shown::default().press("done", "");
+    let december = whole_month();
     assert_eq!(words(&december), ["← 前の月(11月)"]);
     let november = go(&december, "←");
     assert_eq!(words(&november), ["← 前の月(10月)", "→ 次の月(今月)"]);
@@ -482,7 +523,7 @@ fn the_menu_goes_from_month_to_month() {
 fn the_buttons_at_the_top_stay_in_place() {
     let f = forest(vec![row("1.1", State::Done, NOW)], &[]);
     let list = Shown::default();
-    let (a, b) = (draw(&f, &list), draw(&f, &list.clone().press("done", "")));
+    let (a, b) = (draw(&f, &list), draw(&f, &whole_month()));
     let ids = |b: &Value| b["elements"].as_array().unwrap().iter().map(|e| e["action_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!((&a[0]["type"], &b[0]["type"]), (&json!("actions"), &json!("actions")));
     assert_eq!(ids(&a[0]), ["home:list", "home:done", "home:refresh"]);
@@ -502,7 +543,7 @@ fn the_buttons_at_the_top_stay_in_place() {
 fn the_calendar_has_every_week_of_its_month() {
     crate::clock::set_owner_zone("Asia/Tokyo");
     let f = forest((0..12).map(|i| row(&format!("{i}.1"), State::Done, NOW - i)).collect(), &[]);
-    let shown = Shown::default().press("done", "");
+    let shown = whole_month();
     let blocks = draw(&f, &shown);
     let grid = weeks(&blocks);
     assert_eq!((grid.len(), &blocks[1]["text"]["text"]), (5, &json!("2026年12月")));
@@ -650,7 +691,7 @@ async fn a_machine_that_is_away_is_shown_as_it_last_answered() {
     let last = homes(&api).pop().unwrap();
     assert!(last.contains("thread 2.1") && last.contains("mac is offline"), "{last}");
     // The calendar says so too
-    f.draw_home("U_OWNER", Shown::default().press("done", ""), true, f.next_turn("U_OWNER")).await;
+    f.draw_home("U_OWNER", whole_month(), true, f.next_turn("U_OWNER")).await;
     assert!(homes(&api).pop().unwrap().contains("mac is offline"));
 }
 
@@ -720,7 +761,7 @@ fn a_press_survives_the_librarys_types() {
     let refresh = json!({"type": "button", "action_id": "home:refresh", "find": "home:refresh", "text": {"type": "plain_text", "text": "x"}});
     assert_eq!(through(&Shown::default(), refresh), Shown::default());
     crate::clock::set_owner_zone("Asia/Tokyo");
-    let calendar = Shown::default().press("done", "");
+    let calendar = whole_month();
     let picked = |id: &str, v: &str| json!({"type": "static_select", "action_id": id, "find": v, "selected_option": {"text": {"type": "plain_text", "text": "x", "emoji": true}, "value": v}});
     assert_eq!(through(&calendar, picked("home:pick", "d2026-12-23")).day.unwrap().to_string(), "2026-12-23");
     assert_eq!(through(&calendar, picked("home:pick:2", "w2026-12-21")).week.unwrap().to_string(), "2026-12-21");
@@ -762,11 +803,12 @@ fn draw_a_real_home() {
     let scene = Scene { forest: &f, site: &site, now, read_at: now, silent: &[], posts: none(), unsure: Default::default() };
     let lang = if std::env::var("HOME_LANG").is_ok_and(|l| l == "en") { Lang::En } else { Lang::Ja };
     let list = Shown::default();
-    let done = Shown::default().press("done", "");
+    let done = whole_month();
     for (name, s) in [
         ("list", list.clone()),
         ("check", list.press("group", "c")),
         ("done", done.clone()),
+        ("opened", Shown::calendar_at(now)),
         ("day", done.clone().press("pick", "d2026-12-21")),
         ("week", done.clone().press("pick", "w2026-12-21")),
         ("before", done.press("month", "2026-11-01")),
@@ -784,7 +826,7 @@ fn draw_a_real_home() {
     screens.extend(Group::ALL.iter().map(|g| Shown::default().press("group", g.code())));
     let mut months: Vec<NaiveDate> = f.finished().iter().map(|(d, _)| first_of(*d)).collect();
     months.dedup();
-    screens.extend(months.iter().map(|m| Shown::default().press("done", "").press("month", &m.to_string())));
+    screens.extend(months.iter().map(|m| whole_month().press("month", &m.to_string())));
     let mut n = 0;
     for s in screens {
         for (s, blocks) in crate::i18n::with(lang, || pages(&scene, &s)) {
