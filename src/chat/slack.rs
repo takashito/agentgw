@@ -1484,6 +1484,13 @@ impl crate::chat::Chat for Api {
     async fn get_permalink(&self, channel: &str, ts: &str) -> Result<String, String> {
         Api::get_permalink(self, channel, ts).await
     }
+    async fn has_message(&self, channel: &str, ts: &str) -> Option<bool> {
+        match self.get_json("chat.getPermalink", &[("channel", channel), ("message_ts", ts)]).await {
+            Ok(_) => Some(true),
+            Err(e) if e.contains("message_not_found") || e.contains("channel_not_found") => Some(false),
+            Err(_) => None,
+        }
+    }
     async fn channel_display_name(&self, channel: &str) -> Option<String> {
         Api::channel_display_name(self, channel).await
     }

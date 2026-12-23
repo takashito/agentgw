@@ -24,8 +24,13 @@ fn names() -> &'static HashMap<String, String> {
     Box::leak(Box::new([("C1".to_string(), "one".to_string()), ("C2".to_string(), "two".to_string())].into()))
 }
 
+/// Nothing asked of Slack yet.
+fn none() -> &'static Posts {
+    Box::leak(Box::default())
+}
+
 fn draw(f: &Forest, s: &Shown) -> Vec<Value> {
-    let scene = Scene { forest: f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names() };
+    let scene = Scene { forest: f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names(), posts: none(), unsure: Default::default() };
     let blocks = crate::i18n::with(Lang::Ja, || scene.draw(s));
     assert!(blocks.len() <= MAX_BLOCKS, "{} blocks", blocks.len());
     assert!(serde_json::to_string(s).unwrap().len() <= 3_000, "Slack's limit on metadata");
@@ -252,7 +257,7 @@ fn many_threads_are_all_reachable_within_slacks_limits() {
     assert_eq!(f.roots.len(), 300);
     {
         draw(&f, &Shown::default());
-        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names() };
+        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names(), posts: none(), unsure: Default::default() };
         crate::i18n::with(Lang::Ja, || {
             for g in Group::ALL {
                 let s = Shown::default().press("group", g.code());
@@ -303,10 +308,10 @@ fn a_list_goes_by_channel() {
     );
     let blocks = draw(&f, &Shown::default());
     assert_eq!(listed(&blocks), ["thread 1.1", "thread 3.1", "thread 2.1"]);
-    let kinds: Vec<&str> = blocks[3..8].iter().map(|b| b["type"].as_str().unwrap()).collect();
+    let kinds: Vec<&str> = blocks[5..10].iter().map(|b| b["type"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["header", "section", "rich_text", "section", "rich_text"]);
-    assert_eq!((&blocks[4]["text"]["text"], &blocks[6]["text"]["text"]), (&json!("*<#C1>*  2件"), &json!("*<#C2>*  1件")));
-    let t = text(&blocks[5..6]);
+    assert_eq!((&blocks[6]["text"]["text"], &blocks[8]["text"]["text"]), (&json!("*<#C1>*  2件"), &json!("*<#C2>*  1件")));
+    let t = text(&blocks[7..8]);
     assert!(t.contains(&format!("\u{2002}{}\u{2060}・\u{2060}子\u{a0}1\u{2060}件\"", short_time(NOW - 1, NOW))) && t.contains("・許可待ち"), "{t}");
 }
 
@@ -424,66 +429,48 @@ fn a_day_and_a_week_list_what_the_calendar_counts() {
     let mut asked = row("100.1", State::Done, NOW);
     asked.title = "asked".into();
     let f = forest([done, vec![asked]].concat(), &[("100.1", ask("0.1", false, false, None))]);
-    let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names() };
+    let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names(), posts: none(), unsure: Default::default() };
     let shown = Shown::default().press("done", "");
     let blocks = draw(&f, &shown);
+    let menu = pressable(&blocks).into_iter().find(|e| e["type"] == "static_select").unwrap();
+    assert!(menu["initial_option"].is_null());
     let total = |s: &Shown| -> usize { crate::i18n::with(Lang::Ja, || pages(&scene, s)).iter().map(|(_, b)| listed(b).len()).sum() };
-    let menus = |b: &[Value]| -> Vec<Value> { pressable(b).into_iter().filter(|e| e["type"] == "static_select" && e["options"].is_array()).collect() };
-    let mut days = 0;
-    for (which, menu) in menus(&blocks).into_iter().enumerate() {
-        assert!(menu["initial_option"].is_null());
-        for o in menu["options"].as_array().unwrap() {
-            let label = o["text"]["text"].as_str().unwrap();
-            let value = o["value"].as_str().unwrap();
-            let n: usize = label.rsplit_once(' ').unwrap().1.trim_end_matches('件').parse().unwrap();
-            let s = shown.clone().press("pick", value);
-            let page = draw(&f, &s);
-            assert_eq!(total(&s), n, "{label}");
-            assert_eq!(s.press("pick", "all"), shown);
-            if value != "all" {
-                assert_eq!(menus(&page)[which]["initial_option"], *o, "the menu says what is chosen");
-                assert!(menus(&page)[1 - which]["initial_option"].is_null());
-            }
-            if let Some(d) = value.strip_prefix('d') {
-                let date = d.parse::<NaiveDate>().unwrap().day();
-                let boxed: Vec<(String, String)> = grid(&page).into_iter().flatten().filter(|c| c.2).map(|c| (c.0, c.1)).collect();
-                assert_eq!(boxed, [(date.to_string(), n.to_string())]);
-                days += 1;
-            }
-        }
+    for o in menu["options"].as_array().unwrap() {
+        let label = o["text"]["text"].as_str().unwrap();
+        let n: usize = label.rsplit_once(' ').unwrap().1.trim_end_matches('件').parse().unwrap();
+        let s = shown.clone().press("pick", o["value"].as_str().unwrap());
+        assert_eq!(total(&s), n, "{label}");
+        assert_eq!(s.press("pick", "all"), shown);
     }
+    let days: Vec<Value> = pressable(&blocks).into_iter().filter(|e| e["value"].as_str().is_some_and(|v| v.starts_with("d2"))).collect();
     // The last day of November is in the first week of December
-    assert_eq!(days, 24);
-}
-
-/// The calendar's days as (date, number, whether it is marked as chosen), week by week.
-fn grid(blocks: &[Value]) -> Vec<Vec<(String, String, bool)>> {
-    let rows = blocks.iter().find(|b| b["type"] == "table").unwrap()["rows"].as_array().unwrap();
-    let cell = |c: &Value| {
-        let at = |i: usize| c["elements"][i]["elements"][0].clone();
-        (at(0)["text"].as_str().unwrap().to_string(), at(1)["text"].as_str().unwrap().trim().to_string(), at(0)["style"]["code"] == true)
-    };
-    rows[1..].iter().map(|r| r.as_array().unwrap().iter().map(cell).collect()).collect()
+    assert_eq!(days.len(), 24);
+    for b in days {
+        let label = b["text"]["text"].as_str().unwrap();
+        let s = shown.clone().press("pick", b["value"].as_str().unwrap());
+        assert_eq!(total(&s), label.split_once("日 ").unwrap().1.parse::<usize>().unwrap(), "{label}");
+        let again = pressable(&draw(&f, &s)).into_iter().find(|e| e["text"]["text"] == label).unwrap();
+        assert_eq!((&again["style"], &again["value"]), (&json!("primary"), &json!("all")), "pressed again: the whole month");
+    }
 }
 
 #[test]
-fn the_calendar_is_one_table_of_seven_columns() {
+fn the_calendar_has_seven_buttons_a_week() {
     crate::clock::set_owner_zone("Asia/Tokyo");
     let f = forest((0..12).map(|i| row(&format!("{i}.1"), State::Done, NOW - i)).collect(), &[]);
+    let blocks = draw(&f, &Shown::default().press("done", ""));
+    let weeks = |b: &[Value]| -> Vec<Vec<Value>> {
+        let rows = b.iter().filter(|b| b["type"] == "layout").flat_map(|b| b["rows"].as_array().unwrap().clone());
+        rows.map(|r| pressable(&[r])).collect()
+    };
+    let grid = weeks(&blocks);
+    assert!(grid.iter().all(|w| w.len() == 7));
+    assert_eq!(grid.len(), 6, "the names of the days and five weeks");
+    let after = |s: &Shown| weeks(&draw(&f, s)).len();
     let shown = Shown::default().press("done", "");
-    let weeks = grid(&draw(&f, &shown));
-    assert_eq!((weeks.len(), weeks.iter().all(|w| w.len() == 7)), (5, true));
-    let of = |r: usize, d: usize| (weeks[r][d].0.as_str(), weeks[r][d].1.as_str(), weeks[r][d].2);
-    assert_eq!((of(0, 0), of(3, 2), of(3, 3)), (("30", "", false), ("23", "12", false), ("24", "", false)));
-    let week = grid(&draw(&f, &shown.clone().press("pick", "w2026-12-21")));
-    assert_eq!(week.iter().map(|w| w.iter().filter(|d| d.2).count()).collect::<Vec<_>>(), [0, 0, 0, 7, 0]);
-    // Back a month, and forward again
-    let months = |s: &Shown| -> Vec<Value> { pressable(&draw(&f, s)).into_iter().filter(|e| pressed(e["action_id"].as_str().unwrap()) == Some("month")).collect() };
-    assert_eq!(months(&shown).len(), 1, "nothing after this month");
-    let before = shown.press("month", months(&Shown::default().press("done", ""))[0]["value"].as_str().unwrap());
-    let there = months(&before);
-    assert_eq!((&there[0]["text"]["text"], &there[1]["text"]["text"]), (&json!("← 2026年10月"), &json!("2026年12月 →")));
-    assert_eq!(before.press("month", there[1]["value"].as_str().unwrap()).month.unwrap().to_string(), "2026-12-01");
+    assert_eq!((after(&shown.clone().press("pick", "d2026-12-01")), after(&shown.press("pick", "w2026-12-21"))), (6, 6), "whatever is chosen");
+    let of = |r: usize, d: usize| (grid[r][d]["text"]["text"].as_str().unwrap(), grid[r][d]["disabled"] == true);
+    assert_eq!((of(0, 0), of(1, 0), of(4, 2), of(4, 3)), (("月", true), ("30日", true), ("23日 12", false), ("24日", true)));
 }
 
 #[test]
@@ -522,13 +509,21 @@ fn a_title_is_plain_words() {
 }
 
 #[test]
-fn a_link_opens_the_thread_at_its_newest_message() {
+fn a_link_opens_the_thread_at_its_newest_message_that_slack_has() {
     let f = forest(vec![], &[]);
-    let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names() };
     let mut r = row("1.5", State::Idle, NOW);
-    assert_eq!(scene.link(&r), "https://w.slack.com/archives/C1/p15");
+    let link = |r: &Row, gone: &[&str]| {
+        let posts: Posts = gone.iter().map(|ts| (("C1".to_string(), ts.to_string()), false)).collect();
+        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names(), posts: &posts, unsure: Default::default() };
+        let link = scene.link(r);
+        (link, scene.unsure.into_inner().into_iter().map(|(_, ts)| ts).collect::<Vec<_>>())
+    };
+    let to = |p: &str| Some(format!("https://w.slack.com/archives/C1/{p}?thread_ts=1.5&cid=C1"));
+    assert_eq!(link(&r, &[]), (to("p15"), vec!["1.5".to_string()]));
     r.last_ts = Some("2.7".into());
-    assert_eq!(scene.link(&r), "https://w.slack.com/archives/C1/p27?thread_ts=1.5&cid=C1");
+    assert_eq!(link(&r, &[]), (to("p27"), vec!["2.7".to_string()]));
+    assert_eq!(link(&r, &["2.7"]), (to("p15"), vec!["1.5".to_string()]));
+    assert_eq!(link(&r, &["2.7", "1.5"]), (None, vec![]));
 }
 
 // ── through the gateway ─────────────────────────────────────────────────────
@@ -591,6 +586,33 @@ async fn a_machine_that_is_away_is_shown_as_it_last_answered() {
     assert!(last.contains("thread 2.1") && last.contains("mac is offline"), "{last}");
 }
 
+/// A row may remember a message that was deleted, or one agentgw never posted.
+#[tokio::test]
+async fn no_title_links_to_a_message_slack_does_not_have() {
+    let (f, api) = fleet("links");
+    let mut r = row("5.1", State::Idle, NOW);
+    r.last_ts = Some("6.1".into());
+    let mut lost = row("7.1", State::Idle, NOW);
+    lost.title = "lost".into();
+    f.home.lock().unwrap().answers = Some([("mac".to_string(), Answer { at: NOW, rows: vec![r, lost] })].into());
+    api.no_link.lock().unwrap().push("7.1".into());
+    let drawn = || async {
+        f.draw_home("U_OWNER", Shown::default(), false, f.next_turn("U_OWNER")).await;
+        homes(&api).pop().unwrap()
+    };
+    let first = drawn().await;
+    assert!(first.contains("/p61?thread_ts=5.1") && !first.contains("/p71") && first.contains("lost"), "{first}");
+    let asked = || api.calls().iter().filter(|c| c.starts_with("has_message")).count();
+    let n = asked();
+    drawn().await;
+    assert_eq!(asked(), n, "known already");
+    // Deleted since
+    api.no_link.lock().unwrap().push("6.1".into());
+    f.post_deleted(&json!({"channel": "C1", "subtype": "message_deleted", "deleted_ts": "6.1"}));
+    let then = drawn().await;
+    assert!(!then.contains("/p61") && then.contains("/p51?thread_ts=5.1"), "{then}");
+}
+
 /// A page the library can read comes through its types: what was pressed must still be all there.
 #[test]
 fn a_press_survives_the_librarys_types() {
@@ -599,7 +621,7 @@ fn a_press_survives_the_librarys_types() {
         &[("2.1", ask("1.1", false, false, None)), ("4.1", ask("3.1", false, false, None))],
     );
     let through = |s: &Shown, action: Value| -> Shown {
-        let mut v = view(crate::i18n::with(Lang::Ja, || Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names() }.draw(s)), s);
+        let mut v = view(crate::i18n::with(Lang::Ja, || Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], names: names(), posts: none(), unsure: Default::default() }.draw(s)), s);
         name_afresh(&mut v, 1);
         // Slack sends the page back with a name for every block
         for (i, b) in v["blocks"].as_array_mut().unwrap().iter_mut().enumerate() {
@@ -666,7 +688,7 @@ fn draw_a_real_home() {
     }
     let site = std::env::var("HOME_SITE").unwrap_or_else(|_| "https://w.slack.com".into());
     let names: HashMap<String, String> = std::env::var("HOME_NAMES").ok().and_then(|p| serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()).unwrap_or_default();
-    let scene = Scene { forest: &f, site: &site, now, read_at: now, silent: &[], names: &names };
+    let scene = Scene { forest: &f, site: &site, now, read_at: now, silent: &[], names: &names, posts: none(), unsure: Default::default() };
     let lang = if std::env::var("HOME_LANG").is_ok_and(|l| l == "en") { Lang::En } else { Lang::Ja };
     let opened = |s: Shown| s.press("kids", "all");
     let first = f.roots_in(Group::Owner, now).into_iter().find(|i| !f.nodes[*i].kids.is_empty()).unwrap();

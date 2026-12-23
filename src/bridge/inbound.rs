@@ -1116,8 +1116,10 @@ impl Bridge {
                 let topic: String = msg.text.trim().chars().take(60).collect();
                 e.topic = (!topic.is_empty()).then_some(topic.clone());
                 // The record is created here, after `remember_last_message` ran and found nothing
-                e.last_ts = Some(msg.ts.clone());
-                e.last_text = (!topic.is_empty()).then_some(topic.clone());
+                if msg.from_agent.is_none() || msg.ts == root_ts {
+                    e.last_ts = Some(msg.ts.clone());
+                    e.last_text = (!topic.is_empty()).then_some(topic.clone());
+                }
                 self.threads.upsert(&root_ts, e);
                 if let Err(err) = self.threads.save() {
                     ctx(Some(&sid)).error("bridge", &format!("threads.json save failed: {err}"));

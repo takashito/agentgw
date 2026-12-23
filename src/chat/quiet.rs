@@ -155,6 +155,12 @@ impl Chat for Quiet {
     async fn publish_home(&self, user: &str, view: serde_json::Value) -> Result<(), String> {
         self.inner.publish_home(user, view).await
     }
+    async fn has_message(&self, channel: &str, ts: &str) -> Option<bool> {
+        if is_quiet(channel) {
+            return Some(false);
+        }
+        self.inner.has_message(channel, ts).await
+    }
     async fn get_permalink(&self, channel: &str, ts: &str) -> Result<String, String> {
         if is_quiet(channel) {
             return Err("a scheduled run with no Slack thread has no links".into());

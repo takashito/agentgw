@@ -3823,6 +3823,9 @@ impl Fleet {
             FleetEvent::Event { name, event } if name == "app_home_opened" => self.on_home_opened(&event),
             FleetEvent::Event { name, event } => {
                 let ev = Event::new(&name, &event);
+                if ev.is_retraction() {
+                    self.post_deleted(&event);
+                }
                 if let Some(key) = RecentPosts::key_of(&ev)
                     && !self.recent_posts.lock().unwrap_or_else(|e| e.into_inner()).first_time(crate::clock::now_ms(), &key)
                 {

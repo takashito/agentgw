@@ -538,6 +538,8 @@ pub trait Chat: Send + Sync + 'static {
     async fn message_at(&self, channel: &str, ts: &str) -> Option<MessageAt>;
     async fn thread_root_gone(&self, channel: &str, thread_ts: &str) -> bool;
     async fn get_permalink(&self, channel: &str, ts: &str) -> Result<String, String>;
+    /// Whether there is a message at `ts` that a link can open. Never from memory. `None` = could not tell.
+    async fn has_message(&self, channel: &str, ts: &str) -> Option<bool>;
     /// Show `view` (`{type: home, blocks, …}`) to `user` as the bot's Home.
     async fn publish_home(&self, user: &str, view: serde_json::Value) -> Result<(), String>;
     async fn channel_display_name(&self, channel: &str) -> Option<String>;
@@ -886,6 +888,10 @@ pub mod fake {
                 return Err("Slack API error: message_not_found".into());
             }
             Ok(format!("https://slack/{c}/{ts}"))
+        }
+        async fn has_message(&self, c: &str, ts: &str) -> Option<bool> {
+            self.record(format!("has_message {c} {ts}")).ok()?;
+            Some(!self.no_link.lock().unwrap().iter().any(|t| t == ts))
         }
         async fn is_member(&self, c: &str) -> Result<bool, String> {
             self.record(format!("is_member {c}"))?;
