@@ -871,7 +871,8 @@ fn draw_a_real_home() {
         }
     };
     let asks = crate::bridge::state::Threads::load(&dir).asked();
-    let f = Forest::of(rows.into_iter().map(|r| (r, None)).collect(), &asks, now);
+    let gone: Threads = std::fs::read_to_string(dir.join(GONE)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let f = Forest::without(&gone, rows.into_iter().map(|r| (r, None)).collect(), &asks, now);
     println!("{} threads, {} at the top, in {:?}", f.nodes.len(), f.roots.len(), t.elapsed());
     for g in Group::ALL {
         println!("{g:?}: {}", f.roots.iter().filter(|i| f.nodes[**i].group == g).count());
