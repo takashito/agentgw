@@ -353,6 +353,15 @@ impl WallClock {
         format!("{} ({})", self.reset_like(), zone_label())
     }
 
+    pub fn date(&self) -> NaiveDate {
+        self.0.date()
+    }
+
+    /// `09:05`.
+    pub fn hhmm(&self) -> String {
+        self.0.format("%H:%M").to_string()
+    }
+
     /// Epoch ms → the wall clock in the shown zone.
     pub fn here(ms: u64) -> Self {
         Self::at_offset(ms, shown_offset_ms(ms))

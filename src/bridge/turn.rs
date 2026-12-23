@@ -459,6 +459,8 @@ pub(super) enum Reason {
     Command(&'static str),
     /// A person has been asked something: a tool approval or a question.
     Perm,
+    /// The agent's last reply asks the person something in words, with no buttons.
+    Question,
 }
 
 /// Holds one reason for as long as it lives, and gives it back on the way out.
@@ -540,6 +542,8 @@ impl PresenceBook {
             // the thread needs to show is that it is the person's move, not that work goes on.
             Some(s) if s.contains(&Reason::Perm) => Presence::Waiting,
             Some(s) if s.is_empty() => Presence::Idle,
+            // Work still going on (a turn, a command) shows as such; what is left is the question
+            Some(s) if s.iter().all(|r| *r == Reason::Question) => Presence::Waiting,
             Some(_) => Presence::Working,
         }
     }
@@ -566,6 +570,7 @@ impl PresenceBook {
                 Reason::Turn => "turn".to_string(),
                 Reason::Command(name) => format!("command {name}"),
                 Reason::Perm => "perm".to_string(),
+                Reason::Question => "question".to_string(),
             })
             .collect();
         out.sort();
@@ -3982,6 +3987,10 @@ impl Bridge {
         // An answer came = the turn is over. The reason goes; anything else still holding the
         // thread (a command running beside it) keeps it busy on its own.
         self.stall.remove(&key);
+        if !posted_in_asker && self.asks_the_person(&root, &d) {
+            self.note_activity(|b, now| b.marks.asked(&key, now));
+            self.presence_add(&key, Reason::Question);
+        }
         self.presence_remove(&key, &Reason::Turn);
         // An answer to a request from another channel's agent goes back to it
         // A reply marked `needs_human` says so itself: the asker gets it with the mark and tells its
@@ -4024,6 +4033,22 @@ impl Bridge {
         if let slack::StickyAction::Delete(ts) = self.sticky.settle(&key, d.kind) {
             self.delete_sticky(&key, ts);
         }
+    }
+
+    /// Whether this reply leaves the thread waiting for a person's words. In a thread another agent
+    /// opened, a question goes to that agent: only a reply marked for a person waits for one.
+    fn asks_the_person(&self, root: &str, d: &Disposition) -> bool {
+        let Some(b) = d.body.as_ref().filter(|b| d.kind == "reply" && !b.ts.is_empty()) else { return false };
+        if b.needs_human || b.owner_todo {
+            return true;
+        }
+        let asked_by_agent = self.threads.get(root).is_some_and(|e| e.asked_from.is_some());
+        !asked_by_agent
+            && match b.kind.as_str() {
+                "question" => true,
+                "progress" => false,
+                _ => crate::bridge::marks::asks_person(&b.text),
+            }
     }
 
     /// Takes a progress message down, off the loop (a failure only costs a stray message).

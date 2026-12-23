@@ -905,7 +905,14 @@ impl Bridge {
         }
         // A message owing an answer **is** the turn: the same thing `restore_pending` reads back
         // from threads.json after a restart, so a turn that crosses one keeps its reason.
+        // A finished thread written in goes on again, and a person's words answer what they were asked.
+        // The asking agent's word does too: in a thread it opened, it stands where the person would
+        let answered = msg.from_agent.as_ref().is_none_or(|o| o.kind == crate::chat::DeliveryKind::Ask);
+        self.note_activity(|b, _| b.marks.moved(&key, answered));
         self.presence_add(&key, Reason::Turn);
+        if answered {
+            self.presence_remove(&key, &Reason::Question);
+        }
         // Where `status` should link to from now on: the newest message, not the thread's first one
         self.remember_last_message(&root_ts, msg);
 
@@ -1647,6 +1654,13 @@ impl Bridge {
     /// Re-arm the watch after restoring (`touch_thread` with "" = start the clock without
     /// showing anything). Without it only the ledger comes back and "thinking" never shows during silence.
     pub(super) fn restore_pending(&mut self, ctx: &LogCtx) {
+        // Slack still shows these as waiting for the person: only remembered, nothing is sent
+        let asking = self.activity.lock().map(|b| b.marks.asking()).unwrap_or_default();
+        if let Ok(mut book) = self.presence.lock() {
+            for key in asking {
+                let _ = book.add(&key, Reason::Question);
+            }
+        }
         let all = self.ledger.pending_keys();
         let alive = self.threads.surviving(&all, |sid| {
             let name = SessionId::from(sid.to_string()).window_name();

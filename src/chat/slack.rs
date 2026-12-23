@@ -1470,6 +1470,17 @@ impl crate::chat::Chat for Api {
     async fn thread_root_gone(&self, channel: &str, thread_ts: &str) -> bool {
         Api::thread_root_gone(self, channel, thread_ts).await
     }
+    /// As plain JSON: the library has no model for the newer blocks (`data_table`).
+    async fn publish_home(&self, user: &str, view: serde_json::Value) -> Result<(), String> {
+        let req = serde_json::json!({"user_id": user, "view": view});
+        self.client
+            .open_session(&self.token)
+            .http_session_api
+            .http_post::<_, serde_json::Value>("views.publish", &req, None)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
     async fn get_permalink(&self, channel: &str, ts: &str) -> Result<String, String> {
         Api::get_permalink(self, channel, ts).await
     }
@@ -1669,6 +1680,7 @@ fn fleet_event_of(ev: &SlackEventCallbackBody) -> Option<FleetEvent> {
         SlackEventCallbackBody::AgentSessionTitleChanged(e) => {
             ("agent_session_title_changed", serde_json::to_value(e))
         }
+        SlackEventCallbackBody::AppHomeOpened(e) => ("app_home_opened", serde_json::to_value(e)),
         _ => return None,
     };
     Some(FleetEvent::Event {
@@ -1880,10 +1892,40 @@ async fn on_interaction_event(
 fn on_listener_error(
     err: Box<dyn std::error::Error + Send + Sync>,
     _client: Arc<SlackHyperClient>,
-    _state: SlackClientEventsUserState,
+    state: SlackClientEventsUserState,
 ) -> HttpStatusCode {
+    // The bot's Home holds blocks the library has no model for, so every press there lands here
+    let body = err.downcast_ref::<slack_morphism::errors::SlackClientProtocolError>().and_then(|e| e.json_body.as_deref());
+    let ours = body.map(home_events_of).unwrap_or_default();
+    if !ours.is_empty() {
+        tokio::spawn(async move {
+            let fleet = state.read().await.get_user_state::<tokio::sync::mpsc::Sender<FleetEvent>>().cloned();
+            for item in ours {
+                if let Some(tx) = &fleet
+                    && let Err(e) = tx.send(item).await
+                {
+                    LogCtx::default().error("slack", &format!("fleet queue closed: {e}"));
+                }
+            }
+        });
+        return HttpStatusCode::OK;
+    }
     LogCtx::default().error("slack", &format!("listener dropped an event: {err}"));
     HttpStatusCode::BAD_REQUEST
+}
+
+/// What a raw Socket Mode frame says about the bot's Home: that it was opened, or the presses on it.
+/// Empty for every other frame.
+fn home_events_of(frame: &str) -> Vec<FleetEvent> {
+    let Ok(frame) = serde_json::from_str::<serde_json::Value>(frame) else { return Vec::new() };
+    let body = &frame["payload"];
+    if body["event"]["type"] == "app_home_opened" {
+        return vec![FleetEvent::Event { name: "app_home_opened".into(), event: body["event"].clone() }];
+    }
+    if body["type"] == "block_actions" && body["view"]["type"] == "home" {
+        return body["actions"].as_array().into_iter().flatten().map(|a| FleetEvent::Action { action: a.clone(), body: body.clone() }).collect();
+    }
+    Vec::new()
 }
 
 /// The bot token, kept in the listener's state so a post the library could not read can be read again.

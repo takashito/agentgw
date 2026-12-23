@@ -182,6 +182,7 @@ Create an app **From a manifest** at [api.slack.com/apps](https://api.slack.com/
 - **Socket Mode** on — agentgw never opens a public endpoint.
 - **Interactivity** on, even with Socket Mode — otherwise the Allow / Deny buttons never arrive.
 - **App Home → Messages Tab** on and not read-only — otherwise nobody can DM the bot.
+- **App Home → Home Tab** on — otherwise the bot's [Home](#the-bots-home-every-thread-at-a-glance) stays hidden.
 
 </details>
 
@@ -529,6 +530,7 @@ On Windows, the binary is `%USERPROFILE%\.local\bin\agentgw.exe` and state is in
 | Nothing happens in Slack | `agentgw status`, then `~/.local/state/agentgw/plugin-debug.log` |
 | The service won't start or keeps restarting | `~/.local/state/agentgw/logs/service.err.log` |
 | Allow / Deny buttons do nothing | Turn on **Interactivity** in the Slack app |
+| The bot has no **Home** tab | Turn on **App Home → Home Tab** in the Slack app (apps created before 0.86 have it off) |
 | You can't DM the bot | Turn on **App Home → Messages Tab** in the Slack app |
 | Only some messages get answered | Another process is using the same app token |
 | A machine shows as offline | `agentgw status` on the gateway; `service.err.log` on that machine |

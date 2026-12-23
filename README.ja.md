@@ -177,11 +177,12 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/takashito/agentgw/main/s
 <details>
 <summary>手動で設定する場合</summary>
 
-[api.slack.com/apps](https://api.slack.com/apps) で **From a manifest** を選び、[`slack-app-manifest.json`](slack-app-manifest.json) を貼り付けます。次の3つは、漏れていてもエラーが出ないまま動かなくなります。
+[api.slack.com/apps](https://api.slack.com/apps) で **From a manifest** を選び、[`slack-app-manifest.json`](slack-app-manifest.json) を貼り付けます。次の4つは、漏れていてもエラーが出ないまま動かなくなります。
 
 - **Socket Mode** を有効にする(agentgw は外から接続を受ける口を公開しません)
 - **Interactivity** を有効にする(Socket Mode でも必要。無効だと Allow / Deny ボタンが届きません)
 - **App Home → Messages Tab** を有効にし、読み取り専用にしない(無効だとボットに DM を送れません)
+- **App Home → Home Tab** を有効にする(無効だとボットの[ホーム](#ボットのホーム-全部のスレッドを一目で見る)が出ません)
 
 </details>
 
@@ -530,6 +531,7 @@ Windows では、バイナリは `%USERPROFILE%\.local\bin\agentgw.exe`、状態
 | Slack で何も反応しない | `agentgw status`、次に `~/.local/state/agentgw/plugin-debug.log` |
 | サービスが起動しない、再起動を繰り返す | `~/.local/state/agentgw/logs/service.err.log` |
 | Allow / Deny ボタンを押しても反応しない | Slack アプリの **Interactivity** を有効にする |
+| ボットに **ホーム** タブが無い | Slack アプリの **App Home → Home Tab** を有効にする(0.86 より前に作ったアプリでは無効) |
 | ボットに DM を送れない | Slack アプリの **App Home → Messages Tab** を有効にする |
 | 一部のメッセージにしか返信がない | 同じ app トークンを別のプロセスも使っている |
 | マシンがオフラインになる | ゲートウェイで `agentgw status`、そのマシンの `service.err.log` |

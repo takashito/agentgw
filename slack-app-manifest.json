@@ -13,7 +13,7 @@
       "agent_description": "Run Claude Code on your own machines and drive it from Slack"
     },
     "app_home": {
-      "home_tab_enabled": false,
+      "home_tab_enabled": true,
       "messages_tab_enabled": true,
       "messages_tab_read_only_enabled": false
     },

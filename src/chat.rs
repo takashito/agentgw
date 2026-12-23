@@ -538,6 +538,8 @@ pub trait Chat: Send + Sync + 'static {
     async fn message_at(&self, channel: &str, ts: &str) -> Option<MessageAt>;
     async fn thread_root_gone(&self, channel: &str, thread_ts: &str) -> bool;
     async fn get_permalink(&self, channel: &str, ts: &str) -> Result<String, String>;
+    /// Show `view` (`{type: home, blocks, …}`) to `user` as the bot's Home.
+    async fn publish_home(&self, user: &str, view: serde_json::Value) -> Result<(), String>;
     async fn channel_display_name(&self, channel: &str) -> Option<String>;
     /// A channel's (name, topic, purpose), for agents choosing where to ask.
     async fn channel_info(&self, channel: &str) -> Result<(String, String, String), String>;
@@ -874,6 +876,9 @@ pub mod fake {
         async fn bot_channels(&self) -> Result<Vec<(String, String)>, String> {
             self.record("bot_channels".to_string())?;
             Ok(self.channels.clone())
+        }
+        async fn publish_home(&self, user: &str, view: serde_json::Value) -> Result<(), String> {
+            self.record(format!("home {user} {view}"))
         }
         async fn get_permalink(&self, c: &str, ts: &str) -> Result<String, String> {
             self.record(format!("permalink {c} {ts}"))?;

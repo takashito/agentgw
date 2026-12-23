@@ -17,6 +17,7 @@ pub mod state;
 pub mod worker;
 pub mod asks;
 pub mod activity;
+pub mod marks;
 pub mod mirror;
 pub mod plan;
 pub mod perm_screen;
@@ -798,6 +799,11 @@ impl Bridge {
         // lost (a machine reboot) are woken once with what they were given, or told the work was cut off
         self.restore_pending(&ctx);
         t.lap("restore_pending");
+        #[cfg(not(test))]
+        {
+            let (logs, book) = (self.deps.dir.join("logs"), self.activity.clone());
+            tokio::task::spawn_blocking(move || marks::backfill(&logs, &book));
+        }
         // Re-deliver requests that never got handed over (start an agent to hand them to if there is none)
         self.resume_pending_from_disk().await;
         t.lap("resume_pending_from_disk");
@@ -1688,6 +1694,11 @@ impl Bridge {
                     let (dir, agent) = (dir.clone(), agent.clone());
                     std::sync::Arc::new(move || live_here(&dir, Some(&agent)))
                 }),
+                threads_here: Some({
+                    let (dir, agent, activity) = (dir.clone(), agent.clone(), activity.clone());
+                    std::sync::Arc::new(move || threads_here(&dir, Some(&agent), &activity, crate::clock::now_ms()))
+                }),
+                home: Default::default(),
                 tunnels: Default::default(),
                 // A post can come twice in the minutes after start-up: read back from Slack, and
                 // sent again by Slack (`slack::catch_up`)
@@ -1733,6 +1744,7 @@ impl Bridge {
             tokio::spawn(fleet.clone().drive_schedules());
             tokio::spawn(fleet.clone().drive_boards());
             tokio::spawn(fleet.clone().drive_topics());
+            tokio::spawn(fleet.clone().drive_home());
             // Stops owed to the gateway's own threads from before a restart (a machine's go out when
             // it reports in)
             tokio::spawn({
@@ -2563,6 +2575,46 @@ fn live_here(dir: &crate::state_dir::StateDir, agent: Option<&crate::agent::Agen
     crate::bridge::gateway::accounts::live_counts(&threads, &alive)
 }
 
+/// How every thread this machine runs stands, for the bot's Home (`gateway::home::Row`).
+pub(crate) fn threads_here(
+    dir: &crate::state_dir::StateDir,
+    agent: Option<&crate::agent::AgentRef>,
+    activity: &crate::bridge::activity::ActivityRef,
+    now: u64,
+) -> serde_json::Value {
+    let threads = bridge::Threads::load(dir);
+    // Asked before the windows are listed: a tmux that does not answer is not a set of dead agents
+    let names: Option<std::collections::HashSet<String>> = agent.and_then(|a| {
+        let names = a.windows().into_iter().map(|w| w.name).collect();
+        a.windows_known().then_some(names)
+    });
+    let Ok(book) = activity.lock() else { return serde_json::json!({"rows": []}) };
+    let rows: Vec<crate::bridge::gateway::home::Row> = threads
+        .entries
+        .iter()
+        // A row that is only the gateway's note of who has the thread carries no agent of ours
+        .filter(|(_, e)| e.agent_id.is_some())
+        // A scheduled run that posted nothing has no Slack thread to open
+        .filter(|(_, e)| !e.channel_id.as_deref().is_some_and(crate::chat::is_quiet))
+        .filter_map(|(ts, e)| {
+            let key = ThreadKey::new(e.channel_id.as_deref()?, ts);
+            let alive = e.agent_id.as_deref().zip(names.as_ref()).is_none_or(|(sid, names)| {
+                names.contains(&crate::agent::SessionId::from(sid.to_string()).window_name())
+            });
+            let (state, since) = book.standing(&key, alive, e.dialog_prompt.is_some(), now);
+            Some(crate::bridge::gateway::home::Row {
+                channel: e.channel_id.clone()?,
+                ts: ts.clone(),
+                title: e.title.clone().or_else(|| e.topic.clone()).or_else(|| e.last_text.clone()).unwrap_or_default(),
+                last_ts: e.last_ts.clone(),
+                state,
+                since: since.unwrap_or_else(|| crate::bridge::gateway::board::ts_ms(e.last_ts.as_deref().unwrap_or(ts))),
+            })
+        })
+        .collect();
+    serde_json::json!({"rows": rows})
+}
+
 async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
     let RelaySinks {
         msg_tx,
@@ -2785,6 +2837,14 @@ async fn pump_relay(item: machine::FromRelay, sinks: &RelaySinks) {
             });
         }
         // The list of which account each channel uses: the gateway asks what runs here
+        // The bot's Home: the gateway asks how every thread here stands
+        machine::FromRelay::ReadThreads { req_id } => {
+            let (up, dir, agent, activity) = (up.clone(), dir.clone(), agent.clone(), activity.clone());
+            tokio::task::spawn_blocking(move || {
+                let activity = threads_here(&dir, agent.as_ref(), &activity, crate::clock::now_ms());
+                let _ = up.send(crate::bridge::gateway::link::LinkFrame::ActivityRead { req_id, activity });
+            });
+        }
         machine::FromRelay::ReadLive { req_id } => {
             let activity = live_here(dir, agent.as_ref());
             let _ = up.send(crate::bridge::gateway::link::LinkFrame::ActivityRead { req_id, activity });
@@ -6743,6 +6803,62 @@ mod tests {
             "still marked waiting after the answer: {:?}",
             slack.calls()
         );
+    }
+
+    /// **A question in words marks the thread waiting too**, though no prompt is up: it stays marked
+    /// after the turn, over a restart, and until the person writes.
+    #[tokio::test]
+    async fn a_question_in_words_marks_the_thread_waiting_until_the_person_answers() {
+        let (d, slack, agent, _clock) = flow_deps("asked-in-words");
+        let dir = d.dir.clone();
+        let (mut b, _fx) = Bridge::for_test(d);
+        let sid = running_thread(&mut b, &agent).await;
+        b.activity.lock().unwrap().marks = crate::bridge::marks::Marks::load(&dir);
+        let last = |s: &FakeChat| s.calls().into_iter().filter(|c| c.starts_with("status C1")).next_back().unwrap_or_default();
+        let say = |text: &str, kind: &str| {
+            let mut d = dispo("reply", &[ROOT], Some(text), &sid);
+            d.channel_id = "C1".into();
+            d.body.as_mut().unwrap().kind = kind.into();
+            d
+        };
+        b.on_disposition(say("いま調べています。続けてよいですか?", "progress")).await;
+        settle().await;
+        assert_eq!(last(&slack), format!("status C1 {ROOT} idle"), "a progress line asks nothing");
+        b.on_disposition(say("2つあります。\n\nこの順で進めてよいですか?", "")).await;
+        settle().await;
+        assert_eq!(last(&slack), format!("status C1 {ROOT} waiting"));
+
+        let key = ThreadKey::new("C1", ROOT);
+        assert_eq!(crate::bridge::marks::Marks::load(&dir).asking(), [key.clone()], "a restart finds it");
+        b.activity.lock().unwrap().turn_end(&key, 0);
+        let standing = |b: &Bridge| b.activity.lock().unwrap().standing(&key, true, false, 0).0;
+        assert_eq!(standing(&b), crate::bridge::gateway::home::State::Question);
+
+        let mut yes = channel_msg("1782000000.000700", "U_OWNER", "<@B0> yes");
+        yes.thread_ts = Some(ROOT.into());
+        b.on_inbound(&yes).await;
+        settle().await;
+        assert_eq!(last(&slack), format!("status C1 {ROOT} busy"));
+        assert!(crate::bridge::marks::Marks::load(&dir).asking().is_empty());
+        b.on_disposition(say("進めました。", "")).await;
+        settle().await;
+        assert_eq!(last(&slack), format!("status C1 {ROOT} idle"));
+    }
+
+    /// In a thread another agent opened, a question is that agent's to answer; only a reply marked
+    /// for a person waits for one.
+    #[tokio::test]
+    async fn a_question_to_the_asking_agent_waits_for_no_person() {
+        let (mut b, _up, sid) = asked_thread("asked-back").await;
+        let key = ThreadKey::new("C_ADMIN", ROOT);
+        let mut d = dispo("reply", &[ROOT], Some("Which one?"), &sid);
+        d.body.as_mut().unwrap().kind = "question".into();
+        b.on_disposition(d).await;
+        assert_eq!(b.activity.lock().unwrap().marks.get(&key).asked, None);
+        let mut d = dispo("reply", &[ROOT], Some("Please sign in."), &sid);
+        d.body.as_mut().unwrap().needs_human = true;
+        b.on_disposition(d).await;
+        assert!(b.activity.lock().unwrap().marks.get(&key).asked.is_some());
     }
 
     /// **The watch leaves a live question alone.** The hook carries the agent's rows; the screen

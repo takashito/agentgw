@@ -87,13 +87,15 @@ const KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
 #[derive(Debug, Default)]
 pub struct ActivityBook {
     threads: HashMap<ThreadKey, ThreadActivity>,
+    /// How each thread stands with the person, in a file of its own.
+    pub marks: crate::bridge::marks::Marks,
 }
 
 impl ActivityBook {
     /// The book saved in `dir`, or an empty one.
     pub fn load(dir: &crate::state_dir::StateDir) -> ActivityBook {
         let threads = std::fs::read_to_string(dir.join(FILE)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        ActivityBook { threads }
+        ActivityBook { threads, marks: crate::bridge::marks::Marks::load(dir) }
     }
 
     /// The book as it is saved, without the threads idle for longer than a week.
@@ -300,6 +302,40 @@ impl ActivityBook {
             result,
             ended_ms: now,
         });
+    }
+
+    /// How the thread stands for the person reading the bot's Home, and since when (`None` = not
+    /// known here). `alive`: its agent's window is there. `dialog`: a choice waits in the thread.
+    pub fn standing(&self, key: &ThreadKey, alive: bool, dialog: bool, now: u64) -> (crate::bridge::gateway::home::State, Option<u64>) {
+        use crate::bridge::gateway::home::State;
+        let mark = self.marks.get(key);
+        let row = self.threads.get(key);
+        let started = |r: &ThreadActivity| r.turn_started_ms.or(Some(r.last_activity_ms));
+        if let Some(t) = mark.done {
+            return (State::Done, Some(t));
+        }
+        match row {
+            Some(r) if r.waiting_for_person && alive && !r.session_ended => {
+                let state = if r.permission.is_some() { State::Permission } else { State::Choice };
+                return (state, Some(r.last_activity_ms));
+            }
+            _ if dialog && alive => return (State::Choice, row.map(|r| r.last_activity_ms)),
+            Some(r) if (r.in_turn || !r.running.is_empty()) && !r.session_ended => {
+                return if alive && !r.lost { (State::Working, started(r)) } else { (State::Failed, Some(r.last_activity_ms.min(now))) };
+            }
+            _ => {}
+        }
+        if let Some(t) = mark.ended {
+            return (State::Ended, Some(t));
+        }
+        if let Some(t) = mark.asked {
+            return (State::Question, Some(t));
+        }
+        match row {
+            Some(r) if r.turn_failed.is_some() || r.lost => (State::Failed, r.turn_ended_ms.or(Some(r.last_activity_ms))),
+            Some(r) => (State::Idle, r.turn_ended_ms.or(Some(r.last_activity_ms))),
+            None => (State::Idle, None),
+        }
     }
 
     /// What the thread's agent is doing, for another agent to read. `has_agent` is whether the

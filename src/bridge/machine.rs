@@ -201,6 +201,8 @@ pub enum FromRelay {
     ReadTranscript { req_id: String, session_id: String },
     /// How many conversations run in each channel here, for the gateway (`accounts::live_counts`).
     ReadLive { req_id: String },
+    /// How every thread here stands, for the bot's Home (`gateway::home`).
+    ReadThreads { req_id: String },
     /// Run a scheduled task's check program, for the gateway ([`crate::bridge::check_run`]).
     RunCheck { req_id: String, folder: String, command: Vec<String>, timeout_seconds: u64 },
     /// Answer a permission prompt the gateway holds for this thread (the Lead's answer, or the
@@ -480,6 +482,7 @@ impl FromRelay {
             F::ReadActivity { req_id, channel, thread_ts } => FromRelay::ReadActivity { req_id, channel, thread_ts },
             F::ReadTranscript { req_id, session_id } => FromRelay::ReadTranscript { req_id, session_id },
             F::ReadLive { req_id } => FromRelay::ReadLive { req_id },
+            F::ReadThreads { req_id } => FromRelay::ReadThreads { req_id },
             F::RunCheck { req_id, folder, command, timeout_seconds } => FromRelay::RunCheck { req_id, folder, command, timeout_seconds },
             F::PermDecision { req_id, conf_id, channel, thread_ts, allow, lead, by, reason, pick } => {
                 FromRelay::PermDecision { req_id, conf_id, channel, thread_ts, allow, lead, by, reason, pick }

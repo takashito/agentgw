@@ -8,6 +8,12 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Added
+- The bot's Home tab in Slack shows all your threads on every machine: waiting for you, ready for your check, working and done, as a list or as a board. A second screen shows a calendar with the number of threads finished each day; press a day or a week to see only those. Threads that one thread asked for open under it. Only the Owner sees them. For an existing Slack app, turn on **App Home → Home Tab** in its settings.
+
+### Changed
+- When Claude ends its reply with a question to you, Slack now marks the thread as waiting for you until you answer.
+
 ## [0.85.0] - 2026-12-21
 
 ### Added

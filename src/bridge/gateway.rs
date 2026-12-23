@@ -30,6 +30,7 @@ pub mod watched;
 pub mod plan_reports;
 pub mod sweep;
 pub mod held;
+pub mod home;
 pub mod away;
 pub mod schedules;
 pub mod topics;
@@ -394,6 +395,9 @@ pub mod link {
         /// (see `accounts::live_counts`). A machine too old to know it drops it, and the gateway
         /// counts it as not saying.
         ReadLive { req_id: String },
+        /// gateway → machine: how every thread there stands, for the bot's Home. Answered with
+        /// [`LinkFrame::ActivityRead`]. A machine too old to know it drops it.
+        ReadThreads { req_id: String },
         /// gateway → machine: run a scheduled task's check program in `folder` (empty = the home folder)
         /// and say how it ended. Answered with [`LinkFrame::ActivityRead`] (a [`crate::schedule_check::RawRun`]).
         /// Only sent to a machine that said [`LinkFrame::ChecksCapable`].
@@ -3043,6 +3047,10 @@ pub struct Fleet {
     /// counted here and not through [`Self::to_self`]: that way the question and its answer queue
     /// behind every other frame, and the count kept missing the 5-second wait. `None` in tests.
     pub live_here: Option<std::sync::Arc<dyn Fn() -> serde_json::Value + Send + Sync>>,
+    /// How each of **this machine's** threads stands, for the bot's Home, read like [`Self::live_here`].
+    pub threads_here: Option<std::sync::Arc<dyn Fn() -> serde_json::Value + Send + Sync>>,
+    /// What the bot's Home was last drawn from (see [`home`]).
+    pub home: std::sync::Mutex<home::HomeBook>,
     /// The ssh tunnels we keep open (to show the route in `status`).
     pub tunnels: std::sync::Mutex<Tunnels>,
     /// Posts already taken in the minutes after start-up, when the same post can come twice: once
@@ -3812,6 +3820,7 @@ impl Fleet {
     pub async fn on_fleet_event(self: &Arc<Self>, item: FleetEvent) {
         // **Everything it answers is in the language of the thread it is about** (`thread_lang`)
         match item {
+            FleetEvent::Event { name, event } if name == "app_home_opened" => self.on_home_opened(&event),
             FleetEvent::Event { name, event } => {
                 let ev = Event::new(&name, &event);
                 if let Some(key) = RecentPosts::key_of(&ev)
@@ -3832,6 +3841,9 @@ impl Fleet {
                 }
             }
             FleetEvent::Action { action, body } => {
+                if self.take_home_press(&action, &body) {
+                    return;
+                }
                 let at = Click(&body).channel().zip(Click(&body).thread()).map(|(c, t)| (c.to_string(), t.to_string()));
                 match at {
                     Some((c, t)) => crate::bridge::thread_lang::scoped(&c, &t, self.on_click(action, body)).await,
@@ -9452,7 +9464,7 @@ fn needs_human_text(mention: &str, name: &str, link: &str, what: &str, todo: &st
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn closed(ch: &str, th: &str, from: (&str, &str), title: &str, owed: bool) -> Stop {
@@ -10352,7 +10364,7 @@ mod tests {
         a_fleet_with(dir, Arc::new(crate::chat::fake::FakeChat::default()))
     }
 
-    pub(super) fn a_fleet_with(
+    pub(crate) fn a_fleet_with(
         dir: StateDir,
         api: Arc<crate::chat::fake::FakeChat>,
     ) -> (Arc<Fleet>, tokio::sync::mpsc::Receiver<InboundMsg>) {
@@ -10380,6 +10392,8 @@ mod tests {
             remember: tokio::sync::mpsc::channel(4).0,
             to_self: tokio::sync::mpsc::channel(4).0,
             live_here: None,
+            threads_here: None,
+            home: Default::default(),
             tunnels: Default::default(),
             recent_posts: Default::default(),
             renaming: Default::default(),
@@ -13287,6 +13301,8 @@ mod ask_tests {
             remember,
             to_self,
             live_here: None,
+            threads_here: None,
+            home: Default::default(),
             tunnels: Default::default(),
             recent_posts: Default::default(),
             renaming: Default::default(),

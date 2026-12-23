@@ -383,7 +383,7 @@ fn is_open(r: &AskedFrom) -> bool {
 }
 
 /// A Slack ts (`"1794749149.290569"`) as epoch milliseconds (0 when it is not one).
-pub(super) fn ts_ms(ts: &str) -> u64 {
+pub(crate) fn ts_ms(ts: &str) -> u64 {
     ts.parse::<f64>().ok().filter(|s| *s > 0.0).map(|s| (s * 1000.0) as u64).unwrap_or(0)
 }
 

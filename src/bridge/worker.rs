@@ -683,6 +683,7 @@ impl Bridge {
                     self.post(&channel, &thread_ts, line, key);
                 }
             }
+            self.note_activity(|b, now| b.marks.ended(key, done, now));
             // The agent will not answer here any more: Slack shows the session as closed
             self.presence_close(key);
             // Mark the thread itself as finished, so it reads as done in the channel without

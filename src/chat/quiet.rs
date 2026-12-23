@@ -152,6 +152,9 @@ impl Chat for Quiet {
         }
         self.inner.thread_root_gone(channel, thread_ts).await
     }
+    async fn publish_home(&self, user: &str, view: serde_json::Value) -> Result<(), String> {
+        self.inner.publish_home(user, view).await
+    }
     async fn get_permalink(&self, channel: &str, ts: &str) -> Result<String, String> {
         if is_quiet(channel) {
             return Err("a scheduled run with no Slack thread has no links".into());
