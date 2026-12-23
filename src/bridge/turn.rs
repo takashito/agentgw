@@ -2265,6 +2265,18 @@ impl Bridge {
         if let Err(e) = self.deps.slack.update_markdown(&channel, &p.prompt_ts, &text).await {
             ctx.debug("bridge", &format!("dialog prompt update failed: {e}"));
         }
+        // The person's last word was `done`, waiting behind this screen: the thread ends. Its agent never
+        // read it and would only stop at the same screen again, so it is not woken to ask what is left
+        if let Some(done) = self.waiting_done(&root) {
+            ctx.info("bridge", &format!("dialog reqId={req_id}: done was waiting for this agent — ending the thread msg={}", done.ts));
+            self.stall.remove(key);
+            self.presence_remove(key, &Reason::Perm);
+            self.presence_remove(key, &Reason::Turn);
+            self.terminate(key, Some(session), None).await;
+            self.set_done_check(&root, Some(crate::bridge::done_check::DoneCheck::Asked), ctx);
+            self.on_done(&done, key, &root, ctx).await;
+            return;
+        }
         // Whoever asked for this work hears that it stopped, and why -- not silence
         self.tell_asker(
             key,

@@ -270,6 +270,10 @@ pub struct ThreadEntry {
     /// ([`crate::bridge::done_check`]).
     #[serde(rename = "doneCheck", default, skip_serializing_if = "Option::is_none")]
     pub done_check: Option<crate::bridge::done_check::DoneCheck>,
+    /// The newest `done` taken in this thread, by its ts. One that comes in after a restart is told
+    /// by this from one the process before already took.
+    #[serde(rename = "doneSeen", default, skip_serializing_if = "Option::is_none")]
+    pub done_seen: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -551,7 +555,7 @@ impl Threads {
         {
             return;
         }
-        queue.push(serde_json::json!({
+        let mut parked = serde_json::json!({
             "meta": {
                 "channel_id": msg.channel,
                 "message_id": msg.ts,
@@ -562,7 +566,13 @@ impl Threads {
             "text": msg.text,
             "file_paths": msg.file_paths,
             "file_errors": msg.file_errors,
-        }));
+        });
+        // Whose words these are: without it another agent's reply or the gateway's notice came back
+        // after a restart as a person's message
+        if let Some(from) = msg.from_agent.as_ref().and_then(|o| serde_json::to_value(o).ok()) {
+            parked["from_agent"] = from;
+        }
+        queue.push(parked);
         e.extra
             .insert("pending".into(), serde_json::Value::Array(queue));
     }
@@ -616,7 +626,7 @@ impl Threads {
                     deleted_ts: None,
                     edited: None,
                     session_title: None,
-                    from_agent: None,
+                    from_agent: serde_json::from_value(m["from_agent"].clone()).ok(),
                 })
             })
             .collect()

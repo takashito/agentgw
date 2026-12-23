@@ -297,6 +297,18 @@ fn limited_line(issue: &str, state: &str) -> String {
 impl crate::bridge::Bridge {
     /// A bare `done` from the Owner. `true` = taken here; `false` = it goes to the agent as a message.
     pub(super) async fn on_done(&mut self, msg: &InboundMsg, key: &ThreadKey, root_ts: &str, ctx: &crate::log::LogCtx) -> bool {
+        // Going down for a restart: ending a thread takes longer than is left, so the next process does it
+        if self.restarting {
+            ctx.info("bridge", &format!("restarting: kept done msg={} for the next process", msg.ts));
+            self.queue_pending(key, root_ts, msg.clone(), ctx);
+            return true;
+        }
+        if let Some(e) = self.threads.entries.get_mut(root_ts) {
+            e.done_seen = Some(msg.ts.clone());
+            if let Err(e) = self.threads.save() {
+                ctx.error("bridge", &format!("threads.json save failed: {e}"));
+            }
+        }
         let entry = self.threads.get(root_ts).cloned().unwrap_or_default();
         let (told, running) = (entry.done_check == Some(DoneCheck::Told), self.agent_running(root_ts));
         let issue = thread_issue(&entry);
@@ -313,6 +325,7 @@ impl crate::bridge::Bridge {
             self.user_exit(msg, key, root_ts, true, None, ctx).await;
             return true;
         };
+        self.done_looking.insert(msg.ts.clone(), (root_ts.to_string(), msg.clone()));
         // Off the loop: Linear is outside, and may be slow
         let (tx, msg, root_ts) = (self.cmd_tx.clone(), msg.clone(), root_ts.to_string());
         tokio::spawn(async move {
@@ -322,10 +335,44 @@ impl crate::bridge::Bridge {
         true
     }
 
+    /// Whether a `done` posted before this process started listening still counts.
+    ///
+    /// Other commands do not: they act on the moment they were written. `done` says the thread is
+    /// finished, which a restart does not change. It counts when the process before had taken it but
+    /// not carried it out, or never got it (written in the seconds nobody listened). It does not when
+    /// that process already took it (Slack is read back from a little before the restart), or when the
+    /// thread went on or ended after it.
+    pub(super) fn late_done_counts(&self, msg: &InboundMsg) -> bool {
+        if self.acked_before.contains(&msg.ts) {
+            return true; // saved by the process before for this one
+        }
+        let at = |ts: &str| ts.parse::<f64>().ok();
+        let (Some(root), Some(written)) = (msg.thread_ts.as_deref(), at(&msg.ts)) else { return false };
+        let Some(e) = self.threads.get(root) else { return false };
+        let since = [&e.done_seen, &e.last_ts].into_iter().flatten().filter_map(|t| at(t)).any(|t| t >= written);
+        let ended = self
+            .activity
+            .lock()
+            .ok()
+            .and_then(|b| b.marks.get(&ThreadKey::new(&msg.channel, root)).done)
+            .is_some_and(|ms| ms as f64 / 1000.0 >= written);
+        !since && !ended
+    }
+
+    /// The `done` waiting for this thread's agent, when it is the last thing a person wrote there.
+    pub(super) fn waiting_done(&self, root_ts: &str) -> Option<InboundMsg> {
+        let last = self.pending.get(root_ts)?.iter().rev().find(|m| m.from_agent.is_none())?;
+        let owner = !self.access.owner.is_empty() && last.user.as_deref() == Some(self.access.owner.as_str());
+        let body = crate::bridge::command::Message::new(&last.text, self.bot_user_id.as_deref());
+        (owner && crate::bridge::command::Cmd::parse(&body, self.deps.agent.as_ref()) == Some(crate::bridge::command::Cmd::Done))
+            .then(|| last.clone())
+    }
+
     /// What Linear said about the issue of a thread a person wrote `done` in.
     pub(super) async fn on_done_looked(&mut self, msg: InboundMsg, root_ts: String, issue: String, look: Look) {
         let key = ThreadKey::new(&msg.channel, &root_ts);
         let ctx = crate::log::LogCtx { session_id: None, thread_key: Some(key.clone()) };
+        self.done_looking.remove(&msg.ts);
         let check = self.threads.get(&root_ts).and_then(|e| e.done_check);
         // Told what is left and still `done`; or the agent the first one went to is gone without an answer
         let insisted = check == Some(DoneCheck::Told) || (check == Some(DoneCheck::Asked) && !self.agent_running(&root_ts));

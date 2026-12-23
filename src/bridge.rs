@@ -380,6 +380,9 @@ pub struct Bridge {
     issues: Option<crate::bridge::done_check::IssueTrackerRef>,
     /// message id → the line the agent gets above a `done` that is on its way to it.
     done_notes: HashMap<String, String>,
+    /// message id → a `done` whose issue is being looked up, with its thread. Saved with the queue on a
+    /// restart, so the next process looks again.
+    done_looking: HashMap<String, (String, InboundMsg)>,
     /// The sign-in / sign-out in progress ([`command::SignIn`]).
     sign_in: command::SignIn,
     /// Whether a restart has begun. A flag so the few hundred ms until exit(0) don't run twice
@@ -699,6 +702,7 @@ impl Bridge {
             owner_todos: None,
             issues: None,
             done_notes: HashMap::new(),
+            done_looking: HashMap::new(),
             sign_in: command::SignIn::default(),
             restarting: false,
             step_down: Arc::new(tokio::sync::Notify::new()),
@@ -1026,6 +1030,11 @@ impl Bridge {
         let running = self.await_deliveries(std::time::Duration::from_secs(5)).await;
         if running > 0 {
             ctx.info("bridge", &format!("maintenance restart: {running} delivery(ies) still running after 5s — saving them as undelivered"));
+        }
+        // Threads on their way to being ended are ended now: the successor knows nothing of them. The
+        // goodbye and the ✅ are sent off the loop, so they get a moment to go out
+        if self.finish_drains().await {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         // The 👀 still on their way are waited for: the successor takes a post with our reaction as taken
         self.await_acks(std::time::Duration::from_secs(3)).await;
@@ -4878,6 +4887,210 @@ mod tests {
         assert!(agent.spawned.lock().unwrap().is_empty() && !marked_done(&slack));
         say(&mut b, &mut fx, "1782000000.000300", "done").await;
         assert!(marked_done(&slack), "{:?}", slack.calls());
+    }
+
+    /// The next process on the same state, `later` ms after now. Its posts from before that are old.
+    fn next_process(path: &std::path::Path, agent: &Arc<FakeAgent>, clock: &Arc<FakeClock>, later: u64) -> (Bridge, mpsc::Receiver<CmdFx>, mpsc::Receiver<DeliveryDone>, Arc<FakeChat>) {
+        clock.advance(later);
+        let slack = Arc::new(FakeChat::in_channels(&[("C1", "hub"), ("C_ADMIN", "claude-admin")]));
+        let ((b, fx), deliv) = Bridge::for_test_with_deliveries(Deps {
+            slack: slack.clone(),
+            agent: agent.clone(),
+            clock: clock.clone(),
+            dir: crate::state_dir::StateDir::at(path.to_path_buf()),
+        });
+        (b, fx, deliv, slack)
+    }
+
+    /// A `done` still waiting to reach its agent when the process restarts reaches it after the
+    /// restart. It was dropped there as a command that came too late, though it had been taken
+    /// minutes before (2026-12-23: the thread never ended).
+    #[tokio::test]
+    async fn a_done_waiting_for_its_agent_survives_a_restart() {
+        let (d, _slack, agent, clock) = flow_deps("done-restart-queued");
+        let path = d.dir.path().to_path_buf();
+        let ((mut b, _fx), _deliv) = Bridge::for_test_with_deliveries(d);
+        running_thread(&mut b, &agent).await;
+        agent.hold_deliveries();
+        b.on_inbound(&in_thread("1782000000.000200", "stuck")).await;
+        b.on_inbound(&in_thread("1782000000.000300", "done")).await;
+        b.save_ledger();
+        b.flush_pending_to_disk(&LogCtx::default());
+        for _ in 0..9 {
+            agent.release_delivery();
+        }
+
+        let (mut next, _fx, mut deliv, _) = next_process(&path, &agent, &clock, 261_000);
+        next.start_up_before_posts().await;
+        settle_deliveries(&mut next, &mut deliv).await;
+        let given = agent.delivered.lock().unwrap().clone();
+        let dones: Vec<_> = given.iter().filter(|(_, t)| t.contains("\ndone\n")).collect();
+        assert_eq!(dones.len(), 1, "{given:?}");
+        assert!(dones[0].1.contains(crate::agent::DONE_NOTE), "{given:?}");
+    }
+
+    /// The same, but the agent is gone after the restart (the machine rebooted): the thread ends.
+    #[tokio::test]
+    async fn a_done_left_waiting_ends_the_thread_when_the_agent_is_gone_after_the_restart() {
+        let (d, _slack, agent, clock) = flow_deps("done-restart-gone");
+        let path = d.dir.path().to_path_buf();
+        let (mut b, _fx) = Bridge::for_test(d);
+        rested_thread(&mut b, "the slide", done_check::Look::Off);
+        b.threads.enqueue_pending(ROOT, "C1", &in_thread("1782000000.000200", "done"));
+        b.threads.save().unwrap();
+        let (mut next, _fx, _deliv, slack) = next_process(&path, &agent, &clock, 261_000);
+        agent.histories.lock().unwrap().push("11111111-1111-4111-8111-111111111111".into());
+        next.start_up_before_posts().await;
+        settle().await;
+        assert!(marked_done(&slack), "{:?}", slack.calls());
+    }
+
+    /// A `done` written while no process was listening comes in after the restart, and counts. Not when
+    /// the old process had already taken it, nor when the thread went on after it. `exit` is still too late.
+    #[tokio::test]
+    async fn a_done_written_during_a_restart_counts_once() {
+        for (n, word, taken, last, ends) in [
+            ("gap", "done", None, None, true),
+            ("after-older", "done", None, Some("1782000000.000150"), true),
+            ("taken", "done", Some("1782000000.000200"), None, false),
+            ("went-on", "done", None, Some("1782000000.000300"), false),
+            ("exit", "exit", None, None, false),
+        ] {
+            let (d, _slack, agent, clock) = flow_deps(&format!("done-gap-{n}"));
+            let path = d.dir.path().to_path_buf();
+            let (mut b, _fx) = Bridge::for_test(d);
+            rested_thread(&mut b, "the slide", done_check::Look::Off);
+            let e = b.threads.entries.get_mut(ROOT).unwrap();
+            e.done_seen = taken.map(str::to_string);
+            e.last_ts = last.map(str::to_string);
+            b.threads.save().unwrap();
+            let (mut next, _fx, _deliv, slack) = next_process(&path, &agent, &clock, 5_000);
+            next.on_inbound(&in_thread("1782000000.000200", word)).await;
+            settle().await;
+            assert_eq!(marked_done(&slack), ends, "{n}: {:?}", slack.calls());
+            assert!(ends || !slack.calls().iter().any(|c| c.contains("ession exited")), "{n}: {:?}", slack.calls());
+        }
+    }
+
+    /// `done` written while the process steps down is left to the next one, and one whose issue was
+    /// still being looked up is saved too: ending the thread takes longer than this process has.
+    #[tokio::test]
+    async fn a_done_taken_while_stepping_down_or_being_looked_up_goes_to_the_next_process() {
+        for stepping_down in [true, false] {
+            let (d, slack, agent, clock) = flow_deps(&format!("done-stepping-{stepping_down}"));
+            let path = d.dir.path().to_path_buf();
+            let (mut b, _fx) = Bridge::for_test(d);
+            rested_thread(&mut b, "WORK-7 the slide", done_check::Look::Closed);
+            b.threads.save().unwrap();
+            b.restarting = stepping_down;
+            // The looked-up answer comes back on `_fx`, which this process never reads again
+            b.on_inbound(&in_thread("1782000000.000200", "done")).await;
+            settle().await;
+            assert!(!marked_done(&slack));
+            b.flush_pending_to_disk(&LogCtx::default());
+            assert_eq!(b.threads.threads_with_pending(), vec![ROOT.to_string()], "stepping down: {stepping_down}");
+
+            let (mut next, mut fx, _deliv, slack) = next_process(&path, &agent, &clock, 5_000);
+            agent.histories.lock().unwrap().push("11111111-1111-4111-8111-111111111111".into());
+            next.issues = Some(Arc::new(FakeIssues(done_check::Look::Closed, Default::default())));
+            next.start_up_before_posts().await;
+            while let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(100), fx.recv()).await {
+                next.on_cmd_fx(f).await;
+            }
+            settle().await;
+            assert!(marked_done(&slack), "stepping down: {stepping_down}: {:?}", slack.calls());
+        }
+    }
+
+    /// A thread being ended with `done` when the process goes down is ended before it goes.
+    #[tokio::test]
+    async fn a_thread_being_ended_is_ended_before_a_restart() {
+        let (d, slack, agent, _clock) = flow_deps("done-restart-drain");
+        let ((mut b, _fx), _deliv) = Bridge::for_test_with_deliveries(d);
+        running_thread(&mut b, &agent).await;
+        b.set_done_check(ROOT, Some(done_check::DoneCheck::Told), &LogCtx::default());
+        b.on_inbound(&in_thread("1782000000.000200", "done")).await;
+        assert!(!marked_done(&slack), "waits for the turn");
+        assert!(b.finish_drains().await);
+        settle().await;
+        assert!(marked_done(&slack), "{:?}", slack.calls());
+        assert!(!b.finish_drains().await, "nothing left");
+    }
+
+    /// What another agent or the gateway handed over is still theirs after a restart: it is not
+    /// taken for a person's words, nor remembered as the thread's last message.
+    #[tokio::test]
+    async fn a_notice_left_waiting_is_not_a_persons_message_after_a_restart() {
+        for (n, kind) in [("notice", crate::chat::DeliveryKind::Notice), ("reply", crate::chat::DeliveryKind::Reply), ("ask", crate::chat::DeliveryKind::Ask)] {
+            let (d, _slack, agent, clock) = flow_deps(&format!("restart-from-agent-{n}"));
+            let path = d.dir.path().to_path_buf();
+            let ((mut b, _fx), _deliv) = Bridge::for_test_with_deliveries(d);
+            b.on_inbound(&{ let mut m = channel_msg(ROOT, "U_OWNER", "<@U_BOT> fix the tests"); m.channel = "C_ADMIN".into(); m }).await;
+            let sid = agent.spawned.lock().unwrap()[0].session_id.as_str().to_string();
+            on_hook_user_prompt_for_test(&mut b, &sid).await;
+            agent.hold_deliveries();
+            let sent = agent_msg(ROOT, "1782000000.000300", "the machine went offline", kind);
+            b.on_inbound(&sent).await;
+            b.save_ledger();
+            b.flush_pending_to_disk(&LogCtx::default());
+            for _ in 0..9 {
+                agent.release_delivery();
+            }
+            let saved = crate::bridge::state::Threads::load(&crate::state_dir::StateDir::at(path.clone())).drain_pending(ROOT);
+            assert_eq!(saved.iter().map(|m| m.from_agent.clone()).collect::<Vec<_>>(), vec![sent.from_agent.clone()], "{n}");
+
+            let (mut next, _fx, mut deliv, _) = next_process(&path, &agent, &clock, 5_000);
+            next.start_up_before_posts().await;
+            settle_deliveries(&mut next, &mut deliv).await;
+            let e = next.threads.get(ROOT).unwrap();
+            assert_eq!(e.last_ts.as_deref(), Some(ROOT), "{n}: {:?}", e.last_text);
+            let given = agent.delivered.lock().unwrap().last().unwrap().1.clone();
+            assert!(given.contains("went offline") && given.contains("from_channel=\"C_LAN\""), "{n}: {given}");
+        }
+    }
+
+    /// The agent sits at a screen it cannot leave, and the person's last word was `done`: when the
+    /// agent is closed for want of an answer, the thread ends rather than losing the `done` with the
+    /// queue. Words written after the `done` keep the thread open.
+    #[tokio::test]
+    async fn a_done_waiting_behind_a_dialog_ends_the_thread_when_the_agent_is_closed() {
+        for (n, after, ends) in [("last", None, true), ("more", Some("wait, one more thing"), false)] {
+            let (d, slack, agent, clock) = flow_deps(&format!("done-dialog-{n}"));
+            let ((mut b, mut fx), _deliv) = Bridge::for_test_with_deliveries(d);
+            running_thread(&mut b, &agent).await;
+            b.threads.entries.get_mut(ROOT).unwrap().title = Some("WORK-7 the slide".into());
+            b.issues = Some(Arc::new(FakeIssues(open_issue(), Default::default())));
+            *agent.dialog.lock().unwrap() = Some(crate::agent::Dialog {
+                title: "This session belongs to another account".into(),
+                footer: "Enter to confirm".into(),
+                options: vec!["Copy it".into(), "Exit".into()],
+                details: vec![String::new(), String::new()],
+                asked: false,
+                context: Vec::new(),
+                selected: 0,
+            });
+            agent.hold_deliveries();
+            b.on_inbound(&in_thread("1782000000.000200", "done")).await;
+            if let Some(t) = after {
+                b.on_inbound(&in_thread("1782000000.000300", t)).await;
+            }
+            b.stall.clear();
+            clock.advance(30_000);
+            b.dialog_tick().await;
+            assert!(!b.dialog_pending.is_empty(), "{n}: the dialog was not offered");
+            clock.advance(31 * 60_000);
+            b.dialog_tick().await;
+            while let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(100), fx.recv()).await {
+                b.on_cmd_fx(f).await;
+            }
+            settle().await;
+            for _ in 0..5 {
+                agent.release_delivery();
+            }
+            assert_eq!(marked_done(&slack), ends, "{n}: {:?}", slack.calls());
+            assert_eq!(slack.calls().iter().any(|c| c.contains("WORK-7 is still open in Linear")), ends, "{n}");
+            assert_eq!(agent.spawned.lock().unwrap().len(), 1, "{n}: nobody is woken");
+        }
     }
 
     /// The asker closing a thread: finished (`done`, an older gateway's empty text too) gets ✅,

@@ -547,6 +547,7 @@ impl Bridge {
         if from_agent.is_none()
             && let Some(cmd) = crate::bridge::command::Cmd::parse(&body, self.deps.agent.as_ref())
             && let Some(stale) = cmd.stale_reason(&msg.ts, self.started_at_ms, RETRY_NUM)
+            && !(cmd == crate::bridge::command::Cmd::Done && self.late_done_counts(msg))
         {
             LogCtx {
                 session_id: None,
@@ -1306,6 +1307,10 @@ impl Bridge {
     /// (2026-12-07, four threads in one rollout). A delivery still running or one that failed is saved
     /// as before, so nothing that never reached the agent is lost.
     pub(super) fn flush_pending_to_disk(&mut self, ctx: &LogCtx) {
+        // A `done` whose issue is still being looked up: the answer would come to a process that is gone
+        for (_, (root_ts, msg)) in self.done_looking.drain() {
+            self.pending.entry(root_ts).or_default().push(msg);
+        }
         let handed: std::collections::HashSet<String> = self
             .delivering
             .values()
@@ -1594,6 +1599,21 @@ impl Bridge {
         else {
             return;
         };
+        self.run_drain(i).await;
+    }
+
+    /// Carries out every termination still waiting, due or not (the process is about to go).
+    /// `true` = there was one.
+    pub(super) async fn finish_drains(&mut self) -> bool {
+        let mut any = false;
+        while self.workers.due_drain(0, |_| true).is_some() {
+            self.run_drain(0).await;
+            any = true;
+        }
+        any
+    }
+
+    async fn run_drain(&mut self, i: usize) {
         let job = self.workers.take_drain(i);
         let ctx = LogCtx {
             session_id: Some(job.session_id.clone()),
@@ -1612,7 +1632,7 @@ impl Bridge {
             ctx.info(
                 "bridge",
                 &format!(
-                    "exit: receipt timeout reached with undisposed=[{}] — terminating anyway \
+                    "exit: done waiting with undisposed=[{}] — terminating anyway \
                      key={}",
                     remaining.join(","),
                     job.key
@@ -2204,7 +2224,7 @@ impl Bridge {
     /// Put `msg` at the end of its thread's queue. A scheduled task's instruction **replaces** an earlier
     /// run of the same task still waiting there (not the one being handed over right now), so a long
     /// turn does not pile up the same instruction: the newer run stands for both.
-    fn queue_pending(&mut self, key: &ThreadKey, root_ts: &str, msg: InboundMsg, ctx: &LogCtx) {
+    pub(super) fn queue_pending(&mut self, key: &ThreadKey, root_ts: &str, msg: InboundMsg, ctx: &LogCtx) {
         let mark_of = |m: &InboundMsg| m.from_agent.as_ref().and_then(|o| o.scheduled.clone());
         if let Some(id) = mark_of(&msg).map(|m| m.task_id) {
             let in_flight: Vec<String> = self.delivering.values().map(|d| d.msg_ts.clone()).collect();
