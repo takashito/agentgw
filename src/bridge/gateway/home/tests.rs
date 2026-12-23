@@ -88,8 +88,10 @@ fn every_day_of_the_calendar_is_told_from_the_others() {
     let f = forest((0..40).map(|i| row(&format!("{i}.1"), State::Done, NOW - i * DAY / 2)).collect(), &[]);
     let shown = Shown::default().press("done", "");
     let rows = weeks(&draw(&f, &shown));
-    let letters = |b: &Value| b["text"]["text"].as_str().unwrap().chars().count();
-    assert!(rows.iter().all(|w| w.len() == 6 && w[..5].iter().all(|b| letters(b) == 6) && letters(&w[5]) == 9), "one width under each other");
+    assert!(rows.iter().all(|w| w.len() == 6));
+    let words = rows.iter().flatten().map(|b| b["text"]["text"].as_str().unwrap());
+    let blank = |c: char| c.is_whitespace();
+    assert!(words.clone().all(|w| w.len() - w.trim_start_matches(blank).len() == w.len() - w.trim_end_matches(blank).len()), "in the middle");
     let picked: std::collections::BTreeSet<NaiveDate> = rows
         .iter()
         .flatten()
@@ -496,7 +498,7 @@ fn the_menu_goes_from_month_to_month() {
     let f = forest(vec![row("1.1", State::Done, NOW)], &[]);
     let menu_of = |s: &Shown| {
         let blocks = draw(&f, s);
-        assert_eq!(blocks.iter().filter(|b| b["type"] == "actions").count(), 1 + weeks(&blocks).len(), "no row of its own: {blocks:?}");
+        assert_eq!(blocks.iter().filter(|b| b["type"] == "actions").count(), 2 + weeks(&blocks).len(), "no row of its own: {blocks:?}");
         blocks[0]["elements"][3].clone()
     };
     let lines = |s: &Shown| -> Vec<(String, String)> {
@@ -530,6 +532,10 @@ fn the_buttons_at_the_top_stay_in_place() {
     assert_eq!(ids(&a[0]), ["home:list", "home:done", "home:refresh"]);
     assert_eq!(ids(&b[0]), ["home:list", "home:done", "home:refresh", "home:pick"]);
     assert_eq!(b[1]["type"], "header", "the month is right under them");
+    // Then the days of the week, one over each column, which cannot be pressed
+    assert_eq!(b[2]["elements"].as_array().unwrap().len(), weeks(&b)[0].len());
+    assert!(b[2]["elements"].as_array().unwrap().iter().all(|d| d["disabled"] == true && d["action_id"].as_str().unwrap().starts_with("home:weekday")));
+    assert!(weeks(&b).iter().flatten().all(|d| d["disabled"].is_null()));
 }
 
 #[test]
@@ -839,4 +845,21 @@ fn draw_a_real_home() {
         }
     }
     println!("{n} pages in all, {most} lines in a menu at most");
+}
+
+/// The same blank at both sides, and one width for the whole column but for a pixel or two.
+#[test]
+fn a_weekends_words_are_in_the_middle() {
+    let words = ["12–13日 16", "5–6日 14", "19–20日 9", "5–6日 9", "26–27日", "2–3日", "31–1日", "土日"];
+    let pixels = |s: &str| -> f64 {
+        s.chars().map(|c| if c.is_ascii_digit() || "–\u{2007}".contains(c) { 8.7 } else if " \u{a0}".contains(c) { 3.65 } else { 15.0 }).sum()
+    };
+    crate::i18n::with(crate::i18n::Lang::Ja, || {
+        for w in words {
+            let padded = in_the_middle(w);
+            let sides: Vec<&str> = padded.split(w).collect();
+            assert_eq!(sides[0], sides[1], "{w}");
+            assert!((pixels(&padded) - pixels(words[0])).abs() < 1.5, "{w}: {}", pixels(&padded));
+        }
+    });
 }

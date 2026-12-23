@@ -960,7 +960,7 @@ impl Scene<'_> {
         for w in monday_of(month).iter_weeks().take_while(|w| *w <= last) {
             let (n, here) = (count(w, w + Days::new(6)), s.week == Some(w));
             if n > 0 || here {
-                weeks.push(line(week_words(w), n, format!("w{w}")));
+                weeks.push(line(week_in_menu(w), n, format!("w{w}")));
             }
             if here {
                 chosen = weeks.last().cloned();
@@ -1002,11 +1002,12 @@ impl Scene<'_> {
             (None, None) => (crate::t!(" in {}", "{} ", month_name(month)), month, last),
         };
         out.push(header(month_name(month)));
+        out.push(weekdays());
         out.extend(calendar(month, last, s, count));
         let as_of = self.as_of();
         out.push(context(crate::t!(
-            "Monday to Friday, then the weekend, with the number of threads done. {as_of}",
-            "左から月〜金と土日。数字は完了したスレッドの数。{as_of}"
+            "Next to each date: the threads done. {as_of}",
+            "数字は完了したスレッドの数。{as_of}"
         )));
         let threads: Vec<usize> = finished.iter().filter(|(d, _)| (from..=to).contains(d)).map(|(_, i)| *i).collect();
         let n = threads.len();
@@ -1024,30 +1025,71 @@ fn week_words(w: NaiveDate) -> String {
     crate::t!("{a} – {b}", "{a}〜{b}")
 }
 
+/// The same for the menu, which cuts what it shows as chosen at about 145 pixels, the number after it included.
+fn week_in_menu(w: NaiveDate) -> String {
+    let (a, b) = (w, w + Days::new(6));
+    let en = format!("{}–{}", a.format("%b %-d"), b.format("%b %-d"));
+    let ja = format!("{}/{}〜{}/{}", a.month(), a.day(), b.month(), b.day());
+    crate::t!("{en}", "{ja}")
+}
+
+/// A weekend's words with the same blank at both sides, as wide as the widest of its column: the words are in
+/// the middle and the buttons under each other of one width. The days before it need none, for all of theirs
+/// are narrower than the 80 pixels Slack gives every button.
+///
+/// The widths are those of Slack's bold letters, in hundredths of a pixel. The blanks are the two that Slack
+/// keeps at the ends of a button's words, so a side can be off by less than a pixel.
+fn in_the_middle(words: &str) -> String {
+    const DIGIT: usize = 870;
+    const SPACE: usize = 365;
+    let wide = |s: &str| -> usize {
+        let of = |c: char| match c {
+            '0'..='9' | '–' => DIGIT,
+            ' ' => SPACE,
+            '(' | ')' => 412,
+            'A'..='z' => 772,
+            _ => 1500,
+        };
+        s.chars().map(of).sum()
+    };
+    let side = wide(&crate::t!("12–13 (16)", "12–13日 16")).saturating_sub(wide(words)) / 2;
+    let pairs = (0..=side / DIGIT + 1).flat_map(|d| (0..5).map(move |s| (d, s)));
+    let (digits, spaces) = pairs.min_by_key(|(d, s)| (d * DIGIT + s * SPACE).abs_diff(side)).unwrap_or_default();
+    let blank = "\u{2007}".repeat(digits) + &"\u{a0}".repeat(spaces);
+    format!("{blank}{words}{blank}")
+}
+
+/// The names over the calendar's columns: buttons that cannot be pressed, for only those are as wide as the
+/// buttons under them on every screen. They have an action of their own, so that no press is taken for one.
+fn weekdays() -> Value {
+    let days = crate::t!("Mon Tue Wed Thu Fri", "月 火 水 木 金");
+    let weekend = in_the_middle(&crate::t!("Sat–Sun", "土日"));
+    let name = |n: &str| {
+        let mut b = button(n.into(), "weekday", "", false);
+        b["disabled"] = true.into();
+        b
+    };
+    actions(days.split(' ').chain([weekend.as_str()]).map(name).collect())
+}
+
 /// A row of buttons for each week, with the date and the number finished on each. Saturday and Sunday are on
 /// one: Slack hides all but five buttons of a row that has seven, and its table has no column narrower than
 /// 120 pixels. A day with nothing finished says only its date. The chosen one pressed once more shows the
 /// whole month.
 ///
-/// The words are as short as they are for the row to fit beside a thread opened wide (559 pixels): a day's
-/// then need less than the 80 pixels Slack gives every button.
+/// The words are as short as they are for the row to fit beside a thread opened wide (559 pixels).
 fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDate, NaiveDate) -> usize) -> Vec<Value> {
-    // A space as wide as a digit for each one missing: the buttons under each other are of one width
-    let blank = |n: usize| "\u{2007}".repeat(2usize.saturating_sub(n.to_string().len()));
     let day = |d: NaiveDate, w: NaiveDate| {
         let (a, b) = days_of(d);
         let (n, chosen) = (count(a, b), s.day.is_some_and(|d| days_of(d).0 == a));
-        let two = |d: NaiveDate| blank(d.day() as usize);
-        let dates = match a == b {
-            true => format!("{}{}", two(a), a.day()),
-            false => format!("{}{}{}–{}", two(a), two(b), a.day(), b.day()),
+        let dates = if a == b { a.day().to_string() } else { format!("{}–{}", a.day(), b.day()) };
+        let words = match n {
+            0 => crate::t!("{dates}", "{dates}日"),
+            _ => crate::t!("{dates} ({n})", "{dates}日 {n}"),
         };
-        let number = match n {
-            0 => crate::t!("\u{2007}\u{2007}\u{a0}\u{a0}", "\u{2007}\u{2007}"),
-            _ => crate::t!("({n}){}", "{n}{}", blank(n)),
-        };
+        let words = if a == b { words } else { in_the_middle(&words) };
         let value = if chosen { "all".into() } else { format!("d{a}") };
-        let mut button = button(crate::t!("{dates} {number}", "{dates}日 {number}"), "pick", value, chosen || s.week == Some(w));
+        let mut button = button(words, "pick", value, chosen || s.week == Some(w));
         let name = if a == b { date_words(a, true) } else { crate::t!("{} and {}", "{}と{}", date_words(a, true), date_words(b, true)) };
         button["accessibility_label"] = crate::t!("{name}: {n} done", "{name} 完了 {n}件").into();
         button
