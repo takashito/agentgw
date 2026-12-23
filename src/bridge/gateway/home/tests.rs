@@ -89,7 +89,7 @@ fn every_day_of_the_calendar_is_told_from_the_others() {
     let shown = Shown::default().press("done", "");
     let rows = weeks(&draw(&f, &shown));
     let letters = |b: &Value| b["text"]["text"].as_str().unwrap().chars().count();
-    assert!(rows.iter().all(|w| w.len() == 6 && w[..5].iter().all(|b| letters(b) == 7) && letters(&w[5]) == 10), "one width under each other");
+    assert!(rows.iter().all(|w| w.len() == 6 && w[..5].iter().all(|b| letters(b) == 6) && letters(&w[5]) == 9), "one width under each other");
     let picked: std::collections::BTreeSet<NaiveDate> = rows
         .iter()
         .flatten()
@@ -108,7 +108,7 @@ fn a_weekend_is_one_button() {
     let f = forest(vec![at("1.1", 53), at("2.1", 52), at("3.1", 52), at("4.1", 51)], &[]);
     let october = Shown::default().press("done", "").press("pick", "m2026-10-01");
     let last = weeks(&draw(&f, &october)).last().unwrap()[5].clone();
-    assert_eq!((&last["text"]["text"], &last["value"]), (&json!("\u{2007}31・1日 3件\u{2007}"), &json!("d2026-10-31")));
+    assert_eq!((&last["text"]["text"], &last["value"]), (&json!("\u{2007}31–1日 3\u{2007}"), &json!("d2026-10-31")));
     let weekend = october.clone().press("pick", "d2026-10-31");
     let blocks = draw(&f, &weekend);
     let said = blocks.iter().filter(|b| b["type"] == "header").map(|b| b["text"]["text"].as_str().unwrap()).collect::<Vec<_>>();
@@ -482,25 +482,22 @@ fn a_day_and_a_week_list_what_the_calendar_counts() {
     for b in weeks(&blocks).into_iter().flatten() {
         let label = b["text"]["text"].as_str().unwrap();
         let s = shown.clone().press("pick", b["value"].as_str().unwrap());
-        let n = label.split_once('日').unwrap().1.trim().trim_end_matches('件').parse::<usize>().unwrap_or(0);
+        let n = label.split_once('日').unwrap().1.trim().parse::<usize>().unwrap_or(0);
         assert_eq!(total(&s), n, "{label}");
         let again = weeks(&draw(&f, &s)).into_iter().flatten().find(|e| e["text"]["text"] == label).unwrap();
         assert_eq!((&again["style"], &again["value"]), (&json!("primary"), &json!("all")), "pressed again: the whole month");
     }
 }
 
-/// One line at the top: the screens at the left, and at the right one menu that goes to the months next to
-/// the one shown and back to this one.
+/// The menu goes to the months next to the one shown and back to this one.
 #[test]
-fn the_menu_at_the_right_goes_from_month_to_month() {
+fn the_menu_goes_from_month_to_month() {
     crate::clock::set_owner_zone("Asia/Tokyo");
     let f = forest(vec![row("1.1", State::Done, NOW)], &[]);
     let menu_of = |s: &Shown| {
         let blocks = draw(&f, s);
-        assert_eq!(blocks.iter().filter(|b| b["type"] == "actions").count(), weeks(&blocks).len(), "no row of its own: {blocks:?}");
-        let items = blocks[0]["rows"][0]["items"].as_array().unwrap();
-        assert_eq!((items.len(), &items[1]["horizontal_alignment"]), (2, &json!("end")));
-        items[1]["block"]["elements"][0].clone()
+        assert_eq!(blocks.iter().filter(|b| b["type"] == "actions").count(), 1 + weeks(&blocks).len(), "no row of its own: {blocks:?}");
+        blocks[0]["elements"][3].clone()
     };
     let lines = |s: &Shown| -> Vec<(String, String)> {
         let of = |v: &Value| v.as_str().unwrap().to_string();
@@ -522,20 +519,17 @@ fn the_menu_at_the_right_goes_from_month_to_month() {
     assert!(pressable(&draw(&f, &Shown::default())).iter().all(|e| e["action_id"] != "home:pick"), "not on the list");
 }
 
-/// The rows side by side have names of their own too, by which a press tells which drawing it was on.
+/// The buttons at the top are one row on both screens, the calendar's menu after them, so they stay where they are.
 #[test]
-fn a_row_beside_another_is_named_like_the_rest() {
-    crate::clock::set_owner_zone("Asia/Tokyo");
+fn the_buttons_at_the_top_stay_in_place() {
     let f = forest(vec![row("1.1", State::Done, NOW)], &[]);
-    let shown = Shown::default().press("done", "");
-    let mut v = view(draw(&f, &shown), &shown);
-    name_afresh(&mut v, 7);
-    let items = &v["blocks"][0]["rows"][0]["items"];
-    let week = v["blocks"].as_array().unwrap().iter().find(|b| b["type"] == "actions").unwrap();
-    let ids = [&items[0]["block"], &items[1]["block"], week];
-    let distinct: std::collections::BTreeSet<&str> = ids.iter().map(|b| b["block_id"].as_str().unwrap()).collect();
-    assert_eq!(distinct.len(), 3);
-    assert!(ids.iter().all(|b| page_of(b).is_some_and(|p| p.ends_with("-7"))), "{ids:?}");
+    let list = Shown::default();
+    let (a, b) = (draw(&f, &list), draw(&f, &list.clone().press("done", "")));
+    let ids = |b: &Value| b["elements"].as_array().unwrap().iter().map(|e| e["action_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!((&a[0]["type"], &b[0]["type"]), (&json!("actions"), &json!("actions")));
+    assert_eq!(ids(&a[0]), ["home:list", "home:done", "home:refresh"]);
+    assert_eq!(ids(&b[0]), ["home:list", "home:done", "home:refresh", "home:pick"]);
+    assert_eq!(b[1]["type"], "header", "the month is right under them");
 }
 
 #[test]
@@ -545,11 +539,11 @@ fn the_calendar_has_every_week_of_its_month() {
     let shown = Shown::default().press("done", "");
     let blocks = draw(&f, &shown);
     let grid = weeks(&blocks);
-    assert_eq!((grid.len(), &blocks[2]["text"]["text"]), (5, &json!("2026年12月")));
+    assert_eq!((grid.len(), &blocks[1]["text"]["text"]), (5, &json!("2026年12月")));
     let after = |s: &Shown| weeks(&draw(&f, s)).len();
     assert_eq!((after(&shown.clone().press("pick", "d2026-12-01")), after(&shown.press("pick", "w2026-12-21"))), (5, 5), "whatever is chosen");
     let words = |r: usize, d: usize| grid[r][d]["text"]["text"].as_str().unwrap().trim();
-    assert_eq!((words(0, 0), words(0, 5), words(3, 2), words(3, 3)), ("30日", "5・6日", "23日 12件", "24日"));
+    assert_eq!((words(0, 0), words(0, 5), words(3, 2), words(3, 3)), ("30日", "5–6日", "23日 12", "24日"));
 }
 
 #[test]

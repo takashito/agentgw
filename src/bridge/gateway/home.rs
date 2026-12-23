@@ -537,13 +537,6 @@ fn actions(elements: Vec<Value>) -> Value {
     json!({"type": "actions", "elements": elements})
 }
 
-/// Two rows of buttons on one line, the second at its right end. Slack makes it no wider than 716 pixels,
-/// and puts the second under the first on a phone.
-fn side_by_side(label: String, left: Value, right: Value) -> Value {
-    let item = |block: Value, to: &str| json!({"block": block, "width": "standard", "horizontal_alignment": to});
-    json!({"type": "layout", "label": label, "rows": [{"items": [item(left, "start"), item(right, "end")]}]})
-}
-
 fn header(text: String) -> Value {
     json!({"type": "header", "text": {"type": "plain_text", "text": text, "emoji": true}})
 }
@@ -844,25 +837,25 @@ impl Scene<'_> {
 
     fn draw(&self, s: &Shown) -> Vec<Value> {
         let list = !s.done && s.group.is_none();
-        let top = actions(vec![
+        let mut top = vec![
             button(crate::t!("List", "一覧"), "list", "", list),
             button(crate::t!("Calendar", "カレンダー"), "done", "", s.done),
             icon("🔄", crate::t!("Refresh", "更新"), "refresh", String::new()),
-        ]);
+        ];
         let mut out = Vec::new();
         if s.done {
-            let label = crate::t!("Screen, and month or week", "画面と、月・週");
-            out.extend([side_by_side(label, top, actions(vec![self.period(s)])), self.as_of()]);
+            top.push(self.period(s));
+            out.push(actions(top));
             self.draw_done(s, &mut out)
         } else {
-            out.extend([top, self.as_of()]);
+            out.extend([actions(top), context(self.as_of())]);
             self.draw_state(s, &mut out)
         }
         out
     }
 
     /// When this was read, and the machines it could not be read from.
-    fn as_of(&self) -> Value {
+    fn as_of(&self) -> String {
         let (t, zone) = (WallClock::here(self.read_at).hhmm(), crate::clock::zone_abbrev_at(self.read_at));
         let day = date_words(day_of(self.read_at), false);
         let mut s = crate::t!("As of {day} {t} {zone}", "{day} {t} {zone} 時点");
@@ -876,7 +869,7 @@ impl Scene<'_> {
                 }
             });
         }
-        context(s)
+        s
     }
 
     fn draw_state(&self, s: &Shown, out: &mut Vec<Value>) {
@@ -1010,9 +1003,10 @@ impl Scene<'_> {
         };
         out.push(header(month_name(month)));
         out.extend(calendar(month, last, s, count));
+        let as_of = self.as_of();
         out.push(context(crate::t!(
-            "Monday to Friday, then the weekend. Next to each date: the threads done then.",
-            "左から、月・火・水・木・金・土日です。日付の右は、完了したスレッドの件数です。"
+            "Monday to Friday, then the weekend, with the number of threads done. {as_of}",
+            "左から月〜金と土日。数字は完了したスレッドの数。{as_of}"
         )));
         let threads: Vec<usize> = finished.iter().filter(|(d, _)| (from..=to).contains(d)).map(|(_, i)| *i).collect();
         let n = threads.len();
@@ -1034,6 +1028,9 @@ fn week_words(w: NaiveDate) -> String {
 /// one: Slack hides all but five buttons of a row that has seven, and its table has no column narrower than
 /// 120 pixels. A day with nothing finished says only its date. The chosen one pressed once more shows the
 /// whole month.
+///
+/// The words are as short as they are for the row to fit beside a thread opened wide (559 pixels): a day's
+/// then need less than the 80 pixels Slack gives every button.
 fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDate, NaiveDate) -> usize) -> Vec<Value> {
     // A space as wide as a digit for each one missing: the buttons under each other are of one width
     let blank = |n: usize| "\u{2007}".repeat(2usize.saturating_sub(n.to_string().len()));
@@ -1043,11 +1040,11 @@ fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDa
         let two = |d: NaiveDate| blank(d.day() as usize);
         let dates = match a == b {
             true => format!("{}{}", two(a), a.day()),
-            false => crate::t!("{}{}{}–{}", "{}{}{}・{}", two(a), two(b), a.day(), b.day()),
+            false => format!("{}{}{}–{}", two(a), two(b), a.day(), b.day()),
         };
         let number = match n {
-            0 => crate::t!("\u{2007}\u{2007}\u{a0}\u{a0}", "\u{2007}\u{2007}\u{3000}"),
-            _ => crate::t!("({n}){}", "{n}件{}", blank(n)),
+            0 => crate::t!("\u{2007}\u{2007}\u{a0}\u{a0}", "\u{2007}\u{2007}"),
+            _ => crate::t!("({n}){}", "{n}{}", blank(n)),
         };
         let value = if chosen { "all".into() } else { format!("d{a}") };
         let mut button = button(crate::t!("{dates} {number}", "{dates}日 {number}"), "pick", value, chosen || s.week == Some(w));
@@ -1069,9 +1066,6 @@ fn check_hint() -> Value {
 /// Slack refuses the whole page over two buttons of one block with the same `action_id`: a repeated one gets
 /// a number, which a press leaves out again ([`pressed`]).
 fn tell_apart(block: &mut Value) {
-    if block["type"] == "layout" {
-        return side_blocks(block).for_each(tell_apart);
-    }
     let elements = block.get_mut("elements").and_then(|e| e.as_array_mut());
     let mut seen: HashMap<String, usize> = HashMap::new();
     for b in elements.into_iter().flatten() {
@@ -1082,12 +1076,6 @@ fn tell_apart(block: &mut Value) {
             b["action_id"] = format!("{id}:{n}").into();
         }
     }
-}
-
-/// The blocks a `layout` holds. None in any other block.
-fn side_blocks(block: &mut Value) -> impl Iterator<Item = &mut Value> {
-    let rows = if block["type"] == "layout" { block["rows"].as_array_mut() } else { None };
-    rows.into_iter().flatten().filter_map(|r| r["items"].as_array_mut()).flatten().map(|i| &mut i["block"])
 }
 
 /// Which of the Home's buttons was pressed. `None` = not one of them.
@@ -1111,7 +1099,6 @@ fn name_afresh(view: &mut Value, page: u64) {
     };
     for b in view["blocks"].as_array_mut().into_iter().flatten() {
         name(b);
-        side_blocks(b).for_each(&mut name);
     }
 }
 
