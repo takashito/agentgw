@@ -1,17 +1,19 @@
 //! The bot's Home in Slack: every thread by what it waits for, and the finished ones by day.
 //!
-//! Slack gives an app one Home tab and no way to name more, so the screens are switched by the
-//! buttons on top, in words; what acts on a screen is an icon. The first lists the threads in four groups — waiting for the Owner, to be checked
-//! by the Owner, being worked on, finished — as a list or as a board with a frame per group, and
-//! by channel within each. The
-//! second has a month's calendar, a button for each day with the number finished on it; a day pressed, or a
-//! week picked from the menu over it, narrows the list under it. In both, the box left of a title opens the
-//! threads that one asked for.
+//! Slack gives an app one Home tab and no way to name more, so the screens are switched by the buttons on
+//! top, in words; what acts on a screen is an icon. The first lists the threads in four groups — waiting
+//! for the Owner, to be checked by the Owner, being worked on, finished — as a list or as a board with a
+//! frame per group, and by channel within each. The second has a month's calendar, a button for each day
+//! with the number finished on it; a day pressed, or a week picked from the menu over it, narrows the list
+//! under it. A thread another thread asked for is counted under the one that asked.
+//!
+//! **That Slack takes a page does not say how it looks**: it shows a check box's words without their link,
+//! and only five buttons of a block (the rest behind "+ 2 more").
 //!
 //! **Read afresh each time it is opened**: every machine is asked how its threads stand
 //! ([`link::LinkFrame::ReadThreads`]); one that is away is shown as it last answered, and said to be
 //! ([`FILE`]). A press redraws from what was just read. What the screen is showing (which screen, page,
-//! day, opened rows) travels in the view's own `private_metadata`, so nothing is kept here for it.
+//! day) travels in the view's own `private_metadata`, so nothing is kept here for it.
 //!
 //! **Only the Owner sees it**: a Home is one person's, and anyone else in the workspace can open the
 //! bot's. They get a line saying so, with no thread named.
@@ -42,13 +44,6 @@ const FEW: usize = 12;
 const FEW_OWNER: usize = 40;
 const MANY: usize = 50;
 const COLUMN: usize = 6;
-/// Slack's limits on a group of check boxes, and on the words of one (characters, its link included).
-const BOXES: usize = 10;
-const BOX_MAX: usize = 150;
-/// Slack's limit on one section's text, in characters, with room to spare.
-const SECTION_MAX: usize = 2_800;
-/// Rows kept open at most: they are carried in the view's metadata (3,000 characters).
-const OPEN_MAX: usize = 100;
 /// How far back "finished" goes on the first screen (the second has them all).
 const RECENT_DAYS: u64 = 7;
 
@@ -362,12 +357,9 @@ struct Shown {
     month: Option<NaiveDate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     day: Option<NaiveDate>,
-    /// By its Sunday.
+    /// By its Monday.
     #[serde(skip_serializing_if = "Option::is_none")]
     week: Option<NaiveDate>,
-    /// The threads whose box is checked, so opened; the latest last.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    open: Vec<String>,
 }
 
 fn is_first(n: &usize) -> bool {
@@ -378,8 +370,8 @@ fn first_of(d: NaiveDate) -> NaiveDate {
     d.with_day(1).unwrap_or(d)
 }
 
-fn sunday_of(d: NaiveDate) -> NaiveDate {
-    d - Days::new(u64::from(d.weekday().num_days_from_sunday()))
+fn monday_of(d: NaiveDate) -> NaiveDate {
+    d - Days::new(u64::from(d.weekday().num_days_from_monday()))
 }
 
 impl Shown {
@@ -391,41 +383,20 @@ impl Shown {
     fn press(self, action: &str, value: &str) -> Shown {
         let date = value.parse::<NaiveDate>().ok();
         match action {
-            "done" => Shown { done: true, open: self.open, ..Default::default() },
-            "list" => Shown { open: self.open, ..Default::default() },
-            "board" => Shown { board: true, open: self.open, ..Default::default() },
+            "done" => Shown { done: true, ..Default::default() },
+            "list" => Shown::default(),
+            "board" => Shown { board: true, ..Default::default() },
             // It remembers whether it was opened from the board, which is where it goes back to
-            "group" => Shown { group: Some(value.to_string()), board: self.board, open: self.open, ..Default::default() },
+            "group" => Shown { group: Some(value.to_string()), board: self.board, ..Default::default() },
             "from" => Shown { from: value.parse().unwrap_or(0), ..self },
             "month" => Shown { month: date.map(first_of), day: None, week: None, from: 0, ..self },
             // `d2026-12-21`, the week `w2026-12-20`, or the whole month
             "pick" => {
                 let date = |c: char| value.strip_prefix(c).and_then(|d| d.parse::<NaiveDate>().ok());
-                Shown { day: date('d'), week: date('w').map(sunday_of), from: 0, ..self }
+                Shown { day: date('d'), week: date('w').map(monday_of), from: 0, ..self }
             }
             _ => self,
         }
-    }
-
-    /// With the boxes of the pressed group as they are now.
-    fn with_boxes(mut self, view: &Value, action: &Value) -> Shown {
-        let values = |options: &Value| -> Vec<String> {
-            options.as_array().into_iter().flatten().filter_map(|o| Some(o["value"].as_str()?.to_string())).collect()
-        };
-        let blocks = view["blocks"].as_array().into_iter().flatten();
-        let Some(group) = blocks.filter(|b| b["block_id"] == action["block_id"]).map(|b| &b["elements"][0]).find(|e| e["type"] == "checkboxes") else {
-            return self;
-        };
-        let (offered, picked) = (values(&group["options"]), values(&action["selected_options"]));
-        self.open.retain(|t| !offered.contains(t) || picked.contains(t));
-        for t in picked {
-            if !self.open.contains(&t) {
-                self.open.push(t);
-            }
-        }
-        let over = self.open.len().saturating_sub(OPEN_MAX);
-        self.open.drain(..over);
-        self
     }
 }
 
@@ -475,11 +446,6 @@ fn header(text: String) -> Value {
 
 fn section(text: String) -> Value {
     json!({"type": "section", "text": {"type": "mrkdwn", "text": text}})
-}
-
-/// A section Slack does not fold behind "see more".
-fn open_section(text: String) -> Value {
-    json!({"type": "section", "expand": true, "text": {"type": "mrkdwn", "text": text}})
 }
 
 fn words(text: String) -> Value {
@@ -575,77 +541,6 @@ fn short_time(ms: u64, now: u64) -> String {
     crate::t!("{en}{year}", "{year}{m}/{d}").replace(' ', "\u{a0}")
 }
 
-/// A thread's line in a list.
-struct Line {
-    /// Its check box, when there are threads below it.
-    option: Option<Value>,
-    /// Its words, when there are none.
-    words: Value,
-    /// The threads below it, when it is opened.
-    below: Vec<Value>,
-}
-
-/// The lines as blocks: check boxes in groups, the lines without one as a list between them, and what is
-/// opened right under its line.
-fn pack(lines: &[Line]) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::new();
-    let mut last: Option<(bool, usize)> = None;
-    for l in lines {
-        let boxed = l.option.is_some();
-        let item = l.option.as_ref().unwrap_or(&l.words).clone();
-        match (last, out.last_mut()) {
-            (Some((b, n)), Some(block)) if b == boxed && (!boxed || n < BOXES) => {
-                let group = &mut block["elements"][0];
-                if boxed && !l.below.is_empty() {
-                    let mut checked = group["initial_options"].as_array().cloned().unwrap_or_default();
-                    checked.push(item.clone());
-                    group["initial_options"] = checked.into();
-                }
-                if let Some(items) = group[if boxed { "options" } else { "elements" }].as_array_mut() {
-                    items.push(item);
-                }
-                last = Some((boxed, n + 1));
-            }
-            _ => {
-                out.push(if boxed {
-                    let mut group = json!({"type": "checkboxes", "action_id": format!("{ACTION}open"), "options": [item]});
-                    if !l.below.is_empty() {
-                        group["initial_options"] = json!([item]);
-                    }
-                    actions(vec![group])
-                } else {
-                    json!({"type": "rich_text", "elements": [{"type": "rich_text_list", "style": "bullet", "elements": [item]}]})
-                });
-                last = Some((boxed, 1));
-            }
-        }
-        if !l.below.is_empty() {
-            out.extend(l.below.iter().cloned());
-            last = None;
-        }
-    }
-    out
-}
-
-/// How many blocks [`pack`] makes of lines with a box or not, and with this many blocks below.
-fn packed(lines: &[(bool, usize)]) -> usize {
-    let (mut n, mut last) = (0, None);
-    for (boxed, below) in lines {
-        last = match last {
-            Some((b, k)) if b == *boxed && (!boxed || k < BOXES) => Some((b, k + 1)),
-            _ => {
-                n += 1;
-                Some((*boxed, 1))
-            }
-        };
-        if *below > 0 {
-            n += below;
-            last = None;
-        }
-    }
-    n
-}
-
 impl Scene<'_> {
     fn node(&self, i: usize) -> &Node {
         &self.forest.nodes[i]
@@ -712,86 +607,37 @@ impl Scene<'_> {
         (time, (!more.is_empty()).then_some(more))
     }
 
-    fn line(&self, i: usize, open: bool, clock: bool) -> Line {
-        let n = self.node(i);
-        let (time, why) = self.brief(n, clock);
-        let below = self.forest.below(i);
-        if below.is_empty() {
-            let why = why.map(|w| crate::t!(" · {w}", "・{w}")).unwrap_or_default();
-            let words = json!({"type": "rich_text_section", "elements": [self.title_link(n), words(format!("\u{2002}{time}{why}"))]});
-            return Line { option: None, words, below: Vec::new() };
-        }
-        // Slack counts the link's address too, so it goes without the channel it names already, and the
-        // title gets what is left
-        let url = self.link(&n.row);
-        let url = url.split_once("&cid=").map_or(url.as_str(), |(u, _)| u);
-        let full = plain_title(&n.row.title);
-        let text = |title: &str| format!("<{url}|{}>\u{2002}{time}", esc(title));
-        let mut keep = full.chars().count();
-        let mut says = text(&full);
-        while says.encode_utf16().count() > BOX_MAX && keep > 1 {
-            keep -= 1;
-            says = text(&crate::text::truncate_chars(&full, keep));
-        }
-        let mut option = json!({"text": {"type": "mrkdwn", "text": says}, "value": n.row.ts});
-        if let Some(why) = why {
-            option["description"] = json!({"type": "mrkdwn", "text": why});
-        }
-        let mut blocks = Vec::new();
-        let mut text = String::new();
-        for (depth, k) in below.into_iter().filter(|_| open) {
-            let n = self.node(k);
-            let (time, why) = self.brief(n, false);
-            let line = format!(
-                "\u{200b}\u{2003}\u{2002}{}┗ {} <{}|{}>  {}\u{2002}{time}{}",
-                "\u{2003}".repeat(depth.min(6)),
-                n.group.dot(),
-                self.link(&n.row),
-                esc(&plain_title(&n.row.title)),
-                self.place(&n.row),
-                why.map(|w| crate::t!(" · {w}", "・{w}")).unwrap_or_default(),
-            );
-            if text.chars().count() + line.chars().count() > SECTION_MAX {
-                blocks.push(open_section(std::mem::take(&mut text)));
-            }
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&line);
-        }
-        if !text.is_empty() {
-            blocks.push(open_section(text));
-        }
-        Line { option: Some(option), words: Value::Null, below: blocks }
+    /// Threads as a list: the title, which opens the thread, and its [`Scene::tail`].
+    fn bullets(&self, threads: &[usize], clock: bool) -> Value {
+        let item = |i: &usize| json!({"type": "rich_text_section", "elements": [self.title_link(self.node(*i)), words(self.tail(*i, clock))]});
+        json!({"type": "rich_text_list", "style": "bullet", "elements": threads.iter().map(item).collect::<Vec<_>>()})
     }
 
     /// The threads from `from` on, channel by channel: at most `limit` of them, and as many as fit in
     /// `room` blocks and `bytes` (always one). Also how many of them are in it.
     fn list(&self, threads: &[usize], from: usize, limit: usize, room: usize, bytes: &mut usize, s: &Shown) -> (Vec<Value>, usize) {
         let from_here = &threads[from.min(threads.len())..];
-        let mut of: HashMap<usize, Line> = HashMap::new();
-        let mut in_channel: HashMap<&str, Vec<(bool, usize)>> = HashMap::new();
+        let clock = s.done && s.day.is_some();
+        let mut channels: Vec<&str> = Vec::new();
+        let mut held = 0;
         for i in from_here.iter().take(limit) {
-            let n = self.node(*i);
-            let line = self.line(*i, s.open.contains(&n.row.ts), s.done && s.day.is_some());
-            // The box is said twice when it is checked
-            let below: usize = line.below.iter().map(|b| b.to_string().len()).sum();
-            let size = line.words.to_string().len() + 2 * line.option.as_ref().map_or(0, |o| o.to_string().len()) + below;
-            let channel = n.row.channel.as_str();
-            in_channel.entry(channel).or_default().push((line.option.is_some(), line.below.len()));
-            let blocks: usize = in_channel.values().map(|l| 1 + packed(l)).sum();
-            if !of.is_empty() && (blocks > room || size > *bytes) {
+            let channel = self.node(*i).row.channel.as_str();
+            let size = self.bullets(&[*i], clock).to_string().len();
+            let new = !channels.contains(&channel);
+            // Two blocks for each channel: its heading and its threads
+            if held > 0 && ((new && 2 * (channels.len() + 1) > room) || size > *bytes) {
                 break;
             }
+            if new {
+                channels.push(channel);
+            }
             *bytes = bytes.saturating_sub(size);
-            of.insert(*i, line);
+            held += 1;
         }
-        let held = of.len();
         let mut out = Vec::new();
         for (_, says, here) in self.by_channel(&from_here[..held], threads) {
             out.push(section(format!("*{}*{says}", self.place(&self.node(here[0]).row))));
-            let lines: Vec<Line> = here.iter().filter_map(|i| of.remove(i)).collect();
-            out.extend(pack(&lines));
+            out.push(json!({"type": "rich_text", "elements": [self.bullets(&here, clock)]}));
         }
         (out, held)
     }
@@ -823,13 +669,13 @@ impl Scene<'_> {
             button(crate::t!("Calendar", "カレンダー"), "done", "", s.done),
             icon("🔄", crate::t!("Refresh", "更新"), "refresh", String::new()),
         ])];
-        out.push(self.as_of(!s.done && (!s.board || s.group.is_some())));
+        out.push(self.as_of());
         if s.done { self.draw_done(s, &mut out) } else { self.draw_state(s, &mut out) }
         out
     }
 
     /// When this was read, and the machines it could not be read from.
-    fn as_of(&self, boxes: bool) -> Value {
+    fn as_of(&self) -> Value {
         let (t, zone) = (WallClock::here(self.read_at).hhmm(), crate::clock::zone_abbrev_at(self.read_at));
         let day = date_words(day_of(self.read_at), false);
         let mut s = crate::t!("As of {day} {t} {zone}", "{day} {t} {zone} 時点");
@@ -842,9 +688,6 @@ impl Scene<'_> {
                     crate::t!(" · {m} is offline (as of {at})", "・{m} はオフライン({at} の記録)")
                 }
             });
-        }
-        if boxes {
-            s.push_str(&crate::t!(" · {}", "・{}", box_hint()));
         }
         context(s)
     }
@@ -883,7 +726,7 @@ impl Scene<'_> {
                 out.push(check_hint());
             }
             // Some room is left for the groups after this one
-            let later = (Group::ALL.len() - n - 1) * (FEW + 4);
+            let later: usize = groups[n + 1..].iter().map(|(_, t)| 3 + 2 * self.by_channel(&t[..t.len().min(FEW)], t).len()).sum();
             let limit = if *g == Group::Owner { FEW_OWNER } else { FEW };
             let room = MAX_BLOCKS - out.len() - later - 1;
             let (list, held) = self.list(threads, 0, limit, room, &mut bytes, s);
@@ -907,9 +750,7 @@ impl Scene<'_> {
             for (channel, says, here) in self.by_channel(here, threads) {
                 let gap = if parts.is_empty() { "\u{200b}" } else { "\n\u{200b}" };
                 parts.push(json!({"type": "rich_text_section", "elements": [words(gap.into()), self.channel_name(channel, true), words(says)]}));
-                let items: Vec<Value> =
-                    here.iter().map(|i| json!({"type": "rich_text_section", "elements": [self.title_link(self.node(*i)), words(self.tail(*i))]})).collect();
-                parts.push(json!({"type": "rich_text_list", "style": "bullet", "elements": items}));
+                parts.push(self.bullets(&here, false));
             }
             let mut inside = vec![match parts.is_empty() {
                 true => context(crate::t!("None", "ありません")),
@@ -934,10 +775,10 @@ impl Scene<'_> {
         json!({"type": "layout", "label": crate::t!("Board", "カンバン"), "rows": rows, "fallback": fallback})
     }
 
-    /// What follows a title on the board: when, how many threads are below it (never apart from the time),
+    /// What follows a title: when, how many threads are below it (never apart from the time),
     /// and why.
-    fn tail(&self, i: usize) -> String {
-        let (time, why) = self.brief(self.node(i), false);
+    fn tail(&self, i: usize, clock: bool) -> String {
+        let (time, why) = self.brief(self.node(i), clock);
         let mut s = format!("\u{2002}{time}");
         let below = self.forest.below(i).len();
         if below > 0 {
@@ -970,7 +811,7 @@ impl Scene<'_> {
         };
         let mut options = vec![option(crate::t!("Whole month", "月全体"), count(month, last), "all".into())];
         let mut chosen = None;
-        for w in sunday_of(month).iter_weeks().take_while(|w| *w <= last) {
+        for w in monday_of(month).iter_weeks().take_while(|w| *w <= last) {
             let (n, here) = (count(w, w + Days::new(6)), s.week == Some(w));
             if n > 0 || here {
                 options.push(option(week_words(w), n, format!("w{w}")));
@@ -1002,8 +843,7 @@ impl Scene<'_> {
             (None, None) => (String::new(), month, last),
         };
         out.extend(calendar(month, last, s, |d| count(d, d)));
-        let hint = box_hint();
-        out.push(context(crate::t!("Next to each date: the threads done that day. {hint}", "日付の右の数字は、その日に完了したスレッドの件数です。{hint}")));
+        out.push(context(crate::t!("Next to each date: the threads done that day.", "日付の右の数字は、その日に完了したスレッドの件数です。")));
         let threads: Vec<usize> = finished.iter().filter(|(d, _)| (from..=to).contains(d)).map(|(_, i)| *i).collect();
         let n = threads.len();
         out.push(header(crate::t!("✅ Done{what}: {n}", "✅ {what}完了 {n}件")));
@@ -1024,9 +864,9 @@ fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDa
         b["disabled"] = true.into();
         b
     };
-    let names = crate::t!("Sun Mon Tue Wed Thu Fri Sat", "日 月 火 水 木 金 土");
+    let names = crate::t!("Mon Tue Wed Thu Fri Sat Sun", "月 火 水 木 金 土 日");
     let mut out = vec![actions(names.split(' ').map(|d| dead(d.into())).collect())];
-    for w in sunday_of(month).iter_weeks().take_while(|w| *w <= last) {
+    for w in monday_of(month).iter_weeks().take_while(|w| *w <= last) {
         let day = |d: NaiveDate| {
             let (n, date) = (count(d), d.day());
             let chosen = s.day == Some(d);
@@ -1046,11 +886,6 @@ fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDa
 }
 
 // ── opening and pressing ────────────────────────────────────────────────────
-
-/// That a box is not a mark for "done".
-fn box_hint() -> String {
-    crate::t!("Check ☐ to see the threads under a title", "題名の左の □ を押すと、子スレッドが開きます")
-}
 
 /// How a thread leaves "ready for your check".
 fn check_hint() -> Value {
@@ -1125,7 +960,7 @@ impl Fleet {
             let page = page_of(action).map(|p| format!("{user} {p}"));
             let before = b.left.take().filter(|(p, _)| Some(p) == page.as_ref()).map(|(_, s)| s);
             let shown = before.unwrap_or_else(|| Shown::of(view["private_metadata"].as_str().unwrap_or_default()));
-            let shown = shown.with_boxes(view, action).press(name, &chosen(action));
+            let shown = shown.press(name, &chosen(action));
             b.left = page.map(|p| (p, shown.clone()));
             shown
         };

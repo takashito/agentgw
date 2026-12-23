@@ -46,12 +46,8 @@ fn slack_takes(v: &Value) {
         if v["type"] == "layout" {
             assert!((1..=5).contains(&v["rows"].as_array().unwrap().len()));
         }
-        if v["type"] == "checkboxes" {
-            let options = v["options"].as_array().unwrap();
-            assert!((1..=BOXES).contains(&options.len()));
-            assert!(options.iter().all(|o| o["text"]["text"].as_str().unwrap().chars().count() <= BOX_MAX), "{v}");
-            assert!(v["initial_options"].as_array().is_none_or(|i| !i.is_empty() && i.iter().all(|o| options.contains(o))));
-        }
+        // It takes a check box's words with a link in them, but shows no link
+        assert!(v["type"] != "checkboxes");
         assert!(v["text"]["text"].as_str().unwrap_or("").chars().count() <= 3_000);
         match v {
             Value::Null => panic!("Slack refuses a null"),
@@ -66,28 +62,17 @@ fn slack_takes(v: &Value) {
     check(&v["blocks"]);
 }
 
-/// The threads at the top of the lists, in order (those below another are left out): the title as it is
-/// shown, whether it has a box, and whether that is checked.
-fn lines(blocks: &[Value]) -> Vec<(String, bool, bool)> {
-    let mut out = Vec::new();
-    for e in blocks.iter().flat_map(|b| b["elements"].as_array().into_iter().flatten()) {
-        for o in e["options"].as_array().into_iter().flatten().filter(|_| e["type"] == "checkboxes") {
-            let title = o["text"]["text"].as_str().unwrap().split_once('|').unwrap().1.split_once('>').unwrap().0;
-            out.push((title.to_string(), true, e["initial_options"].as_array().is_some_and(|i| i.contains(o))));
-        }
-        for l in e["elements"].as_array().into_iter().flatten().filter(|_| e["type"] == "rich_text_list") {
-            out.push((l["elements"][0]["text"].as_str().unwrap().to_string(), false, false));
-        }
-    }
-    out
-}
-
+/// The threads in the lists, in order. Each is a link.
 fn listed(blocks: &[Value]) -> Vec<String> {
-    lines(blocks).into_iter().map(|(t, ..)| t).collect()
-}
-
-fn opened(ts: &str) -> Shown {
-    Shown { open: vec![ts.into()], ..Default::default() }
+    let lists = blocks.iter().filter(|b| b["type"] == "rich_text").flat_map(|b| b["elements"].as_array().unwrap()).filter(|e| e["type"] == "rich_text_list");
+    lists
+        .flat_map(|e| e["elements"].as_array().unwrap())
+        .map(|l| {
+            let title = &l["elements"][0];
+            assert!(title["type"] == "link" && title["url"].as_str().unwrap().starts_with("https://w.slack.com/archives/"), "{l}");
+            title["text"].as_str().unwrap().to_string()
+        })
+        .collect()
 }
 
 /// Every page of what `s` shows, by its own "next" button.
@@ -151,13 +136,8 @@ fn an_asked_thread_is_under_the_one_that_asked_and_keeps_it_working() {
     assert_eq!(place(&f, "1.1"), (Group::Working, Why::Below));
     assert_eq!(place(&f, "2.1"), (Group::Check, Why::Answered));
 
-    let closed = draw(&f, &Shown::default());
-    assert!(lines(&closed).contains(&("thread 1.1".into(), true, false)) && !text(&closed).contains("thread 3.1"));
-    let open = draw(&f, &opened("1.1"));
-    let t = text(&open);
-    assert!(lines(&open).contains(&("thread 1.1".into(), true, true)));
-    assert!(t.contains("┗ 🟡 ") && t.contains("https://w.slack.com/archives/C1/p21"), "{t}");
-    assert!(t.contains("\u{2003}┗ 🔵 ") && t.contains("https://w.slack.com/archives/C1/p31"), "a grandchild, one step in: {t}");
+    let t = text(&draw(&f, &Shown::default()));
+    assert!(t.contains("子\u{a0}2\u{2060}件") && !t.contains("thread 3.1"), "{t}");
 }
 
 /// The red group is where the Owner looks first: a thread stopped further down brings the one on top there.
@@ -232,13 +212,12 @@ fn many_threads_are_all_reachable_within_slacks_limits() {
     }
     let f = Forest::of(rows.into_iter().map(|r| (r, None)).collect(), &asks.into_iter().collect(), NOW);
     assert_eq!(f.roots.len(), 300);
-    let all: Vec<String> = f.roots.iter().map(|i| f.nodes[*i].row.ts.clone()).collect();
-    for open in [vec![], all[..OPEN_MAX].to_vec()] {
-        draw(&f, &Shown { open: open.clone(), ..Default::default() });
+    {
+        draw(&f, &Shown::default());
         let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[] };
         crate::i18n::with(Lang::Ja, || {
             for g in Group::ALL {
-                let s = Shown { open: open.clone(), ..Default::default() }.press("group", g.code());
+                let s = Shown::default().press("group", g.code());
                 let mut seen: Vec<String> = pages(&scene, &s).iter().flat_map(|(_, b)| listed(b)).collect();
                 let want = f.roots_in(g, NOW).len();
                 assert_eq!(seen.len(), want, "{g:?}");
@@ -246,7 +225,7 @@ fn many_threads_are_all_reachable_within_slacks_limits() {
                 seen.dedup();
                 assert_eq!(seen.len(), want, "{g:?}: each once");
             }
-            pages(&scene, &Shown { open: open.clone(), ..Default::default() }.press("done", ""));
+            pages(&scene, &Shown::default().press("done", ""));
         });
     }
 }
@@ -269,54 +248,29 @@ fn a_list_goes_by_channel() {
     );
     let blocks = draw(&f, &Shown::default());
     assert_eq!(listed(&blocks), ["thread 1.1", "thread 3.1", "thread 2.1"]);
-    let kinds: Vec<&str> = blocks[2..8].iter().map(|b| b["type"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["header", "section", "actions", "rich_text", "section", "rich_text"]);
-    assert_eq!((&blocks[3]["text"]["text"], &blocks[6]["text"]["text"]), (&json!("*<#C1>*  2件"), &json!("*<#C2>*  1件")));
-    assert_eq!(lines(&blocks[4..6]), [("thread 1.1".into(), true, false), ("thread 3.1".into(), false, false)]);
-    let at = short_time(NOW - 1, NOW);
-    assert!(text(&blocks[4..5]).contains(&format!("|thread 1.1>\u{2002}{at}\"")), "{}", text(&blocks[4..5]));
-    assert!(text(&blocks[5..6]).contains("・許可待ち"));
-    let open = draw(&f, &opened("1.1"));
-    assert!(lines(&open)[0].2 && text(&open[5..6]).contains("|thread 4.1>"), "right under it: {open:?}");
+    let kinds: Vec<&str> = blocks[2..7].iter().map(|b| b["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["header", "section", "rich_text", "section", "rich_text"]);
+    assert_eq!((&blocks[3]["text"]["text"], &blocks[5]["text"]["text"]), (&json!("*<#C1>*  2件"), &json!("*<#C2>*  1件")));
+    let t = text(&blocks[4..5]);
+    assert!(t.contains(&format!("\u{2002}{}\u{2060}・\u{2060}子\u{a0}1\u{2060}件\"", short_time(NOW - 1, NOW))) && t.contains("・許可待ち"), "{t}");
 }
 
-/// A line with a box is short: the title gives way, never the link or the time.
-#[test]
-fn a_long_title_is_cut_to_what_slack_takes() {
-    let mut top = row("1797985598.596359", State::Permission, NOW - 40 * DAY);
-    (top.title, top.last_ts, top.channel) = ("あ&".repeat(40), Some("1798031124.386689".into()), "C0CN085G4VA".into());
-    let mut a = ask("1797985598.596359", true, false, None);
-    a.1.channel = "C0CN085G4VA".into();
-    let f = forest(vec![top, row("2.1", State::Idle, NOW)], &[("2.1", a)]);
-    let blocks = draw(&f, &Shown::default());
-    let o = blocks.iter().find_map(|b| b["elements"][0]["options"].as_array()).unwrap()[0].clone();
-    let t = o["text"]["text"].as_str().unwrap();
-    assert!(t.contains("thread_ts=1797985598.596359|"), "{t}");
-    assert!(t.contains("…>\u{2002}11/13") && t.chars().count() > 140, "{t}");
-    assert_eq!(o["description"]["text"], "許可待ち");
-}
-
-/// Two boxes pressed in a row may both come from the page as it was before the first.
+/// Two buttons pressed in a row may both come from the page as it was before the first.
 #[tokio::test]
 async fn a_second_press_on_the_same_page_goes_on_from_the_first() {
     let (f, api) = fleet("twice");
-    let group = |id: &str, all: &[&str]| json!({"type": "actions", "block_id": id, "elements": [{"type": "checkboxes", "action_id": "home:open", "options": all.iter().map(|v| json!({"value": v})).collect::<Vec<_>>()}]});
-    let press = |block: &str, on: &[&str]| json!({"block_id": block, "action_id": "home:open", "selected_options": on.iter().map(|v| json!({"value": v})).collect::<Vec<_>>()});
-    let body = |page: &str| json!({"user": {"id": "U_OWNER"}, "view": {"type": "home", "private_metadata": "{\"open\":[\"1\",\"9\"]}", "blocks": [group(&format!("{page}-1"), &["1", "2"]), group(&format!("{page}-2"), &["3"])]}});
-    let left = || f.home.lock().unwrap().left.clone().unwrap().1.open;
-    f.take_home_press(&press("5-1-1", &["1", "2"]), &body("5-1"));
-    assert_eq!(left(), ["1", "9", "2"]);
-    f.take_home_press(&press("5-1-2", &["3"]), &body("5-1"));
-    assert_eq!(left(), ["1", "9", "2", "3"]);
-    f.take_home_press(&press("5-1-1", &[]), &body("5-1"));
-    assert_eq!(left(), ["9", "3"], "pressed again: closed");
-    f.take_home_press(&press("5-2-2", &["3"]), &body("5-2"));
-    assert_eq!(left(), ["1", "9", "3"], "a page drawn since says itself what is open");
+    let body = json!({"user": {"id": "U_OWNER"}, "view": {"type": "home", "private_metadata": "{\"done\":true}"}});
+    let press = |page: &str, action: &str, value: &str| f.take_home_press(&json!({"block_id": format!("{page}-1"), "action_id": format!("home:{action}"), "value": value}), &body);
+    let left = || f.home.lock().unwrap().left.clone().unwrap().1;
+    press("5-1", "month", "2026-11-01");
+    press("5-1", "pick", "d2026-11-03");
+    assert_eq!((left().month.unwrap().to_string(), left().day.unwrap().to_string()), ("2026-11-01".into(), "2026-11-03".into()));
+    press("5-2", "refresh", "");
+    assert_eq!(left(), Shown::default().press("done", ""), "a page drawn since says itself what it shows");
     // Only what was asked for last is drawn at the end
-    let last = json!({"block_id": "5-2-0", "action_id": "home:done"});
-    f.take_home_press(&last, &body("5-2"));
+    press("5-2", "list", "");
     for _ in 0..200 {
-        if homes(&api).last().is_some_and(|h| h.contains("\\\"done\\\":true") || h.contains("\"done\":true")) {
+        if homes(&api).last().is_some_and(|h| h.contains("thread 1.1")) {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -393,9 +347,9 @@ fn the_calendar_has_seven_buttons_a_week() {
     assert_eq!(weeks.len(), 6, "the names of the days and five weeks");
     let after = |s: &Shown| draw(&f, s).iter().filter(|b| b["elements"].as_array().is_some_and(|e| e.len() == 7)).count();
     let shown = Shown::default().press("done", "");
-    assert_eq!((after(&shown.clone().press("pick", "d2026-12-01")), after(&shown.press("pick", "w2026-12-20"))), (6, 6), "whatever is chosen");
+    assert_eq!((after(&shown.clone().press("pick", "d2026-12-01")), after(&shown.press("pick", "w2026-12-21"))), (6, 6), "whatever is chosen");
     let of = |r: usize, d: usize| (weeks[r][d]["text"]["text"].as_str().unwrap(), weeks[r][d]["disabled"] == true);
-    assert_eq!((of(0, 0), of(1, 0), of(4, 3), of(4, 4)), (("日", true), ("29日", true), ("23日 12", false), ("24日", true)));
+    assert_eq!((of(0, 0), of(1, 0), of(4, 2), of(4, 3)), (("月", true), ("30日", true), ("23日 12", false), ("24日", true)));
 }
 
 #[test]
@@ -410,8 +364,8 @@ fn a_day_begins_at_midnight_in_the_shown_zone() {
 fn what_is_shown_survives_in_the_view() {
     let s = Shown { done: true, ..Default::default() }.press("pick", "d2026-12-21");
     assert_eq!(s.day.unwrap().to_string(), "2026-12-21");
-    let w = s.press("pick", "w2026-12-20");
-    assert_eq!((w.day, w.week.unwrap().to_string()), (None, "2026-12-20".to_string()));
+    let w = s.press("pick", "w2026-12-21");
+    assert_eq!((w.day, w.week.unwrap().to_string()), (None, "2026-12-21".to_string()));
     let back = Shown::of(&serde_json::to_string(&w).unwrap());
     assert_eq!(back, w);
     assert_eq!(w.press("month", "2026-11-01").week, None);
@@ -510,7 +464,7 @@ fn a_press_survives_the_librarys_types() {
         vec![row("1.1", State::Question, NOW), row("2.1", State::Idle, NOW), row("3.1", State::Idle, NOW - 1), row("4.1", State::Idle, NOW), row("5.1", State::Done, NOW)],
         &[("2.1", ask("1.1", false, false, None)), ("4.1", ask("3.1", false, false, None))],
     );
-    let through = |s: &Shown, action: Value, state: Value| -> Shown {
+    let through = |s: &Shown, action: Value| -> Shown {
         let mut v = view(crate::i18n::with(Lang::Ja, || Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[] }.draw(s)), s);
         name_afresh(&mut v, 1);
         // Slack sends the page back with a name for every block
@@ -521,11 +475,7 @@ fn a_press_survives_the_librarys_types() {
         let mut action = action;
         action["block_id"] = find(action["find"].as_str().unwrap());
         action["action_ts"] = "1.2".into();
-        let mut values = json!({});
-        for (id, picked) in state.as_object().unwrap() {
-            values[find(id).as_str().unwrap()] = json!({"home:open": {"type": "checkboxes", "selected_options": picked}});
-        }
-        for (k, x) in [("id", json!("V1")), ("team_id", json!("T1")), ("state", json!({"values": values})), ("hash", json!("1.a")), ("callback_id", json!("")),
+        for (k, x) in [("id", json!("V1")), ("team_id", json!("T1")), ("state", json!({"values": {}})), ("hash", json!("1.a")), ("callback_id", json!("")),
             ("previous_view_id", Value::Null), ("root_view_id", json!("V1")), ("app_id", json!("A1")), ("external_id", json!("")), ("bot_id", json!("B1")),
             ("title", json!({"type": "plain_text", "text": "View Title", "emoji": true})), ("clear_on_close", json!(false)), ("notify_on_close", json!(false)), ("close", Value::Null), ("submit", Value::Null)] {
             v[k] = x;
@@ -541,22 +491,16 @@ fn a_press_survives_the_librarys_types() {
         };
         let view = &body["view"];
         let name = pressed(action["action_id"].as_str().unwrap()).unwrap().to_string();
-        Shown::of(view["private_metadata"].as_str().unwrap()).with_boxes(view, &action).press(&name, &chosen(&action))
+        Shown::of(view["private_metadata"].as_str().unwrap()).press(&name, &chosen(&action))
     };
-    let picked = |v: &str| json!([{"text": {"type": "mrkdwn", "text": "x", "verbatim": false}, "value": v}]);
-    let press = json!({"type": "checkboxes", "action_id": "home:open", "find": "p11", "selected_options": picked("1.1")});
-    let one = through(&Shown::default(), press.clone(), json!({"p11": picked("1.1"), "p31": []}));
-    assert_eq!(one.open, ["1.1"]);
-    let clear = json!({"type": "checkboxes", "action_id": "home:open", "find": "p11", "selected_options": []});
-    assert_eq!(through(&one, clear, json!({"p11": []})).open, Vec::<String>::new());
     let refresh = json!({"type": "button", "action_id": "home:refresh", "find": "home:refresh", "text": {"type": "plain_text", "text": "x"}});
-    assert_eq!(through(&one, refresh, json!({"p11": picked("1.1")})), one);
+    assert_eq!(through(&Shown::default(), refresh), Shown::default());
     crate::clock::set_owner_zone("Asia/Tokyo");
     let calendar = Shown::default().press("done", "");
     let day = json!({"type": "button", "action_id": "home:pick:4", "find": "d2026-12-23", "value": "d2026-12-23", "text": {"type": "plain_text", "text": "x"}});
-    assert_eq!(through(&calendar, day, json!({})).day.unwrap().to_string(), "2026-12-23");
-    let week = json!({"type": "static_select", "action_id": "home:pick", "find": "w2026-12-20", "selected_option": {"text": {"type": "plain_text", "text": "x", "emoji": true}, "value": "w2026-12-20"}});
-    assert_eq!(through(&calendar, week, json!({})).week.unwrap().to_string(), "2026-12-20");
+    assert_eq!(through(&calendar, day).day.unwrap().to_string(), "2026-12-23");
+    let week = json!({"type": "static_select", "action_id": "home:pick", "find": "w2026-12-21", "selected_option": {"text": {"type": "plain_text", "text": "x", "emoji": true}, "value": "w2026-12-21"}});
+    assert_eq!(through(&calendar, week).week.unwrap().to_string(), "2026-12-21");
 }
 
 /// Draws the pages from a copy of a real state directory (`HOME_COPY`) into `HOME_OUT`, to look at them:
@@ -587,8 +531,7 @@ fn draw_a_real_home() {
     let site = std::env::var("HOME_SITE").unwrap_or_else(|_| "https://w.slack.com".into());
     let scene = Scene { forest: &f, site: &site, now, read_at: now, silent: &[] };
     let lang = if std::env::var("HOME_LANG").is_ok_and(|l| l == "en") { Lang::En } else { Lang::Ja };
-    let first = f.roots.iter().find(|i| !f.nodes[**i].kids.is_empty()).map(|i| f.nodes[*i].row.ts.clone()).unwrap();
-    let list = opened(&first);
+    let list = Shown::default();
     let done = Shown::default().press("done", "");
     for (name, s) in [
         ("list", list.clone()),
@@ -597,7 +540,7 @@ fn draw_a_real_home() {
         ("rest", Shown::default().press("board", "").press("group", "c")),
         ("done", done.clone()),
         ("day", done.clone().press("pick", "d2026-12-21")),
-        ("week", done.press("pick", "w2026-12-20")),
+        ("week", done.press("pick", "w2026-12-21")),
     ] {
         let blocks = crate::i18n::with(lang, || scene.draw(&s));
         let v = view(blocks, &s);
@@ -608,12 +551,11 @@ fn draw_a_real_home() {
     let all = out.join("all");
     let _ = std::fs::remove_dir_all(&all);
     std::fs::create_dir_all(&all).unwrap();
-    let opened = Shown { open: f.roots.iter().filter(|i| !f.nodes[**i].kids.is_empty()).take(OPEN_MAX).map(|i| f.nodes[*i].row.ts.clone()).collect(), ..Default::default() };
-    let mut screens = vec![Shown::default(), opened.clone(), Shown::default().press("board", "")];
-    screens.extend(Group::ALL.iter().flat_map(|g| [Shown::default().press("group", g.code()), opened.clone().press("group", g.code())]));
+    let mut screens = vec![Shown::default(), Shown::default().press("board", "")];
+    screens.extend(Group::ALL.iter().map(|g| Shown::default().press("group", g.code())));
     let mut months: Vec<NaiveDate> = f.finished().iter().map(|(d, _)| first_of(*d)).collect();
     months.dedup();
-    screens.extend(months.iter().flat_map(|m| [Shown::default(), opened.clone()].map(|s| s.press("done", "").press("month", &m.to_string()))));
+    screens.extend(months.iter().map(|m| Shown::default().press("done", "").press("month", &m.to_string())));
     let mut n = 0;
     for s in screens {
         for (s, blocks) in crate::i18n::with(lang, || pages(&scene, &s)) {
