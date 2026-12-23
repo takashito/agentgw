@@ -977,15 +977,18 @@ fn calendar(name: String, month: NaiveDate, last: NaiveDate, s: &Shown, count: i
         let day = |d: NaiveDate| {
             let (n, date) = (count(d), d.day());
             let chosen = s.day == Some(d);
+            // One width for every day without a gap in its words: a space as wide as a digit stands for each
+            // missing one, before the date and after the number, and two narrow ones are at both ends. A day
+            // without a button is as many letters, by which Slack shares out the width among the columns
+            let blank = |n: usize| "\u{2007}".repeat(2usize.saturating_sub(n.to_string().len()));
+            let (edge, before, after) = ("\u{a0}\u{a0}", blank(date as usize), blank(n));
             if n == 0 && !chosen {
-                return json!({"type": "raw_text", "text": crate::t!("{date}", "{date}日")});
+                let nothing = crate::t!("\u{2007}\u{2007}\u{a0}\u{a0}", "\u{2007}\u{2007}\u{3000}");
+                return json!({"type": "raw_text", "text": crate::t!("{edge}{before}{date}\u{a0}{nothing}{edge}", "{edge}{before}{date}日\u{a0}{nothing}{edge}")});
             }
             let value = if chosen { "all".into() } else { format!("d{d}") };
-            // A column is 120px at least: one width for every day, and most of the cell. The spaces that
-            // stand for missing digits are as wide as a digit
-            let blank = |n: usize| "\u{2007}".repeat(2usize.saturating_sub(n.to_string().len()));
-            let gap = format!("{}\u{3000}{}", blank(date as usize), blank(n));
-            let mut b = button(crate::t!("{date}{gap}({n})", "{date}日{gap}{n}件"), "pick", value, chosen || s.week == Some(w));
+            let text = crate::t!("{edge}{before}{date} ({n}){after}{edge}", "{edge}{before}{date}日 {n}件{after}{edge}");
+            let mut b = button(text, "pick", value, chosen || s.week == Some(w));
             let name = date_words(d, true);
             b["accessibility_label"] = crate::t!("{name}: {n} done", "{name} 完了 {n}件").into();
             json!({"type": "action_cell", "fallback": {"type": "raw_text", "text": crate::t!("{date} ({n})", "{date}日 {n}件")}, "element": b})

@@ -93,7 +93,9 @@ fn every_day_of_the_calendar_is_told_from_the_others() {
     let table = blocks.iter().find(|b| b["type"] == "data_table").unwrap();
     let days = pressable(std::slice::from_ref(&table["rows"]));
     let widths: std::collections::BTreeSet<usize> = days.iter().map(|b| b["text"]["text"].as_str().unwrap().chars().count()).collect();
-    assert_eq!((days.len(), widths), (20, [7].into()), "one width for all, and under the eight letters that keep the columns even");
+    assert_eq!((days.len(), widths), (20, [11].into()), "one width for all");
+    let letters = |c: &Value| c["element"]["text"]["text"].as_str().or(c["text"].as_str()).unwrap().chars().count();
+    assert!(table["rows"].as_array().unwrap()[1..].iter().flat_map(|r| r.as_array().unwrap()).all(|c| letters(c) == 11), "columns of one width");
     let picked: std::collections::BTreeSet<NaiveDate> = days
         .iter()
         .map(|b| shown.clone().press(pressed(b["action_id"].as_str().unwrap()).unwrap(), &chosen(b)).day.unwrap())
@@ -484,10 +486,10 @@ fn the_calendar_has_seven_days_a_week() {
     let after = |s: &Shown| weeks(&draw(&f, s)).len();
     let shown = Shown::default().press("done", "");
     assert_eq!((after(&shown.clone().press("pick", "d2026-12-01")), after(&shown.press("pick", "w2026-12-21"))), (5, 5), "whatever is chosen");
-    let of = |r: usize, d: usize| (&grid[r][d]["type"], &grid[r][d]["text"]);
+    let of = |r: usize, d: usize| (&grid[r][d]["type"], grid[r][d]["text"].as_str().unwrap().trim());
     let (words, button) = (json!("raw_text"), &grid[3][2]["element"]);
-    assert_eq!((of(0, 0), of(3, 3)), ((&words, &json!("30日")), (&words, &json!("24日"))), "nothing to list, nothing to press");
-    assert_eq!(button["text"]["text"], "23日\u{3000}12件");
+    assert_eq!((of(0, 0), of(3, 3)), ((&words, "30日"), (&words, "24日")), "nothing to list, nothing to press");
+    assert_eq!(button["text"]["text"], "\u{a0}\u{a0}23日 12件\u{a0}\u{a0}");
 }
 
 #[test]
