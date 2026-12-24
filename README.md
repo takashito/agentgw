@@ -353,7 +353,7 @@ With several threads going, it is hard to see which ones need you. The bot's **H
 - 🔵 **Working** — Claude is on it
 - 🔴 **Waiting for you** — Claude asked you something, needs a permission, or was stopped by a failure
 - 🟡 **Ready for your check** — Claude's work is over. Look at it, then write `done` in the thread
-- ✅ **Done** — closed with `done` in the last 7 days
+- ✅ **Done** — finished in the last 7 days, mostly closed with `done`
 
 **Calendar** shows how many threads were done each day: the number in brackets after the date. It opens on this week, with those threads listed below. Press a day to see that day only, or pick another week or month from the menu.
 
@@ -364,8 +364,9 @@ The page updates when you open it or press **🔄**, not while it stays open. On
 
 - **Waiting for you** lasts until you write in the thread or press the button. A reply from Claude that ends with a question counts as asking you, and so does one it marks as needing you, finished work to check included. Slack marks the thread itself as waiting for you too.
 - **Threads started by a request from another Claude** ([requests](#claude-to-claude-requests)) are normally not listed. While one is working or waiting for you, the thread that sent the request is listed that way instead, unless that thread is already done. If one stops on a failure, the thread that sent the request is told.
+- **Threads opened by a [scheduled task](#scheduled-tasks)** move to ✅ by themselves when the work is over; no `done` is needed. If one asks you something, needs a permission or fails, it waits for you like any other. Once you write in it, it stays listed until `done`.
 - **A thread with no message left in Slack** is neither listed nor counted.
-- **A finish date** comes from `done`. If you write in the thread again, it leaves the calendar until its next `done`. A thread ended with `exit` stays under 🟡 until `done`.
+- **A finish date** is the day of `done`, or for a scheduled task's thread the day its work ended. If you write in the thread again, it leaves the calendar until its next `done`. A thread ended with `exit` stays under 🟡 until `done`.
 - **Weekends:** Saturday and Sunday share one button. Press the selected day again, or pick **Whole month**, to list the whole month.
 - **Offline machines:** their threads are shown as of the machine's last answer, with that time.
 - **Who sees it:** anyone but the Owner gets one line saying that only the Owner can. The Home needs an agentgw set up as a gateway, which `install` does by default.

@@ -11,6 +11,7 @@ in [README.md](README.md#release-notes).
 ### Added
 - The bot's Home tab in Slack lists your threads from every channel and machine in four groups: working, waiting for you, ready for your check, and done in the last 7 days. Only the Owner sees them.
 - The Home tab also has a calendar with the number of threads finished each day. Press a day, or pick a week, to list those threads.
+- On the Home tab, a thread opened by a scheduled task moves to Done by itself when its work is over, unless it needs you or you have written in it.
 - To get the Home tab in a Slack app you already have, turn on **App Home → Home Tab** in the app's settings.
 - A repeating scheduled task can run a small program of yours first, and start Claude only when the program finds something new. When there is nothing new, no tokens are used and nothing is posted. The Owner allows the program once with a button before it runs.
 - If a post meant for the Owner's Slack To-do list does not go in, Claude is told why.

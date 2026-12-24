@@ -4087,7 +4087,7 @@ impl Bridge {
     /// agent asked from that thread wrote it there.
     fn asks_the_person(&self, root: &str, d: &Disposition, by_asked: bool) -> bool {
         let Some(b) = d.body.as_ref().filter(|b| d.kind == "reply" && !b.ts.is_empty()) else { return false };
-        let opened_by_agent = self.threads.get(root).is_some_and(|e| e.asked_from.is_some());
+        let opened_by_agent = self.threads.get(root).is_some_and(|e| e.asked_by_thread());
         let marked = b.needs_human || b.owner_todo;
         // What an asked agent writes into the asking thread is for that agent, unless marked for the person
         (marked || !by_asked) && crate::bridge::marks::reply_waits(&b.text, &b.kind, marked, opened_by_agent)

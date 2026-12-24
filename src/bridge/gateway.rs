@@ -6453,7 +6453,8 @@ impl Fleet {
                 thread_ts: thread.clone(),
                 ts: ts.clone(),
                 text: text.to_string(),
-                origin_channel: None,
+                // Only a scheduled run is named: its thread is known by it as one nobody marks done
+                origin_channel: crate::chat::is_quiet(from_channel).then(|| from_channel.to_string()),
                 origin_thread: None,
                 kind: DeliveryKind::Task,
                 needs_human: false,
@@ -17310,6 +17311,7 @@ mod ask_tests {
         let msg = r.msgs.try_recv().unwrap();
         let ts = msg.thread_ts.clone().unwrap_or(msg.ts.clone());
         r.fleet.ask("QS1-R1", &ts, "C1", None, "3件を確かめる", Some("後日確認"), &[]).await.unwrap();
+        assert_eq!(r.msgs.try_recv().unwrap().from_agent.unwrap().run(), Some("S1-R1"), "its thread is known as the run's");
         let said = calls(&r.api);
         let heading = said.iter().find(|c| c.starts_with("post_md C1 - ")).expect("a new thread in its own channel");
         assert!(heading.contains("定期タスク「見回り」からの依頼です(実行 ID S1-R1)"), "{heading}");

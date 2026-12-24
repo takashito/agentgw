@@ -175,7 +175,7 @@ pub fn backfill(dir: &crate::state_dir::StateDir, agent: &crate::agent::AgentRef
         let (Some(sid), Some(ch)) = (&e.agent_id, &e.channel_id) else { continue };
         let key = ThreadKey::new(ch, ts);
         // Ended, or known from its own replies already
-        if e.asked_from.is_some() {
+        if e.asked_by_thread() {
             // Marked before this was so
             if let Ok(mut b) = book.lock() {
                 b.marks.unask(&key);

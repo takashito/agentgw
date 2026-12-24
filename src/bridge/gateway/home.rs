@@ -88,6 +88,9 @@ pub struct Row {
     /// The thread that asked for it, as its machine remembers (the gateway's own record comes first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_by: Option<(String, String)>,
+    /// Opened for a scheduled run, and no person has written in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_run: bool,
     /// Since when (ms); for a finished thread, when it was finished.
     pub since: u64,
 }
@@ -308,6 +311,9 @@ impl Forest {
                 (n.group, n.why, n.row.since) = (Group::Owner, Why::BelowAsks, t);
             } else if n.why == Why::Over && below.iter().any(|(g, _, _)| *g == Group::Working) {
                 (n.group, n.why) = (Group::Working, Why::Below);
+            } else if n.row.by_run && n.row.state == State::Idle && n.group == Group::Check {
+                // Nobody is there to mark it done, and it asks the Owner for nothing
+                (n.group, n.why) = (Group::Done, Why::Done);
             }
         }
         let since: Vec<u64> = f.nodes.iter().map(|n| n.row.since).collect();
@@ -355,6 +361,8 @@ impl Forest {
 /// Where a thread goes by its own state, and by the request it was opened for.
 fn own_place(row: &Row, ask: Option<&AskedFrom>, now: u64) -> (Group, Why) {
     let closed = ask.is_some_and(|a| a.state == AskState::Ended || a.origin_closed);
+    // A scheduled run takes nothing to the Owner: what the thread asks, it asks the Owner itself
+    let ask = ask.filter(|a| !crate::chat::is_quiet(&a.channel));
     match row.state {
         State::Done => (Group::Done, Why::Done),
         State::Working => (Group::Working, Why::Working),

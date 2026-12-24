@@ -2605,6 +2605,7 @@ pub(crate) fn threads_here(
                 last_ts: e.last_ts.clone(),
                 state,
                 asked_by: e.asked_from.as_ref().map(|a| (a.channel.clone(), a.thread_ts.clone())),
+                by_run: e.opened_by_run.is_some(),
                 since: since.unwrap_or_else(|| crate::bridge::gateway::board::ts_ms(e.last_ts.as_deref().unwrap_or(ts))),
             })
         })
@@ -2613,7 +2614,7 @@ pub(crate) fn threads_here(
         let (channel, ts) = key.split();
         let Some(ts) = ts.filter(|ts| !threads.entries.contains_key(ts)) else { continue };
         let (state, Some(since)) = book.standing(&key, false, false, now) else { continue };
-        rows.push(crate::bridge::gateway::home::Row { channel, ts, title: kept.title.clone(), last_ts: None, state, asked_by: kept.asked_by.clone(), since });
+        rows.push(crate::bridge::gateway::home::Row { channel, ts, title: kept.title.clone(), last_ts: None, state, asked_by: kept.asked_by.clone(), by_run: false, since });
     }
     serde_json::json!({"rows": rows})
 }
@@ -7077,6 +7078,52 @@ mod tests {
         d.body.as_mut().unwrap().needs_human = true;
         b.on_disposition(d).await;
         assert_eq!(b.activity.lock().unwrap().marks.get(&key).asked, None);
+    }
+
+    /// A thread a scheduled run opened is known as one until a person writes in it, and what it asks waits
+    /// for the Owner: the run has nobody to take it to.
+    #[tokio::test]
+    async fn a_scheduled_runs_thread_is_its_own_until_a_person_writes() {
+        use crate::chat::DeliveryKind::{Ask, Task};
+        let run_of = |b: &Bridge| b.threads.get(ROOT).and_then(|e| e.opened_by_run.clone());
+        for (name, kind, origin, want) in [
+            ("run-ask", Ask, "QS1-R1", Some("S1-R1")),
+            // Into the run's own channel
+            ("run-task", Task, "QS1-R1", Some("S1-R1")),
+            ("other-ask", Ask, "C_LAN", None),
+        ] {
+            let (d, _slack, _agent, _clock) = flow_deps(name);
+            let dir = d.dir.clone();
+            let ((mut b, _fx), mut deliv) = Bridge::for_test_with_deliveries(d);
+            let from = |ts: &str| {
+                let mut m = agent_msg(ROOT, ts, "check this", kind);
+                m.from_agent.as_mut().unwrap().channel = Some(origin.into());
+                m
+            };
+            b.on_inbound(&from(ROOT)).await;
+            settle_deliveries(&mut b, &mut deliv).await;
+            assert_eq!(run_of(&b).as_deref(), want, "{name}");
+            let on_disk = |dir: &crate::state_dir::StateDir| crate::bridge::state::Threads::load(dir).get(ROOT).and_then(|e| e.opened_by_run.clone());
+            assert_eq!(on_disk(&dir).as_deref(), want, "{name}");
+
+            let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).unwrap();
+            let mut d = dispo("reply", &[ROOT], Some("Which one?"), &sid);
+            d.body.as_mut().unwrap().needs_human = true;
+            b.on_disposition(d).await;
+            let key = ThreadKey::new("C_ADMIN", ROOT);
+            assert_eq!(b.activity.lock().unwrap().marks.get(&key).asked.is_some(), want.is_some(), "{name}");
+
+            // The run again: still its thread. A person: theirs
+            b.on_inbound(&from("1782000000.000500")).await;
+            assert_eq!(run_of(&b).as_deref(), want, "{name}");
+            let mut hi = channel_msg("1782000000.000700", "U_OWNER", "<@B0> and the other one?");
+            hi.channel = "C_ADMIN".into();
+            hi.thread_ts = Some(ROOT.into());
+            b.on_inbound(&hi).await;
+            assert_eq!((run_of(&b), on_disk(&dir)), (None, None), "{name}");
+            b.on_inbound(&from("1782000000.000900")).await;
+            assert_eq!(run_of(&b), None, "{name}: not taken back");
+        }
     }
 
     /// **The watch leaves a live question alone.** The hook carries the agent's rows; the screen

@@ -924,8 +924,13 @@ impl Bridge {
         // (it isn't even told the file_id)
         let msg = &self.with_attachments(msg.clone(), &ctx(None)).await;
 
+        // The Owner's from here on, if it was a scheduled run's (`ThreadEntry::opened_by_run`)
+        if from_agent.is_none() && !msg.is_bot && msg.reaction.is_none() {
+            self.set_opened_by_run(&root_ts, None, &ctx(None));
+        }
         let entry = self.threads.get(&root_ts).cloned();
         let is_new = entry.is_none();
+        let opened_by_run = from_agent.as_ref().filter(|_| entry.as_ref().is_none_or(|e| e.agent_id.is_none())).and_then(|o| o.run()).map(str::to_string);
         let sid = entry.as_ref().and_then(|e| e.agent_id.as_deref());
         // The window name depends only on session_id. A thread with no session yet has no
         // window; worker_state returns Absent without a sid, so an empty string is harmless
@@ -1081,6 +1086,7 @@ impl Bridge {
                     &ctx(None),
                 );
                 if assigned.is_ok() {
+                    self.set_opened_by_run(&root_ts, opened_by_run, &ctx(None));
                     self.record_thread_account(&root_ts, account_name.as_deref());
                     self.record_thread_dir(&root_ts, config_dir.clone());
                     self.schedule_started(scheduled.as_ref(), &root_ts);
@@ -1108,6 +1114,7 @@ impl Bridge {
                 let sid = SessionId::new().as_str().to_string();
                 let mut e = entry.unwrap_or_default();
                 e.agent_id = Some(sid.clone());
+                e.opened_by_run = opened_by_run;
                 e.claude_session = None;
                 e.channel_id = Some(msg.channel.clone());
                 e.repo_path = Some(cwd.clone());
@@ -1646,6 +1653,14 @@ impl Bridge {
         drop(job.thinking);
     }
 
+    fn set_opened_by_run(&mut self, root_ts: &str, run: Option<String>, ctx: &LogCtx) {
+        let Some(e) = self.threads.entries.get_mut(root_ts).filter(|e| e.opened_by_run != run) else { return };
+        e.opened_by_run = run;
+        if let Err(e) = self.threads.save() {
+            ctx.error("bridge", &format!("threads.json save failed: {e}"));
+        }
+    }
+
     /// Record in threads.json that we have spoken in this thread. **No session is attached**, just
     /// a mark (no `agent_id` = no agent yet). The next message here passes as a follow-up in an
     /// active thread, without a mention. Leaves an existing entry alone.
@@ -1682,7 +1697,7 @@ impl Bridge {
         // Slack still shows these as waiting for the person: only remembered, nothing is sent
         let asking = self.activity.lock().map(|b| b.marks.asking()).unwrap_or_default();
         if let Ok(mut book) = self.presence.lock() {
-            let opened_by_agent = |k: &ThreadKey| k.split().1.and_then(|ts| self.threads.get(&ts)).is_some_and(|e| e.asked_from.is_some());
+            let opened_by_agent = |k: &ThreadKey| k.split().1.and_then(|ts| self.threads.get(&ts)).is_some_and(|e| e.asked_by_thread());
             for key in asking.into_iter().filter(|k| !opened_by_agent(k)) {
                 let _ = book.add(&key, Reason::Question);
             }

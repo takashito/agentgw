@@ -6,7 +6,7 @@ const DAY: u64 = 86_400_000;
 const NOW: u64 = 1_797_994_800_000;
 
 fn row(ts: &str, state: State, since: u64) -> Row {
-    Row { channel: "C1".into(), ts: ts.into(), title: format!("thread {ts}"), last_ts: None, state, asked_by: None, since }
+    Row { channel: "C1".into(), ts: ts.into(), title: format!("thread {ts}"), last_ts: None, state, asked_by: None, by_run: false, since }
 }
 
 fn ask(parent: &str, open: bool, outstanding: bool, last_kind: Option<&str>) -> (String, AskedFrom) {
@@ -263,6 +263,52 @@ fn a_request_closed_by_its_asker_waits_for_nobody() {
     assert_eq!(place(&f, "2.1"), (Group::Done, Why::Done));
     assert_eq!(place(&f, "3.1"), (Group::Check, Why::AskedBack));
     assert_eq!(place(&f, "1.1"), (Group::Check, Why::Over));
+}
+
+/// Nobody marks a scheduled run's thread done: once its work is over it does not wait for the Owner's
+/// check, unless something in it needs the Owner.
+#[test]
+fn a_scheduled_runs_thread_is_done_once_its_work_is_over() {
+    let run = |ts: &str, state| Row { by_run: true, ..row(ts, state, NOW) };
+    let from_run = |last: Option<&str>| {
+        let (ch, a) = ask("9.9", true, false, last);
+        (ch, AskedFrom { channel: "QS1-R1".into(), ..a })
+    };
+    let f = forest(
+        vec![
+            run("1.1", State::Idle),
+            run("1.2", State::Question),
+            run("1.3", State::Permission),
+            run("1.4", State::Choice),
+            run("1.5", State::Failed),
+            run("1.6", State::Working),
+            // The run is still on
+            run("2.1", State::Idle),
+            run("2.2", State::Question),
+            // It asked others
+            run("3.1", State::Idle),
+            row("3.2", State::Working, NOW),
+            run("4.1", State::Idle),
+            row("4.2", State::Permission, NOW),
+            run("5.1", State::Idle),
+            row("5.2", State::Idle, NOW),
+        ],
+        &[
+            ("2.1", from_run(Some("done"))),
+            ("2.2", from_run(Some("question"))),
+            ("3.2", ask("3.1", true, true, None)),
+            ("4.2", ask("4.1", true, true, None)),
+            ("5.2", ask("5.1", true, false, Some("done"))),
+        ],
+    );
+    for ts in ["1.1", "2.1", "5.1"] {
+        assert_eq!(place(&f, ts), (Group::Done, Why::Done), "{ts}");
+    }
+    for ts in ["1.2", "1.3", "1.4", "1.5", "2.2", "4.1"] {
+        assert_eq!(place(&f, ts).0, Group::Owner, "{ts}");
+    }
+    assert_eq!(place(&f, "1.6").0, Group::Working);
+    assert_eq!(place(&f, "3.1"), (Group::Working, Why::Below));
 }
 
 #[test]

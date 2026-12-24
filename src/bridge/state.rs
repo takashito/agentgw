@@ -274,6 +274,11 @@ pub struct ThreadEntry {
     /// by this from one the process before already took.
     #[serde(rename = "doneSeen", default, skip_serializing_if = "Option::is_none")]
     pub done_seen: Option<String>,
+    /// The scheduled run (`S12-R5`) this thread was opened for: by its instruction, or by a request from
+    /// it. **Nobody marks such a thread done**, so the bot's Home takes it for finished once its work is
+    /// over. Gone once a person writes in the thread: it is theirs to finish then.
+    #[serde(rename = "openedByRun", default, skip_serializing_if = "Option::is_none")]
+    pub opened_by_run: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -377,6 +382,12 @@ impl ThreadEntry {
             channel_id: Some(channel_id.to_string()),
             ..Default::default()
         }
+    }
+
+    /// Whether a thread stands above this one that takes what it asks to the Owner. A scheduled run that
+    /// asked is over within minutes and has nobody to take it to: such a thread asks the Owner itself.
+    pub fn asked_by_thread(&self) -> bool {
+        self.asked_from.as_ref().is_some_and(|a| !crate::chat::is_quiet(&a.channel))
     }
 
     /// The threads.json entry shell used when binding a worker claimed from the pool to a thread.

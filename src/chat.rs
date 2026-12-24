@@ -80,6 +80,17 @@ impl InboundMsg {
     }
 }
 
+impl AgentOrigin {
+    /// The scheduled run this comes from: its own instruction, or what it asks of a thread.
+    pub fn run(&self) -> Option<&str> {
+        match (&self.scheduled, self.kind) {
+            (Some(m), _) => Some(&m.run_id),
+            (None, DeliveryKind::Ask | DeliveryKind::Task) => quiet_run(self.channel.as_deref()?),
+            _ => None,
+        }
+    }
+}
+
 /// The other end of an exchange between agents.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentOrigin {
