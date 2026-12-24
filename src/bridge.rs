@@ -1400,9 +1400,11 @@ impl Bridge {
         let access = bridge::Access::load(&self.deps.dir);
         self.use_access(access, &ctx);
         self.threads = bridge::Threads::load(&self.deps.dir);
+        // Every change to the marks is saved as it is made, so the file is never behind
+        self.note_activity(|b, _| b.marks = marks::Marks::load(&self.deps.dir));
         ctx.info(
             "bridge",
-            "access.json + threads.json reloaded from disk (SIGHUP)",
+            "access.json + threads.json + thread-marks.json reloaded from disk (SIGHUP)",
         );
     }
 
@@ -7078,6 +7080,26 @@ mod tests {
         d.body.as_mut().unwrap().needs_human = true;
         b.on_disposition(d).await;
         assert_eq!(b.activity.lock().unwrap().marks.get(&key).asked, None);
+    }
+
+    /// What the threads wait for is read again with the rest, and kept from there on.
+    #[tokio::test]
+    async fn a_reload_takes_the_marks_from_disk() {
+        let (d, _slack, _agent, _clock) = flow_deps("reload-marks");
+        let dir = d.dir.clone();
+        let ((mut b, _fx), _deliv) = Bridge::for_test_with_deliveries(d);
+        let (settled, open) = (ThreadKey::new("C1", "1.1"), ThreadKey::new("C1", "2.2"));
+        b.activity.lock().unwrap().marks = crate::bridge::marks::Marks::load(&dir);
+        for key in [&settled, &open] {
+            b.activity.lock().unwrap().marks.asked(key, 5);
+        }
+        let mut on_disk: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(crate::bridge::marks::FILE)).unwrap()).unwrap();
+        on_disk["rows"].as_object_mut().unwrap().remove(&settled.to_string());
+        std::fs::write(dir.join(crate::bridge::marks::FILE), on_disk.to_string()).unwrap();
+        b.reload_from_disk();
+        assert_eq!(b.activity.lock().unwrap().marks.asking(), [open.clone()]);
+        b.activity.lock().unwrap().marks.ended(&open, true, 9);
+        assert!(crate::bridge::marks::Marks::load(&dir).asking().is_empty(), "still saved at each change");
     }
 
     /// A thread a scheduled run opened is known as one until a person writes in it, and what it asks waits
