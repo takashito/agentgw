@@ -188,7 +188,13 @@ pub fn status_line(dir: &StateDir, env: &std::collections::HashMap<String, Strin
         return None;
     }
     let command = crate::cli::command("todos");
-    Some(match channels_from(setting(dir, SETTING).as_deref()).is_empty() {
+    let channels = channels_from(setting(dir, SETTING).as_deref());
+    let n = channels.len();
+    Some(match channels.is_empty() {
+        false if !channels.iter().any(|c| c == ALL) => crate::t!(
+            "Slack To-dos: on, only for {n} channel(s) (`{command}` shows which, and checks the sign-in)",
+            "Slack の To-do: 使う設定です。対象は {n} 個のチャンネルだけ(どれか、とサインインの確かめは `{command}`)"
+        ),
         true => crate::t!("Slack To-dos: off (optional; `{command}` explains and turns them on)", "Slack の To-do: 使っていません(使いたい時は `{command}`)"),
         false => crate::t!("Slack To-dos: on (`{command}` checks the sign-in)", "Slack の To-do: 使う設定です(サインインの確かめは `{command}`)"),
     })
@@ -630,6 +636,17 @@ mod tests {
         assert_eq!(turn_off(&dir), 0);
         assert!(Login::saved(&dir).is_none() && !dir.join(LOGIN_FILE).exists());
         assert_eq!(std::fs::read_to_string(dir.join(".env")).unwrap(), "SLACK_BOT_TOKEN=x\nAGENTGW_OWNER_TODOS=off\n");
+    }
+
+    #[test]
+    fn status_says_when_only_some_channels_are_on() {
+        let dir = dir("status");
+        let line = |value: &str| {
+            dir.write_atomic(".env", &format!("AGENTGW_OWNER_TODOS={value}\n")).unwrap();
+            status_line(&dir, &Default::default()).unwrap()
+        };
+        assert!(line("C1,C2").contains("only for 2 channel(s)"));
+        assert!(line("all").starts_with("Slack To-dos: on (") && line("off").contains("off (optional"));
     }
 
     #[test]
