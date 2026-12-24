@@ -559,6 +559,10 @@ fn keep_after_logout(user: &str) -> bool {
             .status()
             .is_ok_and(|s| s.success())
     };
+    // Done already, by an earlier installation or by an administrator
+    if !user.is_empty() && Path::new("/var/lib/systemd/linger").join(user).exists() {
+        return true;
+    }
     if quiet("loginctl", &["enable-linger", user]) || quiet("sudo", &["-n", "loginctl", "enable-linger", user]) {
         return true;
     }

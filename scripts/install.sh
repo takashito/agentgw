@@ -359,6 +359,16 @@ case "${role}" in
       exit 1
     fi
     say "  ✓ running" "  ✓ 動いています"
+    # Becoming the owner is a sign-in to Claude, which Claude Code does: without it the steps in Slack fail
+    if [ -z "$claude_bin" ]; then
+      echo
+      say "One thing is missing: Claude Code. Without it, the steps in Slack don't work yet." \
+          "あと1つ、Claude Code が足りません。これが無いと、Slack での残りの手順ができません。"
+      say "  1. Install it: https://claude.com/claude-code" "  1. 入れる: https://claude.com/claude-code"
+      say "  2. Run this installer again. It keeps your tokens and goes on with the steps in Slack." \
+          "  2. このインストールをもう一度実行する。トークンはそのままで、Slack での手順に進みます。"
+      exit 0
+    fi
     # How to finish in Slack; waits for it when someone is at the terminal
     "$target" next-steps
     ;;

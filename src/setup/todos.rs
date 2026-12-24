@@ -19,11 +19,12 @@ pub async fn cli(dir: &StateDir, args: &[String]) -> i32 {
         Some("all") => return limit(dir, &[]),
         Some("only") if args.len() > 1 => return limit(dir, &args[1..]),
         Some("only") => {
-            eprintln!("{}", crate::t!("Name the channels, without the # (the shell drops what follows a #). For example: agentgw todos only general my-project", "チャンネルの名前を、# を付けずに並べてください(# から後ろは、シェルが捨ててしまいます)。例: agentgw todos only general my-project"));
+            eprintln!("{}", crate::t!("Name the channels, without the # (the shell drops what follows a #). For example: {} general my-project", "チャンネルの名前を、# を付けずに並べてください(# から後ろは、シェルが捨ててしまいます)。例: {} general my-project", crate::cli::command("todos only")));
             return 2;
         }
         Some(other) => {
-            eprintln!("{}", crate::t!("agentgw todos: unknown word {other:?}. To turn them on or check them: agentgw todos. To limit them to some channels: agentgw todos only <channels>. For every channel again: agentgw todos all. To stop: agentgw todos off.", "agentgw todos: {other:?} は使えません。使い始める・状態を見る: agentgw todos / チャンネルを絞る: agentgw todos only <チャンネル名> / すべてに戻す: agentgw todos all / やめる: agentgw todos off"));
+            let todos = crate::cli::command("todos");
+            eprintln!("{}", crate::t!("agentgw todos: unknown word {other:?}. \n  To turn them on or check them: {todos}\n  To limit them to some channels: {todos} only <channels>\n  For every channel again: {todos} all\n  To stop: {todos} off", "agentgw todos: {other:?} は使えません。\n  使い始める・状態を見る: {todos}\n  チャンネルを絞る: {todos} only <チャンネル名>\n  すべてに戻す: {todos} all\n  やめる: {todos} off"));
             return 2;
         }
     }
@@ -208,6 +209,7 @@ fn turn_off_line() -> String {
 
 /// What it does, what it covers, what it risks, and what saying yes takes. Said before the question.
 fn explain() -> String {
+    let only = crate::cli::command("todos only");
     let how = match slack_browser::find() {
         Some(_) => crate::t!(
             "If you say yes, a browser window opens here, and you sign in to Slack in it.",
@@ -230,7 +232,7 @@ fn explain() -> String {
          What goes in:  only posts that need you, from every channel and direct message where Claude runs\n\
          \x20              on this gateway. Not channels handled by another machine. No progress reports,\n\
          \x20              no permission prompts. (You can limit it to some channels later, without direct\n\
-         \x20              messages: agentgw todos only <channels>)\n\
+         \x20              messages: {only} <channels>)\n\
          \n\
          Before you say yes:\n\
          \x20 • Slack offers no official way to do this. agentgw uses your own Slack sign-in, like a browser\n\
@@ -250,7 +252,7 @@ fn explain() -> String {
          \n\
          入る物:  あなたに用がある投稿だけ。このゲートウェイで Claude が動く、すべてのチャンネルと DM が対象です。\n\
          \x20        ほかのマシンに任せたチャンネル、途中経過の報告、ツールの許可の確認は入りません。\n\
-         \x20        (後から、チャンネルを絞れます。その時は DM も外れます: agentgw todos only <チャンネル名>)\n\
+         \x20        (後から、チャンネルを絞れます。その時は DM も外れます: {only} <チャンネル名>)\n\
          \n\
          使う前に知っておくこと:\n\
          \x20 • Slack に、このための公式の方法はありません。ブラウザと同じように、あなた自身の Slack の\n\
