@@ -3,7 +3,11 @@
 //! `.env`), and `add-machine` (install and connect another machine from the gateway).
 
 pub mod add_machine;
+pub mod slack;
+pub mod slack_browser;
 pub mod ssh;
+pub mod terminal;
+pub mod todos;
 pub mod update;
 
 use crate::bridge::gateway::link;
@@ -19,25 +23,6 @@ pub struct Tokens {
 }
 
 impl Tokens {
-    /// Mixing them up really happens (both look like "a Slack token"). The prefixes catch it both ways.
-    pub fn validate(&self) -> Result<(), String> {
-        if !self.bot.starts_with("xoxb-") {
-            return Err(crate::t!(
-                "The bot token should start with xoxb- (got {:?}). Did you swap it with the app token?",
-                "bot token は xoxb- で始まるはず(受け取ったのは {:?})— app token と取り違えていませんか",
-                self.bot.chars().take(8).collect::<String>()
-            ));
-        }
-        if !self.app.starts_with("xapp-") {
-            return Err(crate::t!(
-                "The app token should start with xapp- (got {:?}). Did you swap it with the bot token?",
-                "app token は xapp- で始まるはず(受け取ったのは {:?})— bot token と取り違えていませんか",
-                self.app.chars().take(8).collect::<String>()
-            ));
-        }
-        Ok(())
-    }
-
     /// Writes the tokens into `.env` **by replacing**. If appended instead, `load_env` reads last-wins,
     /// so an old token you thought you removed keeps living. Values are written bare — the reader
     /// (bridge::state::parse_env) strips quotes, and the stripped value is what counts, so don't add them.
@@ -126,6 +111,22 @@ fn ensure_config(state_dir: &StateDir) -> Result<(), String> {
             .any(|(kk, v): &(String, String)| kk == k && !v.is_empty())
     };
     if has("SLACK_BOT_TOKEN") && has("SLACK_APP_TOKEN") {
+        // Saved tokens that Slack no longer takes: running the installer again is how to put in new ones
+        let of = |k: &str| parsed.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        if std::io::stdin().is_terminal() {
+            let refused = match (slack::Bot::check(&of("SLACK_BOT_TOKEN")), slack::check_app_token(&of("SLACK_APP_TOKEN"))) {
+                (Err(t @ slack::Trouble::Refused(_)), _) => Some(slack::bot_advice(&t)),
+                (_, Err(t @ slack::Trouble::Refused(_))) => Some(slack::app_advice(&t)),
+                _ => None,
+            };
+            if let Some(why) = refused {
+                println!("{}", crate::t!(
+                    "✗ The Slack tokens saved on this machine don't work. Let's enter them again.\n  {why}",
+                    "✗ このマシンに保存してある Slack のトークンが使えません。入れ直してください。\n  {why}"
+                ));
+                return ask_parent(state_dir);
+            }
+        }
         println!(
             "{}",
             crate::t!(
@@ -136,7 +137,6 @@ fn ensure_config(state_dir: &StateDir) -> Result<(), String> {
                 env_file.display()
             )
         );
-        show_setup_code(state_dir);
         return Ok(());
     }
     // A machine goes through a gateway and holds no Slack tokens of its own
@@ -170,17 +170,19 @@ fn ensure_config(state_dir: &StateDir) -> Result<(), String> {
         "{}",
         crate::t!(
             "\nWhat role does this machine play?\n  \
-             1) Gateway — connects to Slack (one per Slack app)\n  \
-             2) Machine — works for a gateway on another machine",
+             1) Gateway — connects to Slack. Choose this for your first machine\n  \
+             2) Machine — an extra one, for a gateway that already runs elsewhere",
             "\nこのマシンの役割を選んでください。\n  \
-             1) ゲートウェイ — Slack につなぐ(Slack アプリ1つにつき1つ)\n  \
-             2) マシン — 別のマシンのゲートウェイの下で動く"
+             1) ゲートウェイ — Slack につなぐ。最初の1台はこちら\n  \
+             2) マシン — 2台目から。別のマシンで動いているゲートウェイにつなぐ"
         )
     );
-    match prompt("> ").as_str() {
-        "1" | "" => ask_parent(state_dir),
-        "2" => ask_child(state_dir),
-        other => Err(crate::t!("Choose 1 or 2 (got {other:?})", "1 か 2 を選んでください(受け取ったのは {other:?})")),
+    loop {
+        match prompt(&crate::t!("Type 1 or 2 (Enter = 1): ", "1 か 2 を入力してください(Enter だけなら 1): ")).as_str() {
+            "1" | "" => return ask_parent(state_dir),
+            "2" => return ask_child(state_dir),
+            other => println!("{}", crate::t!("✗ {other:?} is neither 1 nor 2.", "✗ {other:?} は 1 でも 2 でもありません。")),
+        }
     }
 }
 
@@ -218,10 +220,9 @@ fn ask_child(state_dir: &StateDir) -> Result<(), String> {
     Ok(())
 }
 
-/// Set up as the gateway — the two Slack tokens, bot and app.
+/// Set up as the gateway: the Slack app and its two tokens, each checked with Slack as it is pasted.
 fn ask_parent(state_dir: &StateDir) -> Result<(), String> {
     let env_file = state_dir.join(".env");
-    let text = std::fs::read_to_string(&env_file).unwrap_or_default();
     // **For people without an app yet, open a creation screen with the settings filled in.** Picking
     // the scopes, events, Socket Mode and Interactivity by hand means one miss and it silently doesn't work
     // (forget Interactivity and buttons never arrive; forget the DM tab and login is impossible)
@@ -229,79 +230,218 @@ fn ask_parent(state_dir: &StateDir) -> Result<(), String> {
     println!(
         "{}",
         crate::t!(
-            "No Slack app yet? This link creates one with everything pre-configured:\n  {url}\n\
-             Then (1) install it to your workspace and copy the Bot User OAuth Token (xoxb-…), and\n\
-             (2) under Basic Information → App-Level Tokens, create a token with connections:write (xapp-…).\n\
-             Paste both below.\n",
-            "Slack アプリがまだ無ければ、次の URL で設定済みのまま作れます:\n  {url}\n\
-             作ったら (1) ワークスペースにインストールして Bot User OAuth Token(xoxb-…)を、\n\
-             (2) Basic Information → App-Level Tokens で connections:write のトークン(xapp-…)を作って、\n\
-             下に貼ってください。\n"
+            "\nStep 1 of 3: Create the Slack app\n  \
+             Open this link in a browser where you are signed in to Slack (any computer will do):\n\n{url}\n\n  \
+             The link is long. The same link is behind \"Create the Slack app\" on this page:\n  \
+             https://github.com/takashito/agentgw#quick-start\n\n  \
+             There: choose your workspace → Next → Create. Every setting is already filled in.\n  \
+             (Already have the app? Open it at https://api.slack.com/apps)",
+            "\n手順 1/3: Slack アプリを作る\n  \
+             Slack にサインインしているブラウザーで、次のリンクを開いてください(どのパソコンでも構いません):\n\n{url}\n\n  \
+             長いリンクなので、開きにくい時は、このページの「Slack アプリを作る」を押しても同じです:\n  \
+             https://github.com/takashito/agentgw/blob/main/README.ja.md#クイックスタート\n\n  \
+             開いたら: ワークスペースを選ぶ → Next → Create。設定は全部入っています。\n  \
+             (アプリを作ってある時は、https://api.slack.com/apps で開いてください)"
         )
     );
     SlackApp::open_in_browser(&url);
-    println!("{}", crate::t!("Paste your Slack tokens.", "Slack のトークンを貼ってください。"));
-    let bot = prompt("  bot token (xoxb-…): ");
-    let app = prompt("  app token (xapp-…): ");
-    if bot.is_empty() || app.is_empty() {
-        return Err(crate::t!(
-            "No tokens were entered. To install without prompts, put SLACK_BOT_TOKEN= and \
-             SLACK_APP_TOKEN= in {} and run install again.",
-            "トークンが入力されませんでした。非対話で入れるなら {} に \
-             SLACK_BOT_TOKEN= と SLACK_APP_TOKEN= を書いてから install し直してください",
-            env_file.display()
-        ));
-    }
-    Tokens {
-        bot: bot.clone(),
-        app: app.clone(),
-    }
-    .validate()?;
-    std::fs::create_dir_all(state_dir.path())
-        .map_err(|e| format!("{}: {e}", state_dir.path().display()))?;
-    // **Owner-only from the moment it is created.** Writing it first and chmod-ing after leaves a window in
-    // which both Slack tokens are world-readable
-    crate::state_dir::write_atomic_mode(
-        &env_file,
-        &Tokens {
-            bot: bot.clone(),
-            app: app.clone(),
-        }
-        .apply_to_env(&text),
-        Some(0o600),
-    )
-    .map_err(|e| format!("{}: {e}", env_file.display()))?;
     println!(
         "{}",
         crate::t!(
-            "Saved the tokens: {} (owner only)",
-            "トークンを保存しました: {}(自分だけが読めます)",
+            "\nStep 2 of 3: The bot token\n  \
+             On the app's page, in the menu on the left: OAuth & Permissions → Install to <your workspace> → Allow.\n  \
+             Then copy \"Bot User OAuth Token\". It starts with xoxb-",
+            "\n手順 2/3: ボットのトークン\n  \
+             アプリのページの左のメニューで、OAuth & Permissions → Install to <ワークスペース名> → 許可する(Allow)。\n  \
+             出てきた「Bot User OAuth Token」をコピーします。xoxb- で始まります。"
+        )
+    );
+    let (bot, who) = ask_token(Ask::Bot)?;
+    println!(
+        "{}",
+        crate::t!(
+            "\nStep 3 of 3: The app token\n  \
+             In the menu on the left: Basic Information → scroll to \"App-Level Tokens\" → Generate Token and Scopes.\n  \
+             Type any name → Add Scope → connections:write → Generate. Copy the token. It starts with xapp-",
+            "\n手順 3/3: アプリのトークン\n  \
+             左のメニューで、Basic Information → 下の方の「App-Level Tokens」→ Generate Token and Scopes。\n  \
+             好きな名前を入れる → Add Scope → connections:write → Generate。出てきたトークンをコピーします。xapp- で始まります。"
+        )
+    );
+    let (app, _) = ask_token(Ask::App(who.app_id))?;
+    std::fs::create_dir_all(state_dir.path())
+        .map_err(|e| format!("{}: {e}", state_dir.path().display()))?;
+    let text = std::fs::read_to_string(&env_file).unwrap_or_default();
+    // **Owner-only from the moment it is created.** Writing it first and chmod-ing after leaves a window in
+    // which both Slack tokens are world-readable
+    crate::state_dir::write_atomic_mode(&env_file, &Tokens { bot, app }.apply_to_env(&text), Some(0o600))
+        .map_err(|e| format!("{}: {e}", env_file.display()))?;
+    println!(
+        "{}",
+        crate::t!(
+            "\n✓ Saved the tokens: {} (only you can read it)",
+            "\n✓ トークンを保存しました: {}(自分だけが読めます)",
             env_file.display()
         )
     );
     write_role(state_dir, "gateway");
-    show_setup_code(state_dir);
     Ok(())
 }
 
-/// The setup code that makes the Owner, while there is none. Slack asks for it when the bot is invited
-/// to a channel or sent a DM; whoever sends it then signs Claude Code in, and becomes the Owner.
-fn show_setup_code(state_dir: &StateDir) {
-    if !crate::bridge::state::Access::load(state_dir).owner.is_empty() {
-        return;
+/// Which token is asked for.
+enum Ask {
+    Bot,
+    /// With the app the bot token belongs to (empty: unknown).
+    App(String),
+}
+
+/// Asks for one token until Slack accepts it. A machine that can't reach Slack is told so and goes on:
+/// the token may be fine, and the service will say when it isn't.
+fn ask_token(ask: Ask) -> Result<(String, slack::Bot), String> {
+    loop {
+        let question = match ask {
+            Ask::Bot => crate::t!("  Paste the bot token (it is not shown): ", "  ボットのトークンを貼ってください(画面には出ません): "),
+            Ask::App(_) => crate::t!("  Paste the app token (it is not shown): ", "  アプリのトークンを貼ってください(画面には出ません): "),
+        };
+        let Some(token) = terminal::hidden_line(&question) else {
+            return Err(crate::t!(
+                "Stopped: no token was entered. Nothing was saved; run the installer again when you have it.",
+                "中止しました(トークンが入力されませんでした)。何も保存していません。用意ができたら、もう一度インストールしてください。"
+            ));
+        };
+        if token.is_empty() {
+            continue;
+        }
+        if let Err(why) = right_kind(&ask, &token) {
+            println!("  ✗ {why}");
+            continue;
+        }
+        println!("{}", crate::t!("  Checking with Slack…", "  Slack に確かめています…"));
+        let checked = match &ask {
+            Ask::Bot => slack::Bot::check(&token).map_err(|t| (slack::bot_advice(&t), t)),
+            Ask::App(_) => slack::check_app_token(&token).map(|()| slack::Bot::default()).map_err(|t| (slack::app_advice(&t), t)),
+        };
+        match checked {
+            Ok(bot) => {
+                let (name, team) = (&bot.name, &bot.team);
+                match &ask {
+                    Ask::Bot => println!("{}", crate::t!("  ✓ This is the bot @{name} in the workspace {team}.", "  ✓ ワークスペース {team} のボット @{name} です。")),
+                    Ask::App(_) => println!("{}", crate::t!("  ✓ This token can connect to Slack.", "  ✓ このトークンで Slack につながります。")),
+                }
+                if !bot.missing.is_empty() {
+                    let missing = bot.missing.join(", ");
+                    println!("{}", crate::t!(
+                        "  ! The app lacks these permissions, so some features won't work: {missing}\n    \
+                         Add them under OAuth & Permissions → Bot Token Scopes, then press Reinstall. The token stays the same.",
+                        "  ! アプリに次の権限が無いので、一部の機能が動きません: {missing}\n    \
+                         OAuth & Permissions → Bot Token Scopes で足して、Reinstall を押してください。トークンは変わりません。"
+                    ));
+                }
+                return Ok((token, bot));
+            }
+            Err((why, slack::Trouble::Unreachable(_))) => {
+                println!("  ! {why}\n{}", crate::t!("    Going on without the check.", "    確かめずに続けます。"));
+                return Ok((token, slack::Bot::default()));
+            }
+            Err((why, slack::Trouble::Refused(_))) => println!("  ✗ {why}"),
+        }
     }
-    match crate::owner_code::ensure(state_dir) {
-        Ok(code) => println!(
-            "{}",
-            crate::t!(
-                "\nSetup code: {code}\n  Invite the bot to a Slack channel or send it a DM; it asks for this code.\n  \
-                 Whoever sends it signs Claude Code in and becomes the owner. (`agentgw status` shows it again.)",
-                "\nセットアップコード: {code}\n  Slack で bot をチャンネルに招待するか DM を送ると、このコードを訊かれます。\n  \
-                 送った人が Claude Code にサインインして Owner になります(`agentgw status` でもう一度見られます)。"
-            )
+}
+
+/// What can be told from the token alone: the wrong one of the two, or another app's.
+fn right_kind(ask: &Ask, token: &str) -> Result<(), String> {
+    match ask {
+        Ask::Bot if token.starts_with("xoxb-") => Ok(()),
+        Ask::Bot if token.starts_with("xapp-") => Err(crate::t!(
+            "That is the app token (xapp-); it comes in the next step. This one starts with xoxb-",
+            "それはアプリのトークン(xapp-)で、次の手順で使います。ここで要るのは xoxb- で始まる方です。"
+        )),
+        Ask::Bot => Err(crate::t!(
+            "That is not a bot token. It starts with xoxb- and is under OAuth & Permissions, after you install the app.",
+            "ボットのトークンではありません。xoxb- で始まり、アプリをインストールした後に OAuth & Permissions に出ます。"
+        )),
+        Ask::App(_) if token.starts_with("xoxb-") => Err(crate::t!(
+            "That is the bot token again (xoxb-). This one starts with xapp-",
+            "それはさっきのボットのトークン(xoxb-)です。ここで要るのは xapp- で始まる方です。"
+        )),
+        Ask::App(_) if !token.starts_with("xapp-") => Err(crate::t!(
+            "That is not an app token. It starts with xapp- and is under Basic Information → App-Level Tokens.",
+            "アプリのトークンではありません。xapp- で始まり、Basic Information → App-Level Tokens で作ります。"
+        )),
+        Ask::App(app) => match slack::app_of(token) {
+            Some(theirs) if !app.is_empty() && theirs != app => Err(crate::t!(
+                "The two tokens are from different Slack apps ({app} and {theirs}). Take this one from the same app as the bot token.",
+                "2つのトークンが、別々の Slack アプリの物です({app} と {theirs})。ボットのトークンと同じアプリから取ってください。"
+            )),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// What the installer ends with, on a gateway: how to finish in Slack. When a person is at the terminal
+/// it waits for them to finish there, says so, and offers the optional part ([`todos`]).
+pub async fn next_steps(state_dir: &StateDir) -> i32 {
+    use std::io::IsTerminal;
+    let owner = || crate::bridge::state::Access::load(state_dir).owner;
+    let env = state_dir.load_env().unwrap_or_default();
+    let of = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).unwrap_or_default();
+    let bot_token = of("SLACK_BOT_TOKEN");
+    if bot_token.is_empty() || of("AGENTGW_BRIDGE_ROLE").trim().eq_ignore_ascii_case("machine") {
+        eprintln!("{}", crate::t!("next-steps is for the gateway: this machine has no Slack app of its own.", "next-steps はゲートウェイ用です。このマシンには Slack アプリの設定がありません。"));
+        return 1;
+    }
+    let bot = slack::Bot::check(&bot_token).unwrap_or_default();
+    let dm = match bot.dm_link() {
+        Some(link) => crate::t!("Open a direct message with the bot @{}: {link}", "ボット @{} との DM を開く: {link}", bot.name),
+        None => crate::t!(
+            "In Slack, open a direct message with the bot (search for its name; it is under Apps).",
+            "Slack で、ボットとの DM を開く(名前で検索すると「App」に出ます)。"
         ),
-        Err(e) => eprintln!("{}", crate::t!("Couldn't save the setup code: {e}", "セットアップコードを保存できません: {e}")),
+    };
+    if !owner().is_empty() {
+        println!("{}", crate::t!("✓ The setup is complete: the bot has its owner. Talk to it in Slack.\n  {dm}", "✓ 設定は済んでいます(Owner が決まっています)。Slack で話しかけてください。\n  {dm}"));
+        return 0;
     }
+    let code = match crate::owner_code::ensure(state_dir) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("{}", crate::t!("Couldn't save the setup code: {e}", "セットアップコードを保存できません: {e}"));
+            return 1;
+        }
+    };
+    println!(
+        "{}",
+        crate::t!(
+            "\nNow finish in Slack:\n  \
+             1. {dm}\n  \
+             2. Send it this setup code:  {code}\n  \
+             3. The bot answers with a link. Open it, sign in to Claude, and paste the code it shows\n     \
+                into the same thread. (Also when Claude Code is signed in already: it ties the bot to you.)\n\n  \
+             Whoever does this becomes the bot's owner, so don't show the setup code to others.",
+            "\nあとは Slack で:\n  \
+             1. {dm}\n  \
+             2. このセットアップコードを送る:  {code}\n  \
+             3. ボットがリンクを返します。開いて Claude にサインインし、出てきたコードを同じスレッドに貼る。\n     \
+                (Claude Code がサインイン済みでも、あなたのボットだと決めるために1回だけ行います)\n\n  \
+             これをした人がボットの Owner になります。セットアップコードをほかの人に見せないでください。"
+        )
+    );
+    if !std::io::stdin().is_terminal() {
+        return 0;
+    }
+    let again = crate::cli::command("next-steps");
+    println!("{}", crate::t!(
+        "\nWaiting for you to finish in Slack… You can also press Ctrl-C: agentgw keeps running,\nand `{again}` shows this again.",
+        "\nSlack で終わるのを待っています… Ctrl-C で閉じても、agentgw は動き続けます。\nこの案内は `{again}` でもう一度出せます。"
+    ));
+    while owner().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    println!("{}", crate::t!("\n✓ You are the bot's owner. Setup is complete: the bot in Slack says what to try first.", "\n✓ Owner になりました。設定は完了です。まず何を試すかは、Slack でボットが案内しています。"));
+    todos::offer_after_setup(state_dir).await;
+    let add = crate::cli::command("add-machine user@host");
+    println!("{}", crate::t!("\nDone. Later, to add another machine, run here: {add}", "\n終わりました。あとでほかのマシンを足す時は、ここで: {add}"));
+    0
 }
 
 /// Write down what this Bridge is. **The role is written, not guessed**: which keys happen to be
@@ -310,7 +450,12 @@ fn show_setup_code(state_dir: &StateDir) {
 fn write_role(state_dir: &StateDir, role: &str) {
     let path = state_dir.join(".env");
     let before = std::fs::read_to_string(&path).unwrap_or_default();
-    let after = crate::state_dir::set_env_keys(&before, &[("AGENTGW_BRIDGE_ROLE", role.to_string())]);
+    let mut keys = vec![("AGENTGW_BRIDGE_ROLE", role.to_string())];
+    // Installed with `AGENTGW_LANG=ja`: the later commands speak it too
+    if let Ok(lang) = std::env::var("AGENTGW_LANG") {
+        keys.push(("AGENTGW_LANG", lang));
+    }
+    let after = crate::state_dir::set_env_keys(&before, &keys);
     if let Err(e) = crate::state_dir::write_atomic_mode(&path, &after, Some(0o600)) {
         eprintln!("{}: {e}", path.display());
     }
@@ -343,6 +488,40 @@ pub fn uninstall(mac: bool, job: &Path) -> i32 {
     }
     println!("{}", crate::t!("Your tokens and the state directory are left in place.", "トークンと状態ディレクトリはそのままです。"));
     0
+}
+
+/// Lets the user's services run while nobody is logged in. Where the user may not decide that for
+/// themselves (most servers over ssh), it takes sudo: said first, because sudo may ask for a password.
+fn keep_after_logout(user: &str) -> bool {
+    use std::io::IsTerminal;
+    use std::process::{Command, Stdio};
+    let quiet = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if quiet("loginctl", &["enable-linger", user]) || quiet("sudo", &["-n", "loginctl", "enable-linger", user]) {
+        return true;
+    }
+    if !std::io::stdin().is_terminal() || !quiet("sudo", &["-V"]) {
+        return false;
+    }
+    println!(
+        "{}",
+        crate::t!(
+            "\nTo keep agentgw running after you log out, this machine needs one administrator command:\n  \
+             sudo loginctl enable-linger {user}\n\
+             sudo may ask for your password on this machine (not a Slack one).",
+            "\nログアウトしても agentgw が動き続けるように、管理者のコマンドを1つ実行します:\n  \
+             sudo loginctl enable-linger {user}\n\
+             このマシンの、あなたのパスワードを訊かれることがあります(Slack の物ではありません)。"
+        )
+    );
+    Command::new("sudo").args(["loginctl", "enable-linger", user]).status().is_ok_and(|s| s.success())
 }
 
 pub fn install(mac: bool, job: &Path, rest: &[String]) -> i32 {
@@ -405,14 +584,14 @@ pub fn install(mac: bool, job: &Path, rest: &[String]) -> i32 {
         );
         // A --user service dies at logout. Headless use needs linger
         let user = std::env::var("USER").unwrap_or_default();
-        if Service::run_ctl("loginctl", &["enable-linger".to_string(), user.clone()]) != 0 {
+        if !keep_after_logout(&user) {
             println!(
                 "{}",
                 crate::t!(
-                    "NOTE: couldn't enable linger. To keep agentgw running after you log out, run once:\n  \
-                     sudo loginctl enable-linger {user}",
-                    "NOTE: linger を有効にできませんでした。ログアウト後も動かすなら1回だけ:\n  \
-                     sudo loginctl enable-linger {user}"
+                    "! For now, agentgw stops when you log out of this machine. To keep it running, have an\n  \
+                     administrator run this once:  sudo loginctl enable-linger {user}",
+                    "! 今のままだと、このマシンからログアウトすると agentgw が止まります。動かし続けるには、管理者が1回だけ\n  \
+                     これを実行してください:  sudo loginctl enable-linger {user}"
                 )
             );
         }
@@ -750,49 +929,18 @@ mod tests {
         println!("{}", SlackApp::create_url());
     }
 
+    /// Both look like "a Slack token", and there are two of everything once a second app exists.
     #[test]
-    fn tokens_must_look_like_slack_tokens() {
-        assert!(
-            Tokens {
-                bot: "xoxb-1-2".into(),
-                app: "xapp-1-2".into()
-            }
-            .validate()
-            .is_ok()
-        );
-        // Mixing them up really happens (both look like "a Slack token"), so catch it both ways
-        assert!(
-            Tokens {
-                bot: "xapp-1-2".into(),
-                app: "xoxb-1-2".into()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            Tokens {
-                bot: "".into(),
-                app: "xapp-1".into()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            Tokens {
-                bot: "xoxb-1".into(),
-                app: "".into()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            Tokens {
-                bot: "bot".into(),
-                app: "app".into()
-            }
-            .validate()
-            .is_err()
-        );
+    fn the_wrong_token_is_told_what_it_is() {
+        let app = || Ask::App("A0EXAMPLE1".into());
+        assert_eq!(right_kind(&Ask::Bot, "xoxb-1-2"), Ok(()));
+        assert!(right_kind(&Ask::Bot, "xapp-1-A0EXAMPLE1-1-x").unwrap_err().contains("next step"));
+        assert!(right_kind(&Ask::Bot, "hello").unwrap_err().contains("not a bot token"));
+        assert_eq!(right_kind(&app(), "xapp-1-A0EXAMPLE1-1-x"), Ok(()));
+        assert!(right_kind(&app(), "xoxb-1-2").unwrap_err().contains("bot token again"));
+        assert!(right_kind(&app(), "xapp-1-A0EXAMPLE2-1-x").unwrap_err().contains("different Slack apps"));
+        // Slack didn't say which app the bot is: nothing to compare with
+        assert_eq!(right_kind(&Ask::App(String::new()), "xapp-1-A0EXAMPLE2-1-x"), Ok(()));
     }
 
     #[test]

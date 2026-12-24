@@ -1,0 +1,243 @@
+//! Checking with Slack, during setup, what the person pasted: the two app tokens, and (for the To-do
+//! list) their own web sign-in. Each check answers with what is wrong and what to do about it.
+//!
+//! Through `curl`, which the installer needs anyway. Secrets go in on its standard input, not on its
+//! command line (which other users of the machine can read).
+
+use crate::bridge::owner_todos::{Login, curl_line};
+use serde_json::Value;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+/// Why a check did not pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trouble {
+    /// Slack was not reached, so nothing is known about the value.
+    Unreachable(String),
+    /// Slack said no, with this error.
+    Refused(String),
+}
+
+/// One call. Returns the answer and the scopes Slack says the token has.
+fn call(method: &str, token: &str, cookie: Option<&str>, form: &[(&str, &str)]) -> Result<(Value, String), Trouble> {
+    let mut config = curl_line("url", &format!("https://slack.com/api/{method}"));
+    match cookie {
+        // The web client's own shape
+        Some(c) => {
+            config += &curl_line("header", &format!("Cookie: d={c}"));
+            config += &curl_line("form-string", &format!("token={token}"));
+        }
+        None => config += &curl_line("header", &format!("Authorization: Bearer {token}")),
+    }
+    for (k, v) in form {
+        config += &curl_line("form-string", &format!("{k}={v}"));
+    }
+    if cookie.is_none() && form.is_empty() {
+        config += &curl_line("data", "");
+    }
+    let lost = |e: std::io::Error| Trouble::Unreachable(format!("curl: {e}"));
+    let mut child = Command::new("curl")
+        .args(["-sS", "-i", "--max-time", "20", "-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(lost)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(config.as_bytes()).map_err(lost)?;
+    }
+    let out = child.wait_with_output().map_err(lost)?;
+    if !out.status.success() {
+        return Err(Trouble::Unreachable(String::from_utf8_lossy(&out.stderr).trim().to_string()));
+    }
+    read_answer(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// An answer with its headers in front (`curl -i`): a proxy adds a block of its own before Slack's.
+fn read_answer(text: &str) -> Result<(Value, String), Trouble> {
+    let (mut rest, mut scopes) = (text, String::new());
+    while rest.starts_with("HTTP/") {
+        let Some((head, body)) = rest.split_once("\r\n\r\n") else { break };
+        scopes = head
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-oauth-scopes"))
+            .map(|(_, v)| v.trim().to_string())
+            .unwrap_or_default();
+        rest = body;
+    }
+    let v: Value = serde_json::from_str(rest.trim())
+        .map_err(|_| Trouble::Unreachable(crate::t!("the answer did not come from Slack", "返ってきた物が Slack の答えではありません")))?;
+    match v["ok"].as_bool() {
+        Some(true) => Ok((v, scopes)),
+        _ => Err(Trouble::Refused(v["error"].as_str().unwrap_or("unknown").to_string())),
+    }
+}
+
+fn text(v: &Value, key: &str) -> String {
+    v[key].as_str().unwrap_or_default().to_string()
+}
+
+/// The bot, as its token tells it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bot {
+    pub name: String,
+    pub team: String,
+    pub team_id: String,
+    /// Empty when Slack did not say (an app made by hand without `users:read`).
+    pub app_id: String,
+    /// The workspace's own address, `https://acme.slack.com/`.
+    pub url: String,
+    /// Permissions agentgw asks for that this app was not given.
+    pub missing: Vec<String>,
+}
+
+impl Bot {
+    pub fn check(token: &str) -> Result<Bot, Trouble> {
+        let (v, scopes) = call("auth.test", token, None, &[])?;
+        let app_id = call("bots.info", token, None, &[("bot", &text(&v, "bot_id"))])
+            .map(|(b, _)| text(&b["bot"], "app_id"))
+            .unwrap_or_default();
+        Ok(Bot {
+            name: text(&v, "user"),
+            team: text(&v, "team"),
+            team_id: text(&v, "team_id"),
+            app_id,
+            url: text(&v, "url"),
+            missing: missing_scopes(&scopes),
+        })
+    }
+
+    /// Opens a direct message with the bot (in the Slack app, or in the browser).
+    pub fn dm_link(&self) -> Option<String> {
+        (!self.app_id.is_empty()).then(|| format!("https://slack.com/app_redirect?app={}&team={}", self.app_id, self.team_id))
+    }
+}
+
+/// The manifest's bot scopes that are not in Slack's list (`a,b,c`). An empty list says nothing.
+fn missing_scopes(has: &str) -> Vec<String> {
+    let has: Vec<&str> = has.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if has.is_empty() {
+        return Vec::new();
+    }
+    let manifest: Value = serde_json::from_str(super::SlackApp::MANIFEST).unwrap_or_default();
+    manifest["oauth_config"]["scopes"]["bot"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| !has.contains(s))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The app token can open the connection messages come through.
+pub fn check_app_token(token: &str) -> Result<(), Trouble> {
+    call("apps.connections.open", token, None, &[]).map(|_| ())
+}
+
+/// The app an app token belongs to: `xapp-1-<app>-…`.
+pub fn app_of(app_token: &str) -> Option<&str> {
+    app_token.split('-').nth(2).filter(|a| a.starts_with('A') && a.len() > 6)
+}
+
+/// Whose web sign-in it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    pub team: String,
+    pub team_id: String,
+}
+
+impl Person {
+    pub fn check(login: &Login) -> Result<Person, Trouble> {
+        let method = crate::bridge::owner_todos::Call::Check.method();
+        let (v, _) = call(method, &login.token, Some(&login.cookie), &[])?;
+        Ok(Person { id: text(&v, "user_id"), name: text(&v, "user"), team: text(&v, "team"), team_id: text(&v, "team_id") })
+    }
+}
+
+/// The bot writes `words` to `user` in a direct message. Returns the channel and the message's ts.
+pub fn write_to(bot_token: &str, user: &str, words: &str) -> Result<(String, String), Trouble> {
+    let (v, _) = call("conversations.open", bot_token, None, &[("users", user)])?;
+    let channel = text(&v["channel"], "id");
+    let (v, _) = call("chat.postMessage", bot_token, None, &[("channel", &channel), ("text", words)])?;
+    Ok((channel, text(&v, "ts")))
+}
+
+/// What to tell the person about a bot token that did not pass.
+pub fn bot_advice(t: &Trouble) -> String {
+    match t {
+        Trouble::Unreachable(why) => unreachable(why),
+        Trouble::Refused(e) if matches!(e.as_str(), "account_inactive" | "token_revoked" | "token_expired") => crate::t!(
+            "This token no longer works: the app was removed from the workspace, or the token was replaced. Press Install App again and copy the new one.",
+            "このトークンはもう使えません(アプリがワークスペースから外されたか、トークンが作り直されています)。もう一度 Install App を押して、新しい方をコピーしてください。"
+        ),
+        Trouble::Refused(e) if e == "invalid_auth" => crate::t!(
+            "Slack doesn't know this token. Copy it again with the Copy button, so that nothing is missing at the end.",
+            "Slack がこのトークンを知らないと答えました。終わりが欠けないように、Copy ボタンでもう一度コピーしてください。"
+        ),
+        Trouble::Refused(e) => crate::t!("Slack didn't accept this token ({e}).", "Slack がこのトークンを受け付けませんでした({e})。"),
+    }
+}
+
+/// The same for an app token.
+pub fn app_advice(t: &Trouble) -> String {
+    match t {
+        Trouble::Refused(e) if matches!(e.as_str(), "missing_scope" | "no_permission") => crate::t!(
+            "This token can't open a connection. Generate a new one, and add the scope connections:write before pressing Generate.",
+            "このトークンでは接続できません。新しいトークンを作り直し、Generate を押す前に connections:write を足してください。"
+        ),
+        Trouble::Refused(e) if matches!(e.as_str(), "invalid_auth" | "token_revoked" | "not_allowed_token_type") => crate::t!(
+            "Slack doesn't know this token. Copy it again from App-Level Tokens (click the token's name to see it).",
+            "Slack がこのトークンを知らないと答えました。App-Level Tokens でトークンの名前を押して、もう一度コピーしてください。"
+        ),
+        Trouble::Refused(e) => crate::t!("Slack didn't accept this token ({e}).", "Slack がこのトークンを受け付けませんでした({e})。"),
+        Trouble::Unreachable(why) => unreachable(why),
+    }
+}
+
+pub fn unreachable(why: &str) -> String {
+    crate::t!(
+        "Couldn't reach Slack from this machine: {why}",
+        "このマシンから Slack につながりませんでした: {why}"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_answer_is_read_past_a_proxys_headers() {
+        let (v, scopes) = read_answer(
+            "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 200\r\nx-oauth-scopes: chat:write,im:read\r\n\r\n{\"ok\":true,\"team\":\"Acme\"}",
+        )
+        .unwrap();
+        assert_eq!((v["team"].as_str(), scopes.as_str()), (Some("Acme"), "chat:write,im:read"));
+        assert_eq!(read_answer("HTTP/2 200\r\n\r\n{\"ok\":false,\"error\":\"invalid_auth\"}"), Err(Trouble::Refused("invalid_auth".into())));
+        // A captive portal or a company's proxy answers with a page
+        assert!(matches!(read_answer("HTTP/1.1 200 OK\r\n\r\n<html>"), Err(Trouble::Unreachable(_))));
+    }
+
+    #[test]
+    fn an_app_made_by_hand_is_told_which_permissions_are_missing() {
+        assert!(missing_scopes("").is_empty(), "Slack said nothing");
+        let missing = missing_scopes("chat:write,im:history");
+        assert!(missing.contains(&"app_mentions:read".to_string()) && !missing.contains(&"chat:write".to_string()), "{missing:?}");
+    }
+
+    #[test]
+    fn the_app_is_read_off_its_token() {
+        assert_eq!(app_of("xapp-1-A0EXAMPLE1-123-abc"), Some("A0EXAMPLE1"));
+        assert_eq!(app_of("xapp-nonsense"), None);
+    }
+
+    #[test]
+    fn the_direct_message_link_names_the_app_and_the_workspace() {
+        let bot = Bot { app_id: "A1".into(), team_id: "T1".into(), ..Default::default() };
+        assert_eq!(bot.dm_link().unwrap(), "https://slack.com/app_redirect?app=A1&team=T1");
+        assert_eq!(Bot::default().dm_link(), None);
+    }
+}

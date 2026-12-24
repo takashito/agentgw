@@ -39,6 +39,7 @@ fn spec(cmd: &str) -> Option<Spec> {
             &["--name", "--from", "-i", "--identity"],
         ),
         "route" | "unroute" | "remove-machine" => (&["--yes", "-y"], &[]),
+        "todos" | "next-steps" => (&[], &[]),
         "notify" => (&["--json"], &["--from", "--text"]),
         _ => return None,
     };
@@ -122,6 +123,22 @@ fn usage(cmd: &str) -> String {
         ),
         "route" | "unroute" | "remove-machine" => crate::bridge::gateway::admin::usage(cmd),
         "notify" => crate::bridge::gateway::notify::usage(),
+        "todos" => crate::t!(
+            "Usage: agentgw todos [off]\n  \
+             Put what Claude needs from you into your own Slack To-do list as well.\n  \
+             Explains it, asks whether to turn it on, and helps you sign in. When it is on: shows its state,\n  \
+             and lets you sign in again. Run it on the gateway.\n  \
+             off   stop, and delete the saved sign-in",
+            "使い方: agentgw todos [off]\n  \
+             Claude があなたに頼む用件を、あなたの Slack の To-do にも入れます。\n  \
+             説明を出し、使うかどうかを訊き、サインインを案内します。使っている時は、今の状態を出し、\n  \
+             サインインをやり直せます。ゲートウェイで実行してください。\n  \
+             off   やめて、保存したサインイン情報を消す"
+        ),
+        "next-steps" => crate::t!(
+            "Usage: agentgw next-steps\n  What the installer ends with: how to finish the setup in Slack.",
+            "使い方: agentgw next-steps\n  インストールの最後に出る物: Slack で設定を終える手順。"
+        ),
         "serve" => crate::t!(
             "Usage: agentgw serve\n  What the service runs; you don't need to type it.",
             "使い方: agentgw serve\n  サービスが呼ぶ本体です(手で打つ必要はありません)。"
@@ -132,6 +149,22 @@ fn usage(cmd: &str) -> String {
         ),
         _ => String::new(),
     }
+}
+
+/// An agentgw command to type on this machine, **with the path of the program**: right after an install
+/// the folder is often not on the shell's PATH yet, and `agentgw …` alone answers "command not found".
+pub fn command(rest: &str) -> String {
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    // Linux says so when `update` has replaced the running program
+    let exe = exe.trim_end_matches(" (deleted)");
+    let home = crate::state_dir::StateDir::home();
+    let short = match exe.strip_prefix(&format!("{home}/")) {
+        // Tests run as `target/debug/deps/agentgw-<hash>`
+        _ if cfg!(test) || exe.is_empty() => "agentgw".to_string(),
+        Some(under_home) => format!("~/{under_home}"),
+        None => exe.to_string(),
+    };
+    format!("{short} {rest}")
 }
 
 /// Check `cmd`'s arguments. A subcommand this module doesn't know runs as before.
@@ -183,6 +216,7 @@ mod tests {
         for cmd in [
             "install", "uninstall", "start", "restart", "shutdown", "status", "update", "link",
             "add-machine", "route", "unroute", "remove-machine", "notify", "serve", "supervise",
+            "todos", "next-steps",
         ] {
             for h in ["--help", "-h"] {
                 match check(cmd, &a(&[h])) {

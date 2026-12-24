@@ -106,6 +106,16 @@ async fn main() {
             let dir = agentgw::state_dir::StateDir::resolve();
             std::process::exit(agentgw::bridge::gateway::notify::cli(&dir, &rest).await);
         }
+        // The Owner's Slack To-do list: turn it on, look at it, sign in again, turn it off
+        "todos" => {
+            let dir = agentgw::state_dir::StateDir::resolve();
+            std::process::exit(agentgw::setup::todos::cli(&dir, &args).await);
+        }
+        // What the installer ends with, on a gateway that has no Owner yet
+        "next-steps" => {
+            let dir = agentgw::state_dir::StateDir::resolve();
+            std::process::exit(agentgw::setup::next_steps(&dir).await);
+        }
         "install" | "uninstall" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             std::process::exit(agentgw::setup::run(&cmd, &rest));
@@ -154,7 +164,8 @@ async fn main() {
                      unroute <channel>       take a channel's assignment away\n  \
                      remove-machine <name>   forget a machine that is gone\n  \
                      (these three show what would change; add --yes to do it)\n  \
-                     notify --from <channel>:<thread> --text <line>   post one line to the top of a chain of asks\n\
+                     notify --from <channel>:<thread> --text <line>   post one line to the top of a chain of asks\n  \
+                     todos                   put what needs you into your own Slack To-do list too (optional)\n\
                      \n\
                      `serve` is what the service runs; you don't need to type it.\n\
                      \n\
@@ -171,7 +182,8 @@ async fn main() {
                      unroute <チャンネル>    チャンネルの割り当てを外す\n  \
                      remove-machine <名前>   もう無いマシンを外す\n  \
                      (この3つは何が変わるかを出すだけ。--yes で実行)\n  \
-                     notify --from <チャンネル>:<スレッド> --text <1行>   依頼の木のいちばん上へ1行を出す\n\
+                     notify --from <チャンネル>:<スレッド> --text <1行>   依頼の木のいちばん上へ1行を出す\n  \
+                     todos                   自分への用件を Slack の To-do にも入れる(使いたい人だけ)\n\
                      \n\
                      serve はサービスが呼ぶ本体です(手で打つ必要はありません)。\n\
                      \n\

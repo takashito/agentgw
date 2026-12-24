@@ -4,15 +4,16 @@
 //!
 //! Slack has no public API for a person's To-do list, and an app cannot be granted one. Slack's own web
 //! client does it with the person's web sign-in (a `xoxc-` token and the `d` cookie), so this does the
-//! same with the Owner's: they sign in to Slack once in a browser this machine runs, and the sign-in is
-//! saved to [`LOGIN_FILE`] (owner only). **It is not a supported use of Slack** and may stop working;
-//! when it does, this says so once and stops.
+//! same with the Owner's: `agentgw todos` (`crate::setup::todos`) takes their sign-in from their browser,
+//! checks it, and saves it to [`LOGIN_FILE`] (owner only). **It is not a supported use of Slack** and may
+//! stop working; when it does, this says so once and stops.
 //!
 //! **That sign-in can do anything the Owner can.** So the only calls this can make are the four in
 //! [`Call`] — add one item, complete one item, delete one item (only items this added), and check the
 //! sign-in. The calls that act on the whole list are not named anywhere in the code, and a test keeps it
 //! so. No agent tool reaches this: the bridge alone calls it, for posts in the channels set in
-//! `AGENTGW_OWNER_TODOS` (off when unset). Only the gateway holds the sign-in.
+//! `AGENTGW_OWNER_TODOS` (off when unset; `all` = every channel this Bridge works in). Only the gateway
+//! holds the sign-in.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -101,10 +102,10 @@ pub trait OwnerWeb: Send + Sync {
     fn login_version(&self) -> String;
 }
 
-#[derive(Deserialize)]
-struct Login {
-    token: String,
-    cookie: String,
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Login {
+    pub token: String,
+    pub cookie: String,
 }
 
 /// The real one: `curl`, with the secrets handed over on its standard input (not on its command line,
@@ -120,9 +121,21 @@ impl CurlWeb {
 }
 
 /// One line of a curl config: `name = "value"`, the value quoted the way curl reads it.
-pub(super) fn curl_line(name: &str, value: &str) -> String {
+pub(crate) fn curl_line(name: &str, value: &str) -> String {
     let v = value.replace('\\', "\\\\").replace('"', "\\\"");
     format!("{name} = \"{v}\"\n")
+}
+
+impl Login {
+    /// The sign-in saved in `dir`, if there is a readable one.
+    pub fn saved(dir: &crate::state_dir::StateDir) -> Option<Login> {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(LOGIN_FILE)).ok()?).ok()
+    }
+
+    /// Saved for the owner of the file alone, from the moment it exists.
+    pub fn save(&self, dir: &crate::state_dir::StateDir) -> std::io::Result<()> {
+        crate::state_dir::write_atomic_mode(&dir.join(LOGIN_FILE), &serde_json::to_string(self)?, Some(0o600))
+    }
 }
 
 #[async_trait]
@@ -187,7 +200,12 @@ struct Book {
     told_signed_out: Option<String>,
 }
 
-/// Whether the feature is on, and for which channels: `AGENTGW_OWNER_TODOS=C0…,C1…` (unset / `off` = off).
+/// The setting: which channels ([`channels_from`]).
+pub const SETTING: &str = "AGENTGW_OWNER_TODOS";
+/// The value of [`SETTING`] that `agentgw todos` writes: every channel.
+pub const ALL: &str = "all";
+
+/// Whether the feature is on, and for which channels: `AGENTGW_OWNER_TODOS=all` or `C0…,C1…` (unset / `off` = off).
 pub fn channels_from(value: Option<&str>) -> Vec<String> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() || matches!(v.to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no") {
@@ -196,10 +214,19 @@ pub fn channels_from(value: Option<&str>) -> Vec<String> {
     v.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect()
 }
 
+/// A setting as it is now: the `.env` first, then the environment.
+pub fn setting(dir: &crate::state_dir::StateDir, key: &str) -> Option<String> {
+    let file = dir.load_env().unwrap_or_default();
+    file.into_iter().find(|(k, _)| k == key).map(|(_, v)| v).or_else(|| std::env::var(key).ok())
+}
+
 /// What to do about the Owner's To-dos. Shared, so the slow calls run off the main loop.
 pub struct OwnerTodos {
-    channels: Vec<String>,
-    /// Where the Owner signs in again (said in the notice when the sign-in ends). Empty: not said.
+    /// The channels, when they were given. `None`: [`SETTING`], read each time, so that `agentgw todos`
+    /// takes effect without a restart.
+    channels: Option<Vec<String>>,
+    /// Where the Owner signs in again (said in the notice when the sign-in ends). Empty: the setting
+    /// `AGENTGW_OWNER_TODOS_SIGNIN_URL`, or else the command that does it.
     signin_url: String,
     web: Arc<dyn OwnerWeb>,
     chat: crate::chat::ChatRef,
@@ -220,11 +247,23 @@ impl OwnerTodos {
         dir: crate::state_dir::StateDir,
     ) -> Self {
         let book = serde_json::from_value(dir.read_json_or(BOOK_FILE, serde_json::json!({}))).unwrap_or_default();
-        Self { channels, signin_url, web, chat, dir, book: Mutex::new(book), added: Mutex::new(VecDeque::new()) }
+        Self { channels: Some(channels), signin_url, web, chat, dir, book: Mutex::new(book), added: Mutex::new(VecDeque::new()) }
+    }
+
+    /// Follows the settings of `dir`, whatever they are at the time.
+    pub fn following(dir: crate::state_dir::StateDir, web: Arc<dyn OwnerWeb>, chat: crate::chat::ChatRef) -> Self {
+        Self { channels: None, ..Self::new(Vec::new(), String::new(), web, chat, dir) }
+    }
+
+    fn channels(&self) -> Vec<String> {
+        match &self.channels {
+            Some(c) => c.clone(),
+            None => channels_from(setting(&self.dir, SETTING).as_deref()),
+        }
     }
 
     pub fn on_in(&self, channel: &str) -> bool {
-        self.channels.iter().any(|c| c == channel)
+        self.channels().iter().any(|c| c == channel || c == ALL)
     }
 
     /// The items still open (for tests and logs).
@@ -326,7 +365,9 @@ impl OwnerTodos {
 
     /// The daily look at the sign-in.
     pub async fn check(&self) {
-        let Some(channel) = self.channels.first().cloned() else { return };
+        // On everywhere: no channel is the one to say it in, so the Owner is told directly
+        let owner = || crate::bridge::state::Access::load(&self.dir).owner;
+        let Some(channel) = self.channels().first().map(|c| if c == ALL { owner() } else { c.clone() }) else { return };
         let ctx = LogCtx::default();
         match self.web.call(Call::Check, None).await {
             Ok(_) => ctx.info("bridge", "owner_todo sign-in checked: still signed in"),
@@ -367,7 +408,11 @@ impl OwnerTodos {
                     })
                     .unwrap_or(false);
                 if first {
-                    let text = signed_out_notice(&self.signin_url);
+                    let url = match self.signin_url.is_empty() {
+                        true => setting(&self.dir, "AGENTGW_OWNER_TODOS_SIGNIN_URL").unwrap_or_default(),
+                        false => self.signin_url.clone(),
+                    };
+                    let text = signed_out_notice(&url);
                     if let Err(e) = self.chat.post_message(channel, &text, None).await {
                         ctx.error("bridge", &format!("owner_todo: the signed-out notice did not post: {e}"));
                     }
@@ -380,17 +425,18 @@ impl OwnerTodos {
 
 /// The notice when the Owner's sign-in has ended (posted once per sign-in, in the channel).
 pub fn signed_out_notice(url: &str) -> String {
-    if url.is_empty() {
-        crate::t!(
-            "Adding to the Owner's Slack To-dos has stopped: the Slack sign-in it uses has ended. Sign in to Slack again there.",
-            "Slack の To-do に入れるためのサインインが切れました。もう一度 Slack にサインインしてください。"
-        )
-    } else {
-        crate::t!(
-            "Adding to the Owner's Slack To-dos has stopped: the Slack sign-in it uses has ended. Open {url} and sign in to Slack again.",
-            "Slack の To-do に入れるためのサインインが切れました。{url} を開いて、もう一度 Slack にサインインしてください。"
-        )
-    }
+    let command = crate::cli::command("todos");
+    let how = match url.is_empty() {
+        true => crate::t!(
+            "To start again, run `{command}` on the gateway and sign in once more. To stop using it, run `{command} off`.",
+            "また使うには、ゲートウェイで `{command}` を実行して、もう一度サインインしてください。やめるには `{command} off` を実行します。"
+        ),
+        false => crate::t!("Open {url} and sign in to Slack again.", "{url} を開いて、もう一度 Slack にサインインしてください。"),
+    };
+    crate::t!(
+        "Your Slack To-do list no longer gets what needs you: the Slack sign-in agentgw used for it has ended. Everything else keeps working. {how}",
+        "Slack の To-do に用件が入らなくなりました。そのために使っていた Slack のサインインが切れたためです。ほかの機能はそのまま動いています。{how}"
+    )
 }
 
 /// Whether Slack timestamp `a` is before `b`.
@@ -496,6 +542,31 @@ mod tests {
         assert!(channels_from(Some("")).is_empty());
         assert!(channels_from(Some("off")).is_empty());
         assert_eq!(channels_from(Some("C1, C2")), vec!["C1", "C2"]);
+    }
+
+    /// `agentgw todos` turns it on and off while the bridge runs: the setting is read each time.
+    #[tokio::test]
+    async fn the_setting_takes_effect_without_a_restart() {
+        let tmp = tempdir_lite::Dir::new();
+        let dir = crate::state_dir::StateDir::at(tmp.path().to_path_buf());
+        let (web, chat) = (Arc::new(FakeWeb::default()), Arc::new(FakeChat::default()));
+        let t = OwnerTodos::following(dir.clone(), web.clone(), chat.clone());
+        let on = |value: &str| {
+            dir.write_atomic(".env", &format!("{SETTING}={value}\n")).unwrap();
+            (t.on_in("C1"), t.on_in("C2"))
+        };
+        assert_eq!(on("off"), (false, false));
+        assert_eq!(on("all"), (true, true));
+        assert_eq!(on("C1"), (true, false), "a list of channels, as before");
+        // On everywhere: an ended sign-in found by the daily look is told to the Owner
+        on("all");
+        dir.write_atomic("access.json", r#"{"owner":"U1"}"#).unwrap();
+        *web.answer.lock().unwrap() = Some(WebError::SignedOut("invalid_auth".into()));
+        t.check().await;
+        assert!(chat.calls()[0].starts_with("post U1 - ") && chat.calls()[0].contains("agentgw todos"), "{:?}", chat.calls());
+        on("off");
+        t.check().await;
+        assert_eq!(chat.calls().len(), 1);
     }
 
     #[test]

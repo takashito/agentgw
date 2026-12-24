@@ -175,8 +175,17 @@ elif [ -n "$triple" ]; then
 fi
 
 if [ -z "$binary" ]; then
-  say "Stopped. Couldn't download agentgw for this machine ($(uname -sm))." \
-      "中止しました。このマシン用の agentgw を落とせませんでした($(uname -sm))。" >&2
+  if [ -z "$triple" ]; then
+    say "Stopped. agentgw doesn't run on this system ($(uname -sm)). It runs on macOS and Linux (x86_64, arm64), and on Windows as an extra machine (see the README)." \
+        "中止しました。この OS では動きません($(uname -sm))。macOS と Linux(x86_64・arm64)で動きます。Windows は2台目からのマシンとして使えます(README を見てください)。" >&2
+  elif ! command -v curl >/dev/null 2>&1; then
+    say "Stopped. curl is needed. Install it, then run this again." \
+        "中止しました。curl が要ります。入れてから、もう一度実行してください。" >&2
+  else
+    say "Stopped. Couldn't download agentgw. Check that this machine can open https://github.com, then run this again." \
+        "中止しました。agentgw をダウンロードできませんでした。このマシンから https://github.com につながるかを確かめて、もう一度実行してください。" >&2
+    say "  Tried: $url" "  試した URL: $url" >&2
+  fi
   say "  To install a binary you have, pass it: scripts/install.sh --from <binary>" \
       "  手元のバイナリを入れるなら名指ししてください: scripts/install.sh --from <バイナリ>" >&2
   exit 1
@@ -278,25 +287,40 @@ else
   fi
 fi
 
-# claude is **not installed** here — it needs a sign-in and a version choice, which are
-# the owner's decisions. **Put the directory it was found in at the front of PATH:**
-# `install` bakes the current PATH into the service definition (Environment=PATH=… in
-# src/service.rs), so otherwise agentgw would run but fail to start any agent.
-say "==> Checking claude" "==> claude を確かめます"
-if claude_bin="$(which_bin claude)"; then
+# claude is installed only after asking (Anthropic's own installer). Signing in happens later, from
+# Slack. **Put the directory it was found in at the front of PATH:** `install` bakes the current PATH
+# into the service definition (Environment=PATH=… in src/service.rs), so otherwise agentgw would run
+# but fail to start any agent.
+say "==> Checking Claude Code" "==> Claude Code を確かめます"
+claude_bin="$(which_bin claude || true)"
+if [ -z "$claude_bin" ] && [ -t 0 ]; then
+  say "  not found — agentgw needs it to do any work." "  ありません。agentgw が働くには Claude Code が要ります。"
+  say "  Install it now with Anthropic's installer (https://claude.ai/install.sh)? [Y/n] " \
+      "  Anthropic の公式のインストーラー(https://claude.ai/install.sh)で、今入れますか? [Y/n] " | tr -d '\n'
+  read -r answer || answer=n
+  case "$answer" in
+    ""|[Yy]*)
+      if curl -fsSL https://claude.ai/install.sh | bash; then
+        claude_bin="$(which_bin claude || true)"
+      fi
+      ;;
+  esac
+fi
+if [ -n "$claude_bin" ]; then
   say "  found ($claude_bin)" "  あります ($claude_bin)"
   PATH="$(dirname "$claude_bin"):$PATH"
   export PATH
 else
-  say "  not found — agentgw can't start agents without it." \
-      "  ありません。このままでは agentgw はエージェントを起動できません。" >&2
-  say "  Install Claude Code and sign in once (it's tied to your account, so this script can't do it for you)." \
-      "  Claude Code を入れて、一度サインインしてください(アカウントに結びつくので、代わりにはできません)。" >&2
+  say "  ! Claude Code is not installed. You can go on, but the bot can't answer until it is." \
+      "  ! Claude Code が入っていません。先へは進めますが、入れるまでボットは答えられません。" >&2
+  say "    Install it (https://claude.com/claude-code), then run this installer again." \
+      "    Claude Code(https://claude.com/claude-code)を入れてから、このインストールをもう一度実行してください。" >&2
 fi
 
-say "==> Writing the service definition" "==> サービスの定義を書きます"
-# install prints from column 0; indent by two. We restart right after, so skip its restart hint
-"$target" install --no-restart-hint | sed 's/^/  /'
+say "==> Setting up this machine" "==> このマシンを設定します"
+# **Never through a pipe**: it asks questions, and a question has no line break at its end, so a filter
+# would hold it back until it is answered. We restart right after, so skip its restart hint
+"$target" install --no-restart-hint
 
 say "==> Starting agentgw" "==> agentgw を起動します"
 # **Check whether it's already installed first.** Starting unconditionally makes launchd
@@ -322,11 +346,8 @@ printf '%s\n' "$st" | sed 's/^./  &/'
 role="$(printf '%s\n' "$st" | sed -n -e 's/^Role: //p' -e 's/^役割: //p' | head -n 1)"
 case "${role}" in
   gateway*|ゲートウェイ*)
-    echo
-    say "To add another machine, run this here on the gateway:" \
-        "ほかのマシンを加えるには、このゲートウェイで次を実行してください:"
-    say "  agentgw add-machine user@host   # installs, connects and starts it in one go" \
-        "  agentgw add-machine user@host   # インストールから接続・起動まで1回で済みます"
+    # How to finish in Slack; waits for it when someone is at the terminal
+    "$target" next-steps
     ;;
   machine*|マシン*)
     echo

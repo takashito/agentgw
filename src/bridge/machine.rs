@@ -1074,13 +1074,13 @@ pub fn role_line(
             // Every address, not just the first: a gateway opens one per way in that a machine needs
             let addr = l.addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
             crate::t!(
-                "Role: gateway{name} — connected to Slack, accepts machines on {addr}",
-                "役割: ゲートウェイ{name} — Slack に接続、マシンを {addr} で受け付け"
+                "Role: gateway{name} — talks to Slack, accepts machines on {addr}",
+                "役割: ゲートウェイ{name} — Slack とやり取りし、マシンを {addr} で受け付け"
             )
         }
         (Mode::Direct { .. }, None) => crate::t!(
-            "Role: gateway{name} — connected to Slack, no other machines",
-            "役割: ゲートウェイ{name} — Slack に接続、ほかのマシンなし"
+            "Role: gateway{name} — talks to Slack, no other machines",
+            "役割: ゲートウェイ{name} — Slack とやり取りする(ほかのマシンなし)"
         ),
         (Mode::Relay { url, .. }, _) => crate::t!(
             "Role: machine{name} — connects to the gateway at {url}",
@@ -1559,7 +1559,7 @@ mod tests {
             ],
             &Access::default(),
         );
-        assert!(solo.starts_with("Role: gateway — connected to Slack, no other machines"), "{solo}");
+        assert!(solo.starts_with("Role: gateway — talks to Slack, no other machines"), "{solo}");
 
         let parent = line(
             &[

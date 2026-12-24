@@ -1,6 +1,6 @@
 //! The setup code: how the gateway's Owner is decided.
 //!
-//! `agentgw install` (the gateway) makes one and shows it. While there is no Owner, Slack asks for it
+//! The installer (on the gateway) makes one and shows it (`agentgw next-steps`). While there is no Owner, Slack asks for it
 //! when the bot is invited to a channel or sent a DM; whoever sends it then signs Claude Code in on the
 //! gateway, and **only when that sign-in succeeds** becomes the Owner. That ties the Owner's Slack
 //! account to the Claude account. The code is removed once the Owner is set.
@@ -77,17 +77,19 @@ pub fn status_line(
         return None;
     }
     let code = load(dir)?;
+    let next = crate::cli::command("next-steps");
     Some(crate::t!(
-        "Owner: not set yet — send the setup code {code} to the bot in Slack (invite it to a channel or DM it)",
-        "Owner: まだ居ません — Slack で bot にセットアップコード {code} を送ってください(チャンネルに招待するか DM で)"
+        "Owner: not set yet — send the setup code {code} to the bot in a Slack direct message ({next} shows how)",
+        "Owner: まだいません — Slack の DM でボットにセットアップコード {code} を送ってください(手順: {next})"
     ))
 }
 
 /// What Slack says while there is no Owner (the bot was invited, sent a DM, mentioned or sent `login`).
 pub fn ask_text() -> String {
+    let next = crate::cli::command("next-steps");
     crate::t!(
-        "This bot has no owner yet. Send the setup code `agentgw install` showed on the gateway (`agentgw status` there shows it again). You then sign Claude Code in, and become the owner.",
-        "このボットにはまだ Owner がいません。ゲートウェイの `agentgw install` が表示したセットアップコードを送ってください(ゲートウェイで `agentgw status` を実行するともう一度見られます)。続けて Claude Code にサインインした人が Owner になります。"
+        "👋 This bot has no owner yet. If you installed it, send me the *setup code* the installer showed at the end (it looks like `ABCD-2345`). I then give you a link to sign in to Claude, and you become the owner.\nTo see the code again, run this on the machine agentgw is installed on: `{next}`",
+        "👋 このボットには、まだ Owner がいません。インストールした人は、最後に表示された *セットアップコード*(`ABCD-2345` のような形)を送ってください。続けて Claude にサインインするリンクを送ります。サインインすると、Owner になります。\nコードをもう一度見るには、agentgw を入れたマシンで次を実行してください: `{next}`"
     )
 }
 

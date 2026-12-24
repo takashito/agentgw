@@ -2082,8 +2082,8 @@ pub enum SetHomeOutcome {
 pub fn connection_string_in_dm(text: &str) -> Option<String> {
     text.trim().starts_with("SCLINK1-").then(|| {
         crate::t!(
-            "That is a machine's connection string. It goes into `agentgw install` on the machine, not into Slack; it was not passed on. To become the owner, send the setup code `agentgw install` showed on the gateway.",
-            "それはマシンの接続文字列です。マシンの `agentgw install` に入れる物で、Slack には貼りません(どこにも渡していません)。Owner になるには、ゲートウェイの `agentgw install` が表示したセットアップコードを送ってください。"
+            "That is a machine's connection string. It goes into `agentgw install` on the machine, not into Slack; it was not passed on. To become the owner, send the setup code the installer showed on the gateway.",
+            "それはマシンの接続文字列です。マシンの `agentgw install` に入れる物で、Slack には貼りません(どこにも渡していません)。Owner になるには、ゲートウェイのインストールの最後に表示されたセットアップコードを送ってください。"
         )
     })
 }

@@ -136,15 +136,16 @@ fn save(b: &Book) {
 }
 
 /// The language people last wrote in, in any thread: the fallback for a thread where nothing says
-/// (a bare command like `account` has no words to go by). English when nobody wrote anything yet.
+/// (a bare command like `account` has no words to go by). When nobody wrote anything yet, the language
+/// agentgw was installed in: the very first words, asked for the setup code, answer none of the person's.
 pub fn usual() -> Lang {
-    persons(None).unwrap_or(Lang::En)
+    persons(None).unwrap_or_else(crate::i18n::chosen)
 }
 
 /// The language `user` last wrote in, in any thread: what is shown to them alone (their Home, a direct
 /// message to them) is in it. [`usual`] when they wrote nothing yet.
 pub fn person(user: &str) -> Lang {
-    persons(Some(user)).unwrap_or(Lang::En)
+    persons(Some(user)).unwrap_or_else(crate::i18n::chosen)
 }
 
 /// What the book says, without reading Slack.

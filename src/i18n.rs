@@ -63,7 +63,17 @@ pub fn lang() -> Lang {
     if cfg!(test) {
         return Lang::En;
     }
-    *LANG.get_or_init(|| {
+    *LANG.get_or_init(chosen)
+}
+
+/// What `AGENTGW_LANG` says (the environment first, then `.env`), [`english_only`] or not: the language
+/// the person at this machine chose.
+pub fn chosen() -> Lang {
+    if cfg!(test) {
+        return Lang::En;
+    }
+    static CHOSEN: std::sync::OnceLock<Lang> = std::sync::OnceLock::new();
+    *CHOSEN.get_or_init(|| {
         let from_env = std::env::var("AGENTGW_LANG").ok();
         let value = from_env.or_else(|| {
             crate::state_dir::StateDir::resolve()

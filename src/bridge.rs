@@ -600,26 +600,13 @@ pub struct LinkStatus {
     pub up: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// `AGENTGW_OWNER_TODOS` (the channels; unset = off) and `AGENTGW_OWNER_TODOS_SIGNIN_URL` (where the
-/// Owner signs in again), from the `.env` first, then the environment. Starts the daily look at the sign-in.
-fn owner_todos_from_settings(deps: &Deps) -> Option<crate::bridge::owner_todos::OwnerTodosRef> {
-    use crate::bridge::owner_todos::{CurlWeb, OwnerTodos, channels_from};
-    let file = deps.dir.load_env().ok().unwrap_or_default();
-    let setting = |key: &str| {
-        file.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).or_else(|| std::env::var(key).ok())
-    };
-    let channels = channels_from(setting("AGENTGW_OWNER_TODOS").as_deref());
-    if channels.is_empty() {
-        return None;
-    }
-    LogCtx::default().info("bridge", &format!("owner_todo: on for {}", channels.join(",")));
-    let todos = Arc::new(OwnerTodos::new(
-        channels,
-        setting("AGENTGW_OWNER_TODOS_SIGNIN_URL").unwrap_or_default(),
-        Arc::new(CurlWeb::new(&deps.dir)),
-        deps.slack.clone(),
-        deps.dir.clone(),
-    ));
+/// The Owner's To-dos, following the settings as they are at the time (`agentgw todos` changes them while
+/// this runs). Starts the daily look at the sign-in.
+fn owner_todos_from_settings(deps: &Deps) -> crate::bridge::owner_todos::OwnerTodosRef {
+    use crate::bridge::owner_todos::{CurlWeb, OwnerTodos, SETTING, setting};
+    let now = setting(&deps.dir, SETTING).unwrap_or_else(|| "off".into());
+    LogCtx::default().info("bridge", &format!("owner_todo: {SETTING}={now}"));
+    let todos = Arc::new(OwnerTodos::following(deps.dir.clone(), Arc::new(CurlWeb::new(&deps.dir)), deps.slack.clone()));
     let daily = todos.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -628,7 +615,7 @@ fn owner_todos_from_settings(deps: &Deps) -> Option<crate::bridge::owner_todos::
             tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
         }
     });
-    Some(todos)
+    todos
 }
 
 impl Bridge {
@@ -2008,10 +1995,10 @@ impl Bridge {
             (true, Some(ask)) => Some(Arc::new(done_check::ViaGateway(ask))),
             _ => Some(Arc::new(done_check::Linear { dir: b.deps.dir.clone() })),
         };
-        // The Owner's To-dos (off unless channels are named). Only where the Owner's web sign-in is
+        // The Owner's To-dos (off until `agentgw todos` turns them on). Only where the Owner's web sign-in is
         // kept: the gateway, or a Bridge on its own — never a machine linked to one
         if !up_is_linked {
-            b.owner_todos = owner_todos_from_settings(&b.deps);
+            b.owner_todos = Some(owner_todos_from_settings(&b.deps));
         }
         let (times, stale_prompts) = b.start_up_before_posts().await;
         LogCtx::default().info("bridge", &format!("start-up: taking posts after {times}"));

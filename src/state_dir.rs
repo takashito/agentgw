@@ -250,7 +250,7 @@ pub(crate) fn mint_secret() -> String {
 
 /// Create a directory only its owner may enter. Applied to what is already there too: the runtime
 /// directory outlives one start, so a directory made before this rule existed stays open otherwise.
-fn private_dir(path: &Path) -> std::io::Result<()> {
+pub fn private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {

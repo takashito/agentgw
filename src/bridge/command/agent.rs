@@ -77,7 +77,7 @@ fn login_screen_report(screen: &str, code: &str) -> String {
 /// The reply when no sign-in link could be shown: why (the session would not start, or no link
 /// appeared — with what the screen said instead), and what to do next, including the way round
 /// agentgw when the retry fails the same way (a Claude Code whose sign-in screen it cannot read).
-fn login_not_started_reply(start_error: Option<&str>, screen: &str, machine: &str) -> String {
+fn login_not_started_reply(start_error: Option<&str>, screen: &str, machine: &str, had_owner: bool) -> String {
     let why = match start_error {
         Some(e) => crate::t!(
             "Couldn't start the sign-in: the sign-in session on *{machine}* would not open ({e}).",
@@ -88,10 +88,18 @@ fn login_not_started_reply(start_error: Option<&str>, screen: &str, machine: &st
             "サインインを始められませんでした: *{machine}* で {URL_POLL_MAX} 秒たってもサインインのリンクが出ませんでした。"
         ),
     };
-    let next = crate::t!(
-        "Send `login` to try again. If it fails the same way, sign in on *{machine}* itself by running `claude auth login` there.",
-        "`login` と送ってやり直してください。同じように失敗するときは、 *{machine}* の上で `claude auth login` を実行してサインインしてください。"
-    );
+    let again = sign_in_again(had_owner);
+    let next = match had_owner {
+        true => crate::t!(
+            "{again} If it fails the same way, sign in on *{machine}* itself by running `claude auth login` there.",
+            "{again} 同じように失敗するときは、 *{machine}* の上で `claude auth login` を実行してサインインしてください。"
+        ),
+        // The first time, the usual reason is that Claude Code isn't there at all
+        false => crate::t!(
+            "Check that Claude Code is installed on *{machine}*: `claude --version` there prints a version. If it doesn't, install Claude Code (https://claude.com/claude-code) and run the agentgw installer again. {again}",
+            "*{machine}* に Claude Code が入っているかを確かめてください(そこで `claude --version` を実行すると版が出ます)。出なければ、Claude Code(https://claude.com/claude-code)を入れてから、agentgw のインストールをもう一度実行してください。{again}"
+        ),
+    };
     if start_error.is_some() || screen.is_empty() {
         format!("{why}\n{next}")
     } else {
@@ -100,6 +108,35 @@ fn login_not_started_reply(start_error: Option<&str>, screen: &str, machine: &st
             crate::t!("The sign-in screen said:", "サインインの画面の表示:")
         )
     }
+}
+
+/// How to start the sign-in over. Before there is an Owner, `login` only asks for the setup code, so the
+/// code itself is what to send.
+fn sign_in_again(had_owner: bool) -> String {
+    match had_owner {
+        true => crate::t!("Send `login` to try again.", "`login` と送ってやり直してください。"),
+        false => crate::t!("Send the setup code again to get a new link.", "セットアップコードをもう一度送ると、新しいリンクが出ます。"),
+    }
+}
+
+/// The first words to a new Owner: that it worked, and what to do with the bot now.
+/// `bot` = how to address it in a channel.
+fn owner_welcome(bot: &str) -> String {
+    let todos = crate::cli::command("todos");
+    crate::t!(
+        "✅ Signed in. You are now the owner of this bot, and setup is complete.\n\n\
+         *Try it now:* send me a new direct message, for example `What is in the home folder?` Claude answers in its thread.\n\n\
+         *Next:*\n\
+         • Work on a project: create a Slack channel for it, add me to it, and write {bot} `route ~/path/to/project` there. New threads in that channel then work in that folder. In a channel, start each new request with {bot}.\n\
+         • See every command: send `help`\n\n\
+         _Optional: to have posts that need you added to your Slack To-do list, run `{todos}` on the machine agentgw is installed on. It explains everything first._",
+        "✅ サインインしました。あなたがこのボットの Owner です。設定はこれで終わりです。\n\n\
+         *まず試す:* DM で新しいメッセージを送ってください。例: `ホームフォルダーには何がある?` Claude がそのスレッドで答えます。\n\n\
+         *次にすること:*\n\
+         • プロジェクトで使う: Slack にそのプロジェクトのチャンネルを作り、このボットを追加して、そこに {bot} `route ~/プロジェクトのフォルダー` と書きます。以後、そのチャンネルの新しいスレッドは、そのフォルダーで動きます。チャンネルで新しく頼む時は、最初に {bot} と付けてください。\n\
+         • コマンドの一覧を見る: `help` と送る\n\n\
+         _使いたい人だけ: あなたに用がある投稿を Slack の To-do にも入れるには、agentgw を入れたマシンで `{todos}` を実行してください。始める前に説明が出ます。_"
+    )
 }
 
 /// The one line returned to a thread with no session (shared by all commands).
@@ -988,7 +1025,7 @@ impl Bridge {
     /// **true = consumed** — the caller stops there (the gate would drop all of it otherwise).
     ///   • A sign-in waiting in this channel: the next message from the person who started it is the
     ///     code from the sign-in page (with or without an Owner — a machine's re-sign-in starts with one)
-    ///   • No Owner, on the gateway: the setup code `agentgw install` showed. A match starts a Claude
+    ///   • No Owner, on the gateway: the setup code the installer showed. A match starts a Claude
     ///     sign-in, and whoever finishes it becomes the Owner ([`CmdFx::LoginFinished`]) — so the Owner's
     ///     Slack account is tied to a Claude account. A DM, a mention or `login` without the code is
     ///     asked for it; a wrong code is told so. Other chatter is left to the gate, which drops it
@@ -1042,9 +1079,10 @@ impl Bridge {
             }
             crate::owner_code::Check::Wrong => {
                 ctx.info("bridge", &format!("owner: wrong setup code from {sender} ({venue} {ch})"));
+                let next = crate::cli::command("next-steps");
                 self.post(&ch, &reply_ts, crate::t!(
-                    "That setup code doesn't match. `agentgw status` on the gateway shows the right one.",
-                    "セットアップコードが違います。ゲートウェイで `agentgw status` を実行すると正しいコードが出ます。"
+                    "That setup code doesn't match. To see the right one, run this on the machine agentgw is installed on, then send the code here: `{next}`",
+                    "セットアップコードが違います。agentgw を入れたマシンで次を実行すると、正しいコードが出ます。それをここに送ってください: `{next}`"
                 ), &key);
             }
             crate::owner_code::Check::NotACode if addressed => {
@@ -1118,6 +1156,7 @@ impl Bridge {
         let thinking = self.presence_hold(&ThreadKey::new(&channel, &reply_ts), Reason::Command("login"));
         let agent = self.deps.agent.clone();
         let machine = self.machine_name.clone();
+        let had_owner = !self.access.owner.is_empty();
         crate::i18n::spawn(async move {
             let _thinking = thinking; // Drop = clear, whichever path exits
             let ctx = LogCtx::default();
@@ -1163,7 +1202,7 @@ impl Bridge {
                         bound: None,
                     })
                     .await;
-                let text = login_not_started_reply(started.err().as_deref(), &screen, &machine);
+                let text = login_not_started_reply(started.err().as_deref(), &screen, &machine, had_owner);
                 api.post_now(&channel, &reply_ts, text, &key).await;
                 return;
             };
@@ -1192,6 +1231,7 @@ impl Bridge {
         let (api, cmd_tx) = (self.deps.slack.clone(), self.cmd_tx.clone());
         // If an Owner already exists, this is re-signing-in Claude Code on this machine. The Owner doesn't change
         let had_owner = !self.access.owner.is_empty();
+        let bot = self.bot_user_id.as_deref().map(|id| format!("<@{id}>")).unwrap_or_else(|| "@bot".into());
         let account = self.sign_in.account.clone();
         let machine = self.machine_name.clone();
         // The second half of sign-in (checking the pasted code, up to CODE_POLL_MAX seconds) is also waiting —
@@ -1248,10 +1288,7 @@ impl Bridge {
                     if had_owner {
                         crate::t!("Signed in ✅", "サインインしました ✅")
                     } else {
-                        crate::t!(
-                            "Signed in ✅ — you're now the owner of this bot.",
-                            "サインインしました ✅ — このボットの Owner になりました。"
-                        )
+                        owner_welcome(&bot)
                     },
                     Some(user),
                 )
@@ -1267,13 +1304,15 @@ impl Bridge {
                 );
                 let head = if outcome == "timeout" {
                     crate::t!(
-                        "Sign-in did not finish within {CODE_POLL_MAX} seconds. Send `login` to try again.",
-                        "{CODE_POLL_MAX}秒たってもサインインが終わりませんでした。 `login` と送ってやり直してください。"
+                        "Sign-in did not finish within {CODE_POLL_MAX} seconds. {}",
+                        "{CODE_POLL_MAX}秒たってもサインインが終わりませんでした。{}",
+                        sign_in_again(had_owner)
                     )
                 } else {
                     crate::t!(
-                        "Sign-in failed — the code may be wrong or expired. Send `login` to try again.",
-                        "サインインできませんでした。コードが違うか、期限が切れた可能性があります。 `login` と送ってやり直してください。"
+                        "Sign-in failed — the code may be wrong or expired. {}",
+                        "サインインできませんでした。コードが違うか、期限が切れた可能性があります。{}",
+                        sign_in_again(had_owner)
                     )
                 };
                 let text = if screen.is_empty() {
@@ -2083,13 +2122,13 @@ mod tests {
     #[test]
     fn a_sign_in_that_cannot_start_says_why_and_what_next() {
         // No link appeared: show what the screen said, and the way round agentgw
-        let r = login_not_started_reply(None, "claude auth login\nSomething new >", "dock");
+        let r = login_not_started_reply(None, "claude auth login\nSomething new >", "dock", true);
         assert!(r.contains("no sign-in link appeared on *dock* within 20 seconds"), "{r}");
         assert!(r.contains("```\nclaude auth login\nSomething new >\n```"), "{r}");
         assert!(r.contains("Send `login` to try again"), "{r}");
         assert!(r.contains("running `claude auth login` there"), "{r}");
         // The session would not open: the error, no empty screen box
-        let r = login_not_started_reply(Some("tmux: no server"), "", "dock");
+        let r = login_not_started_reply(Some("tmux: no server"), "", "dock", true);
         assert!(r.contains("would not open (tmux: no server)"), "{r}");
         assert!(!r.contains("```"), "{r}");
         assert!(r.contains("`claude auth login`"), "{r}");
