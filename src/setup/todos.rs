@@ -315,6 +315,8 @@ fn ask(bot: &Bot, owner: &str) -> Option<String> {
                 }
                 Err(why) => println!("  ✗ {why}"),
             },
+            // Later on, what works now is not given up for a token nobody has checked
+            Err((why, Trouble::Unreachable(_))) if !owner.is_empty() => println!("  ✗ {why}\n{}", crate::t!("    Nothing was changed. Paste it again, or press Enter to stop.", "    何も変えていません。もう一度貼るか、Enter でやめてください。")),
             // As for the other tokens: it may be fine, and the bot says in Slack when it isn't
             Err((why, Trouble::Unreachable(_))) => {
                 println!("  ! {why}\n{}", crate::t!("    Going on without the check.", "    確かめずに続けます。"));

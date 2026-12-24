@@ -3,7 +3,9 @@
 //! What is left of a paste after its first line would be typed into the shell once the program ends, so
 //! this reads byte by byte, and goes on until the paste has stopped arriving.
 
-use std::io::{IsTerminal, Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::{IsTerminal, Write};
 use std::process::{Command, Stdio};
 
 /// The terminal's settings, put back when this goes out of scope.
