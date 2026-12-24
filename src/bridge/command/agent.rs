@@ -40,11 +40,11 @@ pub(in crate::bridge) fn login_url_text(machine: &str, name: Option<&str>, url: 
     match name {
         Some(name) => crate::t!(
             "🔐 Signing in to the account `{name}` on {machine}. Open this link in your browser and sign in to Claude, then paste the code it shows as your *next message* in this thread:\n{url}",
-            "🔐 {machine} のアカウント `{name}` にサインインします。このリンクをブラウザで開いて Claude にサインインし、表示されたコードを、このスレッドの *次のメッセージ* として貼ってください:\n{url}"
+            "🔐 {machine} のアカウント `{name}` にサインインします。このリンクをブラウザーで開いて Claude にサインインし、表示されたコードを、このスレッドの *次のメッセージ* として貼ってください:\n{url}"
         ),
         None => crate::t!(
             "🔐 Open this link in your browser and sign in to Claude, then paste the code it shows as your *next message* in this thread:\n{url}",
-            "🔐 このリンクをブラウザで開いて Claude にサインインし、表示されたコードを、このスレッドの *次のメッセージ* として貼ってください:\n{url}"
+            "🔐 このリンクをブラウザーで開いて Claude にサインインし、表示されたコードを、このスレッドの *次のメッセージ* として貼ってください:\n{url}"
         ),
     }
 }

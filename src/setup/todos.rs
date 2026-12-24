@@ -437,12 +437,15 @@ mod tests {
         ok(&format!(
             "curl 'https://acme.slack.com/api/conversations.view?slack_route=T1' \\\n  -H 'accept: */*' \\\n  -b 'b=.1; d={COOKIE}; d-s=17; lc=17' \\\n  --data-raw $'------WebKitFormBoundaryX\\r\\nContent-Disposition: form-data; name=\"token\"\\r\\n\\r\\n{TOKEN}\\r\\n------WebKitFormBoundaryX--\\r\\n'"
         ));
-        // Chrome on Windows, (cmd)
-        let caret = |s: &str| s.replace('%', "^%^");
-        ok(&format!(
-            "curl ^\"https://acme.slack.com/api/client.counts^\" ^\r\n  -b ^\"b=.1; d={}; lc=17^\" ^\r\n  --data-raw ^\"------WebKit^\r\n\r\nname=^\\^\"token^\\^\"^\r\n\r\n{TOKEN}^\r\n^\"",
-            caret(COOKIE)
-        ));
+        // Chrome and Edge on Windows, (cmd): as their developer tools write it
+        let cmd = format!(
+            "curl --url ^\"https://acme.slack.com/api/client.counts^\" ^\n  -b ^\"b=.1; d={}; lc=17^\" ^\n  -H ^\"User-Agent: Mozilla/5.0 ^(X11^)^\" ^\n  --data-raw ^\"------WebKitX^\n\nContent-Disposition: form-data; name=^\"^\"token^\"^\"^\n\n^\n\n{TOKEN}^\n\n------WebKitX--^\n\n^\"",
+            COOKIE.replace('%', "^%^")
+        );
+        ok(&cmd);
+        // As the clipboard has it on Windows, and as a terminal passes a paste on
+        ok(&cmd.replace('\n', "\r\n"));
+        ok(&cmd.replace('\n', "\r"));
         // Firefox: cookies in a header
         ok(&format!("curl 'https://edgeapi.slack.com/cache/T1/users/list' -X POST -H 'Cookie: b=x; d={COOKIE}; x=y' --data-raw '{{\"token\":\"{TOKEN}\"}}'"));
         // PowerShell's

@@ -234,7 +234,7 @@ fn ask_parent(state_dir: &StateDir) -> Result<(), String> {
              Open this link in a browser where you are signed in to Slack (any computer will do):\n\n{url}\n\n  \
              The link is long. The same link is behind \"Create the Slack app\" on this page:\n  \
              https://github.com/takashito/agentgw#quick-start\n\n  \
-             There: choose your workspace → Next → Create. Every setting is already filled in.\n  \
+             On that page: choose your workspace → Next → Create. Every setting is already filled in.\n  \
              (Already have the app? Open it at https://api.slack.com/apps)",
             "\n手順 1/3: Slack アプリを作る\n  \
              Slack にサインインしているブラウザーで、次のリンクを開いてください(どのパソコンでも構いません):\n\n{url}\n\n  \
@@ -560,11 +560,7 @@ pub fn install(mac: bool, job: &Path, rest: &[String]) -> i32 {
     }
     // The line right after ".env is not rewritten". **Say which thing was written** — if both are
     // called "settings", it reads as writing right after saying we wouldn't
-    println!("{}", crate::t!("Wrote the service definition: {}", "サービスの定義を書きました: {}", job.display()));
-    let name = if mac { Service::label() } else { Service::unit() };
-    println!("{}", crate::t!("  Service name: {name}", "  サービス名: {name}"));
-    let state = &spec.state_dir;
-    println!("{}", crate::t!("  State directory: {state}", "  状態を置くディレクトリ: {state}"));
+    println!("{}", crate::t!("✓ Set up the service that keeps agentgw running: {}", "✓ agentgw を動かし続けるサービスを用意しました: {}", job.display()));
     if mac {
         // **This definition only takes effect the next time it starts.** launchd holds on to the definition
         // from start time, so restart brings the old one back up. Explaining that every time is noisy

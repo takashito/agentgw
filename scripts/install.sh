@@ -175,9 +175,12 @@ elif [ -n "$triple" ]; then
 fi
 
 if [ -z "$binary" ]; then
-  if [ -z "$triple" ]; then
-    say "Stopped. agentgw doesn't run on this system ($(uname -sm)). It runs on macOS and Linux (x86_64, arm64), and on Windows as an extra machine (see the README)." \
-        "中止しました。この OS では動きません($(uname -sm))。macOS と Linux(x86_64・arm64)で動きます。Windows は2台目からのマシンとして使えます(README を見てください)。" >&2
+  if [ "$triple" = x86_64-apple-darwin ] || [ "$triple" = aarch64-unknown-linux-musl ]; then
+    say "Stopped. There is no ready-made agentgw for this kind of machine yet ($(uname -sm)). Build it from source: https://github.com/takashito/agentgw#quick-start (under Details), or use an Apple Silicon Mac or an x86_64 Linux machine." \
+        "中止しました。この種類のマシン($(uname -sm))用の、できあいの agentgw はまだありません。ソースから作るか(https://github.com/takashito/agentgw/blob/main/README.ja.md のクイックスタートの「詳細」)、Apple Silicon の Mac か x86_64 の Linux で使ってください。" >&2
+  elif [ -z "$triple" ]; then
+    say "Stopped. agentgw doesn't run on this system ($(uname -sm)). It runs on macOS and Linux, and on Windows as an extra machine (see the README)." \
+        "中止しました。この OS では動きません($(uname -sm))。macOS と Linux で動きます。Windows は2台目からのマシンとして使えます(README を見てください)。" >&2
   elif ! command -v curl >/dev/null 2>&1; then
     say "Stopped. curl is needed. Install it, then run this again." \
         "中止しました。curl が要ります。入れてから、もう一度実行してください。" >&2
@@ -335,23 +338,35 @@ fi
 # ponytail: fixed 3 seconds
 sleep 3
 
-echo
-say "==> Status of this machine" "==> このマシンの状態"
-# Indent status by two to sit under the heading (keep blank lines as they are)
-st="$("$target" status 2>/dev/null || true)"
-printf '%s\n' "$st" | sed 's/^./  &/'
+running=yes
+st="$("$target" status 2>/dev/null)" || running=no
 
 # ── Next step ─────────────────────────────────────────────────────────────
 # status speaks the configured language: "Role: gateway …" / "役割: ゲートウェイ …"
+show_status() {
+  echo
+  say "==> Status of this machine" "==> このマシンの状態"
+  # Indent status by two to sit under the heading (keep blank lines as they are)
+  printf '%s\n' "$st" | sed 's/^./  &/'
+}
 role="$(printf '%s\n' "$st" | sed -n -e 's/^Role: //p' -e 's/^役割: //p' | head -n 1)"
 case "${role}" in
   gateway*|ゲートウェイ*)
+    if [ "$running" = no ]; then
+      show_status
+      say "agentgw did not start. The reason is at the end of $state_dir/logs/service.err.log" \
+          "agentgw が起動しませんでした。理由は $state_dir/logs/service.err.log の最後にあります。" >&2
+      exit 1
+    fi
+    say "  ✓ running" "  ✓ 動いています"
     # How to finish in Slack; waits for it when someone is at the terminal
     "$target" next-steps
     ;;
   machine*|マシン*)
+    show_status
     echo
     say "This machine works for a gateway. To hand it a Slack channel, type \`route <name>:<path>\` in that channel." \
         "このマシンはゲートウェイの下で動きます。Slack のチャンネルを任せるには、そのチャンネルで \`route <名前>:<パス>\` と打ってください。"
     ;;
+  *) show_status ;;
 esac
