@@ -173,9 +173,10 @@ fn ids_of(names: &[String], known: &[(String, String)]) -> Result<Vec<String>, S
         .map(|given| {
             let name = given.trim_start_matches('#').trim_end_matches(',');
             known.iter().find(|(id, n)| n == name || id == name).map(|(id, _)| id.clone()).ok_or_else(|| {
+                let some = known.iter().take(10).map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
                 crate::t!(
-                    "The bot is in no channel named {name:?}. Add it to the channel first, or check the name. Nothing was changed.",
-                    "ボットが入っているチャンネルに {name:?} はありません。先にボットをそのチャンネルに追加するか、名前を確かめてください。何も変えていません。"
+                    "The bot is in no channel named {name:?}. Add it to the channel first, or check the name. It is in: {some}. Nothing was changed.",
+                    "ボットが入っているチャンネルに {name:?} はありません。先にボットをそのチャンネルに追加するか、名前を確かめてください。入っているチャンネル: {some}。何も変えていません。"
                 )
             })
         })
@@ -239,7 +240,8 @@ fn explain() -> String {
          \x20 Say yes only on a machine you alone control, and only if your workspace's rules allow it.\n\
          \n\
          {how}\n\
-         You can turn it off at any time; that also deletes the saved sign-in. To-dos already in your list stay.\n",
+         You can turn it off at any time; that also deletes the saved sign-in. To-dos already in your list stay,\n\
+         and the sign-in itself works at Slack until you sign out in the browser you signed in with.\n",
         "\n使いたい人だけ: Slack の To-do\n\
          \n\
          Claude があなたに用がある時(質問への答え、決めること、できた物の確認)、その投稿を、\n\
@@ -260,7 +262,8 @@ fn explain() -> String {
          \x20 自分だけが使うマシンで、会社やワークスペースの決まりに反しない時だけ使ってください。\n\
          \n\
          {how}\n\
-         いつでもやめられます。やめると、保存したサインイン情報も消えます。もう入っている To-do は残ります。\n"
+         いつでもやめられます。やめると、保存したサインイン情報も消えます。もう入っている To-do は残ります。\n\
+         サインイン自体は、サインインしたブラウザで Slack からサインアウトするまで、Slack の側で有効です。\n"
     )
 }
 
@@ -522,7 +525,7 @@ fn turn_off(dir: &StateDir) -> i32 {
     let was_on = !channels_from(setting(dir, SETTING).as_deref()).is_empty();
     let had = dir.join(LOGIN_FILE).exists();
     if !was_on && !had {
-        println!("{}", crate::t!("Slack To-dos are already off.", "Slack の To-do は、もともと使っていません。"));
+        println!("{}", crate::t!("Slack To-dos are off; there is nothing to turn off.", "Slack の To-do は、今は使っていません。やめる物はありません。"));
         return 0;
     }
     let gone = match std::fs::remove_file(dir.join(LOGIN_FILE)) {

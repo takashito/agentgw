@@ -158,6 +158,7 @@ async fn main() {
                     "agentgw {v}\n\
                      \n\
                      First:      install  set up this machine (as the gateway or as a machine) and start it\n\
+                     \x20           next-steps  how to finish the setup in Slack (the link and the setup code)\n\
                      Day to day: status | restart | shutdown | start | uninstall\n\
                      Update:    update [version]   the gateway, then every machine one at a time\n\
                      \n\
@@ -176,6 +177,7 @@ async fn main() {
                     "agentgw {v}\n\
                      \n\
                      まず:   install            このマシンを設定して起動する(ゲートウェイかマシンかを訊きます)\n\
+                     \x20       next-steps         Slack で設定を終える手順(リンクとセットアップコード)\n\
                      ふだん: status | restart | shutdown | start | uninstall\n\
                      上げる: update [版]         ゲートウェイ、次に各マシンを1つずつ\n\
                      \n\
@@ -196,6 +198,9 @@ async fn main() {
             if asked_for_help {
                 println!("{text}");
             } else {
+                if let Some(word) = std::env::args().nth(1) {
+                    eprintln!("{}\n", agentgw::t!("agentgw: there is no command {word:?}. These are the commands:", "agentgw: {word:?} というコマンドはありません。使えるのは次のとおりです。"));
+                }
                 eprintln!("{text}");
                 std::process::exit(2);
             }
