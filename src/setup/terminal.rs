@@ -23,6 +23,10 @@ impl Raw {
     /// No echo, no line editing, and Ctrl-C read as a byte (so the settings are put back before leaving).
     /// A read comes back empty after [`TICK`] with nothing.
     fn on() -> Option<Raw> {
+        // Windows: a stty from Git Bash can be there, but reading byte by byte is not
+        if !cfg!(unix) {
+            return None;
+        }
         let saved = stty(&["-g"])?;
         stty(&["-echo", "-icanon", "-isig", "min", "0", "time", "2"])?;
         Some(Raw { saved })
@@ -30,8 +34,10 @@ impl Raw {
 }
 
 /// The `time 2` above.
+#[cfg(unix)]
 const TICK: std::time::Duration = std::time::Duration::from_millis(200);
 /// So many empty reads in a row end a paste of many lines (over a slow ssh it arrives in pieces).
+#[cfg(unix)]
 const QUIET_TICKS: u32 = 6;
 
 impl Drop for Raw {
@@ -40,7 +46,9 @@ impl Drop for Raw {
     }
 }
 
+#[cfg(unix)]
 const CTRL_C: u8 = 3;
+#[cfg(unix)]
 const CTRL_D: u8 = 4;
 
 /// What was typed or pasted. `None`: the terminal is gone (or Ctrl-D).

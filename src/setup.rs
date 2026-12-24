@@ -67,9 +67,12 @@ impl SlackApp {
         )
     }
 
-    /// Opens it in a browser if possible. If not (over ssh, Linux without a display), does nothing —
-    /// the URL has already been printed.
+    /// Opens it in a browser if possible, and says so. If not (over ssh, where a Mac would open it on its
+    /// own screen; Linux without a display), does nothing — the URL has already been printed.
     fn open_in_browser(url: &str) {
+        if std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
         let opener = if cfg!(target_os = "macos") {
             "open"
         } else if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -77,11 +80,14 @@ impl SlackApp {
         } else {
             return;
         };
-        let _ = std::process::Command::new(opener)
+        let opened = std::process::Command::new(opener)
             .arg(url)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
+        if opened.is_ok() {
+            println!("{}", crate::t!("  (Opening the link in your browser now.)", "  (このリンクを、今ブラウザで開いています)"));
+        }
     }
 }
 
