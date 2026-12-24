@@ -126,13 +126,13 @@ fn explain() -> String {
          Before you say yes:\n\
          \x20 • Slack offers no official way to do this. agentgw uses your own Slack sign-in, like a browser\n\
          \x20   does. Slack doesn't support that, and it may stop working at any time.\n\
-         \x20 • That sign-in can do anything you can do in Slack. agentgw only adds and checks off its own To-dos.\n\
+         \x20 • That sign-in can do anything you can do in Slack. agentgw only touches To-dos it added itself.\n\
          \x20 • It is saved in a file on this machine. Claude runs here as the same user, so it could read it.\n\
          \x20 Say yes only on a machine you alone control, and only if your workspace's rules allow it.\n",
         "\n使いたい人だけ: Slack の To-do\n\
          \n\
          Claude があなたに用がある時(質問への答え、決めること、できた物の確認)、その投稿を、\n\
-         Slack のあなた自身の To-do にも入れられます。スレッドに返事を書くと、済みになります。\n\
+         Slack のあなた自身の To-do にも入れられます。スレッドに返事を書くと、完了になります。\n\
          \n\
          入る物:  あなたに用がある投稿だけ。このゲートウェイで Claude が動く、すべてのチャンネルと DM が対象です。\n\
          \x20        ほかのマシンが受け持つチャンネルと、途中経過の報告は入りません。\n\
@@ -141,7 +141,7 @@ fn explain() -> String {
          \x20 • Slack に、このための公式の方法はありません。ブラウザと同じように、あなた自身の Slack の\n\
          \x20   サインインを使います。Slack が認めた使い方ではなく、いつ使えなくなってもおかしくありません。\n\
          \x20 • そのサインインでは、あなたが Slack でできることが何でもできます。agentgw がするのは、\n\
-         \x20   自分が入れた To-do の追加と完了だけです。\n\
+         \x20   To-do を入れることと、自分で入れた To-do の片付けだけです。\n\
          \x20 • サインイン情報は、このマシンのファイルに保存します。ここで動く Claude は同じユーザーなので、\n\
          \x20   読もうと思えば読めます。\n\
          \x20 自分だけが使うマシンで、会社やワークスペースの決まりに反しない時だけ使ってください。\n"

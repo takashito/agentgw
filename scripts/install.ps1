@@ -51,7 +51,14 @@ if (-not $admin) {
     Fail 'Open PowerShell with "Run as administrator" and run this again (Windows lets only an administrator register a task that starts at boot).'
 }
 
+$stateEnv = Join-Path $stateDir '.env'
 Say "`nagentgw install - Windows ($triple)`n"
+if (-not ((Test-Path $stateEnv) -and (Select-String -Path $stateEnv -Pattern '^AGENTGW_BRIDGE_ROLE=machine' -Quiet))) {
+    Say '  This PC joins agentgw as an extra machine. The gateway, which talks to Slack, runs on a Mac or Linux'
+    Say '  machine and must be set up first: https://github.com/takashito/agentgw#quick-start'
+    Say '  You will need its terminal in a moment, to make a connection string for this PC.'
+    Say ''
+}
 
 # 1. psmux (tmux for Windows) - agentgw keeps its agents in it
 $tmux = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\tmux.exe'
@@ -109,18 +116,20 @@ if ($linked) {
         $Name = Read-Host "  Name of this machine as the gateway will know it [$default]"
         if (-not $Name) { $Name = $default }
     }
-    Say "  On the gateway, run:  agentgw add-machine --print $Name"
+    Say "  Now run this on the gateway, and copy the long line it prints:"
+    Say "      ~/.local/bin/agentgw add-machine --print $Name"
+    Say '  It works like a password: do not send it through Slack.'
     if ($ConnectionFile) {
         $conn = (Get-Content -Raw $ConnectionFile).Trim()
     } else {
-        $secure = Read-Host '  Paste the connection string' -AsSecureString
+        $secure = Read-Host '  Paste it here (it is not shown)' -AsSecureString
         $conn = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
     }
     if (-not $conn) { Fail 'no connection string given' }
     # Without this, Windows PowerShell 5.1 pipes with a byte-order mark in front
     $OutputEncoding = New-Object Text.UTF8Encoding $false
     $conn | & $exe link --name $Name -
-    if ($LASTEXITCODE -ne 0) { Fail 'agentgw link failed' }
+    if ($LASTEXITCODE -ne 0) { Fail 'This is not a connection string agentgw can use (the reason is above). Copy the whole line from the gateway and run this again.' }
     Ok "connected as $Name"
     if ($ConnectionFile) { Remove-Item $ConnectionFile -Force }
 }
@@ -132,4 +141,5 @@ if ($LASTEXITCODE -ne 0) {
 }
 Start-Sleep 5
 & $exe status
-Say "`nDone. On the gateway, ``agentgw status`` lists this machine once it has connected."
+Say "`nDone. On the gateway, ``~/.local/bin/agentgw status`` lists this machine once it has connected."
+Say "To use it, write this in a Slack channel the bot is in:  @<bot> route ${Name}:C:\path\to\project"

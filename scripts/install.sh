@@ -256,9 +256,9 @@ if command -v codesign >/dev/null 2>&1; then
   if ! security find-identity -v -p codesigning 2>/dev/null | grep -qF "$sign_id" && [ -t 0 ]; then
     say "==> Creating a signing certificate (once per machine, so macOS keeps its permissions across reinstalls)" \
         "==> 署名用の証明書を作ります(このマシンで一度だけ。入れ直しても macOS の許可が消えないように)"
-    say "    macOS will ask for your keychain password" "    macOS がキーチェーンのパスワードを訊きます"
-    make_signing_identity || say "  Couldn't create it. Signing ad-hoc this time (continuing)" \
-                                 "  作れませんでした。今回は ad-hoc で署名します(続けます)"
+    say "    macOS will ask for your keychain password (normally the one you log in to this Mac with)" "    macOS がキーチェーンのパスワードを訊きます(ふつうは、この Mac にログインする時のパスワードです)"
+    make_signing_identity || say "  Couldn't create it. Continuing without it" \
+                                 "  作れませんでした。証明書なしで続けます"
   fi
   if security find-identity -v -p codesigning 2>/dev/null | grep -qF "$sign_id"; then
     codesign --force --sign "$sign_id" --identifier agentgw "$target" 2>/dev/null \
@@ -266,8 +266,8 @@ if command -v codesign >/dev/null 2>&1; then
   else
     codesign --force --sign - "$target" 2>/dev/null \
       || say "  Couldn't sign the binary (continuing)" "  署名できませんでした(続けます)"
-    say "  Signed ad-hoc: macOS will ask for permissions again after each reinstall" \
-        "  ad-hoc で署名しました。入れ直すたびに macOS が許可を訊き直します"
+    say "  Signed without a certificate: macOS may ask for permissions again after each update" \
+        "  証明書なしで署名しました。更新のたびに、macOS が許可を訊き直すことがあります"
   fi
 fi
 

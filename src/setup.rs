@@ -574,10 +574,9 @@ pub fn install(mac: bool, job: &Path, rest: &[String]) -> i32 {
             "systemctl",
             &Action::systemctl_argv("daemon-reload", &Service::unit()),
         );
-        Service::run_ctl(
-            "systemctl",
-            &Action::systemctl_argv("enable", &Service::unit()),
-        );
+        let mut enable = Action::systemctl_argv("enable", &Service::unit());
+        enable.insert(1, "--quiet".into());
+        Service::run_ctl("systemctl", &enable);
         // A --user service dies at logout. Headless use needs linger
         let user = std::env::var("USER").unwrap_or_default();
         if !keep_after_logout(&user) {

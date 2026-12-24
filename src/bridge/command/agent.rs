@@ -71,6 +71,12 @@ fn login_screen_report(screen: &str, code: &str) -> String {
             text = text.replace(secret, "***");
         }
     }
+    // What came after the code was pasted is the reason; the shell around it says nothing
+    let lines: Vec<&str> = text.lines().collect();
+    let after = lines.iter().rposition(|l| l.contains("Paste code")).map_or(0, |i| i + 1);
+    let shell = |l: &str| l.trim_end().ends_with('$') || l.contains("$ claude ");
+    let reason: Vec<&str> = lines[after..].iter().copied().filter(|l| !l.trim().is_empty() && !shell(l)).collect();
+    let text = if reason.is_empty() { text } else { reason.join("\n") };
     text.replace("```", "'''")
 }
 
@@ -2117,6 +2123,9 @@ mod tests {
         // Only the code part showing (no #state) is masked too
         let half = login_screen_report("> PwjqVahVDDuJLYaVCRaZ", code);
         assert_eq!(half, "> ***");
+        // Only the reason is shown, not the shell it ran in
+        let failed = "me@box:~$ claude auth login\nPaste code here if prompted > nope\nLogin failed: Invalid code\nme@box:~$";
+        assert_eq!(login_screen_report(failed, "nope"), "Login failed: Invalid code");
     }
 
     #[test]
