@@ -44,6 +44,10 @@
         "reactions:read",
         "reactions:write",
         "users:read"
+      ],
+      "user": [
+        "todos:read",
+        "todos:write"
       ]
     }
   },

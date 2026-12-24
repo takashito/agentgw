@@ -1,9 +1,7 @@
-//! Reading secrets at the terminal: nothing typed or pasted is shown, and a paste of any length and
-//! any number of lines is taken whole.
+//! Reading secrets at the terminal: nothing typed or pasted is shown.
 //!
-//! A terminal in its normal mode cuts a line at 4096 bytes (1024 on macOS), so a long paste loses its
-//! end; and what is left of a paste after its first line is typed into the shell once the program ends.
-//! Both are avoided by reading byte by byte, and by going on until the paste has stopped arriving.
+//! What is left of a paste after its first line would be typed into the shell once the program ends, so
+//! this reads byte by byte, and goes on until the paste has stopped arriving.
 
 use std::io::{IsTerminal, Read, Write};
 use std::process::{Command, Stdio};
@@ -36,9 +34,6 @@ impl Raw {
 /// The `time 2` above.
 #[cfg(unix)]
 const TICK: std::time::Duration = std::time::Duration::from_millis(200);
-/// So many empty reads in a row end a paste of many lines (over a slow ssh it arrives in pieces).
-#[cfg(unix)]
-const QUIET_TICKS: u32 = 6;
 
 impl Drop for Raw {
     fn drop(&mut self) {
@@ -53,20 +48,18 @@ const CTRL_D: u8 = 4;
 
 /// What was typed or pasted. `None`: the terminal is gone (or Ctrl-D).
 ///
-/// `whole` = a paste of many lines: line breaks are part of it, and it ends when nothing more arrives.
-/// Otherwise it ends at the first line break, and anything pasted after that is dropped.
-fn read_hidden(question: &str, whole: bool) -> Option<String> {
+/// It ends at the first line break, and anything pasted after that is dropped.
+pub fn hidden_line(question: &str) -> Option<String> {
     // Before the question is shown: what is pasted the moment it appears must not be echoed
     let raw = if std::io::stdin().is_terminal() { Raw::on() } else { None };
     print!("{question}");
     let _ = std::io::stdout().flush();
     let got = match &raw {
-        Some(_) => read_raw(whole),
+        Some(_) => read_raw(),
         // A pipe (or no stty): what is there, as it is
         None => {
             let mut text = String::new();
-            let mut input = std::io::stdin();
-            let n = if whole { input.read_to_string(&mut text) } else { input.read_line(&mut text) };
+            let n = std::io::stdin().read_line(&mut text);
             Some(text).filter(|_| n.is_ok_and(|n| n > 0)).ok_or(false)
         }
     };
@@ -84,12 +77,12 @@ fn read_hidden(question: &str, whole: bool) -> Option<String> {
 
 /// `Err(true)`: Ctrl-C. `Err(false)`: Ctrl-D, or the terminal is gone.
 #[cfg(unix)]
-fn read_raw(whole: bool) -> Result<String, bool> {
+fn read_raw() -> Result<String, bool> {
     use std::os::fd::AsFd;
     // The descriptor itself, not `Stdin`, whose buffer would keep what is meant to be dropped here
     let mut tty = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned().map_err(|_| false)?);
     let (mut got, mut buf) = (Vec::<u8>::new(), [0u8; 4096]);
-    let (mut ended, mut quiet) = (false, 0);
+    let mut ended = false;
     loop {
         let asked = std::time::Instant::now();
         let n = match tty.read(&mut buf) {
@@ -102,13 +95,11 @@ fn read_raw(whole: bool) -> Result<String, bool> {
             if asked.elapsed() < TICK / 4 {
                 return Err(false);
             }
-            quiet += 1;
-            if ended || (whole && !got.is_empty() && quiet >= QUIET_TICKS) {
+            if ended {
                 return Ok(String::from_utf8_lossy(&got).into_owned());
             }
             continue;
         }
-        quiet = 0;
         for &b in &buf[..n] {
             match b {
                 CTRL_C => return Err(true),
@@ -117,9 +108,7 @@ fn read_raw(whole: bool) -> Result<String, bool> {
                 0x7f | 0x08 => {
                     got.pop();
                 }
-                b'\r' | b'\n' if !whole => ended = true,
-                // An Enter left over from the last paste, or before this one
-                b'\r' | b'\n' if got.is_empty() => {}
+                b'\r' | b'\n' => ended = true,
                 _ => got.push(b),
             }
         }
@@ -127,23 +116,13 @@ fn read_raw(whole: bool) -> Result<String, bool> {
 }
 
 #[cfg(not(unix))]
-fn read_raw(_whole: bool) -> Result<String, bool> {
+fn read_raw() -> Result<String, bool> {
     Err(false)
 }
 
 /// Without the marks some terminals put around a paste, and without the space around it.
 fn clean(text: &str) -> String {
     text.replace("\u{1b}[200~", "").replace("\u{1b}[201~", "").trim().to_string()
-}
-
-/// One line, not shown.
-pub fn hidden_line(question: &str) -> Option<String> {
-    read_hidden(question, false)
-}
-
-/// A paste of any number of lines, not shown.
-pub fn hidden_paste(question: &str) -> Option<String> {
-    read_hidden(question, true)
 }
 
 /// Drops what was typed before now, so that it doesn't answer a question nobody has read yet.
@@ -162,43 +141,12 @@ pub fn forget_typed() {
     }
 }
 
-/// A question with `y` / `n`. An empty answer is `default`; no terminal is `false`.
-pub fn yes(question: &str, default: bool) -> bool {
-    if !std::io::stdin().is_terminal() {
-        return false;
-    }
-    let hint = if default { "[Y/n]" } else { "[y/N]" };
-    // A closed terminal answers "" for ever: the default ends it
-    loop {
-        match yes_or_no(&super::prompt(&format!("{question} {hint} ")), default) {
-            Some(answer) => return answer,
-            None => println!("{}", crate::t!("Please type y or n.", "y か n で答えてください。")),
-        }
-    }
-}
-
-/// `None`: neither, so ask again rather than guess.
-fn yes_or_no(answer: &str, default: bool) -> Option<bool> {
-    match answer.to_lowercase().as_str() {
-        "" => Some(default),
-        "y" | "yes" | "はい" => Some(true),
-        "n" | "no" | "いいえ" => Some(false),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn an_answer_that_is_neither_is_asked_again() {
-        assert_eq!([yes_or_no("", false), yes_or_no("Yes", false), yes_or_no("n", true)], [Some(false), Some(true), Some(false)]);
-        assert_eq!(yes_or_no("sure", false), None);
-    }
-
-    #[test]
     fn the_marks_around_a_paste_are_not_part_of_it() {
-        assert_eq!(clean("\u{1b}[200~curl 'x' \\\n -H 'y'\u{1b}[201~\r\n"), "curl 'x' \\\n -H 'y'");
+        assert_eq!(clean("\u{1b}[200~xoxb-1\u{1b}[201~\r\n"), "xoxb-1");
     }
 }

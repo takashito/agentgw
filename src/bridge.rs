@@ -601,12 +601,12 @@ pub struct LinkStatus {
 }
 
 /// The Owner's To-dos, following the settings as they are at the time (`agentgw todos` changes them while
-/// this runs). Starts the daily look at the sign-in.
+/// this runs). Starts the daily look at whether it still works.
 fn owner_todos_from_settings(deps: &Deps) -> crate::bridge::owner_todos::OwnerTodosRef {
-    use crate::bridge::owner_todos::{CurlWeb, OwnerTodos, SETTING, setting};
+    use crate::bridge::owner_todos::{OwnerTodos, SETTING, Saved, setting};
     let now = setting(&deps.dir, SETTING).unwrap_or_else(|| "off".into());
     LogCtx::default().info("bridge", &format!("owner_todo: {SETTING}={now}"));
-    let todos = Arc::new(OwnerTodos::following(deps.dir.clone(), Arc::new(CurlWeb::new(&deps.dir)), deps.slack.clone()));
+    let todos = Arc::new(OwnerTodos::following(deps.dir.clone(), Arc::new(Saved::new(&deps.dir)), deps.slack.clone()));
     let daily = todos.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -1995,7 +1995,7 @@ impl Bridge {
             (true, Some(ask)) => Some(Arc::new(done_check::ViaGateway(ask))),
             _ => Some(Arc::new(done_check::Linear { dir: b.deps.dir.clone() })),
         };
-        // The Owner's To-dos (off until `agentgw todos` turns them on). Only where the Owner's web sign-in is
+        // The Owner's To-dos (off until `agentgw todos` turns them on). Only where the Owner's token is
         // kept: the gateway, or a Bridge on its own — never a machine linked to one
         if !up_is_linked {
             b.owner_todos = Some(owner_todos_from_settings(&b.deps));
@@ -9426,11 +9426,10 @@ mod tests {
     }
 
     /// A Bridge with Owner To-dos on for C1, calling a fake instead of Slack.
-    fn with_owner_todos(b: &mut Bridge) -> Arc<crate::bridge::owner_todos::fake::FakeWeb> {
-        let web = Arc::new(crate::bridge::owner_todos::fake::FakeWeb::default());
+    fn with_owner_todos(b: &mut Bridge) -> Arc<crate::bridge::owner_todos::fake::FakeApi> {
+        let web = Arc::new(crate::bridge::owner_todos::fake::FakeApi::default());
         b.owner_todos = Some(Arc::new(crate::bridge::owner_todos::OwnerTodos::new(
             vec!["C1".into()],
-            String::new(),
             web.clone(),
             b.deps.slack.clone(),
             b.deps.dir.clone(),
@@ -9438,7 +9437,7 @@ mod tests {
         web
     }
 
-    fn todo_calls(web: &crate::bridge::owner_todos::fake::FakeWeb) -> Vec<(crate::bridge::owner_todos::Call, String)> {
+    fn todo_calls(web: &crate::bridge::owner_todos::fake::FakeApi) -> Vec<(crate::bridge::owner_todos::Call, String)> {
         web.calls.lock().unwrap().iter().map(|(c, i)| (*c, i.as_ref().map(|i| i.ts.clone()).unwrap_or_default())).collect()
     }
 
@@ -9496,7 +9495,7 @@ mod tests {
         top.thread_ts = None;
         b.on_disposition(top).await;
         settle().await;
-        let item = Item { channel: "C1".into(), thread_ts: "1782000000.000500".into(), ts: "1782000000.000500".into() };
+        let item = Item::new("C1", "1782000000.000500", "1782000000.000500");
         assert_eq!(b.owner_todos.as_ref().unwrap().open_items(), vec![item]);
         // The Owner writing in the session's thread does not check it off
         b.on_inbound(&in_thread("1782000000.000700", "done that")).await;
@@ -9533,7 +9532,7 @@ mod tests {
         let sid = running_thread(&mut b, &agent).await;
         assert_eq!(todo_said(&mut b, &sid, "C1", Some(ROOT), "1782000000.000500").await, "It is in the Owner's To-do list.");
         // Slack refuses it
-        *web.answer.lock().unwrap() = Some(crate::bridge::owner_todos::WebError::Failed("ratelimited".into()));
+        *web.answer.lock().unwrap() = Some(crate::bridge::owner_todos::TodoError::Failed("ratelimited".into()));
         let said = todo_said(&mut b, &sid, "C1", Some(ROOT), "1782000000.000600").await;
         assert!(said.contains("NOT in the Owner's To-do list") && said.contains("ratelimited"), "{said}");
         // A channel they are not on for, and a Bridge without them

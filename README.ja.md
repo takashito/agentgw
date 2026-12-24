@@ -153,14 +153,14 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-    A["1️⃣ Slack アプリ<br/>を作る"] --> B["2️⃣ インストールして<br/>トークンを2つ貼る"] --> C["3️⃣ セットアップコードを送り<br/>Claude にサインイン"] --> D["4️⃣ ボットに<br/>話しかける"]
+    A["1️⃣ Slack アプリ<br/>を作る"] --> B["2️⃣ インストールして<br/>トークンを貼る"] --> C["3️⃣ セットアップコードを送り<br/>Claude にサインイン"] --> D["4️⃣ ボットに<br/>話しかける"]
 ```
 
 **1️⃣ Slack アプリを作る**
 
-[![Slack アプリを作る](https://img.shields.io/badge/Slack_アプリを作る-4A154B?style=for-the-badge&logo=slack&logoColor=white)](https://api.slack.com/apps?new_app=1&manifest_json=%7B%22%5Fmetadata%22%3A%7B%22major%5Fversion%22%3A1%2C%22minor%5Fversion%22%3A1%7D%2C%22display%5Finformation%22%3A%7B%22background%5Fcolor%22%3A%22%23262626%22%2C%22description%22%3A%22Run%20Claude%20Code%20on%20your%20own%20machines%20and%20drive%20it%20from%20Slack%22%2C%22name%22%3A%22agentgw%22%7D%2C%22features%22%3A%7B%22agent%5Fview%22%3A%7B%22agent%5Fdescription%22%3A%22Run%20Claude%20Code%20on%20your%20own%20machines%20and%20drive%20it%20from%20Slack%22%7D%2C%22app%5Fhome%22%3A%7B%22home%5Ftab%5Fenabled%22%3Atrue%2C%22messages%5Ftab%5Fenabled%22%3Atrue%2C%22messages%5Ftab%5Fread%5Fonly%5Fenabled%22%3Afalse%7D%2C%22bot%5Fuser%22%3A%7B%22always%5Fonline%22%3Atrue%2C%22display%5Fname%22%3A%22agentgw%22%7D%7D%2C%22oauth%5Fconfig%22%3A%7B%22scopes%22%3A%7B%22bot%22%3A%5B%22app%5Fmentions%3Aread%22%2C%22assistant%3Awrite%22%2C%22channels%3Ahistory%22%2C%22channels%3Aread%22%2C%22channels%3Awrite%2Einvites%22%2C%22channels%3Awrite%2Etopic%22%2C%22chat%3Awrite%22%2C%22files%3Aread%22%2C%22files%3Awrite%22%2C%22groups%3Ahistory%22%2C%22groups%3Aread%22%2C%22im%3Ahistory%22%2C%22im%3Aread%22%2C%22im%3Awrite%22%2C%22mpim%3Ahistory%22%2C%22mpim%3Aread%22%2C%22reactions%3Aread%22%2C%22reactions%3Awrite%22%2C%22users%3Aread%22%5D%7D%7D%2C%22settings%22%3A%7B%22event%5Fsubscriptions%22%3A%7B%22bot%5Fevents%22%3A%5B%22agent%5Fsession%5Fstopped%22%2C%22agent%5Fsession%5Ftitle%5Fchanged%22%2C%22app%5Fmention%22%2C%22app%5Fhome%5Fopened%22%2C%22member%5Fjoined%5Fchannel%22%2C%22message%2Echannels%22%2C%22message%2Egroups%22%2C%22message%2Eim%22%2C%22message%2Empim%22%2C%22reaction%5Fadded%22%2C%22reaction%5Fremoved%22%5D%7D%2C%22interactivity%22%3A%7B%22is%5Fenabled%22%3Atrue%7D%2C%22socket%5Fmode%5Fenabled%22%3Atrue%2C%22token%5Frotation%5Fenabled%22%3Afalse%7D%7D)
+[![Slack アプリを作る](https://img.shields.io/badge/Slack_アプリを作る-4A154B?style=for-the-badge&logo=slack&logoColor=white)](https://api.slack.com/apps?new_app=1&manifest_json=%7B%22%5Fmetadata%22%3A%7B%22major%5Fversion%22%3A1%2C%22minor%5Fversion%22%3A1%7D%2C%22display%5Finformation%22%3A%7B%22background%5Fcolor%22%3A%22%23262626%22%2C%22description%22%3A%22Run%20Claude%20Code%20on%20your%20own%20machines%20and%20drive%20it%20from%20Slack%22%2C%22name%22%3A%22agentgw%22%7D%2C%22features%22%3A%7B%22agent%5Fview%22%3A%7B%22agent%5Fdescription%22%3A%22Run%20Claude%20Code%20on%20your%20own%20machines%20and%20drive%20it%20from%20Slack%22%7D%2C%22app%5Fhome%22%3A%7B%22home%5Ftab%5Fenabled%22%3Atrue%2C%22messages%5Ftab%5Fenabled%22%3Atrue%2C%22messages%5Ftab%5Fread%5Fonly%5Fenabled%22%3Afalse%7D%2C%22bot%5Fuser%22%3A%7B%22always%5Fonline%22%3Atrue%2C%22display%5Fname%22%3A%22agentgw%22%7D%7D%2C%22oauth%5Fconfig%22%3A%7B%22scopes%22%3A%7B%22bot%22%3A%5B%22app%5Fmentions%3Aread%22%2C%22assistant%3Awrite%22%2C%22channels%3Ahistory%22%2C%22channels%3Aread%22%2C%22channels%3Awrite%2Einvites%22%2C%22channels%3Awrite%2Etopic%22%2C%22chat%3Awrite%22%2C%22files%3Aread%22%2C%22files%3Awrite%22%2C%22groups%3Ahistory%22%2C%22groups%3Aread%22%2C%22im%3Ahistory%22%2C%22im%3Aread%22%2C%22im%3Awrite%22%2C%22mpim%3Ahistory%22%2C%22mpim%3Aread%22%2C%22reactions%3Aread%22%2C%22reactions%3Awrite%22%2C%22users%3Aread%22%5D%2C%22user%22%3A%5B%22todos%3Aread%22%2C%22todos%3Awrite%22%5D%7D%7D%2C%22settings%22%3A%7B%22event%5Fsubscriptions%22%3A%7B%22bot%5Fevents%22%3A%5B%22agent%5Fsession%5Fstopped%22%2C%22agent%5Fsession%5Ftitle%5Fchanged%22%2C%22app%5Fmention%22%2C%22app%5Fhome%5Fopened%22%2C%22member%5Fjoined%5Fchannel%22%2C%22message%2Echannels%22%2C%22message%2Egroups%22%2C%22message%2Eim%22%2C%22message%2Empim%22%2C%22reaction%5Fadded%22%2C%22reaction%5Fremoved%22%5D%7D%2C%22interactivity%22%3A%7B%22is%5Fenabled%22%3Atrue%7D%2C%22socket%5Fmode%5Fenabled%22%3Atrue%2C%22token%5Frotation%5Fenabled%22%3Afalse%7D%7D)
 
-ワークスペースを選び、**Next** → **Create** と押します。設定は全部入っています。アプリのページは開いたままにしておいてください。2つのトークンがそのページのどこにあるかは、インストーラが案内します。
+ワークスペースを選び、**Next** → **Create** と押します。設定は全部入っています。アプリのページは開いたままにしておいてください。トークンがそのページのどこにあるかは、インストーラが案内します。
 
 **2️⃣ ゲートウェイに入れる** — 常に動いているマシン(自宅サーバー、NAS、小さな VM など)の端末か、ssh でつないだ先で実行します。
 
@@ -168,11 +168,12 @@ flowchart LR
 AGENTGW_LANG=ja bash -c "$(curl -fsSL https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.sh)"
 ```
 
-あとは、画面の案内のとおりに1つずつ進めます(途中で、そのマシンのパスワードを `sudo` のために尋ねられることがあります)。このマシンの役割を尋ねられたら、Enter(ゲートウェイ)を押します。続けて、アプリのページにある2つのトークンを尋ねられます。
+あとは、画面の案内のとおりに1つずつ進めます(途中で、そのマシンのパスワードを `sudo` のために尋ねられることがあります)。このマシンの役割を尋ねられたら、Enter(ゲートウェイ)を押します。続けて、アプリのページにあるトークンを尋ねられます。
 
 | | アプリのページのどこにあるか | 始まり |
 |---|---|---|
 | **ボットのトークン** | **OAuth & Permissions** → **Install to** *ワークスペース名* → **Allow**(許可する)→ *Bot User OAuth Token* をコピー | `xoxb-` |
+| **ユーザーのトークン**(任意) | 同じページ → *User OAuth Token* をコピー(見当たらない時は[前に作ったアプリ](#slack-の-to-do-に入れる)です)。[Slack の To-do](#slack-の-to-do-に入れる) を設定するために必要です。Enter でスキップできます | `xoxp-` |
 | **アプリのトークン** | **Basic Information** → *App-Level Tokens* → **Generate Token and Scopes** → 好きな名前 → **Add Scope** → `connections:write` → **Generate** → コピー | `xapp-` |
 
 トークンは、貼るたびに Slack に確かめます。違っていれば、理由を出してもう一度尋ねます。
@@ -180,8 +181,6 @@ AGENTGW_LANG=ja bash -c "$(curl -fsSL https://raw.githubusercontent.com/takashit
 **3️⃣ Owner になる** — agentgw が動き始めると、インストーラがリンクと**セットアップコード**を出して待ちます。リンク(ボットとの DM)を開いて、コードを送ります。ボットが、**自分の** Claude アカウントにサインインするリンクを返すので、サインインして出てきたコードを同じスレッドに貼ります。以後、作業を始められるのは自分だけです(ゲートウェイの Claude Code がサインイン済みでも、ボットの Owner を決めるために、このサインインを1回だけします)。
 
 **4️⃣ 話しかける** — ボットに DM を送ります。新しいメッセージごとに、別のスレッドと別のセッションになります。プロジェクトで使う時は、チャンネルを作ってボットを追加し、`@agentgw route ~/プロジェクトのフォルダ` でフォルダを決めます。チャンネルでは、頼むたびにボットをメンションします。
-
-**使いたい人だけ:** Owner になると、自分に用がある投稿を [Slack の To-do](#slack-の-to-do-に入れる) にも入れるかを、インストーラが尋ねます。使わない時は Enter を押すだけです。後からいつでも使えます。
 
 <details>
 <summary>詳しく: ゲートウェイの選び方、API キー、ソースからのビルド</summary>
@@ -376,37 +375,45 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 ### Slack の To-do に入れる
 
-質問、判断、できあがった物の確認など、Claude が自分に何かを頼んだ投稿を、自分の Slack の To-do にも入れられます。そのスレッドに書き込むか、スレッドを終える(`done` か `exit`)と、To-do も自動で完了になります。任意の設定で、最初はオフです。インストールの最後に、使うかどうかを1回だけ尋ねます。
+質問、判断、できあがった物の確認など、Claude が自分に何かを頼んだ投稿を、自分の Slack の To-do にも入れられます。オプション機能です。
 
-> [!WARNING]
-> Slack には、個人の To-do を扱う公開の API がありません。agentgw は、ゲートウェイに保存した**自分の Slack のサインイン情報**を使い、ブラウザの Slack と同じ通信をします。Slack が認めている使い方ではなく、いつ使えなくなってもおかしくありません。このサインイン情報があれば、Slack で自分にできることは何でもできます。ゲートウェイの Claude は同じユーザーで動くので、このファイルを読むこともできます。自分だけが管理するゲートウェイで、ワークスペースの決まりに反しない時だけ使ってください。
+仕組み:
 
-ゲートウェイで実行します。
+1. 自分の対応が要る投稿に、Claude が印を付けます。
+2. ゲートウェイが、Slack アプリのユーザーのトークンを使って、その投稿を自分の To-do に入れます。
+3. そのスレッドに自分が書き込むか、スレッドを終える(`done` か `exit`)と、ゲートウェイが To-do を完了にします。
+
+対象は、ゲートウェイ自身が担当するチャンネルと DM です。ほかのマシンに任せたチャンネルは入りません。
+
+**ユーザーのトークンが要る理由:** Slack の To-do は1人ずつの物で、ボットからは自分の To-do に届きません。ユーザーのトークンがあると、アプリが自分の代わりに動けます。ただし、できるのは許可した2つ、To-do を見ること(`todos:read`)と、足す・変えること(`todos:write`)だけです。次のことを知っておいてください。
+
+- agentgw がするのは、To-do を入れることと、自分で入れた物を完了にすることです。入れた物を探すために、一覧を読むことがあります。ほかの To-do は変えません。To-do を消す方法は、Slack がアプリに用意していません。
+- トークンは、ゲートウェイの `.env` に保存します。そこで動く Claude は、そのマシンの同じユーザーとして動くので、このファイルを読み、自分の To-do を見たり変えたりすることもできます。
+- アプリを入れる時の Slack の許可の画面には、To-do を使わない人にも、この2つの権限が出ます。トークンをゲートウェイに貼らなければ、agentgw は何もしません。
+- `agentgw todos off` は、ゲートウェイからトークンを消します。Slack 側では取り消しません。
+- ワークスペースによっては、アプリから To-do を使えません。その時は、設定の途中でそう出ます。
+
+**設定:** インストーラが尋ねた時に、トークンを貼ります。後から設定する時は、ゲートウェイで実行します。
 
 ```bash
-agentgw todos       # 使い始める、動いているかを見る、サインインし直す
+agentgw todos       # 設定する、動いているかを見る(使えなくなっていれば、新しいトークンを入れる)
 agentgw todos only general my-project   # このチャンネルだけに絞る(`agentgw todos all` ですべてに戻す)
-agentgw todos off   # やめて、保存したサインイン情報を消す(もう入っている To-do は残る)
+agentgw todos off   # やめて、保存したトークンを消す(もう入っている To-do は残る)
 ```
 
-`agentgw todos` は、入る物と危険を先に説明してから、使うかどうかを尋ねます。使う場合は、自分の Slack のサインインが要ります。
-
-- **ゲートウェイに画面があり**、Chrome・Edge・Brave・Chromium のどれかがある時: 専用のブラウザのウィンドウが開きます。いつもどおり Slack にサインインすると、自動で閉じます。
-- **ゲートウェイを ssh で使っている時:** 自分のパソコンのブラウザからサインイン情報をコピーします。手順は画面に出ます(ブラウザで Slack を開く → 開発者ツールを開く → 通信の1行を右クリック → **cURL としてコピー** → 貼る)。
-
-サインインが有効か、自分の物かをその場で確かめ、試しの To-do を1つ入れて、使えることを見せます。再起動は要りません。サインイン情報は、Slack やチャットには絶対に貼らないでください。
+貼ったその場で、自分のトークンか、To-do に届くかを確かめます。再起動は要りません。
 
 <details>
-<summary>詳しく: 入る物、上限、サインインが切れた時</summary>
+<summary>詳しく: 入る物、上限、前に作ったアプリ</summary>
 
 - **入る物:** Claude が「Owner の対応が要る」と判断した投稿(Claude が自分で印を付けます)、ボタン付きの質問、コネクタへのサインインのリンクです。途中経過と、ツールの許可の確認は入りません。
 - **対象のチャンネル:** ゲートウェイ自身が担当する、すべてのチャンネルと DM です。ほかのマシンに任せたチャンネルは入りません。絞る時は `agentgw todos only <チャンネル名>` を実行します(DM も入らなくなります)。設定は、ゲートウェイの `.env` の `AGENTGW_OWNER_TODOS` に、`all` かチャンネルの ID で入ります。
 - **1つのスレッドに1つ:** 同じスレッドで新しい To-do が入ると、前の物は完了になります。
 - **ほかの Claude の依頼で始まったスレッド** からは入りません。依頼元のスレッドから入るので、同じ用件が2つ並びません。
 - **上限:** 1時間に60件です。入らなかった時は、理由を Claude に伝えます。
-- **サインインが切れた時:** Slack で1回知らせます。もう一度 `agentgw todos` を実行してください。`AGENTGW_OWNER_TODOS_SIGNIN_URL` に、手順のページなど好きな URL を書いておくと、その知らせに載ります。
-- **サインイン情報のある所:** `~/.local/state/agentgw/owner-web-login.json` です(自分だけが読めます)。専用のブラウザのデータは、閉じた時に消します。コピー元のブラウザで Slack からサインアウトすると、Slack の側でもそのサインインが終わります。
-- **agentgw がこのサインインですること:** To-do の追加、自分で入れた To-do の完了と削除、サインインが有効かの確認だけです。このサインインを使うツールを Claude には渡しません。
+- **この機能より前に作ったアプリ** には、2つの権限がありません。`agentgw todos` を実行すると、足す場所が出ます(アプリのページの **OAuth & Permissions** → *User Token Scopes* → `todos:read` と `todos:write` → **Reinstall**)。
+- **トークンが使えなくなった時**(アプリを外した時など): Slack で1回知らせます。もう一度 `agentgw todos` を実行してください。
+- **前に Slack の Web のサインイン情報で設定した時:** そのまま動き続けます。`agentgw todos` を実行してユーザーのトークンを貼ると切り替わり、保存してあったサインイン情報は消えます。
 
 </details>
 
@@ -629,7 +636,6 @@ agentgw --version
 | ├ `.env` | 設定とトークン(パーミッション 600) |
 | ├ `access.json` | Owner、通知先、チャンネルの担当、作業ディレクトリ、待機エージェントの設定 |
 | ├ `threads.json` | Slack のスレッドとセッションの対応表 |
-| ├ `owner-web-login.json` | 自分の Slack のサインイン情報([To-do](#slack-の-to-do-に入れる) を使う時だけ) |
 | ├ `plugin-debug.log` | メインのログ(`.1` にローテーション) |
 | ├ `logs/` | スレッドごと・セッションごとのログと `service.out.log` / `service.err.log` |
 | └ `inbox/` | ダウンロードした Slack の添付ファイル |
@@ -648,7 +654,7 @@ Windows では、バイナリは `%USERPROFILE%\.local\bin\agentgw.exe`、状態
 - 👤 **作業を始められるのは、Owner と、`allow-bot` で許可したボットだけ。** コマンドを使えるのは Owner だけです。ほかの人の発言は、文脈としてエージェントに渡るだけです。
 - 🔑 **自分の認証情報で動く。** エージェントは自分の Claude サブスクリプションか API キーを使います。agentgw はモデルの認証情報を扱いません。
 - 🧑‍💻 **エージェントは入れたユーザーの権限で動き**、そのユーザーにできることは全部できます。`root` ではなく専用のユーザーで入れてください。
-- 🔒 **トークンは手元だけ。** `.env`(パーミッション 600)に置きます。マシンには app トークンを渡さず、bot トークンもメモリ上だけです。[To-do](#slack-の-to-do-に入れる) 用のサインイン情報は、使う時だけ、ゲートウェイの別のファイルに置きます。
+- 🔒 **トークンは手元だけ。** `.env`(パーミッション 600)に置きます。マシンには app トークンとユーザーのトークンを渡さず、bot トークンもメモリ上だけです。
 - 🗝️ **接続用の秘密はパスワードと同じ。** 知っている人はマシンとして参加できます。`add-machine` は ssh の標準入力で渡します。
 - ✋ **ツールの実行を先に確かめられる。** `manual` モードでは、今回だけ・このスレッド・このチャンネルで許可、または拒否を選べます。
 - 🚪 **マシンはポートを開けない。** ゲートウェイが待ち受けるのは `127.0.0.1:8787` と、マシンに必要なアドレスだけです(`0.0.0.0` は使いません)。TLS が無いので、LAN・Tailscale・ssh トンネルの内側で使ってください。

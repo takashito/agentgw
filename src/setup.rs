@@ -4,7 +4,6 @@
 
 pub mod add_machine;
 pub mod slack;
-pub mod slack_browser;
 pub mod ssh;
 pub mod terminal;
 pub mod todos;
@@ -178,9 +177,9 @@ fn ensure_config(state_dir: &StateDir) -> Result<(), String> {
     {
         let (name, team) = (&who.name, &who.team);
         println!("{}", crate::t!(
-            "\nGoing on from last time: the bot token of @{name} in {team} is saved. Only the app token is left.\n  \
+            "\nGoing on from last time: the bot token of @{name} in {team} is saved. The next token comes now.\n  \
              (The app's page: https://api.slack.com/apps)",
-            "\n前回の続きです。{team} の @{name} のボットのトークンは保存してあります。残りはアプリのトークンだけです。\n  \
+            "\n前回の続きです。{team} の @{name} のボットのトークンは保存してあります。次のトークンに進みます。\n  \
              (アプリのページ: https://api.slack.com/apps)"
         ));
         return ask_parent(state_dir, Some((bot.clone(), who)));
@@ -239,7 +238,7 @@ fn ask_child(state_dir: &StateDir) -> Result<(), String> {
     Ok(())
 }
 
-/// Set up as the gateway: the Slack app and its two tokens, each checked with Slack as it is pasted.
+/// Set up as the gateway: the Slack app and its tokens, each checked with Slack as it is pasted.
 fn ask_parent(state_dir: &StateDir, saved: Option<(String, slack::Bot)>) -> Result<(), String> {
     let env_file = state_dir.join(".env");
     let (bot, who) = match saved {
@@ -251,13 +250,14 @@ fn ask_parent(state_dir: &StateDir, saved: Option<(String, slack::Bot)>) -> Resu
             got
         }
     };
+    todos::ask_in_setup(state_dir, &who)?;
     println!(
         "{}",
         crate::t!(
-            "\nStep 3 of 3: The app token\n  \
+            "\nStep 4 of 5: The app token\n  \
              In the menu on the left: Basic Information → scroll to \"App-Level Tokens\" → Generate Token and Scopes.\n  \
              Type any name → Add Scope → connections:write → Generate. Copy the token. It starts with xapp-",
-            "\n手順 3/3: アプリのトークン\n  \
+            "\n手順 4/5: アプリのトークン\n  \
              左のメニューで、Basic Information → 下の方の「App-Level Tokens」→ Generate Token and Scopes。\n  \
              好きな名前を入れる → Add Scope → connections:write → Generate。出てきたトークンをコピーします。xapp- で始まります。"
         )
@@ -267,8 +267,8 @@ fn ask_parent(state_dir: &StateDir, saved: Option<(String, slack::Bot)>) -> Resu
     println!(
         "{}",
         crate::t!(
-            "\n✓ Saved the tokens: {} (only you can read it)\n  agentgw starts next. After that, a few last steps in Slack are shown here.",
-            "\n✓ トークンを保存しました: {}(自分だけが読めます)\n  次に agentgw が動き始めます。その後、Slack でする残りの手順をここに出します。",
+            "\n✓ Saved the tokens: {} (only you can read it)\n  agentgw starts next. After that, step 5 is shown here.",
+            "\n✓ トークンを保存しました: {}(自分だけが読めます)\n  次に agentgw が動き始めます。その後、手順 5 をここに出します。",
             env_file.display()
         )
     );
@@ -285,13 +285,13 @@ fn ask_bot() -> Result<(String, slack::Bot), String> {
     println!(
         "{}",
         crate::t!(
-            "\nStep 1 of 3: Create the Slack app\n  \
+            "\nStep 1 of 5: Create the Slack app\n  \
              Created it already? Open it at https://api.slack.com/apps and go on with step 2.\n\n  \
              If not, open this link in a browser where you are signed in to Slack (any computer will do):\n\n{url}\n\n  \
              The link is long. The same link is behind \"Create the Slack app\" on this page:\n  \
              https://github.com/takashito/agentgw#quick-start\n\n  \
              On that page: choose your workspace → Next → Create. Every setting is already filled in.",
-            "\n手順 1/3: Slack アプリを作る\n  \
+            "\n手順 1/5: Slack アプリを作る\n  \
              もう作ってある時は、https://api.slack.com/apps でそのアプリを開いて、手順 2 に進んでください。\n\n  \
              まだの時は、Slack にサインインしているブラウザで、次のリンクを開いてください(どのパソコンでも構いません):\n\n{url}\n\n  \
              長いリンクなので、開きにくい時は、このページの「Slack アプリを作る」を押しても同じです:\n  \
@@ -303,10 +303,10 @@ fn ask_bot() -> Result<(String, slack::Bot), String> {
     println!(
         "{}",
         crate::t!(
-            "\nStep 2 of 3: The bot token\n  \
+            "\nStep 2 of 5: The bot token\n  \
              On the app's page, in the menu on the left: OAuth & Permissions → Install to <your workspace> → Allow.\n  \
              Then copy \"Bot User OAuth Token\". It starts with xoxb-",
-            "\n手順 2/3: ボットのトークン\n  \
+            "\n手順 2/5: ボットのトークン\n  \
              アプリのページの左のメニューで、OAuth & Permissions → Install to <ワークスペース名> → 許可する(Allow)。\n  \
              出てきた「Bot User OAuth Token」をコピーします。xoxb- で始まります。"
         )
@@ -373,9 +373,9 @@ fn ask_token(ask: Ask) -> Result<(String, slack::Bot), String> {
                     let missing = bot.missing.join(", ");
                     println!("{}", crate::t!(
                         "  ! The app lacks these permissions, so some features won't work: {missing}\n    \
-                         Add them under OAuth & Permissions → Bot Token Scopes, then press Reinstall. The token stays the same.",
+                         Add them under OAuth & Permissions → Bot Token Scopes, then press Reinstall.",
                         "  ! アプリに次の権限が無いので、一部の機能が動きません: {missing}\n    \
-                         OAuth & Permissions → Bot Token Scopes で足して、Reinstall を押してください。トークンは変わりません。"
+                         OAuth & Permissions → Bot Token Scopes で足して、Reinstall を押してください。"
                     ));
                 }
                 return Ok((token, bot));
@@ -394,8 +394,12 @@ fn right_kind(ask: &Ask, token: &str) -> Result<(), String> {
     match ask {
         Ask::Bot if token.starts_with("xoxb-") => Ok(()),
         Ask::Bot if token.starts_with("xapp-") => Err(crate::t!(
-            "That is the app token (xapp-); it comes in the next step. This one starts with xoxb-",
-            "それはアプリのトークン(xapp-)で、次の手順で使います。ここで要るのは xoxb- で始まる方です。"
+            "That is the app token (xapp-); it comes in a later step. This one starts with xoxb-",
+            "それはアプリのトークン(xapp-)で、後の手順で使います。ここで要るのは xoxb- で始まる方です。"
+        )),
+        Ask::Bot if token.starts_with("xoxp-") => Err(crate::t!(
+            "That is the user token (xoxp-); it comes in the next step. This one is \"Bot User OAuth Token\" and starts with xoxb-",
+            "それはユーザーのトークン(xoxp-)で、次の手順で使います。ここで要るのは「Bot User OAuth Token」で、xoxb- で始まります。"
         )),
         Ask::Bot => Err(crate::t!(
             "That is not a bot token. It starts with xoxb- and is under OAuth & Permissions, after you install the app.",
@@ -420,7 +424,7 @@ fn right_kind(ask: &Ask, token: &str) -> Result<(), String> {
 }
 
 /// What the installer ends with, on a gateway: how to finish in Slack. When a person is at the terminal
-/// it waits for them to finish there, says so, and offers the optional part ([`todos`]).
+/// it waits for them to finish there, says so, and that the user token is theirs ([`todos`]).
 pub async fn next_steps(state_dir: &StateDir) -> i32 {
     use std::io::IsTerminal;
     let owner = || crate::bridge::state::Access::load(state_dir).owner;
@@ -461,13 +465,13 @@ pub async fn next_steps(state_dir: &StateDir) -> i32 {
     println!(
         "{}",
         crate::t!(
-            "\nNow finish in Slack:\n  \
+            "\nStep 5 of 5: Become the bot's owner, in Slack\n  \
              1. {dm}\n  \
              2. Send it this setup code:  {code}\n  \
              3. The bot answers with a link. Open it, sign in to Claude, and paste the code it shows\n     \
                 into the same thread. (Also when Claude Code is signed in already: it ties the bot to you.)\n\n  \
              Whoever does this becomes the bot's owner, so don't show the setup code to others.",
-            "\nあとは Slack で:\n  \
+            "\n手順 5/5: Slack で、ボットの Owner になる\n  \
              1. {dm}\n  \
              2. このセットアップコードを送る:  {code}\n  \
              3. ボットがリンクを返します。開いて Claude にサインインし、出てきたコードを同じスレッドに貼る。\n     \
@@ -486,8 +490,8 @@ pub async fn next_steps(state_dir: &StateDir) -> i32 {
     while owner().is_empty() {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
-    println!("{}", crate::t!("\n✓ You are the bot's owner. Setup is complete: the bot in Slack says what to try first.", "\n✓ Owner になりました。設定は完了です。まず何を試すかは、Slack でボットが案内しています。"));
-    todos::offer_after_setup(state_dir).await;
+    println!("{}", crate::t!("\n✓ You are the bot's owner. The bot in Slack says what to try first.", "\n✓ Owner になりました。まず何を試すかは、Slack でボットが案内しています。"));
+    todos::owner_is_known(state_dir);
     let add = crate::cli::command("add-machine user@host");
     println!("{}", crate::t!("\nDone. Later, to add another machine, run here: {add}", "\n終わりました。あとでほかのマシンを足す時は、ここで: {add}"));
     0
@@ -988,7 +992,7 @@ mod tests {
     fn the_wrong_token_is_told_what_it_is() {
         let app = || Ask::App("A0EXAMPLE1".into());
         assert_eq!(right_kind(&Ask::Bot, "xoxb-1-2"), Ok(()));
-        assert!(right_kind(&Ask::Bot, "xapp-1-A0EXAMPLE1-1-x").unwrap_err().contains("next step"));
+        assert!(right_kind(&Ask::Bot, "xapp-1-A0EXAMPLE1-1-x").unwrap_err().contains("later step"));
         assert!(right_kind(&Ask::Bot, "hello").unwrap_err().contains("not a bot token"));
         assert_eq!(right_kind(&app(), "xapp-1-A0EXAMPLE1-1-x"), Ok(()));
         assert!(right_kind(&app(), "xoxb-1-2").unwrap_err().contains("bot token again"));

@@ -14,7 +14,8 @@ in [README.md](README.md#release-notes).
 - To get the Home tab in a Slack app you already have, turn on **App Home → Home Tab** in the app's settings.
 - A repeating scheduled task can run a small program of yours first, and start Claude only when the program finds something new. When there is nothing new, no tokens are used and nothing is posted. The Owner allows the program once with a button before it runs.
 - If a post meant for the Owner's Slack To-do list does not go in, Claude is told why.
-- `agentgw todos` on the gateway sets up the Slack To-do list: it explains what goes in and the risks, asks, helps you sign in, checks the sign-in and shows it working with a trial To-do. You no longer collect values by hand, edit files or restart. `agentgw todos only <channels>` limits it to some channels. `agentgw todos off` stops it and deletes the saved sign-in. The installer offers it at its end; press Enter to skip it.
+- The installer can set up your Slack To-do list with a user token of your Slack app. The step is optional; press Enter to skip it. Later, `agentgw todos` on the gateway does the same, with no files to edit and no restart. `agentgw todos only <channels>` limits it to some channels, and `agentgw todos off` stops it and deletes the saved token.
+- To use the To-do list with a Slack app you already have, run `agentgw todos` on the gateway: it shows the two permissions to add, `todos:read` and `todos:write`.
 - `agentgw next-steps` shows how to finish the setup in Slack: a link to the bot and the setup code.
 
 ### Changed
@@ -24,6 +25,7 @@ in [README.md](README.md#release-notes).
 - Up to 60 posts an hour can go into the Owner's To-do list. Before, it was 20.
 - The installer now says where to find each Slack token, checks each one with Slack as you paste it, and asks again when one is wrong. It offers to install Claude Code when it is missing, and ends by taking you to the bot in Slack.
 - When you become the bot's owner, its message in Slack now says what to try first.
+- The To-do list now uses Slack's official API instead of your Slack web sign-in. If you set it up with the sign-in, it goes on working until you run `agentgw todos` and paste a user token.
 
 ### Fixed
 - The installer's questions now appear before you answer them. Before, they showed up only afterwards.

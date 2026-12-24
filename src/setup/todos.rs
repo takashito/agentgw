@@ -1,18 +1,17 @@
 //! `agentgw todos`: the Owner's Slack To-do list, from first hearing of it to turning it off.
 //!
-//! The installer offers it once there is an Owner; the same command later shows its state, signs in again
-//! and turns it off. What it is and what it risks is said **before** anything is asked for. The sign-in is
-//! read from a browser window opened here ([`super::slack_browser`]), or out of one copied request pasted
-//! into the terminal — never through Slack. It is checked with Slack at once, and a trial To-do shows that
-//! it works. `crate::bridge::owner_todos` uses what this saves, without a restart.
+//! What it needs is the Owner's user token of the Slack app. The installer asks for it like the other
+//! tokens, and it can be skipped; the same command later shows the state, takes a new token and turns it
+//! off. How it works is in the README. The token is checked with Slack as it is pasted.
+//! `crate::bridge::owner_todos` uses what this saves, without a restart.
 
 use super::slack::{self, Bot, Person, Trouble};
-use super::{slack_browser, terminal};
-use crate::bridge::owner_todos::{ALL, Call, CurlWeb, Item, LOGIN_FILE, Login, OwnerWeb, SETTING, WebError, channels_from, setting};
+use super::terminal;
+use crate::bridge::owner_todos::{ALL, LOGIN_FILE, SCOPES, SETTING, TOKEN, channels_from, setting};
 use crate::state_dir::StateDir;
 
 /// `agentgw todos [off | all | only <channel>…]`. Returns the exit code.
-pub async fn cli(dir: &StateDir, args: &[String]) -> i32 {
+pub fn cli(dir: &StateDir, args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         None | Some("on") => {}
         Some("off") => return turn_off(dir),
@@ -36,35 +35,50 @@ pub async fn cli(dir: &StateDir, args: &[String]) -> i32 {
         }
     };
     let channels = channels_from(setting(dir, SETTING).as_deref());
-    if channels.is_empty() {
-        return offer(dir, &gateway).await;
-    }
-    // On already: what state is it in?
-    let state = match Login::saved(dir) {
-        None => Err(Trouble::Refused("no sign-in saved".into())),
-        Some(login) => Person::check(&login).map(|p| p.name),
+    let token = saved_token(dir);
+    let state = match (channels.is_empty(), token.as_str()) {
+        (true, _) => return set_up(dir, &gateway),
+        // Set up in the earlier way, which goes on until there is a token
+        (false, "") if dir.join(LOGIN_FILE).exists() => {
+            println!("{}", crate::t!(
+                "Slack To-dos are on, with your Slack web sign-in. Slack now has a proper way for this: a user token, which reaches nothing but your To-dos.",
+                "Slack の To-do は、Slack の Web のサインイン情報を使う前の方法で動いています。今は Slack の公式の方法があります。To-do だけを扱える、ユーザーのトークンを使います。"
+            ));
+            return set_up(dir, &gateway);
+        }
+        (false, "") => Err(Trouble::Refused("not_authed".into())),
+        (false, token) => Person::check(token),
     };
-    match state {
-        Ok(name) => {
-            println!("{}", crate::t!("✓ Slack To-dos are on, and the sign-in of @{name} works.", "✓ Slack の To-do は使える状態です(@{name} のサインインが有効)。"));
-            println!("  {}", covers(&channels, &gateway.bot_token));
-            println!("  {}", scope_line(&channels));
-            println!("  {}", turn_off_line());
-            return 0;
-        }
-        Err(Trouble::Unreachable(why)) => {
-            eprintln!("{}", slack::unreachable(&why));
-            return 1;
-        }
-        Err(Trouble::Refused(_)) => {
-            println!("{}", crate::t!("✗ Slack To-dos are on, but the Slack sign-in they use has ended.", "✗ Slack の To-do は使う設定ですが、そのための Slack のサインインが切れています。"));
-            println!("  {}", turn_off_line());
-            if !terminal::yes(&crate::t!("Sign in again now?", "今、サインインし直しますか?"), true) {
+    let why = match state {
+        Err(Trouble::Refused(e)) if e == "not_authed" => crate::t!("No user token is saved.", "ユーザーのトークンが保存されていません。"),
+        Ok(person) => match whose(&person, &gateway.bot, &gateway.owner) {
+            Ok(()) => {
+                let name = &person.name;
+                println!("{}", crate::t!("✓ Slack To-dos are on, and the user token of @{name} works.", "✓ Slack の To-do は使える状態です(@{name} のトークンが有効)。"));
+                println!("  {}", covers(&channels, &gateway.bot_token));
+                println!("  {}", scope_line(&channels));
+                println!("  {}", turn_off_line());
                 return 0;
             }
+            Err(why) => why,
+        },
+        Err(t @ Trouble::Unreachable(_)) => {
+            eprintln!("{}", slack::user_advice(&t, ""));
+            return 1;
         }
-    }
-    sign_in(dir, &gateway).await
+        Err(Trouble::Refused(e)) if !matches!(e.as_str(), "missing_scope" | "feature_not_enabled") => crate::t!(
+            "The saved user token doesn't work any more ({e}). Copy it from the app's page again; if that one doesn't work either, press Reinstall there first.",
+            "保存してあるユーザーのトークンが使えなくなっています({e})。アプリのページからコピーし直してください。それも使えない時は、先にそのページで Reinstall を押します。"
+        ),
+        Err(t) => slack::user_advice(&t, &gateway.bot.oauth_page()),
+    };
+    println!("{}", crate::t!("✗ Slack To-dos are on, but nothing goes in now.\n  {why}", "✗ Slack の To-do は使う設定ですが、今は入りません。\n  {why}"));
+    println!("  {}", turn_off_line());
+    set_up(dir, &gateway)
+}
+
+fn saved_token(dir: &StateDir) -> String {
+    dir.load_env().unwrap_or_default().into_iter().find(|(k, _)| k == TOKEN).map(|(_, v)| v).unwrap_or_default()
 }
 
 /// What setting this up needs to know about the gateway it runs on.
@@ -82,8 +96,8 @@ impl Gateway {
         }
         let Some(bot_token) = env.get("SLACK_BOT_TOKEN").filter(|t| !t.is_empty()).cloned() else {
             return Err(crate::t!(
-                "agentgw isn't set up on this machine yet. Install it first; the installer offers Slack To-dos at the end.",
-                "このマシンでは、まだ agentgw の設定が済んでいません。先にインストールしてください(最後に To-do を使うか訊かれます)。"
+                "agentgw isn't set up on this machine yet. Install it first; setting up your Slack To-do list is one of its steps.",
+                "このマシンでは、まだ agentgw の設定が済んでいません。先にインストールしてください(To-do の設定は、その中の手順の1つです)。"
             ));
         };
         let owner = crate::bridge::state::Access::load(dir).owner;
@@ -126,7 +140,7 @@ fn covers(channels: &[String], bot_token: &str) -> String {
 fn scope_line(channels: &[String]) -> String {
     match channels.iter().any(|c| c == ALL) {
         true => crate::t!("To limit them to some channels: {} general my-project", "チャンネルを絞る時: {} general my-project", crate::cli::command("todos only")),
-        false => crate::t!("For every channel and direct message again: {}", "すべてのチャンネルと DM に戻す時: {}", crate::cli::command("todos all")),
+        false => crate::t!("Other channels and direct messages are left out. For all of them again: {}", "ほかのチャンネルと DM は入りません。すべてに戻す時: {}", crate::cli::command("todos all")),
     }
 }
 
@@ -194,11 +208,11 @@ pub fn status_line(dir: &StateDir, env: &std::collections::HashMap<String, Strin
     let n = channels.len();
     Some(match channels.is_empty() {
         false if !channels.iter().any(|c| c == ALL) => crate::t!(
-            "Slack To-dos: on, only for {n} channel(s) (`{command}` shows which, and checks the sign-in)",
-            "Slack の To-do: 使う設定です。対象は {n} 個のチャンネルだけ(どれか、とサインインの確かめは `{command}`)"
+            "Slack To-dos: on, only for {n} channel(s) (which ones, and a check of the token: `{command}`)",
+            "Slack の To-do: 使う設定です。対象は {n} 個のチャンネルだけです(チャンネルの名前を見る・トークンを確かめる: `{command}`)"
         ),
-        true => crate::t!("Slack To-dos: off (optional; `{command}` explains and turns them on)", "Slack の To-do: 使っていません(使いたい時は `{command}`)"),
-        false => crate::t!("Slack To-dos: on (`{command}` checks the sign-in)", "Slack の To-do: 使う設定です(サインインの確かめは `{command}`)"),
+        true => crate::t!("Slack To-dos: off (optional; `{command}` sets them up)", "Slack の To-do: 使っていません(任意。設定する時は `{command}`)"),
+        false => crate::t!("Slack To-dos: on (`{command}` checks the token)", "Slack の To-do: 使う設定です(トークンを確かめる: `{command}`)"),
     })
 }
 
@@ -207,315 +221,200 @@ fn turn_off_line() -> String {
     crate::t!("To turn them off: {off}", "やめる時: {off}")
 }
 
-/// What it does, what it covers, what it risks, and what saying yes takes. Said before the question.
-fn explain() -> String {
-    let only = crate::cli::command("todos only");
-    let how = match slack_browser::find() {
-        Some(_) => crate::t!(
-            "If you say yes, a browser window opens here, and you sign in to Slack in it.",
-            "「はい」なら、ここでブラウザのウィンドウが開くので、そこで Slack にサインインします。"
-        ),
-        None => crate::t!(
-            "If you say yes, you copy your sign-in out of the browser on your own computer, with its developer\n\
-             tools, and paste it here. Each step is shown; it takes a few minutes.",
-            "「はい」なら、自分のパソコンのブラウザの開発者ツールからサインイン情報をコピーして、ここに貼ります。\n\
-             手順は1つずつ出ます。数分かかります。"
-        ),
-    };
-    crate::t!(
-        "\nOptional: your Slack To-do list\n\
-         \n\
-         When Claude needs something from you (an answer, a decision, a look at finished work), that post\n\
-         can also go into your own To-do list in Slack. It is checked off once you reply in the thread\n\
-         or end it.\n\
-         \n\
-         What goes in:  only posts that need you, from every channel and direct message where Claude runs\n\
-         \x20              on this gateway. Not channels handled by another machine. No progress reports,\n\
-         \x20              no permission prompts. (You can limit it to some channels later, without direct\n\
-         \x20              messages: {only} <channels>)\n\
-         \n\
-         Before you say yes:\n\
-         \x20 • Slack offers no official way to do this. agentgw uses your own Slack sign-in, like a browser\n\
-         \x20   does. Slack doesn't support that, and it may stop working at any time.\n\
-         \x20 • That sign-in can do anything you can do in Slack. agentgw only touches To-dos it added itself.\n\
-         \x20 • It is saved in a file on this machine. Claude runs here as the same user, so it could read it.\n\
-         \x20 Say yes only on a machine you alone control, and only if your workspace's rules allow it.\n\
-         \n\
-         {how}\n\
-         You can turn it off at any time; that also deletes the saved sign-in. To-dos already in your list stay,\n\
-         and the sign-in itself works at Slack until you sign out in the browser you signed in with.\n",
-        "\n使いたい人だけ: Slack の To-do\n\
-         \n\
-         Claude があなたに用がある時(質問への答え、決めること、できた物の確認)、その投稿を、\n\
-         Slack のあなた自身の To-do にも入れられます。スレッドに返事を書くか、\n\
-         スレッドを終えると、完了になります。\n\
-         \n\
-         入る物:  あなたに用がある投稿だけ。このゲートウェイで Claude が動く、すべてのチャンネルと DM が対象です。\n\
-         \x20        ほかのマシンに任せたチャンネル、途中経過の報告、ツールの許可の確認は入りません。\n\
-         \x20        (後から、チャンネルを絞れます。その時は DM も外れます: {only} <チャンネル名>)\n\
-         \n\
-         使う前に知っておくこと:\n\
-         \x20 • Slack に、このための公式の方法はありません。ブラウザと同じように、あなた自身の Slack の\n\
-         \x20   サインインを使います。Slack が認めた使い方ではなく、いつ使えなくなってもおかしくありません。\n\
-         \x20 • そのサインインでは、あなたが Slack でできることが何でもできます。agentgw がするのは、\n\
-         \x20   To-do を入れることと、自分で入れた To-do の片付けだけです。\n\
-         \x20 • サインイン情報は、このマシンのファイルに保存します。ここで動く Claude は同じユーザーなので、\n\
-         \x20   読もうと思えば読めます。\n\
-         \x20 自分だけが使うマシンで、会社やワークスペースの決まりに反しない時だけ使ってください。\n\
-         \n\
-         {how}\n\
-         いつでもやめられます。やめると、保存したサインイン情報も消えます。もう入っている To-do は残ります。\n\
-         サインイン自体は、サインインしたブラウザで Slack からサインアウトするまで、Slack の側で有効です。\n"
-    )
-}
-
-/// The offer, for someone who hasn't turned it on. Saying no changes nothing.
-async fn offer(dir: &StateDir, gateway: &Gateway) -> i32 {
-    println!("{}", explain());
-    terminal::forget_typed();
-    if !terminal::yes(&crate::t!("Use your Slack To-do list?", "Slack の To-do を使いますか?"), false) {
-        let on = crate::cli::command("todos");
-        println!("{}", crate::t!("Left off. To turn it on later: {on}", "使わないままにしました。後で使う時: {on}"));
-        return 0;
+/// The installer's step for it, between the two tokens the bot needs. The bot has no Owner yet.
+pub fn ask_in_setup(dir: &StateDir, bot: &Bot) -> Result<(), String> {
+    if !saved_token(dir).is_empty() {
+        return Ok(());
     }
-    sign_in(dir, gateway).await
-}
-
-/// The same offer at the end of the installation, right after `owner` finished in Slack.
-pub async fn offer_after_setup(dir: &StateDir) {
-    if !channels_from(setting(dir, SETTING).as_deref()).is_empty() {
-        return;
-    }
-    match Gateway::here(dir) {
-        Ok(gateway) => {
-            offer(dir, &gateway).await;
-        }
-        Err(why) => eprintln!("{why}"),
-    }
-}
-
-/// Take the sign-in, check it, save it, and show that it works.
-async fn sign_in(dir: &StateDir, gateway: &Gateway) -> i32 {
-    let Some((login, person)) = take(dir, gateway).await else {
-        let again = crate::cli::command("todos");
-        println!("{}", crate::t!("Nothing was changed. To try again: {again}", "何も変えていません。やり直す時: {again}"));
-        return 1;
-    };
-    let (who, team) = (&person.name, &person.team);
-    println!("{}", crate::t!("✓ Signed in as @{who} in {team}", "✓ {team} の @{who} としてサインインできました"));
-    let before = Login::saved(dir);
-    if let Err(e) = login.save(dir) {
-        eprintln!("{}", crate::t!("Couldn't save the sign-in: {e}", "サインイン情報を保存できませんでした: {e}"));
-        return 1;
-    }
-    let item = match trial(dir, gateway).await {
-        Ok(item) => item,
-        Err(why) => {
-            // Not left half on: what was there before stays
-            let _ = match before {
-                Some(b) => b.save(dir),
-                None => std::fs::remove_file(dir.join(LOGIN_FILE)),
-            };
-            eprintln!("{why}");
-            return 1;
-        }
-    };
-    // A list of channels someone wrote by hand is kept
-    if channels_from(setting(dir, SETTING).as_deref()).is_empty()
-        && let Err(e) = write_setting(dir, ALL)
-    {
-        eprintln!("{}", crate::t!("Couldn't write the setting: {e}", "設定を書けませんでした: {e}"));
-        return 1;
-    }
-    println!("{}", crate::t!("✓ Slack To-dos are on. Nothing to restart.", "✓ Slack の To-do が使えるようになりました。再起動は要りません。"));
-    println!("  {}", crate::t!(
-        "If the sign-in ends one day, the bot tells you in Slack. To check it or sign in again: {}",
-        "いつかサインインが切れたら、ボットが Slack で知らせます。状態を見る・サインインし直す時: {}",
-        crate::cli::command("todos")
-    ));
-    println!("  {}", scope_line(&channels_from(setting(dir, SETTING).as_deref())));
-    println!("  {}", turn_off_line());
-    // Last, so that leaving here changes nothing but the trial
+    let later = crate::cli::command("todos");
     println!("{}", crate::t!(
-        "\nA trial To-do is in your Slack To-do list now. Have a look at it.",
-        "\n試しの To-do を1つ、Slack の To-do に入れました。見てみてください。"
+        "\nStep 3 of 5: The user token (optional)\n  \
+         Needed to set up your Slack To-do list. This is an optional feature: you can skip it.\n  \
+         On the same page as the bot token (OAuth & Permissions), copy \"User OAuth Token\". It starts with xoxp-\n  \
+         (Not there? The app was made before this feature. Press Enter; `{later}` shows what to add.)",
+        "\n手順 3/5: ユーザーのトークン(任意)\n  \
+         Slack の To-do を設定するために必要です。オプション機能なので、スキップもできます。\n  \
+         ボットのトークンと同じページ(OAuth & Permissions)の「User OAuth Token」をコピーします。xoxp- で始まります。\n  \
+         (見当たらない時は、この機能より前に作ったアプリです。Enter で進み、後で `{later}` を実行すると、足す物が出ます)"
     ));
-    terminal::forget_typed();
-    super::prompt(&crate::t!("Then press Enter, and agentgw checks it off: ", "見たら Enter を押してください(agentgw が完了にして片付けます): "));
-    match CurlWeb::new(dir).call(Call::Complete, Some(&item)).await {
-        Ok(_) => println!("{}", crate::t!("✓ Checked off.", "✓ 完了にしました。")),
-        Err(_) => println!("{}", crate::t!("Couldn't check it off; please do it in Slack.", "完了にできませんでした。Slack で完了にしてください。")),
+    match ask(bot, "") {
+        Some(token) => save(dir, &token),
+        None => {
+            println!("  {}", skipped());
+            Ok(())
+        }
     }
-    0
 }
 
-/// A sign-in that Slack accepts and that is the Owner's. `None`: they gave up.
-async fn take(dir: &StateDir, gateway: &Gateway) -> Option<(Login, Person)> {
-    let team = &gateway.bot.team;
-    if let Some(browser) = slack_browser::find() {
-        println!("{}", crate::t!(
-            "\nA browser window opens for this, separate from your own browser.\n\
-             Sign in to {team} there, the way you usually do. The window closes by itself.\n\
-             If Slack offers to open its app, choose to use Slack in the browser.",
-            "\nこのための専用のブラウザのウィンドウが開きます(ふだんのブラウザとは別です)。\n\
-             そこで {team} に、いつもどおりサインインしてください。終わると、ウィンドウは自動で閉じます。\n\
-             「Slack アプリを開く」と出たら、「ブラウザで Slack を使う」を選んでください。"
-        ));
-        super::prompt(&crate::t!("Press Enter to open it: ", "Enter を押すと開きます: "));
-        println!("{}", crate::t!("Waiting for you to sign in… (Ctrl-C stops)", "サインインを待っています…(Ctrl-C で中止)"));
-        match slack_browser::sign_in(&browser, dir.path(), &gateway.bot.url, &gateway.bot.team_id).await {
-            Ok(login) => match judge(&login, gateway) {
-                Ok(person) => return Some((login, person)),
-                Err(why) => println!("✗ {why}"),
-            },
-            Err(why) => println!("✗ {why}"),
+/// The same, on its own: for an app that may have been made before it asked for the permissions.
+fn set_up(dir: &StateDir, gateway: &Gateway) -> i32 {
+    let (page, scopes, team) = (gateway.bot.oauth_page(), SCOPES.join(", "), &gateway.bot.team);
+    println!("{}", crate::t!(
+        "\nTo set up your Slack To-do list, agentgw needs your user token of the Slack app.\n  \
+         1. Open the app's page: {page}\n  \
+         2. Look under Scopes → User Token Scopes. If {scopes} are both there, go on with 4.\n  \
+         3. If not: press \"Add an OAuth Scope\" there and add them, then press Reinstall to {team} at the top → Allow.\n  \
+         4. Copy \"User OAuth Token\" on that page. It starts with xoxp-",
+        "\nSlack の To-do を設定するには、Slack アプリのユーザーのトークンが要ります。\n  \
+         1. アプリのページを開く: {page}\n  \
+         2. Scopes → User Token Scopes を見る。{scopes} の両方があれば、4 に進む。\n  \
+         3. 無ければ、そこの「Add an OAuth Scope」で足してから、ページの上の Reinstall to {team} → 許可する(Allow)と押す。\n  \
+         4. そのページの「User OAuth Token」をコピーする。xoxp- で始まります。"
+    ));
+    let Some(token) = ask(&gateway.bot, &gateway.owner) else {
+        match dir.join(LOGIN_FILE).exists() && !channels_from(setting(dir, SETTING).as_deref()).is_empty() {
+            true => println!("  {}", crate::t!("Skipped. Your To-dos go on as before, with the web sign-in.", "スキップしました。To-do は、これまでどおり前の方法で入ります。")),
+            false => println!("  {}", skipped()),
         }
-        if !terminal::yes(&crate::t!("Copy the sign-in from your own browser instead?", "代わりに、ふだんのブラウザからサインインをコピーしますか?"), true) {
-            return None;
+        return 0;
+    };
+    // Kept until here, so that what worked before goes on until this does
+    match save(dir, &token).and_then(|()| forget_sign_in(dir).map_err(|e| e.to_string())) {
+        Ok(()) => {
+            println!("{}", crate::t!(
+                "✓ Your Slack To-do list is set up. From now on, posts that need you go in, and are checked off once you answer.",
+                "✓ Slack の To-do を設定しました。これから、あなたの対応が要る投稿が入り、返事をすると完了になります。"
+            ));
+            println!("  {}", covers(&channels_from(setting(dir, SETTING).as_deref()), &gateway.bot_token));
+            0
+        }
+        Err(e) => {
+            eprintln!("{}", crate::t!("Couldn't save the token: {e}", "トークンを保存できませんでした: {e}"));
+            1
         }
     }
-    println!("{}", paste_steps(team));
-    // What was pasted so far: a slow connection can deliver one paste in two parts
-    let mut so_far = String::new();
+}
+
+fn skipped() -> String {
+    let later = crate::cli::command("todos");
+    crate::t!("Skipped. To set it up later: {later}", "スキップしました。後で設定する時: {later}")
+}
+
+/// Asks for the user token until Slack accepts it and it is the right person's (`owner` empty: not known
+/// yet). `None`: skipped.
+fn ask(bot: &Bot, owner: &str) -> Option<String> {
     loop {
-        let more = terminal::hidden_paste(&crate::t!("Paste here (it is not shown; Ctrl-C stops): ", "ここに貼ってください(画面には出ません。Ctrl-C で中止): "))?;
-        if more.is_empty() {
+        // An extra Enter after the last paste would skip this
+        terminal::forget_typed();
+        let token = terminal::hidden_line(&crate::t!(
+            "  Paste the user token (it is not shown), or press Enter to skip: ",
+            "  ユーザーのトークンを貼ってください(画面には出ません)。スキップする時は Enter だけ: "
+        ))
+        .filter(|t| !t.is_empty())?;
+        if let Err(why) = right_kind(&token) {
+            println!("  ✗ {why}");
             continue;
         }
-        so_far.push_str(&more);
-        so_far.push('\n');
-        match read_paste(&so_far) {
-            Ok(login) => match judge(&login, gateway) {
-                Ok(person) => return Some((login, person)),
-                Err(why) => {
-                    println!("✗ {why}");
-                    so_far.clear();
+        println!("{}", crate::t!("  Checking with Slack…", "  Slack に確かめています…"));
+        match Person::check(&token).map_err(|t| (slack::user_advice(&t, &bot.oauth_page()), t)) {
+            Ok(person) => match whose(&person, bot, owner) {
+                Ok(()) => {
+                    let (name, team) = (&person.name, &person.team);
+                    println!("{}", crate::t!("  ✓ This is the token of @{name} in the workspace {team}. It can use the To-do list.", "  ✓ ワークスペース {team} の @{name} のトークンです。To-do を使えます。"));
+                    return Some(token);
                 }
+                Err(why) => println!("  ✗ {why}"),
             },
-            Err(why) => println!("✗ {why}"),
+            // As for the other tokens: it may be fine, and the bot says in Slack when it isn't
+            Err((why, Trouble::Unreachable(_))) => {
+                println!("  ! {why}\n{}", crate::t!("    Going on without the check.", "    確かめずに続けます。"));
+                return Some(token);
+            }
+            Err((why, Trouble::Refused(_))) => println!("  ✗ {why}"),
         }
     }
 }
 
-fn paste_steps(team: &str) -> String {
-    crate::t!(
-        "\nCopy your sign-in from the browser on your own computer.\n\
-         Do this in Chrome, Edge or Firefox:\n\
-         \n\
-         \x20 1. Open https://app.slack.com and sign in to {team}. Use Slack in the browser, not in the app.\n\
-         \x20 2. Press F12 (on a Mac: Option + Command + I). A panel opens. Choose \"Network\" at its top.\n\
-         \x20 3. In the panel's \"Filter\" box, type  api/  and then click any channel in Slack. Rows appear.\n\
-         \x20 4. Right-click any one of the rows → \"Copy\" → \"Copy as cURL\".\n\
-         \x20    On Windows there are two, (cmd) and (bash): either one works. On Firefox: \"Copy Value\" first.\n\
-         \x20 5. Come back here and paste. It is long; that is fine. agentgw picks out the two values it needs\n\
-         \x20    and forgets the rest.\n\
-         \n\
-         It is your sign-in: paste it only here, never into Slack or a chat. And stay signed in to Slack in that\n\
-         browser: signing out there ends this sign-in too.\n",
-        "\n自分のパソコンのブラウザから、サインイン情報をコピーします。\n\
-         Chrome・Edge・Firefox のどれかで、次のとおりにしてください。\n\
-         \n\
-         \x20 1. https://app.slack.com を開き、{team} にサインインする(アプリではなく、ブラウザの中で Slack を使います)。\n\
-         \x20 2. F12 を押す(Mac は Option + Command + I)。開いた欄の上の「ネットワーク(Network)」を選ぶ。\n\
-         \x20 3. その欄の「フィルタ(Filter)」に  api/  と入力してから、Slack でどれかチャンネルを押す。行が並びます。\n\
-         \x20 4. どれか1行を右クリック →「コピー(Copy)」→「cURL としてコピー(Copy as cURL)」。\n\
-         \x20    Windows では (cmd) と (bash) の2つが出ます。どちらでも構いません。Firefox は「値をコピー」の中にあります。\n\
-         \x20 5. ここに戻って貼る。長い文ですが、そのままで大丈夫です。agentgw が要る2つの値だけを取り出し、\n\
-         \x20    残りは捨てます。\n\
-         \n\
-         これはあなたのサインイン情報です。貼るのはここだけにして、Slack やチャットには貼らないでください。\n\
-         また、そのブラウザで Slack からサインアウトすると、このサインインも切れます。サインインしたままにしてください。\n"
-    )
-}
-
-/// The sign-in in a copied request, whatever shape the browser copied it in. Otherwise, what is missing.
-pub fn read_paste(text: &str) -> Result<Login, String> {
-    // Windows' (cmd) kind puts ^ in front of what cmd would read as its own, and breaks lines with it
-    let text: String = text.replace("^\r\n", "").replace("^\n", "").replace('^', "");
-    let last = |mark: &str, more: &str| {
-        let from = &text[text.rfind(mark)?..];
-        let end = from.find(|c: char| !(c.is_ascii_alphanumeric() || more.contains(c))).unwrap_or(from.len());
-        // The mark alone (an explanation pasted by mistake: "xoxc-…") is no value
-        (end > mark.len() + 10).then(|| from[..end].to_string())
-    };
-    let token = last("xoxc-", "-");
-    // Copied by hand it may be decoded; Slack takes it encoded
-    let cookie = last("xoxd-", "%+/=-_.").map(|c| match c.contains('%') {
-        true => c,
-        false => c.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D"),
-    });
-    match (token, cookie) {
-        (Some(token), Some(cookie)) => Ok(Login { token, cookie }),
-        (Some(_), None) => Err(crate::t!(
-            "Half of it is here, but not the cookie. Choose \"Copy as cURL\" (not \"Copy as fetch\" or \"Copy URL\"), and paste again.",
-            "半分は入っていますが、Cookie がありません。「fetch としてコピー」や「URL をコピー」ではなく、「cURL としてコピー」を選んで、もう一度貼ってください。"
+fn right_kind(token: &str) -> Result<(), String> {
+    match token {
+        t if t.starts_with("xoxp-") => Ok(()),
+        t if t.starts_with("xoxb-") => Err(crate::t!(
+            "That is the bot token (xoxb-). This one is \"User OAuth Token\", on the same page, and starts with xoxp-",
+            "それはボットのトークン(xoxb-)です。ここで要るのは、同じページの「User OAuth Token」で、xoxp- で始まります。"
         )),
-        (None, Some(_)) => Err(crate::t!(
-            "Half of it is here, but not the token. This row doesn't carry it: right-click another one (conversations.… or client.… are good ones), and paste again.",
-            "半分は入っていますが、トークンがありません。この行には入っていないので、別の行(conversations. や client. で始まる行など)を右クリックして、もう一度貼ってください。"
+        t if t.starts_with("xapp-") => Err(crate::t!(
+            "That is the app token (xapp-). This one is \"User OAuth Token\" under OAuth & Permissions, and starts with xoxp-",
+            "それはアプリのトークン(xapp-)です。ここで要るのは、OAuth & Permissions の「User OAuth Token」で、xoxp- で始まります。"
         )),
-        (None, None) => Err(crate::t!(
-            "There is no Slack sign-in in what you pasted. Right-click a row and choose \"Copy as cURL\" (not \"Copy URL\"). The browser must show app.slack.com, and \"Filter\" must say api/.",
-            "貼られた物の中に、Slack のサインイン情報がありません。行を右クリックして、「URL をコピー」ではなく「cURL としてコピー」を選んでください。ブラウザで app.slack.com を開き、「フィルタ」を api/ にしておきます。"
+        _ => Err(crate::t!(
+            "That is not a user token. It is \"User OAuth Token\" under OAuth & Permissions, and starts with xoxp-",
+            "ユーザーのトークンではありません。OAuth & Permissions の「User OAuth Token」で、xoxp- で始まります。"
         )),
     }
 }
 
-/// Slack accepts it, and it is the Owner's, in the bot's workspace.
-fn judge(login: &Login, gateway: &Gateway) -> Result<Person, String> {
-    let person = Person::check(login).map_err(|t| match t {
-        Trouble::Unreachable(why) => slack::unreachable(&why),
-        Trouble::Refused(e) => crate::t!(
-            "Slack says this sign-in has ended or is incomplete ({e}). Reload Slack in the browser, and copy a new row.",
-            "Slack が、このサインインは切れているか欠けていると答えました({e})。ブラウザで Slack を読み込み直して、新しい行をコピーしてください。"
-        ),
-    })?;
-    whose(&person, &gateway.bot, &gateway.owner).map(|()| person)
+/// Once the bot has an Owner, during the installation: a token of someone else is taken out again.
+pub fn owner_is_known(dir: &StateDir) {
+    let token = saved_token(dir);
+    if token.is_empty() {
+        return;
+    }
+    let (Ok(gateway), Ok(person)) = (Gateway::here(dir), Person::check(&token)) else { return };
+    let whose = whose(&person, &gateway.bot, &gateway.owner);
+    if whose.is_ok() {
+        println!("{}", crate::t!("✓ Your Slack To-do list is set up.", "✓ Slack の To-do も設定できました。"));
+    }
+    if let Err(why) = whose {
+        let again = crate::cli::command("todos");
+        match write_off(dir) {
+            Ok(()) => println!("{}", crate::t!("✗ Slack To-do list: {why}\n  It was not set up. To set it up with your own token: {again}", "✗ Slack の To-do: {why}\n  設定していません。自分のトークンで設定する時: {again}")),
+            Err(e) => eprintln!("{}", crate::t!("Couldn't write the setting: {e}", "設定を書けませんでした: {e}")),
+        }
+    }
 }
 
+/// The token, and every channel where none were named. A list of channels someone chose is kept.
+fn save(dir: &StateDir, token: &str) -> Result<(), String> {
+    let mut keys = vec![(TOKEN, token.to_string())];
+    if channels_from(setting(dir, SETTING).as_deref()).is_empty() {
+        keys.push((SETTING, ALL.to_string()));
+    }
+    write_env(dir, |text| crate::state_dir::set_env_keys(text, &keys)).map_err(|e| e.to_string())
+}
+
+/// `owner` empty: the bot has none yet, so only the workspace is looked at.
 fn whose(person: &Person, bot: &Bot, owner: &str) -> Result<(), String> {
     let (theirs, ours, name) = (&person.team, &bot.team, &person.name);
-    if person.id == owner {
+    if person.id == owner || (owner.is_empty() && (bot.team_id.is_empty() || person.team_id == bot.team_id)) {
         return Ok(());
     }
     if person.team_id != bot.team_id {
         return Err(crate::t!(
-            "This sign-in is for the workspace {theirs}, but the bot is in {ours}. Open {ours} in the browser, and copy from there.",
-            "これはワークスペース {theirs} のサインインですが、ボットがいるのは {ours} です。ブラウザで {ours} を開いて、そこからコピーしてください。"
+            "This token is for the workspace {theirs}, but the bot is in {ours}. Take it from the page of the same app as the bot token.",
+            "これはワークスペース {theirs} のトークンですが、ボットがいるのは {ours} です。ボットのトークンと同じアプリのページから取ってください。"
         ));
     }
     Err(crate::t!(
-        "This is the sign-in of @{name}, who isn't the bot's owner. The To-dos go to the owner's list, so the owner has to sign in.",
-        "これは @{name} のサインインで、ボットの Owner ではありません。To-do は Owner の一覧に入るので、Owner 本人がサインインしてください。"
+        "This is the token of @{name}, who isn't the bot's owner. The To-dos go into the owner's list: sign in to Slack as the owner, open the same page, press Reinstall → Allow, and copy the token shown then.",
+        "これは @{name} のトークンで、ボットの Owner ではありません。To-do は Owner の一覧に入ります。Owner として Slack にサインインして同じページを開き、Reinstall → 許可する(Allow)と押して、出てきたトークンをコピーしてください。"
     ))
 }
 
-/// One To-do, for real: the bot writes to the Owner, and the message goes into their list. The caller
-/// checks it off once they have seen it.
-async fn trial(dir: &StateDir, gateway: &Gateway) -> Result<Item, String> {
-    let words = crate::t!(
-        "✅ This is a trial To-do from `agentgw todos`. Posts that need you will show up in your To-do list like this one. The command checks it off when you press Enter there; if it stays in your list, check it off yourself.",
-        "✅ `agentgw todos` が入れた、試しの To-do です。これからは、あなたに用がある投稿が、このように To-do に入ります。端末で Enter を押すと、完了になります。一覧に残ったままなら、自分で完了にしてください。"
-    );
-    let (channel, ts) = slack::write_to(&gateway.bot_token, &gateway.owner, &words).map_err(|t| slack::bot_advice(&t))?;
-    let item = Item { channel, thread_ts: ts.clone(), ts };
-    let web = CurlWeb::new(dir);
-    web.call(Call::Add, Some(&item)).await.map_err(|e| {
-        slack::take_back(&gateway.bot_token, &item.channel, &item.ts);
-        let (WebError::SignedOut(e) | WebError::Failed(e)) = e;
-        crate::t!(
-            "✗ You are signed in, but Slack didn't take a To-do ({e}). The To-do list may not be available in this workspace, or Slack has changed how it works. Slack To-dos stay as they were.",
-            "✗ サインインはできましたが、To-do を入れられませんでした({e})。このワークスペースで To-do が使えないか、Slack の作りが変わった可能性があります。Slack の To-do の設定は、元のままです。"
-        )
-    })?;
-    Ok(item)
+fn write_env(dir: &StateDir, change: impl Fn(&str) -> String) -> std::io::Result<()> {
+    let path = dir.join(".env");
+    let before = std::fs::read_to_string(&path).unwrap_or_default();
+    crate::state_dir::write_atomic_mode(&path, &change(&before), Some(0o600))
 }
 
 fn write_setting(dir: &StateDir, value: &str) -> std::io::Result<()> {
-    let path = dir.join(".env");
-    let before = std::fs::read_to_string(&path).unwrap_or_default();
-    let after = crate::state_dir::set_env_keys(&before, &[(SETTING, value.to_string())]);
-    crate::state_dir::write_atomic_mode(&path, &after, Some(0o600))
+    write_env(dir, |text| crate::state_dir::set_env_keys(text, &[(SETTING, value.to_string())]))
+}
+
+/// Off, and the token gone from this machine.
+fn write_off(dir: &StateDir) -> std::io::Result<()> {
+    write_env(dir, |text| {
+        let of_token = |l: &&str| l.split_once('=').is_some_and(|(k, _)| k.trim() == TOKEN);
+        let rest: Vec<&str> = text.lines().filter(|l| !of_token(l)).collect();
+        crate::state_dir::set_env_keys(&rest.join("\n"), &[(SETTING, "off".to_string())])
+    })
+}
+
+/// Deletes the sign-in of the earlier way, if there is one.
+fn forget_sign_in(dir: &StateDir) -> std::io::Result<()> {
+    match std::fs::remove_file(dir.join(LOGIN_FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// `agentgw todos off`.
@@ -525,26 +424,20 @@ fn turn_off(dir: &StateDir) -> i32 {
         return 1;
     }
     let was_on = !channels_from(setting(dir, SETTING).as_deref()).is_empty();
-    let had = dir.join(LOGIN_FILE).exists();
+    let had = dir.join(LOGIN_FILE).exists() || !saved_token(dir).is_empty();
     if !was_on && !had {
         println!("{}", crate::t!("Slack To-dos are off; there is nothing to turn off.", "Slack の To-do は、今は使っていません。やめる物はありません。"));
         return 0;
     }
-    let gone = match std::fs::remove_file(dir.join(LOGIN_FILE)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    };
-    if let Err(e) = gone.and_then(|()| write_setting(dir, "off")) {
+    if let Err(e) = forget_sign_in(dir).and_then(|()| write_off(dir)) {
         eprintln!("{}", crate::t!("Couldn't turn them off: {e}", "やめる設定にできませんでした: {e}"));
         return 1;
     }
     let on = crate::cli::command("todos");
     println!("{}", crate::t!(
-        "✓ Slack To-dos are off, and the saved sign-in is deleted from this machine. To-dos already in your list stay there; check them off yourself.\n  \
-         The sign-in itself still works at Slack until you sign out in the browser you copied it from. No need to, unless you want to end it.\n  \
+        "✓ Slack To-dos are off, and the user token is deleted from this machine. To-dos already in your list stay there; check them off yourself.\n  \
          To turn them on again: {on}",
-        "✓ Slack の To-do をやめ、保存していたサインイン情報をこのマシンから消しました。もう入っている To-do は一覧に残るので、自分で完了にしてください。\n  \
-         そのサインイン自体は、コピー元のブラウザで Slack からサインアウトするまで、Slack の側では有効です。終わらせたい時だけ、サインアウトしてください。\n  \
+        "✓ Slack の To-do をやめ、ユーザーのトークンをこのマシンから消しました。もう入っている To-do は一覧に残るので、自分で完了にしてください。\n  \
          また使う時: {on}"
     ));
     0
@@ -554,33 +447,12 @@ fn turn_off(dir: &StateDir) -> i32 {
 mod tests {
     use super::*;
 
-    const TOKEN: &str = "xoxc-111111111111-222222222222-333333333333-0123456789abcdef";
-    const COOKIE: &str = "xoxd-AbCdEf%2BgHiJkL%2FmNoPqR%3D%3D";
-
-    fn ok(text: &str) {
-        let got = read_paste(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-        assert_eq!((got.token.as_str(), got.cookie.as_str()), (TOKEN, COOKIE), "{text}");
-    }
-
     #[test]
-    fn a_copied_request_is_read_in_every_shape_browsers_copy() {
-        // Chrome and Edge, (bash): the form is one long string, the cookies one -b
-        ok(&format!(
-            "curl 'https://acme.slack.com/api/conversations.view?slack_route=T1' \\\n  -H 'accept: */*' \\\n  -b 'b=.1; d={COOKIE}; d-s=17; lc=17' \\\n  --data-raw $'------WebKitFormBoundaryX\\r\\nContent-Disposition: form-data; name=\"token\"\\r\\n\\r\\n{TOKEN}\\r\\n------WebKitFormBoundaryX--\\r\\n'"
-        ));
-        // Chrome and Edge on Windows, (cmd): as their developer tools write it
-        let cmd = format!(
-            "curl --url ^\"https://acme.slack.com/api/client.counts^\" ^\n  -b ^\"b=.1; d={}; lc=17^\" ^\n  -H ^\"User-Agent: Mozilla/5.0 ^(X11^)^\" ^\n  --data-raw ^\"------WebKitX^\n\nContent-Disposition: form-data; name=^\"^\"token^\"^\"^\n\n^\n\n{TOKEN}^\n\n------WebKitX--^\n\n^\"",
-            COOKIE.replace('%', "^%^")
-        );
-        ok(&cmd);
-        // As the clipboard has it on Windows, and as a terminal passes a paste on
-        ok(&cmd.replace('\n', "\r\n"));
-        ok(&cmd.replace('\n', "\r"));
-        // Firefox: cookies in a header
-        ok(&format!("curl 'https://edgeapi.slack.com/cache/T1/users/list' -X POST -H 'Cookie: b=x; d={COOKIE}; x=y' --data-raw '{{\"token\":\"{TOKEN}\"}}'"));
-        // PowerShell's
-        ok(&format!("$session.Cookies.Add((New-Object System.Net.Cookie(\"d\", \"{COOKIE}\", \"/\", \".slack.com\")))\r\n-Body \"token={TOKEN}\""));
+    fn the_wrong_kind_of_token_is_named() {
+        assert_eq!(right_kind("xoxp-1"), Ok(()));
+        assert!(right_kind("xoxb-1").unwrap_err().contains("bot token"));
+        assert!(right_kind("xapp-1").unwrap_err().contains("app token"));
+        assert!(right_kind("hello").unwrap_err().contains("not a user token"));
     }
 
     #[test]
@@ -593,32 +465,15 @@ mod tests {
     }
 
     #[test]
-    fn a_decoded_cookie_is_encoded_again() {
-        let got = read_paste(&format!("{TOKEN}\nxoxd-AbCdEf+gHiJkL/mNoPqR==")).unwrap();
-        assert_eq!(got.cookie, COOKIE);
-    }
-
-    #[test]
-    fn what_is_missing_is_named() {
-        assert!(read_paste(&format!("fetch('https://x', {{ body: '{TOKEN}' }})")).err().unwrap().contains("not the cookie"));
-        assert!(read_paste(&format!("curl 'https://x' -b 'd={COOKIE}'")).err().unwrap().contains("not the token"));
-        assert!(read_paste("ls -la").err().unwrap().contains("no Slack sign-in"));
-        assert!(read_paste("token (xoxc-…) and cookie (xoxd-…)").err().unwrap().contains("no Slack sign-in"));
-    }
-
-    #[test]
-    fn a_new_paste_wins_over_an_older_one() {
-        let old = "xoxc-999999999999-0 xoxd-oldoldoldoldold%3D";
-        ok(&format!("{old}\n{TOKEN} {COOKIE}"));
-    }
-
-    #[test]
-    fn only_the_owners_sign_in_is_taken() {
+    fn only_the_owners_token_is_taken() {
         let bot = Bot { team: "Acme".into(), team_id: "T1".into(), ..Default::default() };
         let p = |id: &str, team: &str| Person { id: id.into(), name: "alice".into(), team: team.into(), team_id: team.into() };
         assert_eq!(whose(&p("U1", "T1"), &bot, "U1"), Ok(()));
         assert!(whose(&p("U2", "T1"), &bot, "U1").unwrap_err().contains("isn't the bot's owner"));
         assert!(whose(&p("U9", "T9"), &bot, "U1").unwrap_err().contains("workspace T9"));
+        // In the installer there is no Owner yet: only the workspace can be wrong
+        assert_eq!(whose(&p("U2", "T1"), &bot, ""), Ok(()));
+        assert!(whose(&p("U2", "T9"), &bot, "").is_err());
     }
 
     fn dir(name: &str) -> StateDir {
@@ -629,18 +484,30 @@ mod tests {
     }
 
     #[test]
-    fn off_deletes_the_sign_in_and_keeps_the_other_settings() {
+    fn off_deletes_the_secrets_and_keeps_the_other_settings() {
         let dir = dir("off");
-        dir.write_atomic(".env", "SLACK_BOT_TOKEN=x\nAGENTGW_OWNER_TODOS=C1,C2\n").unwrap();
-        Login { token: TOKEN.into(), cookie: COOKIE.into() }.save(&dir).unwrap();
+        dir.write_atomic(".env", "SLACK_BOT_TOKEN=x\nSLACK_USER_TOKEN=xoxp-1\nAGENTGW_OWNER_TODOS=C1,C2\n").unwrap();
+        dir.write_atomic(LOGIN_FILE, "{}").unwrap();
+        assert_eq!(turn_off(&dir), 0);
+        assert!(!dir.join(LOGIN_FILE).exists());
+        assert_eq!(std::fs::read_to_string(dir.join(".env")).unwrap(), "SLACK_BOT_TOKEN=x\nAGENTGW_OWNER_TODOS=off\n");
+    }
+
+    #[test]
+    fn a_token_is_saved_with_every_channel_unless_some_were_chosen() {
+        let dir = dir("save");
+        let after = |before: &str| {
+            dir.write_atomic(".env", before).unwrap();
+            save(&dir, "xoxp-1").unwrap();
+            std::fs::read_to_string(dir.join(".env")).unwrap()
+        };
+        assert_eq!(after("SLACK_BOT_TOKEN=x\n"), "SLACK_BOT_TOKEN=x\nSLACK_USER_TOKEN=xoxp-1\nAGENTGW_OWNER_TODOS=all\n");
+        assert_eq!(after("AGENTGW_OWNER_TODOS=C1,C2\n"), "AGENTGW_OWNER_TODOS=C1,C2\nSLACK_USER_TOKEN=xoxp-1\n");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(dir.join(LOGIN_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(dir.join(".env")).unwrap().permissions().mode() & 0o777, 0o600);
         }
-        assert_eq!(turn_off(&dir), 0);
-        assert!(Login::saved(&dir).is_none() && !dir.join(LOGIN_FILE).exists());
-        assert_eq!(std::fs::read_to_string(dir.join(".env")).unwrap(), "SLACK_BOT_TOKEN=x\nAGENTGW_OWNER_TODOS=off\n");
     }
 
     #[test]

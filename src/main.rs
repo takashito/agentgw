@@ -109,7 +109,7 @@ async fn main() {
         // The Owner's Slack To-do list: turn it on, look at it, sign in again, turn it off
         "todos" => {
             let dir = agentgw::state_dir::StateDir::resolve();
-            std::process::exit(agentgw::setup::todos::cli(&dir, &args).await);
+            std::process::exit(agentgw::setup::todos::cli(&dir, &args));
         }
         // What the installer ends with, on a gateway that has no Owner yet
         "next-steps" => {

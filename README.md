@@ -153,14 +153,14 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-    A["1️⃣ Create the<br/>Slack app"] --> B["2️⃣ Install and paste<br/>two tokens"] --> C["3️⃣ Send the setup code<br/>and sign in to Claude"] --> D["4️⃣ Talk to<br/>the bot"]
+    A["1️⃣ Create the<br/>Slack app"] --> B["2️⃣ Install and paste<br/>the tokens"] --> C["3️⃣ Send the setup code<br/>and sign in to Claude"] --> D["4️⃣ Talk to<br/>the bot"]
 ```
 
 **1️⃣ Create the Slack app**
 
-[![Create the Slack app](https://img.shields.io/badge/Create_the_Slack_app-4A154B?style=for-the-badge&logo=slack&logoColor=white)](https://api.slack.com/apps?new_app=1&manifest_json=%7B%22%5Fmetadata%22%3A%7B%22major%5Fversion%22%3A1%2C%22minor%5Fversion%22%3A1%7D%2C%22display%5Finformation%22%3A%7B%22background%5Fcolor%22%3A%22%23262626%22%2C%22description%22%3A%22Run%20Claude%20Code%20on%20your%20own%20machines%20and%20drive%20it%20from%20Slack%22%2C%22name%22%3A%22agentgw%22%7D%2C%22features%22%3A%7B%22agent%5Fview%22%3A%7B%22agent%5Fdescription%22%3A%22Run%20Claude%20Code%20on%20your%20own%20machines%20and%20drive%20it%20from%20Slack%22%7D%2C%22app%5Fhome%22%3A%7B%22home%5Ftab%5Fenabled%22%3Atrue%2C%22messages%5Ftab%5Fenabled%22%3Atrue%2C%22messages%5Ftab%5Fread%5Fonly%5Fenabled%22%3Afalse%7D%2C%22bot%5Fuser%22%3A%7B%22always%5Fonline%22%3Atrue%2C%22display%5Fname%22%3A%22agentgw%22%7D%7D%2C%22oauth%5Fconfig%22%3A%7B%22scopes%22%3A%7B%22bot%22%3A%5B%22app%5Fmentions%3Aread%22%2C%22assistant%3Awrite%22%2C%22channels%3Ahistory%22%2C%22channels%3Aread%22%2C%22channels%3Awrite%2Einvites%22%2C%22channels%3Awrite%2Etopic%22%2C%22chat%3Awrite%22%2C%22files%3Aread%22%2C%22files%3Awrite%22%2C%22groups%3Ahistory%22%2C%22groups%3Aread%22%2C%22im%3Ahistory%22%2C%22im%3Aread%22%2C%22im%3Awrite%22%2C%22mpim%3Ahistory%22%2C%22mpim%3Aread%22%2C%22reactions%3Aread%22%2C%22reactions%3Awrite%22%2C%22users%3Aread%22%5D%7D%7D%2C%22settings%22%3A%7B%22event%5Fsubscriptions%22%3A%7B%22bot%5Fevents%22%3A%5B%22agent%5Fsession%5Fstopped%22%2C%22agent%5Fsession%5Ftitle%5Fchanged%22%2C%22app%5Fmention%22%2C%22app%5Fhome%5Fopened%22%2C%22member%5Fjoined%5Fchannel%22%2C%22message%2Echannels%22%2C%22message%2Egroups%22%2C%22message%2Eim%22%2C%22message%2Empim%22%2C%22reaction%5Fadded%22%2C%22reaction%5Fremoved%22%5D%7D%2C%22interactivity%22%3A%7B%22is%5Fenabled%22%3Atrue%7D%2C%22socket%5Fmode%5Fenabled%22%3Atrue%2C%22token%5Frotation%5Fenabled%22%3Afalse%7D%7D)
+[![Create the Slack app](https://img.shields.io/badge/Create_the_Slack_app-4A154B?style=for-the-badge&logo=slack&logoColor=white)](https://api.slack.com/apps?new_app=1&manifest_json=%7B%22%5Fmetadata%22%3A%7B%22major%5Fversion%22%3A1%2C%22minor%5Fversion%22%3A1%7D%2C%22display%5Finformation%22%3A%7B%22background%5Fcolor%22%3A%22%23262626%22%2C%22description%22%3A%22Run%20Claude%20Code%20on%20your%20own%20machines%20and%20drive%20it%20from%20Slack%22%2C%22name%22%3A%22agentgw%22%7D%2C%22features%22%3A%7B%22agent%5Fview%22%3A%7B%22agent%5Fdescription%22%3A%22Run%20Claude%20Code%20on%20your%20own%20machines%20and%20drive%20it%20from%20Slack%22%7D%2C%22app%5Fhome%22%3A%7B%22home%5Ftab%5Fenabled%22%3Atrue%2C%22messages%5Ftab%5Fenabled%22%3Atrue%2C%22messages%5Ftab%5Fread%5Fonly%5Fenabled%22%3Afalse%7D%2C%22bot%5Fuser%22%3A%7B%22always%5Fonline%22%3Atrue%2C%22display%5Fname%22%3A%22agentgw%22%7D%7D%2C%22oauth%5Fconfig%22%3A%7B%22scopes%22%3A%7B%22bot%22%3A%5B%22app%5Fmentions%3Aread%22%2C%22assistant%3Awrite%22%2C%22channels%3Ahistory%22%2C%22channels%3Aread%22%2C%22channels%3Awrite%2Einvites%22%2C%22channels%3Awrite%2Etopic%22%2C%22chat%3Awrite%22%2C%22files%3Aread%22%2C%22files%3Awrite%22%2C%22groups%3Ahistory%22%2C%22groups%3Aread%22%2C%22im%3Ahistory%22%2C%22im%3Aread%22%2C%22im%3Awrite%22%2C%22mpim%3Ahistory%22%2C%22mpim%3Aread%22%2C%22reactions%3Aread%22%2C%22reactions%3Awrite%22%2C%22users%3Aread%22%5D%2C%22user%22%3A%5B%22todos%3Aread%22%2C%22todos%3Awrite%22%5D%7D%7D%2C%22settings%22%3A%7B%22event%5Fsubscriptions%22%3A%7B%22bot%5Fevents%22%3A%5B%22agent%5Fsession%5Fstopped%22%2C%22agent%5Fsession%5Ftitle%5Fchanged%22%2C%22app%5Fmention%22%2C%22app%5Fhome%5Fopened%22%2C%22member%5Fjoined%5Fchannel%22%2C%22message%2Echannels%22%2C%22message%2Egroups%22%2C%22message%2Eim%22%2C%22message%2Empim%22%2C%22reaction%5Fadded%22%2C%22reaction%5Fremoved%22%5D%7D%2C%22interactivity%22%3A%7B%22is%5Fenabled%22%3Atrue%7D%2C%22socket%5Fmode%5Fenabled%22%3Atrue%2C%22token%5Frotation%5Fenabled%22%3Afalse%7D%7D)
 
-Choose your workspace, then **Next** → **Create**. Every setting is already filled in. Keep the app's page open: the installer tells you where on it the two tokens are.
+Choose your workspace, then **Next** → **Create**. Every setting is already filled in. Keep the app's page open: the installer tells you where on it the tokens are.
 
 **2️⃣ Install on the gateway** — a machine that stays on (a home server, a NAS, a small VM). In its terminal, or over ssh:
 
@@ -168,11 +168,12 @@ Choose your workspace, then **Next** → **Create**. Every setting is already fi
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.sh)"
 ```
 
-It walks you through everything, one step at a time (it may ask for your password on that machine once, for `sudo`). When it asks what role this machine plays, press Enter (gateway). Then it asks for two tokens from the app's page:
+It walks you through everything, one step at a time (it may ask for your password on that machine once, for `sudo`). When it asks what role this machine plays, press Enter (gateway). Then it asks for the tokens from the app's page:
 
 | | Where on the app's page | Starts with |
 |---|---|---|
 | **Bot token** | **OAuth & Permissions** → **Install to** *your workspace* → **Allow** → copy *Bot User OAuth Token* | `xoxb-` |
+| **User token** (optional) | the same page → copy *User OAuth Token* (not there? [your app was made earlier](#what-needs-you-in-your-slack-to-do-list)). Needed to set up your [Slack To-do list](#what-needs-you-in-your-slack-to-do-list); press Enter to skip it | `xoxp-` |
 | **App token** | **Basic Information** → *App-Level Tokens* → **Generate Token and Scopes** → any name → **Add Scope** → `connections:write` → **Generate** → copy | `xapp-` |
 
 Each token is checked with Slack as you paste it. If one is wrong, the installer says why and asks again.
@@ -180,8 +181,6 @@ Each token is checked with Slack as you paste it. If one is wrong, the installer
 **3️⃣ Become the owner** — with agentgw running, the installer shows a link and a **setup code**, and waits for you. Open the link (a direct message with your bot) and send the code. The bot answers with a link to sign in to **your** Claude account; paste the code you get there into the same thread. From then on, only you can start work. (This sign-in is needed once even if Claude Code on the gateway is signed in: it is what makes the bot yours.)
 
 **4️⃣ Talk to it** — send the bot a direct message. Every new message starts its own thread and its own session. For a project, create a channel, add the bot to it, and set its folder with `@agentgw route ~/path/to/project`; in a channel, start each request by mentioning the bot.
-
-**Optional:** when you are the owner, the installer asks whether posts that need you should also go into [your Slack To-do list](#what-needs-you-in-your-slack-to-do-list). Press Enter to skip it; you can turn it on any time.
 
 <details>
 <summary>Details: choosing the gateway, API keys, building from source</summary>
@@ -376,39 +375,45 @@ The page updates when you open it or press **🔄**, not while it stays open. On
 
 ### What needs you, in your Slack To-do list
 
-When Claude leaves you something to do — a question, a decision, finished work to check — that post can also go into your own Slack To-do list. agentgw checks it off once you write in the thread, or when the thread ends (`done` or `exit`).
+When Claude leaves you something to do — a question, a decision, finished work to check — that post can also go into your own Slack To-do list. This is an optional feature.
 
-This is optional and off by default. The installer offers it once, at its end.
+How it works:
 
-> [!WARNING]
-> Slack has no public API for a person's To-do list. agentgw makes the same calls as Slack in the browser, with **your own Slack web sign-in** saved on the gateway. Slack does not support this, and it may stop working at any time. That sign-in can do anything you can do in Slack, and Claude on the gateway runs as the same user, so it could read the file. Turn this on only on a gateway you alone control, and only if your workspace's rules allow it.
+1. Claude marks a post that needs something from you.
+2. The gateway adds that post to your To-do list, with your user token of the Slack app.
+3. When you write in the thread, or it ends (`done` or `exit`), the gateway checks the To-do off.
 
-On the gateway:
+This covers the channels and direct messages the gateway itself handles, not those routed to another machine.
+
+**Why a user token:** Slack keeps a To-do list per person, and a bot cannot reach yours. The user token lets the app act as you, but only with the two permissions it has: seeing your To-dos (`todos:read`) and adding or changing them (`todos:write`). What to know:
+
+- agentgw adds To-dos and checks off the ones it added. To find one of those again, it may read through your list. It changes nothing else, and Slack has no way for an app to delete a To-do.
+- The token is saved in the gateway's `.env`. Claude there runs as the same user of that machine, so it could read the file, and with it see and change your To-dos.
+- Slack's **Allow** page lists the To-do permissions for everyone who installs the app. Without the token on the gateway, agentgw does nothing with them.
+- `agentgw todos off` deletes the token from the gateway. It does not revoke it at Slack.
+- Some workspaces don't let apps use the To-do list. The setup tells you when that is so.
+
+**Setting it up:** paste the token when the installer asks for it. Later, on the gateway:
 
 ```bash
-agentgw todos       # turn it on, see whether it works, or sign in again
+agentgw todos       # set it up, or see whether it works (and enter a new token if not)
 agentgw todos only general my-project   # limit it to these channels (`agentgw todos all`: every channel again)
-agentgw todos off   # stop, and delete the saved sign-in (To-dos already in your list stay)
+agentgw todos off   # stop, and delete the saved token (To-dos already in your list stay)
 ```
 
-`agentgw todos` first explains what goes in and what the risks are, and asks. If you say yes, it needs your Slack sign-in:
-
-- **The gateway has a screen** and Chrome, Edge, Brave or Chromium: a separate browser window opens. Sign in to Slack there as usual, and it closes by itself.
-- **You use the gateway over ssh:** copy the sign-in from the browser on your own computer. The command lists the steps: open Slack in the browser, open the developer tools, right-click a request, **Copy as cURL**, paste.
-
-agentgw checks at once that the sign-in works and is yours, and puts a trial To-do in your list so you can see it. No restart is needed. Never paste the sign-in into Slack or a chat.
+The token is checked as you paste it: that it is yours, and that it reaches your To-do list. No restart is needed.
 
 <details>
-<summary>Details: what goes in, limits, when the sign-in ends</summary>
+<summary>Details: what goes in, limits, apps made earlier</summary>
 
 - **What goes in:** posts that Claude judges to leave you something to do (it marks them itself), questions with buttons, and links to sign in to a connector. Progress reports and permission prompts do not.
 - **From which channels:** every channel and direct message the gateway itself handles, not those routed to another machine. To limit it: `agentgw todos only <channels>` (direct messages are then left out too). It is kept in the gateway's `.env` as `AGENTGW_OWNER_TODOS`: `all`, or channel IDs.
 - **One per thread:** a newer To-do in a thread checks off the older one.
 - **Threads started by a request from another Claude** add nothing. The thread that sent the request does, so nothing is listed twice.
 - **Limit:** 60 an hour. When a post does not go in, Claude is told why.
-- **When the sign-in ends,** agentgw says so once in Slack; run `agentgw todos` again. `AGENTGW_OWNER_TODOS_SIGNIN_URL` adds a link of your choice to that message, such as a page with your steps.
-- **Where the sign-in is:** `~/.local/state/agentgw/owner-web-login.json`, readable only by you. The browser window's profile is deleted when it closes. Signing out of Slack in the browser you copied from ends the sign-in at Slack too.
-- **What agentgw does with the sign-in:** it only adds To-dos, completes or deletes the ones it added, and checks that the sign-in still works. No tool it gives Claude reaches it.
+- **An app made before this feature** lacks the two permissions. `agentgw todos` shows where to add them: on the app's page, **OAuth & Permissions** → *User Token Scopes* → `todos:read` and `todos:write` → **Reinstall**.
+- **When the token stops working** (the app was removed, for example), agentgw says so once in Slack. Run `agentgw todos` again.
+- **Set up earlier with your Slack web sign-in?** That goes on working until you run `agentgw todos` and paste a user token; the saved sign-in is then deleted.
 
 </details>
 
@@ -631,7 +636,6 @@ agentgw --version
 | ├ `.env` | Settings and tokens (mode 600) |
 | ├ `access.json` | Owner, notice channel, routing, project folders, warm agents |
 | ├ `threads.json` | Which Slack thread belongs to which session |
-| ├ `owner-web-login.json` | Your Slack web sign-in, only if you use the [To-do list](#what-needs-you-in-your-slack-to-do-list) |
 | ├ `plugin-debug.log` | Main log (rotated to `.1`) |
 | ├ `logs/` | Per-thread and per-session logs, plus `service.out.log` / `service.err.log` |
 | └ `inbox/` | Downloaded Slack attachments |
@@ -650,7 +654,7 @@ On Windows, the binary is `%USERPROFILE%\.local\bin\agentgw.exe` and state is in
 - 👤 **Only the owner, and bots you allow with `allow-bot`, start work.** Only the owner runs commands. Others in a thread reach the agent as context only.
 - 🔑 **Your own credentials.** Agents use your Claude subscription or API key; agentgw never handles model credentials.
 - 🧑‍💻 **Agents run as the installing user** and can do anything it can — use a dedicated account, not `root`.
-- 🔒 **Tokens stay local** in `.env` (mode 600). Machines never get the app token, and keep the bot token in memory only. The optional [To-do list](#what-needs-you-in-your-slack-to-do-list) sign-in has its own file on the gateway.
+- 🔒 **Tokens stay local** in `.env` (mode 600). Machines never get the app token or the user token, and keep the bot token in memory only.
 - 🗝️ **The link secret is a password:** whoever has it can join as a machine. `add-machine` sends it over ssh stdin.
 - ✋ **Tool calls can ask first:** in `manual` mode, approve once, for the thread, for the channel, or deny.
 - 🚪 **Machines open no ports.** The gateway listens on `127.0.0.1:8787` plus the one address a machine needs, never `0.0.0.0`. No TLS: keep it inside your network, Tailscale or an ssh tunnel.

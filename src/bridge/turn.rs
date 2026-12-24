@@ -624,11 +624,7 @@ impl Bridge {
             answer.send("Owner To-dos are not on for this channel".into());
             return;
         };
-        let item = crate::bridge::owner_todos::Item {
-            channel: channel.into(),
-            thread_ts: root.into(),
-            ts: ts.into(),
-        };
+        let item = crate::bridge::owner_todos::Item::new(channel, root, ts);
         let now = self.deps.clock.now_ms();
         tokio::spawn(async move {
             answer.send(match todos.add(item, now).await {

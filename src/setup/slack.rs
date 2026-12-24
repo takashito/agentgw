@@ -1,10 +1,9 @@
-//! Checking with Slack, during setup, what the person pasted: the two app tokens, and (for the To-do
-//! list) their own web sign-in. Each check answers with what is wrong and what to do about it.
+//! Checking with Slack, during setup, what the person pasted: the app's tokens. Each check answers with what is wrong and what to do about it.
 //!
 //! Through `curl`, which the installer needs anyway. Secrets go in on its standard input, not on its
 //! command line (which other users of the machine can read).
 
-use crate::bridge::owner_todos::{Login, curl_line};
+use crate::bridge::owner_todos::{SCOPES, curl_line};
 use serde_json::Value;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -19,20 +18,13 @@ pub enum Trouble {
 }
 
 /// One call. Returns the answer and the scopes Slack says the token has.
-fn call(method: &str, token: &str, cookie: Option<&str>, form: &[(&str, &str)]) -> Result<(Value, String), Trouble> {
+fn call(method: &str, token: &str, form: &[(&str, &str)]) -> Result<(Value, String), Trouble> {
     let mut config = curl_line("url", &format!("https://slack.com/api/{method}"));
-    match cookie {
-        // The web client's own shape
-        Some(c) => {
-            config += &curl_line("header", &format!("Cookie: d={c}"));
-            config += &curl_line("form-string", &format!("token={token}"));
-        }
-        None => config += &curl_line("header", &format!("Authorization: Bearer {token}")),
-    }
+    config += &curl_line("header", &format!("Authorization: Bearer {token}"));
     for (k, v) in form {
         config += &curl_line("form-string", &format!("{k}={v}"));
     }
-    if cookie.is_none() && form.is_empty() {
+    if form.is_empty() {
         config += &curl_line("data", "");
     }
     let lost = |e: std::io::Error| Trouble::Unreachable(format!("curl: {e}"));
@@ -94,8 +86,8 @@ pub struct Bot {
 
 impl Bot {
     pub fn check(token: &str) -> Result<Bot, Trouble> {
-        let (v, scopes) = call("auth.test", token, None, &[])?;
-        let app_id = call("bots.info", token, None, &[("bot", &text(&v, "bot_id"))])
+        let (v, scopes) = call("auth.test", token, &[])?;
+        let app_id = call("bots.info", token, &[("bot", &text(&v, "bot_id"))])
             .map(|(b, _)| text(&b["bot"], "app_id"))
             .unwrap_or_default();
         Ok(Bot {
@@ -106,6 +98,14 @@ impl Bot {
             url: text(&v, "url"),
             missing: missing_scopes(&scopes),
         })
+    }
+
+    /// The page of the app's settings with its permissions and the tokens of the workspace.
+    pub fn oauth_page(&self) -> String {
+        match self.app_id.is_empty() {
+            true => "https://api.slack.com/apps".into(),
+            false => format!("https://api.slack.com/apps/{}/oauth", self.app_id),
+        }
     }
 
     /// Opens a direct message with the bot (in the Slack app, or in the browser).
@@ -133,7 +133,7 @@ fn missing_scopes(has: &str) -> Vec<String> {
 
 /// The app token can open the connection messages come through.
 pub fn check_app_token(token: &str) -> Result<(), Trouble> {
-    call("apps.connections.open", token, None, &[]).map(|_| ())
+    call("apps.connections.open", token, &[]).map(|_| ())
 }
 
 /// The app an app token belongs to: `xapp-1-<app>-…`.
@@ -141,7 +141,7 @@ pub fn app_of(app_token: &str) -> Option<&str> {
     app_token.split('-').nth(2).filter(|a| a.starts_with('A') && a.len() > 6)
 }
 
-/// Whose web sign-in it is.
+/// Whose user token it is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Person {
     pub id: String,
@@ -151,24 +151,22 @@ pub struct Person {
 }
 
 impl Person {
-    pub fn check(login: &Login) -> Result<Person, Trouble> {
-        let method = crate::bridge::owner_todos::Call::Check.method();
-        let (v, _) = call(method, &login.token, Some(&login.cookie), &[])?;
+    /// The person, once their To-do list can be reached with the token.
+    pub fn check(token: &str) -> Result<Person, Trouble> {
+        let (v, scopes) = call("auth.test", token, &[])?;
+        if lacks_todos(&scopes) {
+            return Err(Trouble::Refused("missing_scope".into()));
+        }
+        // Some workspaces don't have it (`feature_not_enabled`)
+        call("todos.list", token, &[("limit", "1")])?;
         Ok(Person { id: text(&v, "user_id"), name: text(&v, "user"), team: text(&v, "team"), team_id: text(&v, "team_id") })
     }
 }
 
-/// The bot writes `words` to `user` in a direct message. Returns the channel and the message's ts.
-pub fn write_to(bot_token: &str, user: &str, words: &str) -> Result<(String, String), Trouble> {
-    let (v, _) = call("conversations.open", bot_token, None, &[("users", user)])?;
-    let channel = text(&v["channel"], "id");
-    let (v, _) = call("chat.postMessage", bot_token, None, &[("channel", &channel), ("text", words)])?;
-    Ok((channel, text(&v, "ts")))
-}
-
-/// Takes back what [`write_to`] wrote.
-pub fn take_back(bot_token: &str, channel: &str, ts: &str) {
-    let _ = call("chat.delete", bot_token, None, &[("channel", channel), ("ts", ts)]);
+/// A user token's permissions, as Slack lists them. An empty list says nothing.
+fn lacks_todos(scopes: &str) -> bool {
+    let has: Vec<&str> = scopes.split(',').map(str::trim).collect();
+    !scopes.is_empty() && SCOPES.iter().any(|s| !has.contains(s))
 }
 
 /// The channels the bot is in, as (id, name).
@@ -178,7 +176,6 @@ pub fn channels(bot_token: &str) -> Result<Vec<(String, String)>, Trouble> {
         let (v, _) = call(
             "users.conversations",
             bot_token,
-            None,
             &[("types", "public_channel,private_channel"), ("exclude_archived", "true"), ("limit", "500"), ("cursor", &cursor)],
         )?;
         found.extend(v["channels"].as_array().into_iter().flatten().map(|c| (text(c, "id"), text(c, "name"))));
@@ -202,6 +199,24 @@ pub fn bot_advice(t: &Trouble) -> String {
             "Slack がこのトークンを知らないと答えました。終わりが欠けないように、Copy ボタンでもう一度コピーしてください。"
         ),
         Trouble::Refused(e) => crate::t!("Slack didn't accept this token ({e}).", "Slack がこのトークンを受け付けませんでした({e})。"),
+    }
+}
+
+/// The same for a user token. `page`: [`Bot::oauth_page`].
+pub fn user_advice(t: &Trouble, page: &str) -> String {
+    let scopes = SCOPES.join(", ");
+    match t {
+        Trouble::Refused(e) if e == "feature_not_enabled" => crate::t!(
+            "Slack doesn't let apps use the To-do list in this workspace (feature_not_enabled). Press Enter to skip; everything else works without it.",
+            "このワークスペースでは、アプリから To-do を使えないと Slack が答えました(feature_not_enabled)。Enter でスキップしてください。ほかの機能は、これが無くても動きます。"
+        ),
+        Trouble::Refused(e) if e == "missing_scope" => crate::t!(
+            "This token lacks a permission for the To-do list. Open {page}\n    \
+             Under User Token Scopes, add {scopes}. Then press Reinstall → Allow, and copy the User OAuth Token again.",
+            "このトークンには、To-do のための権限が足りません。{page} を開いてください。\n    \
+             User Token Scopes に {scopes} を足し、Reinstall → 許可する(Allow)と押してから、User OAuth Token をコピーし直します。"
+        ),
+        other => bot_advice(other),
     }
 }
 
@@ -249,6 +264,15 @@ mod tests {
         assert!(missing_scopes("").is_empty(), "Slack said nothing");
         let missing = missing_scopes("chat:write,im:history");
         assert!(missing.contains(&"app_mentions:read".to_string()) && !missing.contains(&"chat:write".to_string()), "{missing:?}");
+    }
+
+    #[test]
+    fn a_user_token_needs_both_permissions_for_the_to_do_list() {
+        assert!(lacks_todos("todos:read") && lacks_todos("identify,chat:write"));
+        assert!(!lacks_todos("identify,todos:read,todos:write") && !lacks_todos(""));
+        let told = |e: &str| user_advice(&Trouble::Refused(e.into()), "https://page.example");
+        assert!(told("missing_scope").contains("https://page.example") && told("missing_scope").contains("todos:read, todos:write"));
+        assert!(told("feature_not_enabled").contains("in this workspace"));
     }
 
     #[test]

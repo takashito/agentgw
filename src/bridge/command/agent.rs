@@ -128,20 +128,17 @@ fn sign_in_again(had_owner: bool) -> String {
 /// The first words to a new Owner: that it worked, and what to do with the bot now.
 /// `bot` = how to address it in a channel.
 fn owner_welcome(bot: &str) -> String {
-    let todos = crate::cli::command("todos");
     crate::t!(
-        "✅ Signed in. You are now the owner of this bot, and setup is complete.\n\n\
+        "✅ Signed in. You are now the owner of this bot.\n\n\
          *Try it now:* send me a new direct message, for example `What is in the home folder?` Claude answers in its thread.\n\n\
          *Next:*\n\
          • Work on a project: create a Slack channel for it, add me to it, and write {bot} `route ~/path/to/project` there. New threads in that channel then work in that folder. In a channel, start each new request with {bot}.\n\
-         • See every command: send `help`\n\n\
-         _Optional: posts that need you can also go into your Slack To-do list. The installer is asking about it now, if it is still open. Otherwise run `{todos}` on the machine agentgw is installed on; it explains everything first._",
-        "✅ サインインしました。あなたがこのボットの Owner です。設定はこれで終わりです。\n\n\
+         • See every command: send `help`",
+        "✅ サインインしました。あなたがこのボットの Owner です。\n\n\
          *まず試す:* DM で新しいメッセージを送ってください。例: `ホームフォルダには何がある?` Claude がそのスレッドで答えます。\n\n\
          *次にすること:*\n\
          • プロジェクトで使う: Slack にそのプロジェクトのチャンネルを作り、このボットを追加して、そこに {bot} `route ~/プロジェクトのフォルダ` と書きます。以後、そのチャンネルの新しいスレッドは、そのフォルダで動きます。チャンネルで新しく頼む時は、最初に {bot} と付けてください。\n\
-         • コマンドの一覧を見る: `help` と送る\n\n\
-         _使いたい人だけ: あなたに用がある投稿を、Slack の To-do にも入れられます。インストールの画面が開いていれば、そこで今、使うかどうかを訊いています。閉じた時は、agentgw を入れたマシンで `{todos}` を実行してください。始める前に説明が出ます。_"
+         • コマンドの一覧を見る: `help` と送る"
     )
 }
 
