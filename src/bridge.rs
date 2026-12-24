@@ -7272,13 +7272,13 @@ mod tests {
     #[tokio::test]
     async fn a_thread_that_adds_owner_todos_is_told_when_to_mark_one() {
         let (d, _slack, agent, _clock) = flow_deps("owner-todo-note");
-        let (mut b, _fx) = Bridge::for_test(d);
+        let ((mut b, _fx), mut deliv) = Bridge::for_test_with_deliveries(d);
         let _web = with_owner_todos(&mut b);
         let _sid = running_thread(&mut b, &agent).await;
         let note = crate::agent::OWNER_TODO_NOTE;
         assert!(!b.owner_todo_thread("C_ELSEWHERE", ROOT) && b.owner_todo_thread("C1", ROOT));
         b.on_inbound(&in_thread("1782000000.000700", "and this?")).await;
-        settle().await;
+        settle_deliveries(&mut b, &mut deliv).await;
         let last = agent.delivered.lock().unwrap().last().cloned().unwrap().1;
         assert!(last.contains(note) && last.contains("and this?"), "{last}");
         b.threads.entries.get_mut(ROOT).unwrap().asked_from =

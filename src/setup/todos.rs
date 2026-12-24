@@ -42,7 +42,7 @@ pub async fn cli(dir: &StateDir, args: &[String]) -> i32 {
             println!("{}", crate::t!("✓ Slack To-dos are on, and the sign-in of @{name} works.", "✓ Slack の To-do は使える状態です(@{name} のサインインが有効)。"));
             println!("  {}", covers(&channels));
             println!("  {}", turn_off_line());
-            if !terminal::yes(&crate::t!("Sign in again anyway?", "サインインをやり直しますか?"), false) {
+            if !terminal::yes(&crate::t!("Nothing needs doing. Replace the sign-in with a new one all the same?", "何もしなくて大丈夫です。それでもサインインし直しますか?"), false) {
                 return 0;
             }
         }
@@ -107,6 +107,18 @@ fn covers(channels: &[String]) -> String {
     }
 }
 
+/// The line in `agentgw status`: whether it is on. `None` on a machine, which has no part in it.
+pub fn status_line(dir: &StateDir, env: &std::collections::HashMap<String, String>) -> Option<String> {
+    if env.get("AGENTGW_BRIDGE_ROLE").is_some_and(|r| r.trim().eq_ignore_ascii_case("machine")) {
+        return None;
+    }
+    let command = crate::cli::command("todos");
+    Some(match channels_from(setting(dir, SETTING).as_deref()).is_empty() {
+        true => crate::t!("Slack To-dos: off (optional; `{command}` explains and turns them on)", "Slack の To-do: 使っていません(使いたい時は `{command}`)"),
+        false => crate::t!("Slack To-dos: on (`{command}` checks the sign-in)", "Slack の To-do: 使う設定です(サインインの確かめは `{command}`)"),
+    })
+}
+
 fn turn_off_line() -> String {
     let off = crate::cli::command("todos off");
     crate::t!("To turn them off: {off}", "やめる時: {off}")
@@ -118,24 +130,31 @@ fn explain() -> String {
         "\nOptional: your Slack To-do list\n\
          \n\
          When Claude needs something from you (an answer, a decision, a look at finished work), that post\n\
-         can also go into your own To-do list in Slack. It is checked off once you reply in the thread.\n\
+         can also go into your own To-do list in Slack. It is checked off once you reply in the thread\n\
+         or end it.\n\
          \n\
          What goes in:  only posts that need you, from every channel and direct message where Claude runs\n\
          \x20              on this gateway. Not channels handled by another machine. No progress reports.\n\
+         \x20              (You can limit it to some channels later; the README says how.)\n\
          \n\
          Before you say yes:\n\
          \x20 • Slack offers no official way to do this. agentgw uses your own Slack sign-in, like a browser\n\
          \x20   does. Slack doesn't support that, and it may stop working at any time.\n\
          \x20 • That sign-in can do anything you can do in Slack. agentgw only touches To-dos it added itself.\n\
          \x20 • It is saved in a file on this machine. Claude runs here as the same user, so it could read it.\n\
-         \x20 Say yes only on a machine you alone control, and only if your workspace's rules allow it.\n",
+         \x20 Say yes only on a machine you alone control, and only if your workspace's rules allow it.\n\
+         \n\
+         If you say yes, you sign in to Slack for this once, in a browser (about a minute). You can turn it\n\
+         off at any time; that also deletes the saved sign-in.\n",
         "\n使いたい人だけ: Slack の To-do\n\
          \n\
          Claude があなたに用がある時(質問への答え、決めること、できた物の確認)、その投稿を、\n\
-         Slack のあなた自身の To-do にも入れられます。スレッドに返事を書くと、完了になります。\n\
+         Slack のあなた自身の To-do にも入れられます。スレッドに返事を書くか、\n\
+         スレッドを終えると、完了になります。\n\
          \n\
          入る物:  あなたに用がある投稿だけ。このゲートウェイで Claude が動く、すべてのチャンネルと DM が対象です。\n\
          \x20        ほかのマシンが受け持つチャンネルと、途中経過の報告は入りません。\n\
+         \x20        (後から、いくつかのチャンネルだけに絞れます。方法は README にあります)\n\
          \n\
          使う前に知っておくこと:\n\
          \x20 • Slack に、このための公式の方法はありません。ブラウザと同じように、あなた自身の Slack の\n\
@@ -144,13 +163,17 @@ fn explain() -> String {
          \x20   To-do を入れることと、自分で入れた To-do の片付けだけです。\n\
          \x20 • サインイン情報は、このマシンのファイルに保存します。ここで動く Claude は同じユーザーなので、\n\
          \x20   読もうと思えば読めます。\n\
-         \x20 自分だけが使うマシンで、会社やワークスペースの決まりに反しない時だけ使ってください。\n"
+         \x20 自分だけが使うマシンで、会社やワークスペースの決まりに反しない時だけ使ってください。\n\
+         \n\
+         「はい」なら、このために1回、ブラウザで Slack にサインインします(1分ほど)。\n\
+         いつでもやめられます。やめると、保存したサインイン情報も消えます。\n"
     )
 }
 
 /// The offer, for someone who hasn't turned it on. Saying no changes nothing.
 async fn offer(dir: &StateDir, gateway: &Gateway) -> i32 {
     println!("{}", explain());
+    terminal::forget_typed();
     if !terminal::yes(&crate::t!("Use your Slack To-do list?", "Slack の To-do を使いますか?"), false) {
         let on = crate::cli::command("todos");
         println!("{}", crate::t!("Left off. To turn it on later: {on}", "使わないままにしました。後で使う時: {on}"));
@@ -217,6 +240,7 @@ async fn sign_in(dir: &StateDir, gateway: &Gateway) -> i32 {
         "\nA trial To-do is in your Slack To-do list now. Have a look at it.",
         "\n試しの To-do を1つ、Slack の To-do に入れました。見てみてください。"
     ));
+    terminal::forget_typed();
     super::prompt(&crate::t!("Then press Enter, and agentgw checks it off: ", "見たら Enter を押してください(agentgw が完了にして片付けます): "));
     match CurlWeb::new(dir).call(Call::Complete, Some(&item)).await {
         Ok(_) => println!("{}", crate::t!("✓ Checked off.", "✓ 完了にしました。")),
@@ -329,8 +353,8 @@ pub fn read_paste(text: &str) -> Result<Login, String> {
             "半分は入っていますが、トークンがありません。この行には入っていないので、別の行(conversations. や client. で始まる行など)を右クリックして、もう一度貼ってください。"
         )),
         (None, None) => Err(crate::t!(
-            "There is no Slack sign-in in what you pasted. Check that the browser shows app.slack.com and that \"Filter\" says api/, then copy a row again.",
-            "貼られた物の中に、Slack のサインイン情報がありません。ブラウザで app.slack.com を開いていて、「フィルタ」が api/ になっているかを見て、もう一度コピーしてください。"
+            "There is no Slack sign-in in what you pasted. Right-click a row and choose \"Copy as cURL\" (not \"Copy URL\"). The browser must show app.slack.com, and \"Filter\" must say api/.",
+            "貼られた物の中に、Slack のサインイン情報がありません。行を右クリックして、「URL をコピー」ではなく「cURL としてコピー」を選んでください。ブラウザで app.slack.com を開き、「フィルタ」を api/ にしておきます。"
         )),
     }
 }

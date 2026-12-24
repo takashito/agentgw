@@ -133,6 +133,9 @@ async fn main() {
                 if let Some(line) = agentgw::owner_code::status_line(&dir, &env, &access) {
                     println!("{line}");
                 }
+                if let Some(line) = agentgw::setup::todos::status_line(&dir, &env) {
+                    println!("{line}");
+                }
                 agentgw::bridge::gateway::Cli::print_fleet(&dir).await;
             }
             std::process::exit(rc);

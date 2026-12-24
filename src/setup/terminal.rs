@@ -48,9 +48,10 @@ const CTRL_D: u8 = 4;
 /// `whole` = a paste of many lines: line breaks are part of it, and it ends when nothing more arrives.
 /// Otherwise it ends at the first line break, and anything pasted after that is dropped.
 fn read_hidden(question: &str, whole: bool) -> Option<String> {
+    // Before the question is shown: what is pasted the moment it appears must not be echoed
+    let raw = if std::io::stdin().is_terminal() { Raw::on() } else { None };
     print!("{question}");
     let _ = std::io::stdout().flush();
-    let raw = if std::io::stdin().is_terminal() { Raw::on() } else { None };
     let got = match &raw {
         Some(_) => read_raw(whole),
         // A pipe (or no stty): what is there, as it is
@@ -65,7 +66,10 @@ fn read_hidden(question: &str, whole: bool) -> Option<String> {
     println!();
     match got {
         Ok(text) => Some(clean(&text)),
-        Err(true) => std::process::exit(130),
+        Err(true) => {
+            println!("{}", crate::t!("Stopped. To go on later, run the same command again.", "中止しました。続ける時は、同じコマンドをもう一度実行してください。"));
+            std::process::exit(130)
+        }
         Err(false) => None,
     }
 }
@@ -132,21 +136,56 @@ pub fn hidden_paste(question: &str) -> Option<String> {
     read_hidden(question, true)
 }
 
+/// Drops what was typed before now, so that it doesn't answer a question nobody has read yet.
+pub fn forget_typed() {
+    if !std::io::stdin().is_terminal() {
+        return;
+    }
+    let Some(_raw) = Raw::on() else { return };
+    stty(&["time", "0"]);
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let Ok(tty) = std::io::stdin().as_fd().try_clone_to_owned() else { return };
+        let (mut tty, mut buf) = (std::fs::File::from(tty), [0u8; 4096]);
+        while tty.read(&mut buf).is_ok_and(|n| n > 0) {}
+    }
+}
+
 /// A question with `y` / `n`. An empty answer is `default`; no terminal is `false`.
 pub fn yes(question: &str, default: bool) -> bool {
     if !std::io::stdin().is_terminal() {
         return false;
     }
     let hint = if default { "[Y/n]" } else { "[y/N]" };
-    match super::prompt(&format!("{question} {hint} ")).to_ascii_lowercase().as_str() {
-        "" => default,
-        a => a.starts_with('y') || a == "はい",
+    // A closed terminal answers "" for ever: the default ends it
+    loop {
+        match yes_or_no(&super::prompt(&format!("{question} {hint} ")), default) {
+            Some(answer) => return answer,
+            None => println!("{}", crate::t!("Please type y or n.", "y か n で答えてください。")),
+        }
+    }
+}
+
+/// `None`: neither, so ask again rather than guess.
+fn yes_or_no(answer: &str, default: bool) -> Option<bool> {
+    match answer.to_lowercase().as_str() {
+        "" => Some(default),
+        "y" | "yes" | "はい" => Some(true),
+        "n" | "no" | "いいえ" => Some(false),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_that_is_neither_is_asked_again() {
+        assert_eq!([yes_or_no("", false), yes_or_no("Yes", false), yes_or_no("n", true)], [Some(false), Some(true), Some(false)]);
+        assert_eq!(yes_or_no("sure", false), None);
+    }
 
     #[test]
     fn the_marks_around_a_paste_are_not_part_of_it() {

@@ -177,7 +177,7 @@ It walks you through everything, one step at a time. When it asks what role this
 
 Each token is checked with Slack as you paste it. If one is wrong, the installer says why and asks again.
 
-**3️⃣ Become the owner** — the installer ends with a link and a **setup code**. Open the link (a direct message with your bot) and send the code. The bot answers with a link to sign in to **your** Claude account; paste the code you get there into the same thread. From then on, only you can start work.
+**3️⃣ Become the owner** — the installer ends with a link and a **setup code**. Open the link (a direct message with your bot) and send the code. The bot answers with a link to sign in to **your** Claude account; paste the code you get there into the same thread. From then on, only you can start work. (This sign-in is needed once even if Claude Code on the gateway is signed in: it is what makes the bot yours.)
 
 **4️⃣ Talk to it** — send the bot a direct message. Every new message starts its own thread and its own session. For a project, create a channel, add the bot to it, and set its folder with `@agentgw route ~/path/to/project`; in a channel, start each request by mentioning the bot.
 
@@ -187,7 +187,7 @@ Each token is checked with Slack as you paste it. If one is wrong, the installer
 <summary>Details: choosing the gateway, API keys, building from source</summary>
 
 - **The gateway:** everything goes through it, so when it sleeps every machine goes quiet. A laptop you carry works better as a machine: it drops off when it sleeps and comes back when it wakes.
-- **Closed the installer too early?** agentgw keeps running. `~/.local/bin/agentgw next-steps` shows the link and the setup code again. To enter the tokens again, run the installer again.
+- **Closed the installer too early?** Before the setup code appeared: run the install command again, and it goes on where you stopped. After that, agentgw is already running, and `~/.local/bin/agentgw next-steps` shows the link and the setup code again.
 - **`agentgw: command not found`:** the program is `~/.local/bin/agentgw`. Type the full path, or log in again (most systems then find it by its short name).
 - **`sudo`:** the installer may ask for your password on that machine: to install tmux, and on Linux to keep agentgw running after you log out.
 - **`bash -c "$(curl …)"`, not `curl … | bash`:** piping takes the terminal away, and the installer can't ask for your tokens.

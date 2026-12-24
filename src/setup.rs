@@ -124,7 +124,7 @@ fn ensure_config(state_dir: &StateDir) -> Result<(), String> {
                     "✗ The Slack tokens saved on this machine don't work. Let's enter them again.\n  {why}",
                     "✗ このマシンに保存してある Slack のトークンが使えません。入れ直してください。\n  {why}"
                 ));
-                return ask_parent(state_dir);
+                return ask_parent(state_dir, None);
             }
         }
         println!(
@@ -166,6 +166,19 @@ fn ensure_config(state_dir: &StateDir) -> Result<(), String> {
             env_file.display()
         ));
     }
+    // Stopped after the first token last time: go on from there
+    if let Some((_, bot)) = parsed.iter().find(|(k, v)| k == "SLACK_BOT_TOKEN" && !v.is_empty())
+        && let Ok(who) = slack::Bot::check(bot)
+    {
+        let (name, team) = (&who.name, &who.team);
+        println!("{}", crate::t!(
+            "\nGoing on from last time: the bot token of @{name} in {team} is saved. Only the app token is left.\n  \
+             (The app's page: https://api.slack.com/apps)",
+            "\n前回の続きです。{team} の @{name} のボットのトークンは保存してあります。残りはアプリのトークンだけです。\n  \
+             (アプリのページ: https://api.slack.com/apps)"
+        ));
+        return ask_parent(state_dir, Some((bot.clone(), who)));
+    }
     println!(
         "{}",
         crate::t!(
@@ -179,7 +192,7 @@ fn ensure_config(state_dir: &StateDir) -> Result<(), String> {
     );
     loop {
         match prompt(&crate::t!("Type 1 or 2 (Enter = 1): ", "1 か 2 を入力してください(Enter だけなら 1): ")).as_str() {
-            "1" | "" => return ask_parent(state_dir),
+            "1" | "" => return ask_parent(state_dir, None),
             "2" => return ask_child(state_dir),
             other => println!("{}", crate::t!("✗ {other:?} is neither 1 nor 2.", "✗ {other:?} は 1 でも 2 でもありません。")),
         }
@@ -221,8 +234,44 @@ fn ask_child(state_dir: &StateDir) -> Result<(), String> {
 }
 
 /// Set up as the gateway: the Slack app and its two tokens, each checked with Slack as it is pasted.
-fn ask_parent(state_dir: &StateDir) -> Result<(), String> {
+fn ask_parent(state_dir: &StateDir, saved: Option<(String, slack::Bot)>) -> Result<(), String> {
     let env_file = state_dir.join(".env");
+    let (bot, who) = match saved {
+        Some(s) => s,
+        None => {
+            let got = ask_bot()?;
+            // Kept at once: whoever stops here goes on from the next step
+            save_tokens(state_dir, &got.0, "")?;
+            got
+        }
+    };
+    println!(
+        "{}",
+        crate::t!(
+            "\nStep 3 of 3: The app token\n  \
+             In the menu on the left: Basic Information → scroll to \"App-Level Tokens\" → Generate Token and Scopes.\n  \
+             Type any name → Add Scope → connections:write → Generate. Copy the token. It starts with xapp-",
+            "\n手順 3/3: アプリのトークン\n  \
+             左のメニューで、Basic Information → 下の方の「App-Level Tokens」→ Generate Token and Scopes。\n  \
+             好きな名前を入れる → Add Scope → connections:write → Generate。出てきたトークンをコピーします。xapp- で始まります。"
+        )
+    );
+    let (app, _) = ask_token(Ask::App(who.app_id))?;
+    save_tokens(state_dir, &bot, &app)?;
+    println!(
+        "{}",
+        crate::t!(
+            "\n✓ Saved the tokens: {} (only you can read it)",
+            "\n✓ トークンを保存しました: {}(自分だけが読めます)",
+            env_file.display()
+        )
+    );
+    write_role(state_dir, "gateway");
+    Ok(())
+}
+
+/// Steps 1 and 2: the app, and its bot token.
+fn ask_bot() -> Result<(String, slack::Bot), String> {
     // **For people without an app yet, open a creation screen with the settings filled in.** Picking
     // the scopes, events, Socket Mode and Interactivity by hand means one miss and it silently doesn't work
     // (forget Interactivity and buttons never arrive; forget the DM tab and login is impossible)
@@ -256,35 +305,20 @@ fn ask_parent(state_dir: &StateDir) -> Result<(), String> {
              出てきた「Bot User OAuth Token」をコピーします。xoxb- で始まります。"
         )
     );
-    let (bot, who) = ask_token(Ask::Bot)?;
-    println!(
-        "{}",
-        crate::t!(
-            "\nStep 3 of 3: The app token\n  \
-             In the menu on the left: Basic Information → scroll to \"App-Level Tokens\" → Generate Token and Scopes.\n  \
-             Type any name → Add Scope → connections:write → Generate. Copy the token. It starts with xapp-",
-            "\n手順 3/3: アプリのトークン\n  \
-             左のメニューで、Basic Information → 下の方の「App-Level Tokens」→ Generate Token and Scopes。\n  \
-             好きな名前を入れる → Add Scope → connections:write → Generate。出てきたトークンをコピーします。xapp- で始まります。"
-        )
-    );
-    let (app, _) = ask_token(Ask::App(who.app_id))?;
+    ask_token(Ask::Bot)
+}
+
+/// Both tokens into `.env`, with the language of this installation. An empty `app`: not known yet.
+fn save_tokens(state_dir: &StateDir, bot: &str, app: &str) -> Result<(), String> {
+    let env_file = state_dir.join(".env");
     std::fs::create_dir_all(state_dir.path())
         .map_err(|e| format!("{}: {e}", state_dir.path().display()))?;
     let text = std::fs::read_to_string(&env_file).unwrap_or_default();
     // **Owner-only from the moment it is created.** Writing it first and chmod-ing after leaves a window in
     // which both Slack tokens are world-readable
-    crate::state_dir::write_atomic_mode(&env_file, &Tokens { bot, app }.apply_to_env(&text), Some(0o600))
+    crate::state_dir::write_atomic_mode(&env_file, &Tokens { bot: bot.into(), app: app.into() }.apply_to_env(&text), Some(0o600))
         .map_err(|e| format!("{}: {e}", env_file.display()))?;
-    println!(
-        "{}",
-        crate::t!(
-            "\n✓ Saved the tokens: {} (only you can read it)",
-            "\n✓ トークンを保存しました: {}(自分だけが読めます)",
-            env_file.display()
-        )
-    );
-    write_role(state_dir, "gateway");
+    write_lang(state_dir);
     Ok(())
 }
 
@@ -305,11 +339,12 @@ fn ask_token(ask: Ask) -> Result<(String, slack::Bot), String> {
         };
         let Some(token) = terminal::hidden_line(&question) else {
             return Err(crate::t!(
-                "Stopped: no token was entered. Nothing was saved; run the installer again when you have it.",
-                "中止しました(トークンが入力されませんでした)。何も保存していません。用意ができたら、もう一度インストールしてください。"
+                "Stopped: no token was entered. Run the installer again when you have it.",
+                "中止しました(トークンが入力されませんでした)。用意ができたら、もう一度インストールのコマンドを実行してください。"
             ));
         };
         if token.is_empty() {
+            println!("{}", crate::t!("  ✗ Nothing arrived. Paste the token, then press Enter.", "  ✗ 何も入りませんでした。トークンを貼ってから、Enter を押してください。"));
             continue;
         }
         if let Err(why) = right_kind(&ask, &token) {
@@ -386,7 +421,15 @@ pub async fn next_steps(state_dir: &StateDir) -> i32 {
     let env = state_dir.load_env().unwrap_or_default();
     let of = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).unwrap_or_default();
     let bot_token = of("SLACK_BOT_TOKEN");
-    if bot_token.is_empty() || of("AGENTGW_BRIDGE_ROLE").trim().eq_ignore_ascii_case("machine") {
+    let machine = of("AGENTGW_BRIDGE_ROLE").trim().eq_ignore_ascii_case("machine");
+    if !machine && (bot_token.is_empty() || of("SLACK_APP_TOKEN").is_empty()) {
+        eprintln!("{}", crate::t!(
+            "The setup on this machine isn't finished: the Slack tokens are still missing. Run the install command again to go on.",
+            "このマシンの設定は、まだ途中です(Slack のトークンが入っていません)。インストールのコマンドをもう一度実行すると、続きができます。"
+        ));
+        return 1;
+    }
+    if machine {
         eprintln!("{}", crate::t!("next-steps is for the gateway: this machine has no Slack app of its own.", "next-steps はゲートウェイ用です。このマシンには Slack アプリの設定がありません。"));
         return 1;
     }
@@ -444,18 +487,24 @@ pub async fn next_steps(state_dir: &StateDir) -> i32 {
     0
 }
 
+/// Installed with `AGENTGW_LANG=ja`: the later commands speak it too.
+fn write_lang(state_dir: &StateDir) {
+    let Ok(lang) = std::env::var("AGENTGW_LANG") else { return };
+    let path = state_dir.join(".env");
+    let before = std::fs::read_to_string(&path).unwrap_or_default();
+    let after = crate::state_dir::set_env_keys(&before, &[("AGENTGW_LANG", lang)]);
+    if let Err(e) = crate::state_dir::write_atomic_mode(&path, &after, Some(0o600)) {
+        eprintln!("{}: {e}", path.display());
+    }
+}
+
 /// Write down what this Bridge is. **The role is written, not guessed**: which keys happen to be
 /// present used to decide it, so a half-finished `.env` read as a different role instead of as an
 /// error. Where machines are accepted isn't written at all — that follows from their records.
 fn write_role(state_dir: &StateDir, role: &str) {
     let path = state_dir.join(".env");
     let before = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut keys = vec![("AGENTGW_BRIDGE_ROLE", role.to_string())];
-    // Installed with `AGENTGW_LANG=ja`: the later commands speak it too
-    if let Ok(lang) = std::env::var("AGENTGW_LANG") {
-        keys.push(("AGENTGW_LANG", lang));
-    }
-    let after = crate::state_dir::set_env_keys(&before, &keys);
+    let after = crate::state_dir::set_env_keys(&before, &[("AGENTGW_BRIDGE_ROLE", role.to_string())]);
     if let Err(e) = crate::state_dir::write_atomic_mode(&path, &after, Some(0o600)) {
         eprintln!("{}: {e}", path.display());
     }
