@@ -40,11 +40,11 @@ pub(in crate::bridge) fn login_url_text(machine: &str, name: Option<&str>, url: 
     match name {
         Some(name) => crate::t!(
             "🔐 Signing in to the account `{name}` on {machine}. Open this link in your browser and sign in to Claude, then paste the code it shows as your *next message* in this thread:\n{url}",
-            "🔐 {machine} のアカウント `{name}` にサインインします。このリンクをブラウザーで開いて Claude にサインインし、表示されたコードを、このスレッドの *次のメッセージ* として貼ってください:\n{url}"
+            "🔐 {machine} のアカウント `{name}` にサインインします。このリンクをブラウザで開いて Claude にサインインし、表示されたコードを、このスレッドの *次のメッセージ* として貼ってください:\n{url}"
         ),
         None => crate::t!(
             "🔐 Open this link in your browser and sign in to Claude, then paste the code it shows as your *next message* in this thread:\n{url}",
-            "🔐 このリンクをブラウザーで開いて Claude にサインインし、表示されたコードを、このスレッドの *次のメッセージ* として貼ってください:\n{url}"
+            "🔐 このリンクをブラウザで開いて Claude にサインインし、表示されたコードを、このスレッドの *次のメッセージ* として貼ってください:\n{url}"
         ),
     }
 }
@@ -131,9 +131,9 @@ fn owner_welcome(bot: &str) -> String {
          • See every command: send `help`\n\n\
          _Optional: to have posts that need you added to your Slack To-do list, run `{todos}` on the machine agentgw is installed on. It explains everything first._",
         "✅ サインインしました。あなたがこのボットの Owner です。設定はこれで終わりです。\n\n\
-         *まず試す:* DM で新しいメッセージを送ってください。例: `ホームフォルダーには何がある?` Claude がそのスレッドで答えます。\n\n\
+         *まず試す:* DM で新しいメッセージを送ってください。例: `ホームフォルダには何がある?` Claude がそのスレッドで答えます。\n\n\
          *次にすること:*\n\
-         • プロジェクトで使う: Slack にそのプロジェクトのチャンネルを作り、このボットを追加して、そこに {bot} `route ~/プロジェクトのフォルダー` と書きます。以後、そのチャンネルの新しいスレッドは、そのフォルダーで動きます。チャンネルで新しく頼む時は、最初に {bot} と付けてください。\n\
+         • プロジェクトで使う: Slack にそのプロジェクトのチャンネルを作り、このボットを追加して、そこに {bot} `route ~/プロジェクトのフォルダ` と書きます。以後、そのチャンネルの新しいスレッドは、そのフォルダで動きます。チャンネルで新しく頼む時は、最初に {bot} と付けてください。\n\
          • コマンドの一覧を見る: `help` と送る\n\n\
          _使いたい人だけ: あなたに用がある投稿を Slack の To-do にも入れるには、agentgw を入れたマシンで `{todos}` を実行してください。始める前に説明が出ます。_"
     )

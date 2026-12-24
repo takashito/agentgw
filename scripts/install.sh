@@ -299,7 +299,7 @@ claude_bin="$(which_bin claude || true)"
 if [ -z "$claude_bin" ] && [ -t 0 ]; then
   say "  not found — agentgw needs it to do any work." "  ありません。agentgw が働くには Claude Code が要ります。"
   say "  Install it now with Anthropic's installer (https://claude.ai/install.sh)? [Y/n] " \
-      "  Anthropic の公式のインストーラー(https://claude.ai/install.sh)で、今入れますか? [Y/n] " | tr -d '\n'
+      "  Anthropic の公式のインストーラ(https://claude.ai/install.sh)で、今入れますか? [Y/n] " | tr -d '\n'
   read -r answer || answer=n
   case "$answer" in
     ""|[Yy]*)

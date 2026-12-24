@@ -109,7 +109,7 @@ async fn watch(window: &mut Window, team_id: &str) -> Result<Login, String> {
             break p;
         }
         if started.elapsed() > STARTS_WITHIN || !matches!(window.child.try_wait(), Ok(None)) {
-            return Err(crate::t!("the browser did not start", "ブラウザーが起動しませんでした"));
+            return Err(crate::t!("the browser did not start", "ブラウザが起動しませんでした"));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     };

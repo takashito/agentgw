@@ -145,7 +145,7 @@ flowchart TB
 ## 動作要件
 
 - 💻 **OS** — ゲートウェイ: macOS か Linux。マシン: macOS、Linux、[Windows](#windows-マシン)。ビルド済みは Apple Silicon Mac、x86_64 Linux、Windows(ARM64 / x86_64)
-- 🤖 **Claude Code** — すべてのマシンに[インストール](https://docs.claude.com/ja/docs/claude-code)し、サインインしておく
+- 🤖 **Claude Code** — ゲートウェイでは、無ければインストーラが入れるかどうかを尋ね、サインインは Slack からします。ほかのマシンには、先に[インストール](https://docs.claude.com/ja/docs/claude-code)してサインインしておきます
 - 🪟 **tmux** — 無ければインストーラが入れます(Windows では [psmux](https://github.com/marlocarlo/psmux))
 - 💬 **Slack** — アプリを作れるワークスペース
 
@@ -153,31 +153,43 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-    A["1️⃣ Slack アプリ<br/>を作る"] --> B["2️⃣ ゲートウェイに<br/>入れる"] --> C["3️⃣ セットアップ<br/>コードを送る"] --> D["4️⃣ ボットを<br/>メンション"]
+    A["1️⃣ Slack アプリ<br/>を作る"] --> B["2️⃣ インストールして<br/>トークンを2つ貼る"] --> C["3️⃣ セットアップコードを送り<br/>Claude にサインイン"] --> D["4️⃣ ボットに<br/>話しかける"]
 ```
 
 **1️⃣ Slack アプリを作る**
 
 [![Slack アプリを作る](https://img.shields.io/badge/Slack_アプリを作る-4A154B?style=for-the-badge&logo=slack&logoColor=white)](https://api.slack.com/apps?new_app=1&manifest_json=%7B%22%5Fmetadata%22%3A%7B%22major%5Fversion%22%3A1%2C%22minor%5Fversion%22%3A1%7D%2C%22display%5Finformation%22%3A%7B%22background%5Fcolor%22%3A%22%23262626%22%2C%22description%22%3A%22Run%20Claude%20Code%20on%20your%20own%20machines%20and%20drive%20it%20from%20Slack%22%2C%22name%22%3A%22agentgw%22%7D%2C%22features%22%3A%7B%22agent%5Fview%22%3A%7B%22agent%5Fdescription%22%3A%22Run%20Claude%20Code%20on%20your%20own%20machines%20and%20drive%20it%20from%20Slack%22%7D%2C%22app%5Fhome%22%3A%7B%22home%5Ftab%5Fenabled%22%3Atrue%2C%22messages%5Ftab%5Fenabled%22%3Atrue%2C%22messages%5Ftab%5Fread%5Fonly%5Fenabled%22%3Afalse%7D%2C%22bot%5Fuser%22%3A%7B%22always%5Fonline%22%3Atrue%2C%22display%5Fname%22%3A%22agentgw%22%7D%7D%2C%22oauth%5Fconfig%22%3A%7B%22scopes%22%3A%7B%22bot%22%3A%5B%22app%5Fmentions%3Aread%22%2C%22assistant%3Awrite%22%2C%22channels%3Ahistory%22%2C%22channels%3Aread%22%2C%22channels%3Awrite%2Einvites%22%2C%22channels%3Awrite%2Etopic%22%2C%22chat%3Awrite%22%2C%22files%3Aread%22%2C%22files%3Awrite%22%2C%22groups%3Ahistory%22%2C%22groups%3Aread%22%2C%22im%3Ahistory%22%2C%22im%3Aread%22%2C%22im%3Awrite%22%2C%22mpim%3Ahistory%22%2C%22mpim%3Aread%22%2C%22reactions%3Aread%22%2C%22reactions%3Awrite%22%2C%22users%3Aread%22%5D%7D%7D%2C%22settings%22%3A%7B%22event%5Fsubscriptions%22%3A%7B%22bot%5Fevents%22%3A%5B%22agent%5Fsession%5Fstopped%22%2C%22agent%5Fsession%5Ftitle%5Fchanged%22%2C%22app%5Fmention%22%2C%22app%5Fhome%5Fopened%22%2C%22member%5Fjoined%5Fchannel%22%2C%22message%2Echannels%22%2C%22message%2Egroups%22%2C%22message%2Eim%22%2C%22message%2Empim%22%2C%22reaction%5Fadded%22%2C%22reaction%5Fremoved%22%5D%7D%2C%22interactivity%22%3A%7B%22is%5Fenabled%22%3Atrue%7D%2C%22socket%5Fmode%5Fenabled%22%3Atrue%2C%22token%5Frotation%5Fenabled%22%3Afalse%7D%7D)
 
-ワークスペースを選んで **Create** を押し、トークンを2つ取ります。**Install to Workspace** の *Bot User OAuth Token*(`xoxb-…`)と、**Basic Information → App-Level Tokens** で `connections:write` を付けたトークン(`xapp-…`)です。
+ワークスペースを選び、**Next** → **Create** と押します。設定は全部入っています。アプリのページは開いたままにしておいてください。2つのトークンがそのページのどこにあるかは、インストーラが案内します。
 
-**2️⃣ ゲートウェイに入れる** — 常に動いているマシン(自宅サーバー、NAS、小さな VM など)
+**2️⃣ ゲートウェイに入れる** — 常に動いているマシン(自宅サーバー、NAS、小さな VM など)の端末か、ssh でつないだ先で実行します。
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.sh)"
+AGENTGW_LANG=ja bash -c "$(curl -fsSL https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.sh)"
 ```
 
-サービスを登録し、2つのトークンを尋ね、**セットアップコード**を表示します(`agentgw status` でもう一度見られます)。
+あとは、画面の案内のとおりに1つずつ進めます。このマシンの役割を尋ねられたら、Enter(ゲートウェイ)を押します。続けて、アプリのページにある2つのトークンを尋ねられます。
 
-**3️⃣ Owner になる** — ボットをチャンネルに招待するか DM を送り、セットアップコードを送ります。届いたリンクで、Claude Code を**自分の** Claude アカウントにサインインします。以後、作業を始められるのは自分だけです。
+| | アプリのページのどこにあるか | 始まり |
+|---|---|---|
+| **ボットのトークン** | **OAuth & Permissions** → **Install to** *ワークスペース名* → **Allow**(許可する)→ *Bot User OAuth Token* をコピー | `xoxb-` |
+| **アプリのトークン** | **Basic Information** → *App-Level Tokens* → **Generate Token and Scopes** → 好きな名前 → **Add Scope** → `connections:write` → **Generate** → コピー | `xapp-` |
 
-**4️⃣ 使う** — チャンネルでボットをメンションするか、DM を送ります。スレッドごとに別のセッションになります。
+トークンは、貼るたびに Slack に確かめます。違っていれば、理由を出してもう一度尋ねます。
+
+**3️⃣ Owner になる** — インストールの最後に、リンクと**セットアップコード**が出ます。リンク(ボットとの DM)を開いて、コードを送ります。ボットが、**自分の** Claude アカウントにサインインするリンクを返すので、サインインして出てきたコードを同じスレッドに貼ります。以後、作業を始められるのは自分だけです。
+
+**4️⃣ 話しかける** — ボットに DM を送ります。新しいメッセージごとに、別のスレッドと別のセッションになります。プロジェクトで使う時は、チャンネルを作ってボットを追加し、`@agentgw route ~/プロジェクトのフォルダ` でフォルダを決めます。チャンネルでは、頼むたびにボットをメンションします。
+
+**使いたい人だけ:** Owner になると、自分に用がある投稿を [Slack の To-do](#slack-の-to-do-に入れる) にも入れるかを、インストーラが尋ねます。使わない時は Enter を押すだけです。後からいつでも使えます。
 
 <details>
 <summary>詳しく: ゲートウェイの選び方、API キー、ソースからのビルド</summary>
 
 - **ゲートウェイ:** すべての通信が通るので、眠るとすべてのマシンが応答しなくなります。持ち歩くノート PC は、マシンの1つにするのがおすすめです。スリープ中は切れ、起きるとつながり直します。
+- **途中でインストーラを閉じた時:** agentgw は動き続けています。`~/.local/bin/agentgw next-steps` で、リンクとセットアップコードをもう一度出せます。トークンを入れ直す時は、インストールをもう一度実行します。
+- **`agentgw: command not found` と出る時:** 本体は `~/.local/bin/agentgw` です。このとおりに打つか、マシンにログインし直してください(多くの環境では、その後は短い名前で使えます)。
+- **`sudo`:** そのマシンのパスワードを尋ねられることがあります。tmux を入れる時と、Linux でログアウト後も agentgw を動かし続けるためです。
 - **`curl … | bash` ではなく `bash -c "$(curl …)"`:** パイプで渡すと端末が切り離され、インストーラがトークンを尋ねられません。
 - **API キー:** マシンの Claude Code に API キーが設定されていれば、エージェントはそれを使います。agentgw 自体はモデルの認証情報を扱いません。
 - **ソースからビルドする:**
@@ -364,34 +376,35 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 ### Slack の To-do に入れる
 
-質問、判断、できあがった物の確認など、Claude が自分に何かを頼んだ投稿を、自分の Slack の To-do にも入れられます。そのスレッドに書き込むか、スレッドを終える(`done` か `exit`)と、To-do も自動で完了になります。任意の設定で、最初はオフです。
+質問、判断、できあがった物の確認など、Claude が自分に何かを頼んだ投稿を、自分の Slack の To-do にも入れられます。そのスレッドに書き込むか、スレッドを終える(`done` か `exit`)と、To-do も自動で完了になります。任意の設定で、最初はオフです。インストールの最後に、使うかどうかを1回だけ尋ねます。
 
 > [!WARNING]
 > Slack には、個人の To-do を扱う公開の API がありません。agentgw は、ゲートウェイに保存した**自分の Slack のサインイン情報**を使い、ブラウザの Slack と同じ通信をします。Slack が認めている使い方ではなく、いつ使えなくなってもおかしくありません。このサインイン情報があれば、Slack で自分にできることは何でもできます。ゲートウェイの Claude は同じユーザーで動くので、このファイルを読むこともできます。自分だけが管理するゲートウェイで、ワークスペースの決まりに反しない時だけ使ってください。
 
-**使うには**、ゲートウェイで次のように設定します。
+ゲートウェイで実行します。
 
-1. `app.slack.com` にサインインしたブラウザで開発者ツールを開き、**Application**(Firefox は **Storage**)で2つの値を取ります。
-   - `token`: Local Storage の `localConfig_v2` → `teams` → 使うワークスペースの ID → `token`(`xoxc-…`)
-   - `cookie`: Cookies の `d` の値(`xoxd-…`)
+```bash
+agentgw todos       # 使い始める、動いているかを見る、サインインし直す
+agentgw todos off   # やめて、保存したサインイン情報を消す
+```
 
-   ゲートウェイの `~/.local/state/agentgw/owner-web-login.json` に次の形で保存し、自分だけが読めるようにします(`chmod 600`)。
+`agentgw todos` は、入る物と危険を先に説明してから、使うかどうかを尋ねます。使う場合は、自分の Slack のサインインが要ります。
 
-   ```json
-   { "token": "xoxc-…", "cookie": "xoxd-…" }
-   ```
+- **ゲートウェイに画面があり**、Chrome・Edge・Brave・Chromium のどれかがある時: 専用のブラウザのウィンドウが開きます。いつもどおり Slack にサインインすると、自動で閉じます。
+- **ゲートウェイを ssh で使っている時:** 自分のパソコンのブラウザからサインイン情報をコピーします。手順は画面に出ます(ブラウザで Slack を開く → 開発者ツールを開く → 通信の1行を右クリック → **cURL としてコピー** → 貼る)。
 
-2. ゲートウェイの `~/.local/state/agentgw/.env` に、To-do に入れるチャンネルの ID を書きます: `AGENTGW_OWNER_TODOS=C0123456789,C9876543210`。使えるのは、ゲートウェイ自身が担当するチャンネルだけです(担当は `route` コマンドで分かります)。
-3. `agentgw restart` を実行します。
+サインインが有効か、自分の物かをその場で確かめ、試しの To-do を1つ入れて、使えることを見せます。再起動は要りません。サインイン情報は、Slack やチャットには絶対に貼らないでください。
 
 <details>
 <summary>詳しく: 入る物、上限、サインインが切れた時</summary>
 
 - **入る物:** Claude が「Owner の対応が要る」と判断した投稿(Claude が自分で印を付けます)、ボタン付きの質問、コネクタへのサインインのリンクです。途中経過と、ツールの許可の確認は入りません。
+- **対象のチャンネル:** ゲートウェイ自身が担当する、すべてのチャンネルと DM です。ほかのマシンに任せたチャンネルは入りません。絞る時は、ゲートウェイの `.env` にチャンネルの ID を書きます: `AGENTGW_OWNER_TODOS=C0123456789,C9876543210`(`agentgw todos` が書くのは `all` です)。
 - **1つのスレッドに1つ:** 同じスレッドで新しい To-do が入ると、前の物は完了になります。
 - **ほかの Claude の依頼で始まったスレッド** からは入りません。依頼元のスレッドから入るので、同じ用件が2つ並びません。
 - **上限:** 1時間に60件です。入らなかった時は、理由を Claude に伝えます。
-- **サインインが切れた時:** そのチャンネルに1回知らせます。同じファイルに新しい値を保存し直してください。`AGENTGW_OWNER_TODOS_SIGNIN_URL` に、手順のページなど好きな URL を書いておくと、その知らせに載ります。
+- **サインインが切れた時:** Slack で1回知らせます。もう一度 `agentgw todos` を実行してください。`AGENTGW_OWNER_TODOS_SIGNIN_URL` に、手順のページなど好きな URL を書いておくと、その知らせに載ります。
+- **サインイン情報のある所:** `~/.local/state/agentgw/owner-web-login.json` です(自分だけが読めます)。専用のブラウザのデータは、閉じた時に消します。コピー元のブラウザで Slack からサインアウトすると、Slack の側でもそのサインインが終わります。
 - **agentgw がこのサインインですること:** To-do の追加、自分で入れた To-do の完了と削除、サインインが有効かの確認だけです。このサインインを使うツールを Claude には渡しません。
 
 </details>
@@ -583,6 +596,8 @@ flowchart LR
 
 ```bash
 agentgw status               # 役割、マシンと接続方式、チャンネルの担当
+agentgw next-steps           # Slack で設定を終える手順(リンクとセットアップコード)
+agentgw todos                # 自分に用がある投稿を Slack の To-do にも入れる(任意)
 agentgw add-machine <ssh>    # マシンの追加・バージョンの更新
 agentgw restart              # 新しいバイナリに切り替え(動作中のエージェントはそのまま)
 agentgw shutdown             # サービスとエージェントを停止
@@ -592,13 +607,13 @@ agentgw notify --from <チャンネル>:<スレッド> --text <1行>   # 依頼�
 agentgw --version
 ```
 
-- 🌐 **言語:** agentgw は、スレッドで人が使っている言語(日本語か英語)で書きます。ボットのホームと、スレッドの外に出る再起動・使用量の上限・サインインの知らせは、自分が最後に書いた言語で出ます。スレッドの外のほかの知らせ、CLI、インストーラは英語です。`.env` に `AGENTGW_LANG=ja` を書くと、CLI とインストーラが日本語になります。
+- 🌐 **言語:** agentgw は、スレッドで人が使っている言語(日本語か英語)で書きます。ボットのホームと、スレッドの外に出る再起動・使用量の上限・サインインの知らせは、自分が最後に書いた言語で出ます。スレッドの外のほかの知らせ、CLI、インストーラは英語です。`.env` に `AGENTGW_LANG=ja` を書くと、CLI とインストーラが日本語になります(インストールのコマンドの前に `AGENTGW_LANG=ja` を付けると、最初の行から日本語で、この設定も入ります)。
 - 🕘 **タイムゾーン:** Slack に出る時刻は、Owner が Slack のプロフィールに設定したタイムゾーンで、名前を付けて出します(`Resets Nov 29, 6:40pm (Asia/Tokyo)`)。マシンの `.env` の `TZ=Europe/Paris` などが優先します。
 
 <details>
 <summary>詳しく: 言語、タイムゾーン</summary>
 
-- **言語:** スレッドで人が最後に書いた投稿に合わせます。「ok」や絵文字だけのような短い投稿では変わらず、コード・リンク・メンションは数えません。依頼で始まったスレッドは依頼の文に合わせます。手がかりが無ければ Slack から1回読み、それでも無ければ英語です。書き換え続ける投稿は、次に書き換える時に変わります。
+- **言語:** スレッドで人が最後に書いた投稿に合わせます。「ok」や絵文字だけのような短い投稿では変わらず、コード・リンク・メンションは数えません。依頼で始まったスレッドは依頼の文に合わせます。手がかりが無ければ Slack から1回読み、それでも無ければインストールした時の言語です。書き換え続ける投稿は、次に書き換える時に変わります。
 - **タイムゾーン:** 各マシンが起動時と10分おきに Slack に尋ねるので、Owner が移動すれば表示も追いかけます。最後に取れた値は `~/.local/state/agentgw/owner-tz` に残します。`TZ` が常に優先します(その後 `agentgw restart`)。どちらも無ければマシンのタイムゾーンです。Claude Code にも同じタイムゾーンを渡します。Windows の Claude Code は `TZ` に従いませんが、agentgw が変換してから表示します。動いているエージェントは、起動し直すまで元のタイムゾーンのままです。
 
 </details>
@@ -649,6 +664,8 @@ Windows では、バイナリは `%USERPROFILE%\.local\bin\agentgw.exe`、状態
 
 | 症状 | 確認する場所 |
 |---|---|
+| `agentgw: command not found` | `~/.local/bin/agentgw` と打つか、マシンにログインし直す |
+| ボットにセットアップコードを求められる | ゲートウェイの `~/.local/bin/agentgw next-steps` で出る |
 | Slack で何も反応しない | `agentgw status`、次に `~/.local/state/agentgw/plugin-debug.log` |
 | サービスが起動しない、再起動を繰り返す | `~/.local/state/agentgw/logs/service.err.log` |
 | Allow / Deny ボタンを押しても反応しない | Slack アプリの **Interactivity** を有効にする |

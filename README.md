@@ -145,7 +145,7 @@ flowchart TB
 ## Requirements
 
 - 💻 **OS** — Gateway: macOS or Linux. Machines: macOS, Linux or [Windows](#windows-machines). Prebuilt for Apple Silicon Mac, x86_64 Linux, Windows ARM64 and x86_64
-- 🤖 **Claude Code** — [Installed](https://docs.claude.com/en/docs/claude-code) and signed in on every machine
+- 🤖 **Claude Code** — On the gateway the installer offers to install it, and you sign in from Slack. On every other machine: [install it](https://docs.claude.com/en/docs/claude-code) and sign in first
 - 🪟 **tmux** — Installed by the installer if missing ([psmux](https://github.com/marlocarlo/psmux) on Windows)
 - 💬 **Slack** — A workspace where you can create an app
 
@@ -153,31 +153,43 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-    A["1️⃣ Create the<br/>Slack app"] --> B["2️⃣ Install on<br/>the gateway"] --> C["3️⃣ Send the<br/>setup code"] --> D["4️⃣ Mention<br/>the bot"]
+    A["1️⃣ Create the<br/>Slack app"] --> B["2️⃣ Install and paste<br/>two tokens"] --> C["3️⃣ Send the setup code<br/>and sign in to Claude"] --> D["4️⃣ Talk to<br/>the bot"]
 ```
 
 **1️⃣ Create the Slack app**
 
 [![Create the Slack app](https://img.shields.io/badge/Create_the_Slack_app-4A154B?style=for-the-badge&logo=slack&logoColor=white)](https://api.slack.com/apps?new_app=1&manifest_json=%7B%22%5Fmetadata%22%3A%7B%22major%5Fversion%22%3A1%2C%22minor%5Fversion%22%3A1%7D%2C%22display%5Finformation%22%3A%7B%22background%5Fcolor%22%3A%22%23262626%22%2C%22description%22%3A%22Run%20Claude%20Code%20on%20your%20own%20machines%20and%20drive%20it%20from%20Slack%22%2C%22name%22%3A%22agentgw%22%7D%2C%22features%22%3A%7B%22agent%5Fview%22%3A%7B%22agent%5Fdescription%22%3A%22Run%20Claude%20Code%20on%20your%20own%20machines%20and%20drive%20it%20from%20Slack%22%7D%2C%22app%5Fhome%22%3A%7B%22home%5Ftab%5Fenabled%22%3Atrue%2C%22messages%5Ftab%5Fenabled%22%3Atrue%2C%22messages%5Ftab%5Fread%5Fonly%5Fenabled%22%3Afalse%7D%2C%22bot%5Fuser%22%3A%7B%22always%5Fonline%22%3Atrue%2C%22display%5Fname%22%3A%22agentgw%22%7D%7D%2C%22oauth%5Fconfig%22%3A%7B%22scopes%22%3A%7B%22bot%22%3A%5B%22app%5Fmentions%3Aread%22%2C%22assistant%3Awrite%22%2C%22channels%3Ahistory%22%2C%22channels%3Aread%22%2C%22channels%3Awrite%2Einvites%22%2C%22channels%3Awrite%2Etopic%22%2C%22chat%3Awrite%22%2C%22files%3Aread%22%2C%22files%3Awrite%22%2C%22groups%3Ahistory%22%2C%22groups%3Aread%22%2C%22im%3Ahistory%22%2C%22im%3Aread%22%2C%22im%3Awrite%22%2C%22mpim%3Ahistory%22%2C%22mpim%3Aread%22%2C%22reactions%3Aread%22%2C%22reactions%3Awrite%22%2C%22users%3Aread%22%5D%7D%7D%2C%22settings%22%3A%7B%22event%5Fsubscriptions%22%3A%7B%22bot%5Fevents%22%3A%5B%22agent%5Fsession%5Fstopped%22%2C%22agent%5Fsession%5Ftitle%5Fchanged%22%2C%22app%5Fmention%22%2C%22app%5Fhome%5Fopened%22%2C%22member%5Fjoined%5Fchannel%22%2C%22message%2Echannels%22%2C%22message%2Egroups%22%2C%22message%2Eim%22%2C%22message%2Empim%22%2C%22reaction%5Fadded%22%2C%22reaction%5Fremoved%22%5D%7D%2C%22interactivity%22%3A%7B%22is%5Fenabled%22%3Atrue%7D%2C%22socket%5Fmode%5Fenabled%22%3Atrue%2C%22token%5Frotation%5Fenabled%22%3Afalse%7D%7D)
 
-Pick a workspace and click **Create**. Then collect two tokens: **Install to Workspace** → *Bot User OAuth Token* (`xoxb-…`), and **Basic Information → App-Level Tokens** → a token with `connections:write` (`xapp-…`).
+Choose your workspace, then **Next** → **Create**. Every setting is already filled in. Keep the app's page open: the installer tells you where on it the two tokens are.
 
-**2️⃣ Install on the gateway** — a machine that stays on (a home server, a NAS, a small VM)
+**2️⃣ Install on the gateway** — a machine that stays on (a home server, a NAS, a small VM). In its terminal, or over ssh:
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.sh)"
 ```
 
-It installs the service, asks for the two tokens and shows a **setup code** (`agentgw status` shows it again).
+It walks you through everything, one step at a time. When it asks what role this machine plays, press Enter (gateway). Then it asks for two tokens from the app's page:
 
-**3️⃣ Become the owner** — invite the bot to a channel or DM it, send the setup code, then sign Claude Code in to **your** Claude account with the link it sends. Only you can start work from then on.
+| | Where on the app's page | Starts with |
+|---|---|---|
+| **Bot token** | **OAuth & Permissions** → **Install to** *your workspace* → **Allow** → copy *Bot User OAuth Token* | `xoxb-` |
+| **App token** | **Basic Information** → *App-Level Tokens* → **Generate Token and Scopes** → any name → **Add Scope** → `connections:write` → **Generate** → copy | `xapp-` |
 
-**4️⃣ Use it** — mention the bot in a channel or DM it. Every thread is its own session.
+Each token is checked with Slack as you paste it. If one is wrong, the installer says why and asks again.
+
+**3️⃣ Become the owner** — the installer ends with a link and a **setup code**. Open the link (a direct message with your bot) and send the code. The bot answers with a link to sign in to **your** Claude account; paste the code you get there into the same thread. From then on, only you can start work.
+
+**4️⃣ Talk to it** — send the bot a direct message. Every new message starts its own thread and its own session. For a project, create a channel, add the bot to it, and set its folder with `@agentgw route ~/path/to/project`; in a channel, start each request by mentioning the bot.
+
+**Optional:** when you are the owner, the installer asks whether posts that need you should also go into [your Slack To-do list](#what-needs-you-in-your-slack-to-do-list). Press Enter to skip it; you can turn it on any time.
 
 <details>
 <summary>Details: choosing the gateway, API keys, building from source</summary>
 
 - **The gateway:** everything goes through it, so when it sleeps every machine goes quiet. A laptop you carry works better as a machine: it drops off when it sleeps and comes back when it wakes.
+- **Closed the installer too early?** agentgw keeps running. `~/.local/bin/agentgw next-steps` shows the link and the setup code again. To enter the tokens again, run the installer again.
+- **`agentgw: command not found`:** the program is `~/.local/bin/agentgw`. Type the full path, or log in again (most systems then find it by its short name).
+- **`sudo`:** the installer may ask for your password on that machine: to install tmux, and on Linux to keep agentgw running after you log out.
 - **`bash -c "$(curl …)"`, not `curl … | bash`:** piping takes the terminal away, and the installer can't ask for your tokens.
 - **API key:** if Claude Code on a machine uses one, agents use it. agentgw itself never sees model credentials.
 - **Build from source:**
@@ -366,34 +378,35 @@ The page updates when you open it or press **🔄**, not while it stays open. On
 
 When Claude leaves you something to do — a question, a decision, finished work to check — that post can also go into your own Slack To-do list. agentgw checks it off once you write in the thread, or when the thread ends (`done` or `exit`).
 
-This is optional and off by default.
+This is optional and off by default. The installer offers it once, at its end.
 
 > [!WARNING]
 > Slack has no public API for a person's To-do list. agentgw makes the same calls as Slack in the browser, with **your own Slack web sign-in** saved on the gateway. Slack does not support this, and it may stop working at any time. That sign-in can do anything you can do in Slack, and Claude on the gateway runs as the same user, so it could read the file. Turn this on only on a gateway you alone control, and only if your workspace's rules allow it.
 
-**Turn it on**, on the gateway:
+On the gateway:
 
-1. In a browser signed in to `app.slack.com`, open the developer tools and go to **Application** (Firefox: **Storage**). You need two values:
-   - `token`: under Local Storage, in `localConfig_v2` → `teams` → your workspace's ID → `token` (`xoxc-…`)
-   - `cookie`: under Cookies, the value of the one named `d` (`xoxd-…`)
+```bash
+agentgw todos       # turn it on, see whether it works, or sign in again
+agentgw todos off   # stop, and delete the saved sign-in
+```
 
-   Save them in `~/.local/state/agentgw/owner-web-login.json`, readable only by you (`chmod 600`):
+`agentgw todos` first explains what goes in and what the risks are, and asks. If you say yes, it needs your Slack sign-in:
 
-   ```json
-   { "token": "xoxc-…", "cookie": "xoxd-…" }
-   ```
+- **The gateway has a screen** and Chrome, Edge, Brave or Chromium: a separate browser window opens. Sign in to Slack there as usual, and it closes by itself.
+- **You use the gateway over ssh:** copy the sign-in from the browser on your own computer. The command lists the steps: open Slack in the browser, open the developer tools, right-click a request, **Copy as cURL**, paste.
 
-2. In `~/.local/state/agentgw/.env`, list the IDs of the channels whose posts may go in: `AGENTGW_OWNER_TODOS=C0123456789,C9876543210`. Only channels the gateway itself handles work, not ones routed to another machine; the `route` command shows which is which.
-3. Run `agentgw restart`.
+agentgw checks at once that the sign-in works and is yours, and puts a trial To-do in your list so you can see it. No restart is needed. Never paste the sign-in into Slack or a chat.
 
 <details>
 <summary>Details: what goes in, limits, when the sign-in ends</summary>
 
 - **What goes in:** posts that Claude judges to leave you something to do (it marks them itself), questions with buttons, and links to sign in to a connector. Progress reports and permission prompts do not.
+- **From which channels:** every channel and direct message the gateway itself handles, not those routed to another machine. To limit it, list channel IDs in the gateway's `.env`: `AGENTGW_OWNER_TODOS=C0123456789,C9876543210` (`all` is what `agentgw todos` writes).
 - **One per thread:** a newer To-do in a thread checks off the older one.
 - **Threads started by a request from another Claude** add nothing. The thread that sent the request does, so nothing is listed twice.
 - **Limit:** 60 an hour. When a post does not go in, Claude is told why.
-- **When the sign-in ends,** agentgw says so once in the channel; save a new one in the same file. `AGENTGW_OWNER_TODOS_SIGNIN_URL` adds a link of your choice to that message, such as a page with your steps.
+- **When the sign-in ends,** agentgw says so once in Slack; run `agentgw todos` again. `AGENTGW_OWNER_TODOS_SIGNIN_URL` adds a link of your choice to that message, such as a page with your steps.
+- **Where the sign-in is:** `~/.local/state/agentgw/owner-web-login.json`, readable only by you. The browser window's profile is deleted when it closes. Signing out of Slack in the browser you copied from ends the sign-in at Slack too.
 - **What agentgw does with the sign-in:** it only adds To-dos, completes or deletes the ones it added, and checks that the sign-in still works. No tool it gives Claude reaches it.
 
 </details>
@@ -585,6 +598,8 @@ Then ask Claude to add it: *"Every 10 minutes, use `tools/find_new_recordings.py
 
 ```bash
 agentgw status               # role, machines and how they connect, channel routing
+agentgw next-steps           # how to finish the setup in Slack (link and setup code)
+agentgw todos                # posts that need you, in your Slack To-do list (optional)
 agentgw add-machine <ssh>    # add or upgrade a machine
 agentgw restart              # swap in a new binary; running agents keep going
 agentgw shutdown             # stop the service and its agents
@@ -594,13 +609,13 @@ agentgw notify --from <channel>:<thread> --text <line>   # post to the top of a 
 agentgw --version
 ```
 
-- 🌐 **Language:** agentgw writes in each thread's language (Japanese or English), following the people in it. The bot's Home, and messages about restarts, usage limits and sign-in outside threads, are in the language you last wrote in. Other notices outside threads, the CLI and the installer are in English; `AGENTGW_LANG=ja` in `.env` switches the CLI and installer.
+- 🌐 **Language:** agentgw writes in each thread's language (Japanese or English), following the people in it. The bot's Home, and messages about restarts, usage limits and sign-in outside threads, are in the language you last wrote in. Other notices outside threads, the CLI and the installer are in English; `AGENTGW_LANG=ja` in `.env` switches the CLI and installer (in front of the install command it works from the first line, and is saved).
 - 🕘 **Time zone:** times in Slack use the Owner's Slack profile time zone and name it (`Resets Nov 29, 6:40pm (Asia/Tokyo)`). `TZ=Europe/Paris` in a machine's `.env` overrides it.
 
 <details>
 <summary>Details: language, time zone</summary>
 
-- **Language:** a thread follows the last post a person wrote in it. Short posts such as "ok" or an emoji don't change it, and code, links and mentions don't count. A thread started by a request follows the request; a thread with nothing to go by is read from Slack once, then English. Messages agentgw keeps updating switch at their next update.
+- **Language:** a thread follows the last post a person wrote in it. Short posts such as "ok" or an emoji don't change it, and code, links and mentions don't count. A thread started by a request follows the request; a thread with nothing to go by is read from Slack once, then the language you installed in. Messages agentgw keeps updating switch at their next update.
 - **Time zone:** each machine asks Slack at start and every 10 minutes, so times follow the Owner when they travel; the last answer is kept in `~/.local/state/agentgw/owner-tz`. `TZ` always wins (then `agentgw restart`); without either, the machine's own zone is used. Claude Code gets the same zone; on Windows it ignores `TZ`, and agentgw converts its times before showing them. Running agents keep their zone until they start again.
 
 </details>
@@ -651,6 +666,8 @@ On Windows, the binary is `%USERPROFILE%\.local\bin\agentgw.exe` and state is in
 
 | Symptom | Where to look |
 |---|---|
+| `agentgw: command not found` | Type `~/.local/bin/agentgw`, or log in to the machine again |
+| The bot asks for a setup code | `~/.local/bin/agentgw next-steps` on the gateway shows it |
 | Nothing happens in Slack | `agentgw status`, then `~/.local/state/agentgw/plugin-debug.log` |
 | The service won't start or keeps restarting | `~/.local/state/agentgw/logs/service.err.log` |
 | Allow / Deny buttons do nothing | Turn on **Interactivity** in the Slack app |

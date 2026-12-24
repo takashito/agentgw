@@ -237,7 +237,7 @@ fn ask_parent(state_dir: &StateDir) -> Result<(), String> {
              On that page: choose your workspace → Next → Create. Every setting is already filled in.\n  \
              (Already have the app? Open it at https://api.slack.com/apps)",
             "\n手順 1/3: Slack アプリを作る\n  \
-             Slack にサインインしているブラウザーで、次のリンクを開いてください(どのパソコンでも構いません):\n\n{url}\n\n  \
+             Slack にサインインしているブラウザで、次のリンクを開いてください(どのパソコンでも構いません):\n\n{url}\n\n  \
              長いリンクなので、開きにくい時は、このページの「Slack アプリを作る」を押しても同じです:\n  \
              https://github.com/takashito/agentgw/blob/main/README.ja.md#クイックスタート\n\n  \
              開いたら: ワークスペースを選ぶ → Next → Create。設定は全部入っています。\n  \

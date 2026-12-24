@@ -14,14 +14,21 @@ in [README.md](README.md#release-notes).
 - To get the Home tab in a Slack app you already have, turn on **App Home → Home Tab** in the app's settings.
 - A repeating scheduled task can run a small program of yours first, and start Claude only when the program finds something new. When there is nothing new, no tokens are used and nothing is posted. The Owner allows the program once with a button before it runs.
 - If a post meant for the Owner's Slack To-do list does not go in, Claude is told why.
+- `agentgw todos` on the gateway sets up the Slack To-do list: it explains what goes in and the risks, asks, helps you sign in, checks the sign-in and shows it working with a trial To-do. You no longer collect values by hand, edit files or restart. `agentgw todos off` stops it and deletes the saved sign-in. The installer offers it at its end; press Enter to skip it.
+- `agentgw next-steps` shows how to finish the setup in Slack: a link to the bot and the setup code.
 
 ### Changed
 - When Claude ends its reply with a question to you, Slack now marks the thread as waiting for you until you answer.
 - Questions, decisions and finished work to check now go into the Owner's To-do list too, not only things to do. A question with buttons goes in when it is posted and is checked off when it is answered.
 - A thread that Claude in another channel asked for no longer adds to the Owner's To-do list. Only the thread that asked does, so the same request is not listed twice.
 - Up to 60 posts an hour can go into the Owner's To-do list. Before, it was 20.
+- The installer now says where to find each Slack token, checks each one with Slack as you paste it, and asks again when one is wrong. It offers to install Claude Code when it is missing, and ends by taking you to the bot in Slack.
+- When you become the bot's owner, its message in Slack now says what to try first.
 
 ### Fixed
+- The installer's questions now appear before you answer them. Before, they showed up only afterwards.
+- On Linux, the installer now sets agentgw up to keep running after you log out, asking for your password when that needs `sudo`.
+- When the first sign-in to Claude fails, the bot now tells you to send the setup code again. Before, it told you to send `login`, which does not work until the bot has an owner.
 - `done` is no longer lost when agentgw restarts around the time you write it. The thread ends as it should.
 - If Claude is closed because nobody answered a question on its screen, a `done` you wrote in the meantime now ends the thread.
 - After a restart, messages from Claude in other channels and notices from agentgw are no longer treated as if a person wrote them.

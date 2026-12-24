@@ -138,7 +138,7 @@ fn explain() -> String {
          \x20        ほかのマシンが受け持つチャンネルと、途中経過の報告は入りません。\n\
          \n\
          使う前に知っておくこと:\n\
-         \x20 • Slack に、このための公式の方法はありません。ブラウザーと同じように、あなた自身の Slack の\n\
+         \x20 • Slack に、このための公式の方法はありません。ブラウザと同じように、あなた自身の Slack の\n\
          \x20   サインインを使います。Slack が認めた使い方ではなく、いつ使えなくなってもおかしくありません。\n\
          \x20 • そのサインインでは、あなたが Slack でできることが何でもできます。agentgw がするのは、\n\
          \x20   自分が入れた To-do の追加と完了だけです。\n\
@@ -233,9 +233,9 @@ async fn take(dir: &StateDir, gateway: &Gateway) -> Option<(Login, Person)> {
             "\nA browser window opens for this, separate from your own browser.\n\
              Sign in to {team} there, the way you usually do. The window closes by itself.\n\
              If Slack offers to open its app, choose to use Slack in the browser.",
-            "\nこのための専用のブラウザーのウィンドウが開きます(ふだんのブラウザーとは別です)。\n\
+            "\nこのための専用のブラウザのウィンドウが開きます(ふだんのブラウザとは別です)。\n\
              そこで {team} に、いつもどおりサインインしてください。終わると、ウィンドウは自動で閉じます。\n\
-             「Slack アプリを開く」と出たら、「ブラウザーで Slack を使う」を選んでください。"
+             「Slack アプリを開く」と出たら、「ブラウザで Slack を使う」を選んでください。"
         ));
         super::prompt(&crate::t!("Press Enter to open it: ", "Enter を押すと開きます: "));
         println!("{}", crate::t!("Waiting for you to sign in… (Ctrl-C stops)", "サインインを待っています…(Ctrl-C で中止)"));
@@ -246,7 +246,7 @@ async fn take(dir: &StateDir, gateway: &Gateway) -> Option<(Login, Person)> {
             },
             Err(why) => println!("✗ {why}"),
         }
-        if !terminal::yes(&crate::t!("Copy the sign-in from your own browser instead?", "代わりに、ふだんのブラウザーからサインインをコピーしますか?"), true) {
+        if !terminal::yes(&crate::t!("Copy the sign-in from your own browser instead?", "代わりに、ふだんのブラウザからサインインをコピーしますか?"), true) {
             return None;
         }
     }
@@ -287,10 +287,10 @@ fn paste_steps(team: &str) -> String {
          \x20    and forgets the rest.\n\
          \n\
          It is your sign-in: paste it only here, never into Slack or a chat.\n",
-        "\n自分のパソコンのブラウザーから、サインイン情報をコピーします(1分ほど)。\n\
+        "\n自分のパソコンのブラウザから、サインイン情報をコピーします(1分ほど)。\n\
          Chrome・Edge・Firefox のどれかで、次のとおりにしてください。\n\
          \n\
-         \x20 1. https://app.slack.com を開き、{team} にサインインする(アプリではなく、ブラウザーの中で Slack を使います)。\n\
+         \x20 1. https://app.slack.com を開き、{team} にサインインする(アプリではなく、ブラウザの中で Slack を使います)。\n\
          \x20 2. F12 を押す(Mac は Option + Command + I)。開いた欄の上の「ネットワーク(Network)」を選ぶ。\n\
          \x20 3. その欄の「フィルタ(Filter)」に  api/  と入力してから、Slack でどれかチャンネルを押す。行が並びます。\n\
          \x20 4. どれか1行を右クリック →「コピー(Copy)」→「cURL としてコピー(Copy as cURL)」。\n\
@@ -330,7 +330,7 @@ pub fn read_paste(text: &str) -> Result<Login, String> {
         )),
         (None, None) => Err(crate::t!(
             "There is no Slack sign-in in what you pasted. Check that the browser shows app.slack.com and that \"Filter\" says api/, then copy a row again.",
-            "貼られた物の中に、Slack のサインイン情報がありません。ブラウザーで app.slack.com を開いていて、「フィルタ」が api/ になっているかを見て、もう一度コピーしてください。"
+            "貼られた物の中に、Slack のサインイン情報がありません。ブラウザで app.slack.com を開いていて、「フィルタ」が api/ になっているかを見て、もう一度コピーしてください。"
         )),
     }
 }
@@ -341,7 +341,7 @@ fn judge(login: &Login, gateway: &Gateway) -> Result<Person, String> {
         Trouble::Unreachable(why) => slack::unreachable(&why),
         Trouble::Refused(e) => crate::t!(
             "Slack says this sign-in has ended or is incomplete ({e}). Reload Slack in the browser, and copy a new row.",
-            "Slack が、このサインインは切れているか欠けていると答えました({e})。ブラウザーで Slack を読み込み直して、新しい行をコピーしてください。"
+            "Slack が、このサインインは切れているか欠けていると答えました({e})。ブラウザで Slack を読み込み直して、新しい行をコピーしてください。"
         ),
     })?;
     whose(&person, &gateway.bot, &gateway.owner).map(|()| person)
@@ -355,7 +355,7 @@ fn whose(person: &Person, bot: &Bot, owner: &str) -> Result<(), String> {
     if person.team_id != bot.team_id {
         return Err(crate::t!(
             "This sign-in is for the workspace {theirs}, but the bot is in {ours}. Open {ours} in the browser, and copy from there.",
-            "これはワークスペース {theirs} のサインインですが、ボットがいるのは {ours} です。ブラウザーで {ours} を開いて、そこからコピーしてください。"
+            "これはワークスペース {theirs} のサインインですが、ボットがいるのは {ours} です。ブラウザで {ours} を開いて、そこからコピーしてください。"
         ));
     }
     Err(crate::t!(
@@ -413,7 +413,7 @@ fn turn_off(dir: &StateDir) -> i32 {
          To end that sign-in at Slack too, sign out of Slack in the browser you copied it from.\n  \
          To turn them on again: {on}",
         "✓ Slack の To-do をやめ、保存していたサインイン情報をこのマシンから消しました。もう入っている To-do は、一覧に残ります。\n  \
-         そのサインインを Slack の側でも終わらせるには、コピー元のブラウザーで Slack からサインアウトしてください。\n  \
+         そのサインインを Slack の側でも終わらせるには、コピー元のブラウザで Slack からサインアウトしてください。\n  \
          また使う時: {on}"
     ));
     0
