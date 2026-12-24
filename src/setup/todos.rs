@@ -186,15 +186,18 @@ async fn sign_in(dir: &StateDir, gateway: &Gateway) -> i32 {
         eprintln!("{}", crate::t!("Couldn't save the sign-in: {e}", "サインイン情報を保存できませんでした: {e}"));
         return 1;
     }
-    if let Err(why) = trial(dir, gateway).await {
-        // Not left half on: what was there before stays
-        let _ = match before {
-            Some(b) => b.save(dir),
-            None => std::fs::remove_file(dir.join(LOGIN_FILE)),
-        };
-        eprintln!("{why}");
-        return 1;
-    }
+    let item = match trial(dir, gateway).await {
+        Ok(item) => item,
+        Err(why) => {
+            // Not left half on: what was there before stays
+            let _ = match before {
+                Some(b) => b.save(dir),
+                None => std::fs::remove_file(dir.join(LOGIN_FILE)),
+            };
+            eprintln!("{why}");
+            return 1;
+        }
+    };
     // A list of channels someone wrote by hand is kept
     if channels_from(setting(dir, SETTING).as_deref()).is_empty()
         && let Err(e) = write_setting(dir, ALL)
@@ -209,6 +212,16 @@ async fn sign_in(dir: &StateDir, gateway: &Gateway) -> i32 {
         crate::cli::command("todos")
     ));
     println!("  {}", turn_off_line());
+    // Last, so that leaving here changes nothing but the trial
+    println!("{}", crate::t!(
+        "\nA trial To-do is in your Slack To-do list now. Have a look at it.",
+        "\n試しの To-do を1つ、Slack の To-do に入れました。見てみてください。"
+    ));
+    super::prompt(&crate::t!("Then press Enter, and agentgw checks it off: ", "見たら Enter を押してください(agentgw が完了にして片付けます): "));
+    match CurlWeb::new(dir).call(Call::Complete, Some(&item)).await {
+        Ok(_) => println!("{}", crate::t!("✓ Checked off.", "✓ 完了にしました。")),
+        Err(_) => println!("{}", crate::t!("Couldn't check it off; please do it in Slack.", "完了にできませんでした。Slack で完了にしてください。")),
+    }
     0
 }
 
@@ -351,9 +364,9 @@ fn whose(person: &Person, bot: &Bot, owner: &str) -> Result<(), String> {
     ))
 }
 
-/// One To-do, for real: the bot writes to the Owner, the message goes into their list, and it is checked
-/// off again once they have seen it.
-async fn trial(dir: &StateDir, gateway: &Gateway) -> Result<(), String> {
+/// One To-do, for real: the bot writes to the Owner, and the message goes into their list. The caller
+/// checks it off once they have seen it.
+async fn trial(dir: &StateDir, gateway: &Gateway) -> Result<Item, String> {
     let words = crate::t!(
         "✅ This is a trial To-do from `agentgw todos`. Posts that need you will show up in your To-do list like this one. If it is still in the list, check it off there; nothing else depends on it.",
         "✅ `agentgw todos` が入れた、試しの To-do です。これからは、あなたに用がある投稿が、このように To-do に入ります。まだ一覧に残っていたら、そこで完了にしてください(ほかには影響しません)。"
@@ -368,15 +381,7 @@ async fn trial(dir: &StateDir, gateway: &Gateway) -> Result<(), String> {
             "✗ サインインはできましたが、To-do を入れられませんでした({e})。このワークスペースで To-do が使えないか、Slack の作りが変わった可能性があります。Slack の To-do の設定は、元のままです。"
         )
     })?;
-    println!("{}", crate::t!(
-        "✓ A trial To-do is in your Slack To-do list now. Have a look.",
-        "✓ 試しの To-do を1つ、Slack の To-do に入れました。見てみてください。"
-    ));
-    super::prompt(&crate::t!("Press Enter to check it off: ", "Enter を押すと、完了にして片付けます: "));
-    if web.call(Call::Complete, Some(&item)).await.is_err() {
-        println!("  {}", crate::t!("Couldn't check it off; please do it in Slack.", "完了にできませんでした。Slack で完了にしてください。"));
-    }
-    Ok(())
+    Ok(item)
 }
 
 fn write_setting(dir: &StateDir, value: &str) -> std::io::Result<()> {
