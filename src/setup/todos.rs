@@ -75,11 +75,8 @@ struct Gateway {
 impl Gateway {
     fn here(dir: &StateDir) -> Result<Gateway, String> {
         let env: std::collections::HashMap<String, String> = dir.load_env().unwrap_or_default().into_iter().collect();
-        if env.get("AGENTGW_BRIDGE_ROLE").is_some_and(|r| r.trim().eq_ignore_ascii_case("machine")) {
-            return Err(crate::t!(
-                "This machine works for a gateway. Slack To-dos are set up on the gateway: run `agentgw todos` there.",
-                "このマシンはゲートウェイの下で動いています。Slack の To-do はゲートウェイで設定します。ゲートウェイで `agentgw todos` を実行してください。"
-            ));
+        if let Some(why) = not_here(&env) {
+            return Err(why);
         }
         let Some(bot_token) = env.get("SLACK_BOT_TOKEN").filter(|t| !t.is_empty()).cloned() else {
             return Err(crate::t!(
@@ -98,6 +95,16 @@ impl Gateway {
         let bot = Bot::check(&bot_token).map_err(|t| slack::bot_advice(&t))?;
         Ok(Gateway { bot_token, owner, bot })
     }
+}
+
+/// On a machine that works for a gateway: the To-dos are the gateway's, on or off.
+fn not_here(env: &std::collections::HashMap<String, String>) -> Option<String> {
+    env.get("AGENTGW_BRIDGE_ROLE").is_some_and(|r| r.trim().eq_ignore_ascii_case("machine")).then(|| {
+        crate::t!(
+            "This machine works for a gateway. Slack To-dos are set up and turned off on the gateway: run the same command there.",
+            "このマシンはゲートウェイの下で動いています。Slack の To-do を使う・やめるのは、ゲートウェイで行います。同じコマンドを、ゲートウェイで実行してください。"
+        )
+    })
 }
 
 /// Which posts can go in.
@@ -168,7 +175,7 @@ fn ids_of(names: &[String], known: &[(String, String)]) -> Result<Vec<String>, S
 
 /// The line in `agentgw status`: whether it is on. `None` on a machine, which has no part in it.
 pub fn status_line(dir: &StateDir, env: &std::collections::HashMap<String, String>) -> Option<String> {
-    if env.get("AGENTGW_BRIDGE_ROLE").is_some_and(|r| r.trim().eq_ignore_ascii_case("machine")) {
+    if not_here(env).is_some() {
         return None;
     }
     let command = crate::cli::command("todos");
@@ -491,6 +498,10 @@ fn write_setting(dir: &StateDir, value: &str) -> std::io::Result<()> {
 
 /// `agentgw todos off`.
 fn turn_off(dir: &StateDir) -> i32 {
+    if let Some(why) = not_here(&dir.load_env().unwrap_or_default().into_iter().collect()) {
+        eprintln!("{why}");
+        return 1;
+    }
     let was_on = !channels_from(setting(dir, SETTING).as_deref()).is_empty();
     let had = dir.join(LOGIN_FILE).exists();
     if !was_on && !had {

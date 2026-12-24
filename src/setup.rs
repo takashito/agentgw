@@ -436,7 +436,7 @@ pub async fn next_steps(state_dir: &StateDir) -> i32 {
         return 1;
     }
     if machine {
-        eprintln!("{}", crate::t!("next-steps is for the gateway: this machine has no Slack app of its own.", "next-steps はゲートウェイ用です。このマシンには Slack アプリの設定がありません。"));
+        eprintln!("{}", crate::t!("This machine works for a gateway, so there is nothing to finish in Slack here. On the gateway, run the same command.", "このマシンはゲートウェイの下で動いているので、ここから Slack で行う設定はありません。ゲートウェイで、同じコマンドを実行してください。"));
         return 1;
     }
     let bot = slack::Bot::check(&bot_token).unwrap_or_default();
