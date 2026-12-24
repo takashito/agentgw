@@ -124,16 +124,20 @@ fn usage(cmd: &str) -> String {
         "route" | "unroute" | "remove-machine" => crate::bridge::gateway::admin::usage(cmd),
         "notify" => crate::bridge::gateway::notify::usage(),
         "todos" => crate::t!(
-            "Usage: agentgw todos [off]\n  \
+            "Usage: agentgw todos [off | all | only <channels>]\n  \
              Put what Claude needs from you into your own Slack To-do list as well.\n  \
-             Explains it, asks whether to turn it on, and helps you sign in. When it is on: shows its state,\n  \
-             and lets you sign in again. Run it on the gateway.\n  \
-             off   stop, and delete the saved sign-in",
-            "使い方: agentgw todos [off]\n  \
+             Explains it, asks whether to turn it on, and helps you sign in. When it is on: shows whether\n  \
+             it works, and lets you sign in again if the sign-in has ended. Run it on the gateway.\n  \
+             only <channels>   only posts in these channels, by name (direct messages are left out)\n  \
+             all               every channel and direct message again\n  \
+             off               stop, and delete the saved sign-in",
+            "使い方: agentgw todos [off | all | only <チャンネル>]\n  \
              Claude があなたに頼む用件を、あなたの Slack の To-do にも入れます。\n  \
-             説明を出し、使うかどうかを訊き、サインインを案内します。使っている時は、今の状態を出し、\n  \
-             サインインをやり直せます。ゲートウェイで実行してください。\n  \
-             off   やめて、保存したサインイン情報を消す"
+             説明を出し、使うかどうかを訊き、サインインを案内します。使っている時は、動いているかを出し、\n  \
+             サインインが切れていれば、やり直せます。ゲートウェイで実行してください。\n  \
+             only <チャンネル>   名前を並べたチャンネルの投稿だけにする(DM も入らなくなります)\n  \
+             all                 すべてのチャンネルと DM に戻す\n  \
+             off                 やめて、保存したサインイン情報を消す"
         ),
         "next-steps" => crate::t!(
             "Usage: agentgw next-steps\n  What the installer ends with: how to finish the setup in Slack.",

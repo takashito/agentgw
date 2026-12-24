@@ -387,6 +387,7 @@ On the gateway:
 
 ```bash
 agentgw todos       # turn it on, see whether it works, or sign in again
+agentgw todos only general my-project   # limit it to these channels (`agentgw todos all`: every channel again)
 agentgw todos off   # stop, and delete the saved sign-in
 ```
 
@@ -401,7 +402,7 @@ agentgw checks at once that the sign-in works and is yours, and puts a trial To-
 <summary>Details: what goes in, limits, when the sign-in ends</summary>
 
 - **What goes in:** posts that Claude judges to leave you something to do (it marks them itself), questions with buttons, and links to sign in to a connector. Progress reports and permission prompts do not.
-- **From which channels:** every channel and direct message the gateway itself handles, not those routed to another machine. To limit it, list channel IDs in the gateway's `.env`: `AGENTGW_OWNER_TODOS=C0123456789,C9876543210` (`all` is what `agentgw todos` writes).
+- **From which channels:** every channel and direct message the gateway itself handles, not those routed to another machine. To limit it: `agentgw todos only <channels>` (direct messages are then left out too). It is kept in the gateway's `.env` as `AGENTGW_OWNER_TODOS`: `all`, or channel IDs.
 - **One per thread:** a newer To-do in a thread checks off the older one.
 - **Threads started by a request from another Claude** add nothing. The thread that sent the request does, so nothing is listed twice.
 - **Limit:** 60 an hour. When a post does not go in, Claude is told why.

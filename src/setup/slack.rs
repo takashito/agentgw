@@ -166,6 +166,29 @@ pub fn write_to(bot_token: &str, user: &str, words: &str) -> Result<(String, Str
     Ok((channel, text(&v, "ts")))
 }
 
+/// Takes back what [`write_to`] wrote.
+pub fn take_back(bot_token: &str, channel: &str, ts: &str) {
+    let _ = call("chat.delete", bot_token, None, &[("channel", channel), ("ts", ts)]);
+}
+
+/// The channels the bot is in, as (id, name).
+pub fn channels(bot_token: &str) -> Result<Vec<(String, String)>, Trouble> {
+    let (mut found, mut cursor) = (Vec::new(), String::new());
+    loop {
+        let (v, _) = call(
+            "users.conversations",
+            bot_token,
+            None,
+            &[("types", "public_channel,private_channel"), ("exclude_archived", "true"), ("limit", "500"), ("cursor", &cursor)],
+        )?;
+        found.extend(v["channels"].as_array().into_iter().flatten().map(|c| (text(c, "id"), text(c, "name"))));
+        cursor = text(&v["response_metadata"], "next_cursor");
+        if cursor.is_empty() {
+            return Ok(found);
+        }
+    }
+}
+
 /// What to tell the person about a bot token that did not pass.
 pub fn bot_advice(t: &Trouble) -> String {
     match t {

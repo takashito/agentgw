@@ -11,13 +11,19 @@ use super::{slack_browser, terminal};
 use crate::bridge::owner_todos::{ALL, Call, CurlWeb, Item, LOGIN_FILE, Login, OwnerWeb, SETTING, WebError, channels_from, setting};
 use crate::state_dir::StateDir;
 
-/// `agentgw todos [off]`. Returns the exit code.
+/// `agentgw todos [off | all | only <channel>…]`. Returns the exit code.
 pub async fn cli(dir: &StateDir, args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         None => {}
         Some("off") => return turn_off(dir),
+        Some("all") => return limit(dir, &[]),
+        Some("only") if args.len() > 1 => return limit(dir, &args[1..]),
+        Some("only") => {
+            eprintln!("{}", crate::t!("Name the channels, for example: agentgw todos only general my-project", "チャンネルの名前を並べてください。例: agentgw todos only general my-project"));
+            return 2;
+        }
         Some(other) => {
-            eprintln!("{}", crate::t!("agentgw todos: unknown word {other:?}. Use `agentgw todos` or `agentgw todos off`.", "agentgw todos: {other:?} は使えません。`agentgw todos` か `agentgw todos off` です。"));
+            eprintln!("{}", crate::t!("agentgw todos: unknown word {other:?}. Use `agentgw todos`, or with off, all, or only <channels>.", "agentgw todos: {other:?} は使えません。`agentgw todos` だけか、後ろに off、all、only <チャンネル> を付けます。"));
             return 2;
         }
     }
@@ -40,11 +46,9 @@ pub async fn cli(dir: &StateDir, args: &[String]) -> i32 {
     match state {
         Ok(name) => {
             println!("{}", crate::t!("✓ Slack To-dos are on, and the sign-in of @{name} works.", "✓ Slack の To-do は使える状態です(@{name} のサインインが有効)。"));
-            println!("  {}", covers(&channels));
+            println!("  {}", covers(&channels, &gateway.bot_token));
             println!("  {}", turn_off_line());
-            if !terminal::yes(&crate::t!("Nothing needs doing. Replace the sign-in with a new one all the same?", "何もしなくて大丈夫です。それでもサインインし直しますか?"), false) {
-                return 0;
-            }
+            return 0;
         }
         Err(Trouble::Unreachable(why)) => {
             eprintln!("{}", slack::unreachable(&why));
@@ -97,14 +101,69 @@ impl Gateway {
 }
 
 /// Which posts can go in.
-fn covers(channels: &[String]) -> String {
+fn covers(channels: &[String], bot_token: &str) -> String {
     match channels.iter().any(|c| c == ALL) {
         true => crate::t!("On for every channel and direct message this gateway's Claude works in.", "対象: このゲートウェイの Claude が動く、すべてのチャンネルと DM。"),
         false => {
-            let n = channels.len();
-            crate::t!("On for {n} channels, listed in the settings ({SETTING}).", "対象: 設定({SETTING})に並べた {n} 個のチャンネル。")
+            let known = slack::channels(bot_token).unwrap_or_default();
+            let name = |id: &String| known.iter().find(|(i, _)| i == id).map_or(id.clone(), |(_, n)| format!("#{n}"));
+            let list = channels.iter().map(name).collect::<Vec<_>>().join(", ");
+            crate::t!("On only for: {list}", "対象のチャンネル: {list}")
         }
     }
+}
+
+/// `agentgw todos only <channel>…` and (nothing named) `agentgw todos all`.
+fn limit(dir: &StateDir, names: &[String]) -> i32 {
+    let gateway = match Gateway::here(dir) {
+        Ok(g) => g,
+        Err(why) => {
+            eprintln!("{why}");
+            return 1;
+        }
+    };
+    if channels_from(setting(dir, SETTING).as_deref()).is_empty() {
+        let on = crate::cli::command("todos");
+        eprintln!("{}", crate::t!("Slack To-dos are off. Turn them on first: {on}", "Slack の To-do は使っていません。先に使う設定にしてください: {on}"));
+        return 1;
+    }
+    let value = match names.is_empty() {
+        true => Ok(vec![ALL.to_string()]),
+        false => match slack::channels(&gateway.bot_token) {
+            Ok(known) => ids_of(names, &known),
+            Err(t) => Err(slack::bot_advice(&t)),
+        },
+    };
+    match value.and_then(|ids| write_setting(dir, &ids.join(",")).map(|()| ids).map_err(|e| crate::t!("Couldn't write the setting: {e}", "設定を書けませんでした: {e}"))) {
+        Ok(ids) => {
+            println!("✓ {}", covers(&ids, &gateway.bot_token));
+            if !names.is_empty() {
+                let all = crate::cli::command("todos all");
+                println!("  {}", crate::t!("Direct messages are left out too. To include everything again: {all}", "DM も入らなくなります。すべてに戻す時: {all}"));
+            }
+            0
+        }
+        Err(why) => {
+            eprintln!("✗ {why}");
+            1
+        }
+    }
+}
+
+/// The IDs of channels given by name (`#` or not) or by ID.
+fn ids_of(names: &[String], known: &[(String, String)]) -> Result<Vec<String>, String> {
+    names
+        .iter()
+        .map(|given| {
+            let name = given.trim_start_matches('#').trim_end_matches(',');
+            known.iter().find(|(id, n)| n == name || id == name).map(|(id, _)| id.clone()).ok_or_else(|| {
+                crate::t!(
+                    "The bot is in no channel named {name:?}. Add it to the channel first, or check the name. Nothing was changed.",
+                    "ボットが入っているチャンネルに {name:?} はありません。先にボットをそのチャンネルに追加するか、名前を確かめてください。何も変えていません。"
+                )
+            })
+        })
+        .collect()
 }
 
 /// The line in `agentgw status`: whether it is on. `None` on a machine, which has no part in it.
@@ -124,8 +183,20 @@ fn turn_off_line() -> String {
     crate::t!("To turn them off: {off}", "やめる時: {off}")
 }
 
-/// What it does, what it covers, what it risks. Said before the question.
+/// What it does, what it covers, what it risks, and what saying yes takes. Said before the question.
 fn explain() -> String {
+    let how = match slack_browser::find() {
+        Some(_) => crate::t!(
+            "If you say yes, a browser window opens here, and you sign in to Slack in it.",
+            "「はい」なら、ここでブラウザのウィンドウが開くので、そこで Slack にサインインします。"
+        ),
+        None => crate::t!(
+            "If you say yes, you copy your sign-in out of the browser on your own computer, with its developer\n\
+             tools, and paste it here. Each step is shown; it takes a few minutes.",
+            "「はい」なら、自分のパソコンのブラウザの開発者ツールからサインイン情報をコピーして、ここに貼ります。\n\
+             手順は1つずつ出ます。数分かかります。"
+        ),
+    };
     crate::t!(
         "\nOptional: your Slack To-do list\n\
          \n\
@@ -135,7 +206,7 @@ fn explain() -> String {
          \n\
          What goes in:  only posts that need you, from every channel and direct message where Claude runs\n\
          \x20              on this gateway. Not channels handled by another machine. No progress reports.\n\
-         \x20              (You can limit it to some channels later; the README says how.)\n\
+         \x20              (You can limit it to some channels later: agentgw todos only <channels>)\n\
          \n\
          Before you say yes:\n\
          \x20 • Slack offers no official way to do this. agentgw uses your own Slack sign-in, like a browser\n\
@@ -144,8 +215,8 @@ fn explain() -> String {
          \x20 • It is saved in a file on this machine. Claude runs here as the same user, so it could read it.\n\
          \x20 Say yes only on a machine you alone control, and only if your workspace's rules allow it.\n\
          \n\
-         If you say yes, you sign in to Slack for this once, in a browser (about a minute). You can turn it\n\
-         off at any time; that also deletes the saved sign-in.\n",
+         {how}\n\
+         You can turn it off at any time; that also deletes the saved sign-in.\n",
         "\n使いたい人だけ: Slack の To-do\n\
          \n\
          Claude があなたに用がある時(質問への答え、決めること、できた物の確認)、その投稿を、\n\
@@ -154,7 +225,7 @@ fn explain() -> String {
          \n\
          入る物:  あなたに用がある投稿だけ。このゲートウェイで Claude が動く、すべてのチャンネルと DM が対象です。\n\
          \x20        ほかのマシンが受け持つチャンネルと、途中経過の報告は入りません。\n\
-         \x20        (後から、いくつかのチャンネルだけに絞れます。方法は README にあります)\n\
+         \x20        (後から、チャンネルを絞れます: agentgw todos only <チャンネル名>)\n\
          \n\
          使う前に知っておくこと:\n\
          \x20 • Slack に、このための公式の方法はありません。ブラウザと同じように、あなた自身の Slack の\n\
@@ -165,7 +236,7 @@ fn explain() -> String {
          \x20   読もうと思えば読めます。\n\
          \x20 自分だけが使うマシンで、会社やワークスペースの決まりに反しない時だけ使ってください。\n\
          \n\
-         「はい」なら、このために1回、ブラウザで Slack にサインインします(1分ほど)。\n\
+         {how}\n\
          いつでもやめられます。やめると、保存したサインイン情報も消えます。\n"
     )
 }
@@ -299,7 +370,7 @@ async fn take(dir: &StateDir, gateway: &Gateway) -> Option<(Login, Person)> {
 
 fn paste_steps(team: &str) -> String {
     crate::t!(
-        "\nCopy your sign-in from the browser on your own computer (about a minute).\n\
+        "\nCopy your sign-in from the browser on your own computer.\n\
          Do this in Chrome, Edge or Firefox:\n\
          \n\
          \x20 1. Open https://app.slack.com and sign in to {team}. Use Slack in the browser, not in the app.\n\
@@ -310,8 +381,9 @@ fn paste_steps(team: &str) -> String {
          \x20 5. Come back here and paste. It is long; that is fine. agentgw picks out the two values it needs\n\
          \x20    and forgets the rest.\n\
          \n\
-         It is your sign-in: paste it only here, never into Slack or a chat.\n",
-        "\n自分のパソコンのブラウザから、サインイン情報をコピーします(1分ほど)。\n\
+         It is your sign-in: paste it only here, never into Slack or a chat. And stay signed in to Slack in that\n\
+         browser: signing out there ends this sign-in too.\n",
+        "\n自分のパソコンのブラウザから、サインイン情報をコピーします。\n\
          Chrome・Edge・Firefox のどれかで、次のとおりにしてください。\n\
          \n\
          \x20 1. https://app.slack.com を開き、{team} にサインインする(アプリではなく、ブラウザの中で Slack を使います)。\n\
@@ -322,7 +394,8 @@ fn paste_steps(team: &str) -> String {
          \x20 5. ここに戻って貼る。長い文ですが、そのままで大丈夫です。agentgw が要る2つの値だけを取り出し、\n\
          \x20    残りは捨てます。\n\
          \n\
-         これはあなたのサインイン情報です。貼るのはここだけにして、Slack やチャットには貼らないでください。\n"
+         これはあなたのサインイン情報です。貼るのはここだけにして、Slack やチャットには貼らないでください。\n\
+         また、そのブラウザで Slack からサインアウトすると、このサインインも切れます。サインインしたままにしてください。\n"
     )
 }
 
@@ -399,6 +472,7 @@ async fn trial(dir: &StateDir, gateway: &Gateway) -> Result<Item, String> {
     let item = Item { channel, thread_ts: ts.clone(), ts };
     let web = CurlWeb::new(dir);
     web.call(Call::Add, Some(&item)).await.map_err(|e| {
+        slack::take_back(&gateway.bot_token, &item.channel, &item.ts);
         let (WebError::SignedOut(e) | WebError::Failed(e)) = e;
         crate::t!(
             "✗ You are signed in, but Slack didn't take a To-do ({e}). The To-do list may not be available in this workspace, or Slack has changed how it works. Slack To-dos stay as they were.",
@@ -433,10 +507,10 @@ fn turn_off(dir: &StateDir) -> i32 {
     }
     let on = crate::cli::command("todos");
     println!("{}", crate::t!(
-        "✓ Slack To-dos are off, and the saved sign-in is deleted from this machine. To-dos already in your list stay there.\n  \
+        "✓ Slack To-dos are off, and the saved sign-in is deleted from this machine. To-dos already in your list stay there; check them off yourself.\n  \
          To end that sign-in at Slack too, sign out of Slack in the browser you copied it from.\n  \
          To turn them on again: {on}",
-        "✓ Slack の To-do をやめ、保存していたサインイン情報をこのマシンから消しました。もう入っている To-do は、一覧に残ります。\n  \
+        "✓ Slack の To-do をやめ、保存していたサインイン情報をこのマシンから消しました。もう入っている To-do は一覧に残るので、自分で完了にしてください。\n  \
          そのサインインを Slack の側でも終わらせるには、コピー元のブラウザで Slack からサインアウトしてください。\n  \
          また使う時: {on}"
     ));
@@ -474,6 +548,15 @@ mod tests {
         ok(&format!("curl 'https://edgeapi.slack.com/cache/T1/users/list' -X POST -H 'Cookie: b=x; d={COOKIE}; x=y' --data-raw '{{\"token\":\"{TOKEN}\"}}'"));
         // PowerShell's
         ok(&format!("$session.Cookies.Add((New-Object System.Net.Cookie(\"d\", \"{COOKIE}\", \"/\", \".slack.com\")))\r\n-Body \"token={TOKEN}\""));
+    }
+
+    #[test]
+    fn channels_are_named_as_people_write_them() {
+        let known = [("C1".to_string(), "general".to_string()), ("C2".to_string(), "my-project".to_string())];
+        let given = |l: &[&str]| ids_of(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &known);
+        assert_eq!(given(&["#general,", "my-project"]).unwrap(), ["C1", "C2"]);
+        assert_eq!(given(&["C2"]).unwrap(), ["C2"]);
+        assert!(given(&["general", "nowhere"]).is_err());
     }
 
     #[test]

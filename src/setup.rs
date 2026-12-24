@@ -280,17 +280,17 @@ fn ask_bot() -> Result<(String, slack::Bot), String> {
         "{}",
         crate::t!(
             "\nStep 1 of 3: Create the Slack app\n  \
-             Open this link in a browser where you are signed in to Slack (any computer will do):\n\n{url}\n\n  \
+             Created it already? Open it at https://api.slack.com/apps and go on with step 2.\n\n  \
+             If not, open this link in a browser where you are signed in to Slack (any computer will do):\n\n{url}\n\n  \
              The link is long. The same link is behind \"Create the Slack app\" on this page:\n  \
              https://github.com/takashito/agentgw#quick-start\n\n  \
-             On that page: choose your workspace → Next → Create. Every setting is already filled in.\n  \
-             (Already have the app? Open it at https://api.slack.com/apps)",
+             On that page: choose your workspace → Next → Create. Every setting is already filled in.",
             "\n手順 1/3: Slack アプリを作る\n  \
-             Slack にサインインしているブラウザで、次のリンクを開いてください(どのパソコンでも構いません):\n\n{url}\n\n  \
+             もう作ってある時は、https://api.slack.com/apps でそのアプリを開いて、手順 2 に進んでください。\n\n  \
+             まだの時は、Slack にサインインしているブラウザで、次のリンクを開いてください(どのパソコンでも構いません):\n\n{url}\n\n  \
              長いリンクなので、開きにくい時は、このページの「Slack アプリを作る」を押しても同じです:\n  \
              https://github.com/takashito/agentgw/blob/main/README.ja.md#クイックスタート\n\n  \
-             開いたら: ワークスペースを選ぶ → Next → Create。設定は全部入っています。\n  \
-             (アプリを作ってある時は、https://api.slack.com/apps で開いてください)"
+             開いたら: ワークスペースを選ぶ → Next → Create。設定は全部入っています。"
         )
     );
     SlackApp::open_in_browser(&url);

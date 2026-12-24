@@ -412,7 +412,9 @@ impl OwnerTodos {
                         true => setting(&self.dir, "AGENTGW_OWNER_TODOS_SIGNIN_URL").unwrap_or_default(),
                         false => self.signin_url.clone(),
                     };
-                    let text = signed_out_notice(&url);
+                    // For the Owner, so in the language they last wrote in
+                    let owner = crate::bridge::state::Access::load(&self.dir).owner;
+                    let text = crate::i18n::with(crate::bridge::thread_lang::person(&owner), || signed_out_notice(&url));
                     if let Err(e) = self.chat.post_message(channel, &text, None).await {
                         ctx.error("bridge", &format!("owner_todo: the signed-out notice did not post: {e}"));
                     }
