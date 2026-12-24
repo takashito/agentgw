@@ -221,8 +221,9 @@ fn explain() -> String {
          or end it.\n\
          \n\
          What goes in:  only posts that need you, from every channel and direct message where Claude runs\n\
-         \x20              on this gateway. Not channels handled by another machine. No progress reports.\n\
-         \x20              (You can limit it to some channels later: agentgw todos only <channels>)\n\
+         \x20              on this gateway. Not channels handled by another machine. No progress reports,\n\
+         \x20              no permission prompts. (You can limit it to some channels later, without direct\n\
+         \x20              messages: agentgw todos only <channels>)\n\
          \n\
          Before you say yes:\n\
          \x20 • Slack offers no official way to do this. agentgw uses your own Slack sign-in, like a browser\n\
@@ -232,7 +233,7 @@ fn explain() -> String {
          \x20 Say yes only on a machine you alone control, and only if your workspace's rules allow it.\n\
          \n\
          {how}\n\
-         You can turn it off at any time; that also deletes the saved sign-in.\n",
+         You can turn it off at any time; that also deletes the saved sign-in. To-dos already in your list stay.\n",
         "\n使いたい人だけ: Slack の To-do\n\
          \n\
          Claude があなたに用がある時(質問への答え、決めること、できた物の確認)、その投稿を、\n\
@@ -240,8 +241,8 @@ fn explain() -> String {
          スレッドを終えると、完了になります。\n\
          \n\
          入る物:  あなたに用がある投稿だけ。このゲートウェイで Claude が動く、すべてのチャンネルと DM が対象です。\n\
-         \x20        ほかのマシンが受け持つチャンネルと、途中経過の報告は入りません。\n\
-         \x20        (後から、チャンネルを絞れます: agentgw todos only <チャンネル名>)\n\
+         \x20        ほかのマシンに任せたチャンネル、途中経過の報告、ツールの許可の確認は入りません。\n\
+         \x20        (後から、チャンネルを絞れます。その時は DM も外れます: agentgw todos only <チャンネル名>)\n\
          \n\
          使う前に知っておくこと:\n\
          \x20 • Slack に、このための公式の方法はありません。ブラウザと同じように、あなた自身の Slack の\n\
@@ -253,7 +254,7 @@ fn explain() -> String {
          \x20 自分だけが使うマシンで、会社やワークスペースの決まりに反しない時だけ使ってください。\n\
          \n\
          {how}\n\
-         いつでもやめられます。やめると、保存したサインイン情報も消えます。\n"
+         いつでもやめられます。やめると、保存したサインイン情報も消えます。もう入っている To-do は残ります。\n"
     )
 }
 
@@ -529,10 +530,10 @@ fn turn_off(dir: &StateDir) -> i32 {
     let on = crate::cli::command("todos");
     println!("{}", crate::t!(
         "✓ Slack To-dos are off, and the saved sign-in is deleted from this machine. To-dos already in your list stay there; check them off yourself.\n  \
-         To end that sign-in at Slack too, sign out of Slack in the browser you copied it from.\n  \
+         The sign-in itself still works at Slack until you sign out in the browser you copied it from. No need to, unless you want to end it.\n  \
          To turn them on again: {on}",
         "✓ Slack の To-do をやめ、保存していたサインイン情報をこのマシンから消しました。もう入っている To-do は一覧に残るので、自分で完了にしてください。\n  \
-         そのサインインを Slack の側でも終わらせるには、コピー元のブラウザで Slack からサインアウトしてください。\n  \
+         そのサインイン自体は、コピー元のブラウザで Slack からサインアウトするまで、Slack の側では有効です。終わらせたい時だけ、サインアウトしてください。\n  \
          また使う時: {on}"
     ));
     0

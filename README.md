@@ -388,7 +388,7 @@ On the gateway:
 ```bash
 agentgw todos       # turn it on, see whether it works, or sign in again
 agentgw todos only general my-project   # limit it to these channels (`agentgw todos all`: every channel again)
-agentgw todos off   # stop, and delete the saved sign-in
+agentgw todos off   # stop, and delete the saved sign-in (To-dos already in your list stay)
 ```
 
 `agentgw todos` first explains what goes in and what the risks are, and asks. If you say yes, it needs your Slack sign-in:
@@ -598,7 +598,7 @@ Then ask Claude to add it: *"Every 10 minutes, use `tools/find_new_recordings.py
 ## CLI
 
 ```bash
-agentgw status               # role, machines and how they connect, channel routing
+agentgw status               # role, machines and how they connect, channel routing, To-dos on or off
 agentgw next-steps           # how to finish the setup in Slack (link and setup code)
 agentgw todos                # posts that need you, in your Slack To-do list (optional)
 agentgw add-machine <ssh>    # add or upgrade a machine

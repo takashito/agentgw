@@ -386,7 +386,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 ```bash
 agentgw todos       # 使い始める、動いているかを見る、サインインし直す
 agentgw todos only general my-project   # このチャンネルだけに絞る(`agentgw todos all` ですべてに戻す)
-agentgw todos off   # やめて、保存したサインイン情報を消す
+agentgw todos off   # やめて、保存したサインイン情報を消す(もう入っている To-do は残る)
 ```
 
 `agentgw todos` は、入る物と危険を先に説明してから、使うかどうかを尋ねます。使う場合は、自分の Slack のサインインが要ります。
@@ -596,7 +596,7 @@ flowchart LR
 ## CLI
 
 ```bash
-agentgw status               # 役割、マシンと接続方式、チャンネルの担当
+agentgw status               # 役割、マシンと接続方式、チャンネルの担当、To-do を使っているか
 agentgw next-steps           # Slack で設定を終える手順(リンクとセットアップコード)
 agentgw todos                # 自分に用がある投稿を Slack の To-do にも入れる(任意)
 agentgw add-machine <ssh>    # マシンの追加・バージョンの更新
