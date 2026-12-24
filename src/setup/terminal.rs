@@ -118,6 +118,8 @@ fn read_raw(whole: bool) -> Result<String, bool> {
                     got.pop();
                 }
                 b'\r' | b'\n' if !whole => ended = true,
+                // An Enter left over from the last paste, or before this one
+                b'\r' | b'\n' if got.is_empty() => {}
                 _ => got.push(b),
             }
         }

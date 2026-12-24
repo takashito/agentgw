@@ -267,8 +267,8 @@ fn ask_parent(state_dir: &StateDir, saved: Option<(String, slack::Bot)>) -> Resu
     println!(
         "{}",
         crate::t!(
-            "\n✓ Saved the tokens: {} (only you can read it)",
-            "\n✓ トークンを保存しました: {}(自分だけが読めます)",
+            "\n✓ Saved the tokens: {} (only you can read it)\n  agentgw starts next. After that, a few last steps in Slack are shown here.",
+            "\n✓ トークンを保存しました: {}(自分だけが読めます)\n  次に agentgw が動き始めます。その後、Slack でする残りの手順をここに出します。",
             env_file.display()
         )
     );

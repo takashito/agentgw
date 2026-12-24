@@ -168,7 +168,7 @@ Choose your workspace, then **Next** → **Create**. Every setting is already fi
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.sh)"
 ```
 
-It walks you through everything, one step at a time. When it asks what role this machine plays, press Enter (gateway). Then it asks for two tokens from the app's page:
+It walks you through everything, one step at a time (it may ask for your password on that machine once, for `sudo`). When it asks what role this machine plays, press Enter (gateway). Then it asks for two tokens from the app's page:
 
 | | Where on the app's page | Starts with |
 |---|---|---|
@@ -177,7 +177,7 @@ It walks you through everything, one step at a time. When it asks what role this
 
 Each token is checked with Slack as you paste it. If one is wrong, the installer says why and asks again.
 
-**3️⃣ Become the owner** — the installer ends with a link and a **setup code**. Open the link (a direct message with your bot) and send the code. The bot answers with a link to sign in to **your** Claude account; paste the code you get there into the same thread. From then on, only you can start work. (This sign-in is needed once even if Claude Code on the gateway is signed in: it is what makes the bot yours.)
+**3️⃣ Become the owner** — with agentgw running, the installer shows a link and a **setup code**, and waits for you. Open the link (a direct message with your bot) and send the code. The bot answers with a link to sign in to **your** Claude account; paste the code you get there into the same thread. From then on, only you can start work. (This sign-in is needed once even if Claude Code on the gateway is signed in: it is what makes the bot yours.)
 
 **4️⃣ Talk to it** — send the bot a direct message. Every new message starts its own thread and its own session. For a project, create a channel, add the bot to it, and set its folder with `@agentgw route ~/path/to/project`; in a channel, start each request by mentioning the bot.
 

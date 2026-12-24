@@ -14,16 +14,16 @@ use crate::state_dir::StateDir;
 /// `agentgw todos [off | all | only <channel>…]`. Returns the exit code.
 pub async fn cli(dir: &StateDir, args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
-        None => {}
+        None | Some("on") => {}
         Some("off") => return turn_off(dir),
         Some("all") => return limit(dir, &[]),
         Some("only") if args.len() > 1 => return limit(dir, &args[1..]),
         Some("only") => {
-            eprintln!("{}", crate::t!("Name the channels, for example: agentgw todos only general my-project", "チャンネルの名前を並べてください。例: agentgw todos only general my-project"));
+            eprintln!("{}", crate::t!("Name the channels, without the # (the shell drops what follows a #). For example: agentgw todos only general my-project", "チャンネルの名前を、# を付けずに並べてください(# から後ろは、シェルが捨ててしまいます)。例: agentgw todos only general my-project"));
             return 2;
         }
         Some(other) => {
-            eprintln!("{}", crate::t!("agentgw todos: unknown word {other:?}. Use `agentgw todos`, or with off, all, or only <channels>.", "agentgw todos: {other:?} は使えません。`agentgw todos` だけか、後ろに off、all、only <チャンネル> を付けます。"));
+            eprintln!("{}", crate::t!("agentgw todos: unknown word {other:?}. To turn them on or check them: agentgw todos. To limit them to some channels: agentgw todos only <channels>. For every channel again: agentgw todos all. To stop: agentgw todos off.", "agentgw todos: {other:?} は使えません。使い始める・状態を見る: agentgw todos / チャンネルを絞る: agentgw todos only <チャンネル名> / すべてに戻す: agentgw todos all / やめる: agentgw todos off"));
             return 2;
         }
     }
@@ -47,6 +47,7 @@ pub async fn cli(dir: &StateDir, args: &[String]) -> i32 {
         Ok(name) => {
             println!("{}", crate::t!("✓ Slack To-dos are on, and the sign-in of @{name} works.", "✓ Slack の To-do は使える状態です(@{name} のサインインが有効)。"));
             println!("  {}", covers(&channels, &gateway.bot_token));
+            println!("  {}", scope_line(&channels));
             println!("  {}", turn_off_line());
             return 0;
         }
@@ -117,6 +118,14 @@ fn covers(channels: &[String], bot_token: &str) -> String {
             let list = channels.iter().map(name).collect::<Vec<_>>().join(", ");
             crate::t!("On only for: {list}", "対象のチャンネル: {list}")
         }
+    }
+}
+
+/// How to change what [`covers`] says.
+fn scope_line(channels: &[String]) -> String {
+    match channels.iter().any(|c| c == ALL) {
+        true => crate::t!("To limit them to some channels: {} general my-project", "チャンネルを絞る時: {} general my-project", crate::cli::command("todos only")),
+        false => crate::t!("For every channel and direct message again: {}", "すべてのチャンネルと DM に戻す時: {}", crate::cli::command("todos all")),
     }
 }
 
@@ -312,6 +321,7 @@ async fn sign_in(dir: &StateDir, gateway: &Gateway) -> i32 {
         "いつかサインインが切れたら、ボットが Slack で知らせます。状態を見る・サインインし直す時: {}",
         crate::cli::command("todos")
     ));
+    println!("  {}", scope_line(&channels_from(setting(dir, SETTING).as_deref())));
     println!("  {}", turn_off_line());
     // Last, so that leaving here changes nothing but the trial
     println!("{}", crate::t!(
@@ -472,8 +482,8 @@ fn whose(person: &Person, bot: &Bot, owner: &str) -> Result<(), String> {
 /// checks it off once they have seen it.
 async fn trial(dir: &StateDir, gateway: &Gateway) -> Result<Item, String> {
     let words = crate::t!(
-        "✅ This is a trial To-do from `agentgw todos`. Posts that need you will show up in your To-do list like this one. If it is still in the list, check it off there; nothing else depends on it.",
-        "✅ `agentgw todos` が入れた、試しの To-do です。これからは、あなたに用がある投稿が、このように To-do に入ります。まだ一覧に残っていたら、そこで完了にしてください(ほかには影響しません)。"
+        "✅ This is a trial To-do from `agentgw todos`. Posts that need you will show up in your To-do list like this one. The command checks it off when you press Enter there; if it stays in your list, check it off yourself.",
+        "✅ `agentgw todos` が入れた、試しの To-do です。これからは、あなたに用がある投稿が、このように To-do に入ります。端末で Enter を押すと、完了になります。一覧に残ったままなら、自分で完了にしてください。"
     );
     let (channel, ts) = slack::write_to(&gateway.bot_token, &gateway.owner, &words).map_err(|t| slack::bot_advice(&t))?;
     let item = Item { channel, thread_ts: ts.clone(), ts };
