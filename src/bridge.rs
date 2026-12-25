@@ -2586,7 +2586,7 @@ fn live_here(dir: &crate::state_dir::StateDir, agent: Option<&crate::agent::Agen
 }
 
 /// Tell the gateway how the threads here stand each time that changes, so that the bot's Home shows it.
-async fn tell_threads(
+pub(crate) async fn tell_threads(
     dir: crate::state_dir::StateDir,
     agent: crate::agent::AgentRef,
     activity: crate::bridge::activity::ActivityRef,

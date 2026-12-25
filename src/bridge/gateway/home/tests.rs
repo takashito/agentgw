@@ -1279,3 +1279,41 @@ fn the_calendar_is_ordered_and_filtered_too() {
     let day = day_of(NOW).day();
     assert!(found.contains(&format!("{day}日 2")) || found.contains("日 2 "), "{found}");
 }
+
+/// `done` in a thread of another machine, all the way: its records, the frame as it goes over the link, the page.
+#[tokio::test]
+async fn done_on_another_machine_moves_the_thread_on_the_open_page() {
+    let (f, api) = fleet("done-far");
+    tokio::spawn(f.clone().keep_home_current());
+    let dir = StateDir::at(f.dir.path().join("far"));
+    std::fs::create_dir_all(dir.path()).unwrap();
+    std::fs::write(dir.join("threads.json"), json!({"5.1": {"channel_id": "C1", "session_id": "a", "title": "far away"}}).to_string()).unwrap();
+    let book: crate::bridge::activity::ActivityRef = Arc::new(std::sync::Mutex::new(crate::bridge::activity::ActivityBook::load(&dir)));
+    let agent: crate::agent::AgentRef = Arc::new(crate::agent::fake::FakeAgent::default());
+    let (up, mut wire) = tokio::sync::mpsc::unbounded_channel();
+    f.draw_home("U_OWNER", Shown::default(), true, f.next_turn("U_OWNER")).await;
+    tokio::spawn(crate::bridge::tell_threads(dir, agent, book.clone(), up));
+    let g = f.clone();
+    tokio::spawn(async move {
+        while let Some(frame) = wire.recv().await {
+            let sent = serde_json::to_string(&frame).unwrap();
+            g.on_machine_frame("mac", link::decode(&sent).unwrap()).await;
+        }
+    });
+    let until = |shown: fn(&str) -> bool| {
+        let api = api.clone();
+        async move {
+            let start = std::time::Instant::now();
+            while !shown(homes(&api).last().unwrap()) {
+                assert!(start.elapsed().as_secs() < 10, "{}", homes(&api).last().unwrap());
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            start.elapsed()
+        }
+    };
+    until(|p| p.contains("far away") && p.contains("7 days: 0")).await;
+    book.lock().unwrap().marks.ended(&crate::chat::ThreadKey::new("C1", "5.1"), true, now_ms());
+    let took = until(|p| p.contains("far away") && p.contains("7 days: 1")).await;
+    println!("on the page {} ms after done", took.as_millis());
+    assert!(took.as_millis() < 3_000, "{took:?}");
+}
