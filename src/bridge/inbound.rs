@@ -2475,6 +2475,11 @@ impl Bridge {
     /// through the disposition channel; a person's last message sits a line or two above it, which
     /// lands on the same screen, and reads better as the thread's title than its opening line.
     fn remember_last_message(&mut self, root_ts: &str, msg: &InboundMsg) {
+        // Another agent's request is a post in this thread as well; its other words are not in it
+        if msg.from_agent.as_ref().is_none_or(|o| matches!(o.kind, crate::chat::DeliveryKind::Ask | crate::chat::DeliveryKind::Task)) {
+            let (key, at) = (ThreadKey::new(&msg.channel, root_ts), crate::bridge::gateway::board::ts_ms(&msg.ts));
+            self.note_activity(|b, _| b.marks.talked(&key, at));
+        }
         // **Not what another channel's agent or the gateway handed over.** A notice the gateway gives
         // the agent without posting it ("the machine went offline") rides on a made-up ts that is in no
         // channel, and a reply going back is posted in another one: Slack has no link for either

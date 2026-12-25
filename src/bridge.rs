@@ -793,7 +793,10 @@ impl Bridge {
         #[cfg(not(test))]
         {
             let (dir, agent, book) = (self.deps.dir.clone(), self.deps.agent.clone(), self.activity.clone());
-            tokio::task::spawn_blocking(move || marks::backfill(&dir, &agent, &book));
+            tokio::task::spawn_blocking(move || {
+                marks::backfill(&dir, &agent, &book);
+                marks::backfill_talk(&dir, &agent, &book);
+            });
         }
         // Re-deliver requests that never got handed over (start an agent to hand them to if there is none)
         self.resume_pending_from_disk().await;
@@ -2604,6 +2607,10 @@ pub(crate) fn threads_here(
                 names.contains(&crate::agent::SessionId::from(sid.to_string()).window_name())
             });
             let (state, since) = book.standing(&key, alive, e.dialog_prompt.is_some(), now);
+            let mark = book.marks.get(&key);
+            let written = |ts: &str| Some(crate::bridge::gateway::board::ts_ms(ts));
+            // `done` and `exit` are a person's words too, and those of them that ended the thread have no post on record
+            let talked = [written(ts), e.last_ts.as_deref().and_then(written), book.marks.talked_at(&key), mark.done, mark.ended, e.dialog_prompt.as_ref().and_then(|d| d.posted_ms)];
             Some(crate::bridge::gateway::home::Row {
                 channel: e.channel_id.clone()?,
                 ts: ts.clone(),
@@ -2613,6 +2620,7 @@ pub(crate) fn threads_here(
                 asked_by: e.asked_from.as_ref().map(|a| (a.channel.clone(), a.thread_ts.clone())),
                 by_run: e.opened_by_run.is_some(),
                 since: since.unwrap_or_else(|| crate::bridge::gateway::board::ts_ms(e.last_ts.as_deref().unwrap_or(ts))),
+                talked: talked.into_iter().flatten().max(),
             })
         })
         .collect();
@@ -2620,7 +2628,7 @@ pub(crate) fn threads_here(
         let (channel, ts) = key.split();
         let Some(ts) = ts.filter(|ts| !threads.entries.contains_key(ts)) else { continue };
         let (state, Some(since)) = book.standing(&key, false, false, now) else { continue };
-        rows.push(crate::bridge::gateway::home::Row { channel, ts, title: kept.title.clone(), last_ts: None, state, asked_by: kept.asked_by.clone(), by_run: false, since });
+        rows.push(crate::bridge::gateway::home::Row { channel, ts, title: kept.title.clone(), last_ts: None, state, asked_by: kept.asked_by.clone(), by_run: false, since, talked: book.marks.talked_at(&key).max(Some(since)) });
     }
     serde_json::json!({"rows": rows})
 }

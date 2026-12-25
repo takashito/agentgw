@@ -43,6 +43,13 @@ pub struct Marks {
     rows: BTreeMap<String, Mark>,
     #[serde(default)]
     kept: BTreeMap<String, Kept>,
+    /// When each thread was last written in (ms): by a person, or by its Claude with a reply, a question
+    /// or a permission prompt. Not by agentgw's own notices, nor by the progress of a turn.
+    #[serde(default)]
+    talked: BTreeMap<String, u64>,
+    /// Whether the replies of older threads were read back into `talked` ([`backfill_talk`]).
+    #[serde(default)]
+    talk_read: bool,
     /// Which reading of the older threads' logs was done ([`BACKFILL`]).
     #[serde(default)]
     logs_read: u32,
@@ -85,11 +92,25 @@ impl Marks {
         self.set(key, Mark { asked: m.asked.filter(|_| !answered), ..Default::default() });
     }
 
+    /// A post of the thread's conversation was made at `at` (ms).
+    pub fn talked(&mut self, key: &ThreadKey, at: u64) {
+        if self.talked_at(key).is_none_or(|t| t < at) {
+            self.talked.insert(key.to_string(), at);
+            self.save();
+        }
+    }
+
+    pub fn talked_at(&self, key: &ThreadKey) -> Option<u64> {
+        self.talked.get(&key.to_string()).copied()
+    }
+
     /// These threads' records are being dropped: hold on to what the Home shows of the ended ones.
     pub fn keep(&mut self, dropped: Vec<(ThreadKey, Kept)>) {
         for (key, k) in dropped {
             if self.rows.contains_key(&key.to_string()) {
                 self.kept.insert(key.to_string(), k);
+            } else {
+                self.talked.remove(&key.to_string());
             }
         }
         self.save();
@@ -197,6 +218,64 @@ pub fn backfill(dir: &crate::state_dir::StateDir, agent: &crate::agent::AgentRef
         b.marks.fill(found, kept);
     }
     crate::log::LogCtx::default().info("bridge", &format!("read back how {n} older thread(s) stand; {back} no longer on record are kept, {lost} asked for by a thread unknown now are left out; {waiting} wait for a person"));
+}
+
+/// Read back, once, when the Claude of each older thread last replied in it: `threads.json` only has when
+/// a person last wrote. Slow like [`backfill`], and run off the loop with it.
+pub fn backfill_talk(dir: &crate::state_dir::StateDir, agent: &crate::agent::AgentRef, book: &crate::bridge::activity::ActivityRef) {
+    if book.lock().map(|b| b.marks.talk_read).unwrap_or(true) {
+        return;
+    }
+    let mut found: BTreeMap<String, u64> = BTreeMap::new();
+    for (ts, e) in &crate::bridge::state::Threads::load(dir).entries {
+        let (Some(sid), Some(ch)) = (&e.agent_id, &e.channel_id) else { continue };
+        if crate::chat::is_quiet(ch) {
+            continue;
+        }
+        let key = ThreadKey::new(ch, ts);
+        let last = [Some(sid), e.claude_session.as_ref()].into_iter().flatten().filter_map(|s| agent.read_session(s)).filter_map(|r| last_reply(&r, &key)).max();
+        if let Some(t) = last {
+            found.insert(key.to_string(), t);
+        }
+    }
+    let n = found.len();
+    if let Ok(mut b) = book.lock() {
+        for (k, t) in found {
+            let at = b.marks.talked.entry(k).or_default();
+            *at = t.max(*at);
+        }
+        b.marks.talk_read = true;
+        b.marks.save();
+    }
+    crate::log::LogCtx::default().info("bridge", &format!("read back the last reply of {n} older thread(s)"));
+}
+
+/// When the newest reply posted in the thread went up, from the record of its conversation.
+fn last_reply(record: &str, key: &ThreadKey) -> Option<u64> {
+    let (channel, thread) = key.split();
+    let mut calls = std::collections::HashSet::new();
+    let mut last = None;
+    for l in record.lines() {
+        let (call, answer) = (l.contains("mcp__agentgw__reply"), l.contains("posted ts="));
+        if !call && !answer {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
+        for c in v["message"]["content"].as_array().into_iter().flatten() {
+            if c["type"] == "tool_use" && c["name"] == "mcp__agentgw__reply" {
+                let input = &c["input"];
+                if input["channel_id"].as_str().is_none_or(|c| c == channel) && input["thread_ts"].as_str() == thread.as_deref() {
+                    calls.extend(c["id"].as_str().map(String::from));
+                }
+            } else if c["type"] == "tool_result" && c["tool_use_id"].as_str().is_some_and(|id| calls.contains(id)) {
+                // What `reply` answers with: the post it made
+                let said = words_of(&c["content"]);
+                let ts = said.split_once("posted ts=").map(|(_, t)| t.split(|c: char| !c.is_ascii_digit() && c != '.').next().unwrap_or_default().trim_end_matches('.'));
+                last = last.max(ts.map(crate::bridge::gateway::board::ts_ms).filter(|t| *t > 0));
+            }
+        }
+    }
+    last
 }
 
 /// When a thread was last asked something nobody has answered, from the records of its conversation.
@@ -411,6 +490,44 @@ mod tests {
         assert_eq!(at(&[reply(2, serde_json::json!({"text": "Shall I go on?"}))]), Some(2));
         let elsewhere = please.replace("1.5", "7.7");
         assert_eq!(at(&[elsewhere]), None, "a post in another thread");
+    }
+
+    #[test]
+    fn a_thread_was_last_written_in_at_its_newest_post() {
+        let (mut m, k) = (Marks::default(), ThreadKey::new("C1", "1.0"));
+        assert_eq!(m.talked_at(&k), None);
+        m.talked(&k, 9);
+        m.talked(&k, 5);
+        assert_eq!(m.talked_at(&k), Some(9));
+        m.moved(&k, true);
+        assert_eq!(m.talked_at(&k), Some(9), "how the thread stands has no part in it");
+        m.keep(vec![(k.clone(), Kept::default())]);
+        assert_eq!(m.talked_at(&k), None, "nothing is shown of a dropped thread that never ended");
+    }
+
+    /// The post's own time, and only of a reply that was posted in this thread.
+    #[test]
+    fn a_conversation_says_when_its_claude_last_replied() {
+        let key = ThreadKey::new("C1", "1.5");
+        let call = |id: &str, thread: &str| {
+            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "mcp__agentgw__reply",
+                "input": {"channel_id": "C1", "thread_ts": thread, "text": "x"}}]}}).to_string()
+        };
+        let answer = |id: &str, said: &str| {
+            serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": [{"type": "text", "text": said}]}]}}).to_string()
+        };
+        let lines = [
+            call("a", "1.5"),
+            answer("a", "posted ts=1796083200.000100"),
+            call("b", "1.5"),
+            answer("b", "posted ts=1796083260.500000. It is in the To-do list."),
+            call("c", "7.7"),
+            answer("c", "posted ts=1796083999.000000"),
+            call("d", "1.5"),
+            answer("d", "text posted but attachment upload failed"),
+        ];
+        assert_eq!(last_reply(&lines.join("\n"), &key), Some(1_796_083_260_500));
+        assert_eq!(last_reply(&lines[4..].join("\n"), &key), None);
     }
 
     /// Claude Code deletes old conversations, and the thread's record goes with it. The day it was

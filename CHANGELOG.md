@@ -8,6 +8,10 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Added
+- **The list on the Home tab can go by the latest message.** The threads you or Claude wrote in last are on top, whatever their channel. Choose it from the new menu over the list.
+- **Find a thread by its name on the Home tab.** Type part of the name over the list and press Enter.
+
 ## [0.86.0] - 2026-12-26
 
 agentgw lets you work from Slack with Claude Code running on your own computers. One computer, the gateway, connects to Slack; you can add more, and use them all from the same Slack app.

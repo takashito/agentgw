@@ -2914,6 +2914,9 @@ impl Bridge {
             None => self.dialog_to_gateway(&req_id, channel, thread_ts, &prompt_ts, &d),
         }
 
+        let (key, at) = (ThreadKey::new(channel, thread_ts), crate::bridge::gateway::board::ts_ms(&prompt_ts));
+        self.note_activity(|b, _| b.marks.talked(&key, at));
+
         // **Written down, not only remembered.** A restart empties the map, and a button whose
         // id nobody recognises is ignored in silence -- while the dialog it belongs to is still
         // on the agent's screen, waiting for the keys this click would have sent
@@ -3480,6 +3483,10 @@ impl Bridge {
         let Some(e) = self.threads.get(thread_ts).cloned() else {
             return; // no entry yet = no agent yet; there is nothing a restart could strand
         };
+        if let Some(ch) = &e.channel_id {
+            let (key, at) = (ThreadKey::new(ch, thread_ts), crate::bridge::gateway::board::ts_ms(prompt_ts));
+            self.note_activity(|b, _| b.marks.talked(&key, at));
+        }
         let mut e = e;
         if !e.perm_prompts.iter().any(|t| t == prompt_ts) {
             e.perm_prompts.push(prompt_ts.to_string());
@@ -4031,6 +4038,12 @@ impl Bridge {
             (Some(t), true) => ThreadKey::new(&posted_channel, t),
             _ => key.clone(),
         };
+        if posted_thread.is_some()
+            && let Some(b) = d.body.as_ref().filter(|b| !b.ts.is_empty())
+        {
+            let at = crate::bridge::gateway::board::ts_ms(&b.ts);
+            self.note_activity(|b, _| b.marks.talked(&read_in, at));
+        }
         let read_root = read_in.split().1.unwrap_or_default();
         if self.threads.get(&read_root).is_some_and(|e| e.agent_id.is_some()) && self.asks_the_person(&read_root, &d, posted_in_asker) {
             self.note_activity(|b, now| b.marks.asked(&read_in, now));

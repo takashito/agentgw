@@ -2,8 +2,9 @@
 //!
 //! Slack gives an app one Home tab and no way to name more, so the screens are switched by the buttons on
 //! top, in words; what acts on a screen is an icon. The first lists the threads in four groups — being
-//! worked on, waiting for the Owner, to be checked by the Owner, finished — and by channel within each. The
-//! second has a month's calendar, a button for each day with the number finished on it; a day pressed, or a
+//! worked on, waiting for the Owner, to be checked by the Owner, finished — and by channel within each, or
+//! the one written in last first ([`Shown::newest`]). Words typed over the list leave only the threads with
+//! them in the name ([`Shown::find`]). The second has a month's calendar, a button for each day with the number finished on it; a day pressed, or a
 //! week picked from the menu over it, narrows the list under it. A thread another thread asked for is not listed:
 //! the one that asked stands for it, and moves to the group its work puts it in.
 //!
@@ -93,6 +94,15 @@ pub struct Row {
     pub by_run: bool,
     /// Since when (ms); for a finished thread, when it was finished.
     pub since: u64,
+    /// When it was last written in, by a person or its Claude (ms). A machine from before this was sent says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talked: Option<u64>,
+}
+
+impl Row {
+    fn talked_at(&self) -> u64 {
+        self.talked.unwrap_or_else(|| self.since.max(self.last_ts.as_deref().map_or(0, board::ts_ms)))
+    }
 }
 
 /// A machine's last answer.
@@ -226,6 +236,8 @@ struct Node {
     row: Row,
     group: Group,
     why: Why,
+    /// [`Row::talked_at`], which the threads below do not change.
+    talked: u64,
     /// Its machine did not answer: this is how it stood at this time.
     as_of: Option<u64>,
     kids: Vec<usize>,
@@ -271,7 +283,7 @@ impl Forest {
         let mut f = Forest::default();
         for (row, as_of) in latest.into_values() {
             let (group, why) = own_place(&row, ask_of(&row), now);
-            f.nodes.push(Node { row, group, why, as_of, kids: Vec::new() });
+            f.nodes.push(Node { talked: row.talked_at(), row, group, why, as_of, kids: Vec::new() });
         }
         let recorded = parents.clone();
         for p in parents.iter_mut() {
@@ -397,6 +409,12 @@ fn day_of(ms: u64) -> NaiveDate {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Shown {
+    /// The list is not divided by channel: the thread written in last comes first.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    newest: bool,
+    /// Only the threads with this in their name are listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    find: Option<String>,
     /// The finished threads by day, not the threads by state.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     done: bool,
@@ -452,10 +470,13 @@ impl Shown {
     fn press(mut self, action: &str, value: &str) -> Shown {
         let date = value.parse::<NaiveDate>().ok();
         match action {
-            "done" => Shown::calendar_at(now_ms()),
+            "done" => Shown { newest: self.newest, find: self.find, ..Shown::calendar_at(now_ms()) },
             // `board` is on pages drawn before that screen was taken away
-            "list" | "board" => Shown::default(),
-            "group" => Shown { group: Some(value.to_string()), ..Default::default() },
+            "list" | "board" => Shown { newest: self.newest, find: self.find, ..Default::default() },
+            "group" => Shown { newest: self.newest, find: self.find, group: Some(value.to_string()), ..Default::default() },
+            "order" => Shown { newest: value == NEWEST, from: 0, ..self },
+            // Typed and Enter pressed; with nothing in the field, or by the button beside what it found, it is off
+            "find" => Shown { find: words_to_find(value), from: 0, ..self },
             "from" => Shown { from: value.parse().unwrap_or(0), ..self },
             // A button on pages drawn before the menu held the months
             "month" => Shown { month: date.map(first_of), day: None, week: None, from: 0, ..self },
@@ -472,12 +493,48 @@ impl Shown {
         }
     }
 
-    /// Whether every finished thread listed is of one day, so that the time alone says when.
-    fn is_one_day(&self) -> bool {
-        self.done && self.day.is_some_and(|d| days_of(d).0 == days_of(d).1)
+    /// What a listed thread's line says.
+    fn line(&self) -> Line {
+        match self.done {
+            false if self.newest => Line::Talked,
+            true if self.day.is_some_and(|d| days_of(d).0 == days_of(d).1) => Line::Clock,
+            _ => Line::Since,
+        }
     }
-
 }
+
+/// What was typed over the list, as it is kept.
+fn words_to_find(typed: &str) -> Option<String> {
+    let words = typed.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!words.is_empty()).then(|| words.chars().take(FIND_MAX).collect())
+}
+
+/// The longest text to look for that is kept (Slack takes 3,000 characters of `private_metadata`).
+const FIND_MAX: usize = 100;
+
+/// `s` for comparing: small letters, and the wide forms a Japanese keyboard types as the plain ones.
+fn folded(s: &str) -> String {
+    let narrow = |c| match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        '\u{3000}' => ' ',
+        _ => c,
+    };
+    s.chars().map(narrow).flat_map(char::to_lowercase).collect()
+}
+
+/// What stands after a thread's title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Line {
+    /// Since when it stands as it does, in few letters. Its channel is in the heading.
+    Since,
+    /// The same by the time alone: every thread listed is of one day.
+    Clock,
+    /// Its channel, and when it was last written in.
+    Talked,
+}
+
+/// The value of [`Shown::newest`] in the menu that chooses it.
+const NEWEST: &str = "newest";
 
 // ── drawing ─────────────────────────────────────────────────────────────────
 
@@ -530,6 +587,44 @@ fn menu(says: String, action: &str, lines: (&str, Vec<Value>)) -> Value {
     });
     m[lines.0] = lines.1.into();
     m
+}
+
+/// The menu of the list: by channel, or the thread written in last first.
+fn order(s: &Shown) -> Value {
+    let options = vec![
+        option(crate::t!("By channel", "チャンネルごと"), "channel".into()),
+        option(crate::t!("By latest message", "最新のやり取り順"), NEWEST.into()),
+    ];
+    let chosen = options[usize::from(s.newest)].clone();
+    let mut menu = menu(crate::t!("Order", "並べ方"), "order", ("options", options));
+    menu["initial_option"] = chosen;
+    menu["show_search_input"] = false.into();
+    menu
+}
+
+/// The field over the list that filters it by name.
+fn find_field(s: &Shown) -> Value {
+    let mut field = json!({
+        "type": "plain_text_input",
+        "action_id": format!("{ACTION}{FIND}"),
+        "placeholder": {"type": "plain_text", "text": crate::t!("Part of a name, then Enter", "名前の一部を入れて Enter")},
+        "dispatch_action_config": {"trigger_actions_on": ["on_enter_pressed"]},
+    });
+    if let Some(f) = &s.find {
+        field["initial_value"] = f.as_str().into();
+    }
+    let label = crate::t!("Filter by thread name", "スレッド名で絞り込む");
+    json!({"type": "input", "dispatch_action": true, "label": {"type": "plain_text", "text": label}, "element": field})
+}
+
+/// The action of [`find_field`].
+const FIND: &str = "find";
+
+/// What stands in [`find_field`] on the page a press came from. `None` when Slack does not say, or it is empty.
+fn typed(view: &Value) -> Option<String> {
+    let id = format!("{ACTION}{FIND}");
+    let blocks = view["state"]["values"].as_object()?;
+    blocks.values().find_map(|b| b[&id]["value"].as_str()).and_then(words_to_find)
 }
 
 fn option(text: String, value: String) -> Value {
@@ -585,6 +680,15 @@ fn link_words(title: &str) -> String {
 
 /// A thread's name as plain words: Slack's markup for people and links is not shown raw.
 fn plain_title(raw: &str) -> String {
+    let out = whole_title(raw);
+    match out.is_empty() {
+        true => crate::t!("(no title)", "(題名なし)"),
+        false => crate::text::truncate_chars(&out, 60),
+    }
+}
+
+/// The same uncut, empty when there is none.
+fn whole_title(raw: &str) -> String {
     let mut out = String::new();
     let mut rest = raw;
     while let Some(i) = rest.find('<') {
@@ -614,11 +718,7 @@ fn plain_title(raw: &str) -> String {
     }
     words.push_str(rest);
     let out = words.replace("()", "").replace("（）", "").split_whitespace().collect::<Vec<_>>().join(" ");
-    let out = out.trim_matches(['*', '_', '`', '#', ' ']).to_string();
-    match out.is_empty() {
-        true => crate::t!("(no title)", "(題名なし)"),
-        false => crate::text::truncate_chars(&out, 60),
-    }
+    out.trim_matches(['*', '_', '`', '#', ' ']).to_string()
 }
 
 /// Text going into mrkdwn as it is.
@@ -717,14 +817,14 @@ impl Scene<'_> {
         if crate::chat::slack::SlackId::is_dm(&r.channel) { crate::t!("Direct message", "DM") } else { format!("<#{}>", r.channel) }
     }
 
-    /// What follows a title: when, in few letters, and why when the heading does not say. `clock`: the day
-    /// is known.
-    fn tail(&self, i: usize, clock: bool) -> String {
+    /// What a line ends with: when, and why when the heading does not say.
+    fn tail(&self, i: usize, line: Line) -> String {
         let n = self.node(i);
-        let time = match clock {
-            true => WallClock::here(n.row.since).hhmm(),
-            false if self.forest.twins.contains(&i) => time_words(n.row.since, self.now),
-            false => short_time(n.row.since, self.now),
+        let time = match line {
+            Line::Talked => time_words(n.talked, self.now),
+            Line::Clock => WallClock::here(n.row.since).hhmm(),
+            Line::Since if self.forest.twins.contains(&i) => time_words(n.row.since, self.now),
+            Line::Since => short_time(n.row.since, self.now),
         };
         let away = n.as_of.filter(|_| n.why != Why::Done).map(|at| {
             let at = time_words(at, self.now);
@@ -734,23 +834,35 @@ impl Scene<'_> {
         format!("\u{2002}{time}{more}")
     }
 
-    /// Threads as a list: the title, which opens the thread, and its [`Scene::tail`].
-    fn bullets(&self, threads: &[usize], clock: bool) -> Value {
-        let line = |i: &usize| json!({"type": "rich_text_section", "elements": [self.title_link(self.node(*i)), words(self.tail(*i, clock))]});
-        json!({"type": "rich_text_list", "style": "bullet", "indent": 0, "elements": threads.iter().map(line).collect::<Vec<_>>()})
+    /// Threads as a list: the title, which opens the thread, its channel when `line` says so, and its [`Scene::tail`].
+    fn bullets(&self, threads: &[usize], line: Line) -> Value {
+        let one = |i: &usize| {
+            let n = self.node(*i);
+            let mut elements = vec![self.title_link(n)];
+            if line == Line::Talked {
+                elements.push(words("\u{2002}".into()));
+                elements.push(match crate::chat::slack::SlackId::is_dm(&n.row.channel) {
+                    true => words(self.place(&n.row)),
+                    false => json!({"type": "channel", "channel_id": n.row.channel}),
+                });
+            }
+            elements.push(words(self.tail(*i, line)));
+            json!({"type": "rich_text_section", "elements": elements})
+        };
+        json!({"type": "rich_text_list", "style": "bullet", "indent": 0, "elements": threads.iter().map(one).collect::<Vec<_>>()})
     }
 
-    /// The threads from `from` on, channel by channel: at most `limit` of them, and as many as fit in
+    /// The threads from `from` on, channel by channel or in one list ([`Shown::newest`]): at most `limit` of them, and as many as fit in
     /// `room` blocks and `bytes` (always one). Also how many of them are in it.
     fn list(&self, threads: &[usize], from: usize, limit: usize, room: usize, bytes: &mut usize, s: &Shown) -> (Vec<Value>, usize) {
         let from_here = &threads[from.min(threads.len())..];
-        let clock = s.is_one_day();
+        let line = s.line();
         let mut channels: Vec<&str> = Vec::new();
         let mut held = 0;
         for i in from_here.iter().take(limit) {
             let channel = self.node(*i).row.channel.as_str();
-            let size: usize = self.bullets(&[*i], clock).to_string().len();
-            let new = !channels.contains(&channel);
+            let size: usize = self.bullets(&[*i], line).to_string().len();
+            let new = line != Line::Talked && !channels.contains(&channel);
             // Two blocks for each channel: its heading and its threads
             if held > 0 && ((new && 2 * (channels.len() + 1) > room) || size > *bytes) {
                 break;
@@ -762,9 +874,13 @@ impl Scene<'_> {
             held += 1;
         }
         let mut out = Vec::new();
+        if line == Line::Talked {
+            out.push(json!({"type": "rich_text", "elements": [self.bullets(&from_here[..held], line)]}));
+            return (out, held);
+        }
         for (_, says, here) in self.by_channel(&from_here[..held], threads) {
             out.push(section(format!("*{}*{says}", self.place(&self.node(here[0]).row))));
-            out.push(json!({"type": "rich_text", "elements": [self.bullets(&here, clock)]}));
+            out.push(json!({"type": "rich_text", "elements": [self.bullets(&here, line)]}));
         }
         (out, held)
     }
@@ -796,9 +912,7 @@ impl Scene<'_> {
             button(crate::t!("Calendar", "カレンダー"), "done", "", s.done),
             icon(&format!("🔄 {at}"), crate::t!("Refresh. {at}", "更新。{at}"), "refresh", String::new()),
         ];
-        if s.done {
-            top.push(self.period(s));
-        }
+        top.push(if s.done { self.period(s) } else { order(s) });
         let mut out = vec![actions(top)];
         match s.done {
             true => self.draw_done(s, &mut out),
@@ -830,7 +944,31 @@ impl Scene<'_> {
     }
 
     fn draw_state(&self, s: &Shown, out: &mut Vec<Value>) {
-        let groups: Vec<(Group, Vec<usize>)> = Group::ALL.iter().map(|g| (*g, self.forest.roots_in(*g, self.now))).collect();
+        let mut groups: Vec<(Group, Vec<usize>)> = Group::ALL.iter().map(|g| (*g, self.forest.roots_in(*g, self.now))).collect();
+        out.push(find_field(s));
+        if let Some(find) = &s.find {
+            let want = folded(find);
+            for (_, threads) in &mut groups {
+                threads.retain(|i| folded(&whole_title(&self.node(*i).row.title)).contains(&want));
+            }
+            let n: usize = groups.iter().map(|(_, t)| t.len()).sum();
+            let mut found = json!({"type": "section", "text": {"type": "plain_text", "emoji": false,
+                "text": crate::t!("Filtered by \u{201c}{find}\u{201d}: {n}", "「{find}」で絞り込み中: {n}件")}});
+            found["accessory"] = button(crate::t!("Clear filter", "絞り込みを解除"), FIND, "", false);
+            out.push(found);
+            if n == 0 {
+                out.push(context(crate::t!(
+                    "None in this list. Threads finished more than {RECENT_DAYS} days ago are in the calendar.",
+                    "この一覧にはありません。{RECENT_DAYS}日より前に完了したスレッドは、カレンダーで見られます。"
+                )));
+                return;
+            }
+        }
+        if s.newest {
+            for (_, threads) in &mut groups {
+                threads.sort_by_key(|i| std::cmp::Reverse(self.node(*i).talked));
+            }
+        }
         // One group's own page
         if let Some((g, threads)) = s.group.as_deref().and_then(|c| groups.iter().find(|(g, _)| g.code() == c)) {
             out.push(actions(vec![button(crate::t!("← Back to the list", "← 一覧に戻る"), "list", "", false)]));
@@ -1071,7 +1209,7 @@ fn name_afresh(view: &mut Value, page: u64) {
     let now = now_ms();
     let mut i = 0;
     let mut name = |b: &mut Value| {
-        if b["type"] == "actions" {
+        if b["type"] == "actions" || b["type"] == "input" || !b["accessory"].is_null() {
             b["block_id"] = format!("{now}-{page}-{i}").into();
             i += 1;
         }
@@ -1126,7 +1264,11 @@ impl Fleet {
             // Pressed again before the page was drawn anew: it goes on from the press before
             let page = page_of(action).map(|p| format!("{user} {p}"));
             let before = b.left.take().filter(|(p, _)| Some(p) == page.as_ref()).map(|(_, s)| s);
-            let shown = before.unwrap_or_else(|| Shown::of(view["private_metadata"].as_str().unwrap_or_default()));
+            let shown = before.unwrap_or_else(|| {
+                let shown = Shown::of(view["private_metadata"].as_str().unwrap_or_default());
+                // Typed, and another button pressed instead of Enter
+                Shown { find: typed(view).or(shown.find.clone()), ..shown }
+            });
             let shown = shown.press(name, &chosen(action));
             b.left = page.map(|p| (p, shown.clone()));
             shown

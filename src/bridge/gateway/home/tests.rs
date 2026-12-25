@@ -6,7 +6,7 @@ const DAY: u64 = 86_400_000;
 const NOW: u64 = 1_797_994_800_000;
 
 fn row(ts: &str, state: State, since: u64) -> Row {
-    Row { channel: "C1".into(), ts: ts.into(), title: format!("thread {ts}"), last_ts: None, state, asked_by: None, by_run: false, since }
+    Row { channel: "C1".into(), ts: ts.into(), title: format!("thread {ts}"), last_ts: None, state, asked_by: None, by_run: false, since, talked: None }
 }
 
 fn ask(parent: &str, open: bool, outstanding: bool, last_kind: Option<&str>) -> (String, AskedFrom) {
@@ -371,6 +371,8 @@ fn many_threads_are_all_reachable_within_slacks_limits() {
             }
             let mut screens = vec![Shown::default(), whole_month()];
             screens.extend(Group::ALL.iter().map(|g| Shown::default().press("group", g.code())));
+            let newest = |s: &Shown| s.clone().press("order", NEWEST);
+            screens.extend(screens.clone().iter().filter(|s| !s.done).flat_map(|s| [newest(s), newest(s).press("find", "THREAD")]));
             for s in screens {
                 let all = pages(&scene, &s);
                 if let Some(g) = Group::ALL.into_iter().find(|g| s.group.as_deref() == Some(g.code())) {
@@ -399,11 +401,111 @@ fn a_list_goes_by_channel() {
     );
     let blocks = draw(&f, &Shown::default());
     assert_eq!(listed(&blocks), ["thread 1.1", "thread 3.1", "thread 2.1"]);
-    let kinds: Vec<&str> = blocks[3..8].iter().map(|b| b["type"].as_str().unwrap()).collect();
+    let kinds: Vec<&str> = blocks[4..9].iter().map(|b| b["type"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["header", "section", "rich_text", "section", "rich_text"]);
-    assert_eq!((&blocks[4]["text"]["text"], &blocks[6]["text"]["text"]), (&json!("*<#C1>*  2件"), &json!("*<#C2>*  1件")));
-    let t = text(&blocks[5..6]);
+    assert_eq!((&blocks[5]["text"]["text"], &blocks[7]["text"]["text"]), (&json!("*<#C1>*  2件"), &json!("*<#C2>*  1件")));
+    let t = text(&blocks[6..7]);
     assert!(t.contains(&format!("\u{2002}{}\"", short_time(NOW - 1, NOW))) && t.contains("・許可待ち"), "{t}");
+}
+
+/// One list for each group, the thread written in last first, each line with its channel and that time.
+#[test]
+fn a_list_may_go_by_the_latest_message() {
+    crate::clock::set_owner_zone("Asia/Tokyo");
+    let on = |ts: &str, ch: &str, state, since, talked| Row { channel: ch.into(), talked: Some(talked), ..row(ts, state, since) };
+    let f = forest(
+        vec![
+            on("1.1", "C1", State::Question, NOW - 1, NOW - 3 * DAY),
+            on("2.1", "C2", State::Permission, NOW - 2, NOW - 1000),
+            on("3.1", "C1", State::Question, NOW - 3, NOW - 2000),
+            on("4.1", "D1", State::Question, NOW - 4, NOW - 4 * DAY),
+        ],
+        &[],
+    );
+    let s = Shown::default().press("order", NEWEST);
+    let blocks = draw(&f, &s);
+    assert_eq!(listed(&blocks), ["thread 2.1", "thread 3.1", "thread 1.1", "thread 4.1"]);
+    let lists: Vec<&Value> = blocks.iter().filter(|b| b["type"] == "rich_text").collect();
+    assert_eq!(lists.len(), 1, "no channel headings");
+    let line = |i: usize| lists[0]["elements"][0]["elements"][i]["elements"].as_array().unwrap().clone();
+    let ja = |t| crate::i18n::with(Lang::Ja, || time_words(t, NOW));
+    assert_eq!(line(0)[2], json!({"type": "channel", "channel_id": "C2"}));
+    assert_eq!(line(0)[3]["text"], format!("\u{2002}{}・許可待ち", ja(NOW - 1000)));
+    assert_eq!(line(2)[3]["text"], format!("\u{2002}{}", ja(NOW - 3 * DAY)), "the last message, not since when it waits");
+    assert_eq!(line(3)[2]["text"], "DM");
+    assert_eq!(listed(&draw(&f, &s.press("order", "channel"))), ["thread 1.1", "thread 3.1", "thread 2.1", "thread 4.1"]);
+}
+
+/// A machine that does not say when a thread was last written in is taken by what it does say.
+#[test]
+fn a_row_without_the_time_of_its_last_message_still_has_one() {
+    let r = Row { last_ts: Some("1782000000.000100".into()), ..row("1.1", State::Idle, 5) };
+    assert_eq!(r.talked_at(), 1_782_000_000_000);
+    assert_eq!(row("1.1", State::Idle, 5).talked_at(), 5);
+    let old: Row = serde_json::from_value(json!({"channel": "C1", "ts": "1.1", "title": "x", "state": "idle", "since": 7})).unwrap();
+    assert_eq!(old.talked_at(), 7);
+}
+
+/// The order and the filter stay through every button, the calendar and a page of the rest.
+#[test]
+fn the_order_and_the_filter_stay_until_they_are_changed() {
+    let s = Shown::default().press("order", NEWEST).press("find", "  見積もり ");
+    let kept = |s: &Shown| (s.newest, s.find.clone());
+    let want = (true, Some("見積もり".to_string()));
+    for steps in [vec![("refresh", "")], vec![("done", ""), ("pick", "w2026-12-14"), ("list", "")], vec![("group", "c"), ("from", "50"), ("refresh", ""), ("list", "")]] {
+        let mut at = s.clone();
+        for (action, value) in &steps {
+            at = at.press(action, value);
+            assert_eq!(kept(&at), want, "{steps:?}");
+        }
+        assert_eq!(kept(&Shown::of(&serde_json::to_string(&at).unwrap())), want);
+    }
+    let paged = s.clone().press("group", "c").press("from", "50");
+    assert_eq!((paged.clone().press("order", "channel").from, paged.press("find", "x").from), (0, 0), "from the top of what it lists then");
+    assert_eq!(s.press("find", "").find, None);
+    assert_eq!(words_to_find(&"あ".repeat(500)).unwrap().chars().count(), FIND_MAX);
+}
+
+/// Large and small letters and wide ones are the same, a name is looked through past where it is cut, and
+/// every number on the page is of what is left.
+#[test]
+fn a_filter_leaves_the_threads_with_it_in_the_name() {
+    let named = |i: usize, title: &str, state| Row { title: title.into(), channel: format!("C{}", i % 2), ..row(&format!("{i}.1"), state, NOW - i as u64) };
+    let long = format!("{} tail", "x".repeat(80));
+    let mut rows = vec![
+        named(1, "OPS-273 ホームの一覧", State::Working),
+        named(2, "ops-27 the report", State::Question),
+        named(3, "見積もり", State::Question),
+        named(4, &long, State::Idle),
+        named(5, "", State::Idle),
+    ];
+    rows.extend((10..40).map(|i| named(i, &format!("daily {i}"), State::Idle)));
+    let f = forest(rows, &[]);
+    for order in ["channel", NEWEST] {
+        let find = |w: &str| draw(&f, &Shown::default().press("order", order).press("find", w));
+        assert_eq!(listed(&find("ops-27")), ["OPS-273 ホームの一覧", "ops-27 the report"]);
+        assert_eq!(listed(&find("ＯＰＳ-273")), ["OPS-273 ホームの一覧"]);
+        assert_eq!(listed(&find("の一")), ["OPS-273 ホームの一覧"]);
+        assert_eq!(listed(&find("TAIL")).len(), 1);
+        let t = text(&find("daily"));
+        assert!(t.contains("「daily」で絞り込み中: 30件") && t.contains("確認待ち 30件") && t.contains("作業中 0件") && t.contains("残り 18 件"), "{t}");
+        let none = find("題名なし");
+        assert!(listed(&none).is_empty() && text(&none).contains("この一覧にはありません"), "words of ours are not a name");
+        assert!(none.iter().all(|b| b["type"] != "header"), "no four empty headings");
+        let rest = draw(&f, &Shown::default().press("order", order).press("find", "daily").press("group", "c"));
+        assert_eq!(listed(&rest).len(), 30);
+    }
+    let clear = draw(&f, &Shown::default().press("find", "ops")).into_iter().find_map(|b| b.get("accessory").cloned()).unwrap();
+    assert_eq!(Shown::default().press("find", "ops").press(pressed(clear["action_id"].as_str().unwrap()).unwrap(), &chosen(&clear)), Shown::default());
+    assert!(draw(&f, &whole_month()).iter().all(|b| b["type"] != "input"), "the calendar has no filter");
+}
+
+/// Typed and another button pressed instead of Enter: it counts. A field Slack says nothing of changes nothing.
+#[test]
+fn what_stands_in_the_field_is_read_with_a_press() {
+    let view = |v: Value| json!({"state": {"values": {"1-1-1": {"home:order": {"type": "static_select"}}, "1-1-2": {"home:find": {"type": "plain_text_input", "value": v}}}}});
+    assert_eq!(typed(&view(json!(" ab  c "))).as_deref(), Some("ab c"));
+    assert_eq!((typed(&view(Value::Null)), typed(&json!({}))), (None, None));
 }
 
 /// Two buttons pressed in a row may both come from the page as it was before the first.
@@ -446,7 +548,7 @@ fn threads_below_are_not_listed() {
     let blocks = draw(&f, &Shown::default());
     assert_eq!(listed(&blocks), ["thread 1.1"]);
     assert!(!text(&blocks).contains("子"));
-    assert!(pressable(&blocks).iter().all(|e| e["type"] == "button"));
+    assert!(pressable(&blocks).iter().all(|e| ["button", "static_select", "plain_text_input"].contains(&e["type"].as_str().unwrap())));
 }
 
 /// Threads of one name stand side by side: the time tells them apart.
@@ -472,7 +574,7 @@ fn a_group_has_a_page_of_its_own() {
     assert!(text(&blocks).contains("残り 13 件 →"));
     let blocks = draw(&f, &Shown::default().press("group", "c"));
     assert_eq!(listed(&blocks).len(), 25);
-    let back = &blocks[1]["elements"][0];
+    let back = &blocks[2]["elements"][0];
     assert_eq!((&back["text"]["text"], &back["action_id"]), (&json!("← 一覧に戻る"), &json!("home:list")));
 }
 
@@ -484,7 +586,7 @@ fn the_board_that_was_is_the_list() {
     assert_eq!(Shown::of(r#"{"board":true,"group":"c"}"#).press("list", ""), Shown::default());
     assert_eq!(whole_month().press("pick", "d2026-12-21").press("board", ""), Shown::default());
     let f = forest(vec![row("1.1", State::Idle, NOW)], &[]);
-    let top = draw(&f, &old)[0]["elements"].as_array().unwrap().iter().map(|b| b["text"]["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let top = draw(&f, &old)[0]["elements"].as_array().unwrap().iter().take(3).map(|b| b["text"]["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!((&top[..2], top[2].starts_with("🔄 12月")), (&["一覧".to_string(), "カレンダー".to_string()][..], true));
 }
 
@@ -595,11 +697,11 @@ fn the_buttons_at_the_top_stay_in_place() {
     let (a, b) = (draw(&f, &list), draw(&f, &whole_month()));
     let ids = |b: &Value| b["elements"].as_array().unwrap().iter().map(|e| e["action_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!((&a[0]["type"], &b[0]["type"]), (&json!("actions"), &json!("actions")));
-    assert_eq!(ids(&a[0]), ["home:list", "home:done", "home:refresh"]);
+    assert_eq!(ids(&a[0]), ["home:list", "home:done", "home:refresh", "home:order"]);
     assert_eq!(ids(&b[0]), ["home:list", "home:done", "home:refresh", "home:pick"]);
     let refresh = a[0]["elements"][2]["text"]["text"].as_str().unwrap();
     assert!(refresh.starts_with("🔄 ") && refresh.ends_with(" 時点"), "when it was read is on the button: {refresh}");
-    assert_eq!((refresh, &a[1]["type"]), (b[0]["elements"][2]["text"]["text"].as_str().unwrap(), &json!("header")));
+    assert_eq!((refresh, &a[1]["type"]), (b[0]["elements"][2]["text"]["text"].as_str().unwrap(), &json!("input")));
     assert_eq!(b[2 + weeks(&b).len() + 1]["type"], "header", "the list is right under the calendar");
     assert_eq!(b[1]["type"], "header", "the month is right under them");
     // Then the days of the week, one over each column, which cannot be pressed
@@ -906,6 +1008,9 @@ fn draw_a_real_home() {
     let t = std::time::Instant::now();
     crate::bridge::marks::backfill(&dir, &(Arc::new(crate::agent::claude::Claude::new(crate::agent::tmux::Tmux::real())) as crate::agent::AgentRef), &book);
     println!("logs read in {:?}", t.elapsed());
+    let t = std::time::Instant::now();
+    crate::bridge::marks::backfill_talk(&dir, &(Arc::new(crate::agent::claude::Claude::new(crate::agent::tmux::Tmux::real())) as crate::agent::AgentRef), &book);
+    println!("replies read in {:?}", t.elapsed());
     let now = now_ms();
     let t = std::time::Instant::now();
     // What every machine said last, as the page itself has it. This machine's own alone counts too few
@@ -916,6 +1021,10 @@ fn draw_a_real_home() {
             serde_json::from_value(crate::bridge::threads_here(&dir, None, &book, now)["rows"].clone()).unwrap()
         }
     };
+    // The copy may be of a version that did not say when a thread was last written in
+    let here: Vec<Row> = serde_json::from_value(crate::bridge::threads_here(&dir, None, &book, now)["rows"].clone()).unwrap();
+    let here: HashMap<_, _> = here.into_iter().map(|r| ((r.channel, r.ts), r.talked)).collect();
+    let rows: Vec<Row> = rows.into_iter().map(|r| Row { talked: here.get(&(r.channel.clone(), r.ts.clone())).copied().flatten().or(r.talked), ..r }).collect();
     let asks = crate::bridge::state::Threads::load(&dir).asked();
     let gone: Threads = std::fs::read_to_string(dir.join(GONE)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let f = Forest::without(&gone, rows.into_iter().map(|r| (r, None)).collect(), &asks, now);
@@ -936,6 +1045,11 @@ fn draw_a_real_home() {
     let done = whole_month();
     for (name, s) in [
         ("list", list.clone()),
+        ("newest", list.clone().press("order", NEWEST)),
+        ("newest-check", list.clone().press("order", NEWEST).press("group", "c")),
+        ("found", list.clone().press("order", NEWEST).press("find", "ops-2")),
+        ("found-channel", list.clone().press("find", "ops-2")),
+        ("nothing", list.clone().press("find", "zzz")),
         ("check", list.press("group", "c")),
         ("done", done.clone()),
         ("opened", Shown::calendar_at(now)),
@@ -954,6 +1068,8 @@ fn draw_a_real_home() {
     std::fs::create_dir_all(&all).unwrap();
     let mut screens = vec![Shown::default()];
     screens.extend(Group::ALL.iter().map(|g| Shown::default().press("group", g.code())));
+    screens.extend(screens.clone().iter().map(|s| s.clone().press("order", NEWEST)));
+    screens.extend(screens.clone().iter().flat_map(|s| ["ops", "zzz"].map(|w| s.clone().press("find", w))));
     let mut months: Vec<NaiveDate> = f.finished().iter().map(|(d, _)| first_of(*d)).collect();
     months.dedup();
     screens.extend(months.iter().map(|m| whole_month().press("month", &m.to_string())));
@@ -997,6 +1113,7 @@ fn the_english_pages_have_no_japanese_in_them() {
     let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &silent, posts: none(), unsure: Default::default(), bare: Default::default() };
     let mut pages = vec![Shown::default(), whole_month(), Shown::calendar_at(NOW)];
     pages.extend(["o", "c", "w", "d"].map(|g| Shown::default().press("group", g)));
+    pages.extend(pages.clone().iter().filter(|s| !s.done).flat_map(|s| [s.clone().press("order", NEWEST), s.clone().press("find", "thread"), s.clone().press("find", "nowhere")]));
     pages.extend(["d2026-12-21", "d2026-12-19", "w2026-11-30", "m2026-11-01", "m2026-02-01"].map(|p| whole_month().press("pick", p)));
     let japanese = |s: &str| s.chars().any(|c| matches!(c, '\u{3000}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}'));
     crate::i18n::with(Lang::En, || {
