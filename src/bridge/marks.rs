@@ -77,8 +77,12 @@ impl Marks {
         self.rows.iter().filter(|(_, m)| m.asked.is_some()).filter_map(|(k, _)| k.split_once(':').map(|(c, t)| ThreadKey::new(c, t))).collect()
     }
 
-    /// The thread's agent was ended on purpose.
+    /// The thread's agent was ended on purpose. `exit` in a thread already done, with nothing written
+    /// since, leaves it done.
     pub fn ended(&mut self, key: &ThreadKey, done: bool, now: u64) {
+        if !done && self.get(key).done.is_some() {
+            return;
+        }
         self.set(key, if done { Mark { done: Some(now), ..Default::default() } } else { Mark { ended: Some(now), ..Default::default() } });
     }
 
@@ -425,6 +429,17 @@ mod tests {
         ] {
             assert!(!asks_person(t), "{t}");
         }
+    }
+
+    #[test]
+    fn exit_in_a_thread_already_done_leaves_it_done() {
+        let (mut m, k) = (Marks::default(), ThreadKey::new("C1", "1.0"));
+        m.ended(&k, true, 5);
+        m.ended(&k, false, 9);
+        assert_eq!(m.get(&k), Mark { done: Some(5), ..Default::default() });
+        m.moved(&k, true);
+        m.ended(&k, false, 12);
+        assert_eq!(m.get(&k), Mark { ended: Some(12), ..Default::default() }, "written in since: ended, not done");
     }
 
     #[test]

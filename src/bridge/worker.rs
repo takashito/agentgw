@@ -508,9 +508,6 @@ pub struct DrainJob {
     pub thinking: Option<crate::bridge::turn::PresenceHold>,
 }
 
-/// The reaction a thread marked done gets on its root message.
-pub(super) const DONE_EMOJI: &str = "white_check_mark";
-
 /// How an intended ending shows in its thread.
 #[derive(Clone, Debug)]
 pub struct Farewell {
@@ -686,16 +683,9 @@ impl Bridge {
             self.note_activity(|b, now| b.marks.ended(key, done, now));
             // The agent will not answer here any more: Slack shows the session as closed
             self.presence_close(key);
-            // Mark the thread itself as finished, so it reads as done in the channel without
-            // opening it. Best-effort: a missing scope or a ✅ already there must not hold up the
-            // ending, so it runs on its own and a failure is only logged
+            // Mark the thread itself as finished, so it reads as done in the channel without opening it
             if done {
-                let (api, ch, ts, log) = (self.deps.slack.clone(), channel.clone(), thread_ts.clone(), ctx.clone());
-                tokio::spawn(async move {
-                    if let Err(e) = api.add_reaction(&ch, &ts, DONE_EMOJI).await {
-                        log.debug("bridge", &format!("exit: '{DONE_EMOJI}' on the thread failed: {e}"));
-                    }
-                });
+                self.done_marks.done(&self.deps.slack, key);
             }
             ctx.info(
                 "bridge",

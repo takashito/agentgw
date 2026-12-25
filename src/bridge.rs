@@ -23,6 +23,7 @@ pub mod plan;
 pub mod perm_screen;
 pub mod thread_lang;
 pub mod done_check;
+mod done_mark;
 pub mod owner_todos;
 pub mod accounts;
 pub mod limits;
@@ -383,6 +384,8 @@ pub struct Bridge {
     /// message id → a `done` whose issue is being looked up, with its thread. Saved with the queue on a
     /// restart, so the next process looks again.
     done_looking: HashMap<String, (String, InboundMsg)>,
+    /// Puts the ✅ on a thread's first post and takes it off again ([`done_mark`]).
+    done_marks: done_mark::DoneMarks,
     /// The sign-in / sign-out in progress ([`command::SignIn`]).
     sign_in: command::SignIn,
     /// Whether a restart has begun. A flag so the few hundred ms until exit(0) don't run twice
@@ -690,6 +693,7 @@ impl Bridge {
             issues: None,
             done_notes: HashMap::new(),
             done_looking: HashMap::new(),
+            done_marks: Default::default(),
             sign_in: command::SignIn::default(),
             restarting: false,
             step_down: Arc::new(tokio::sync::Notify::new()),
@@ -4745,7 +4749,7 @@ mod tests {
         let last = agent.delivered.lock().unwrap().last().unwrap().1.clone();
         assert!(last.contains(crate::agent::DONE_NOTE) && last.contains("\ndone\n"), "{last}");
         let calls = slack.calls();
-        assert!(!calls.iter().any(|c| c.contains("white_check_mark") || c.ends_with(" closed") || c.contains("Claude Code session")), "{calls:?}");
+        assert!(!marked_done(&slack) && !calls.iter().any(|c| c.ends_with(" closed") || c.contains("Claude Code session")), "{calls:?}");
         assert!(b.agent_running(ROOT), "the agent goes on");
         // Any other message carries no such note
         b.on_inbound(&in_thread("1782000000.000300", "done already?")).await;
@@ -5186,6 +5190,90 @@ mod tests {
             assert!(calls.contains(&format!("status C_ADMIN {ROOT} closed")), "{kind}: {calls:?}");
             assert!(b.threads.get(ROOT).is_some(), "the thread stays, as after exit");
         }
+    }
+
+    /// The changes of the ✅ on ROOT's first post, in order: `+` put on, `-` taken off.
+    fn checks(slack: &FakeChat, channel: &str) -> String {
+        let (on, off) = (format!("react {channel} {ROOT} white_check_mark"), format!("unreact {channel} {ROOT} white_check_mark"));
+        slack.calls().iter().filter_map(|c| if *c == on { Some('+') } else if *c == off { Some('-') } else { None }).collect()
+    }
+
+    fn on_record_as_done(b: &Bridge, channel: &str) -> bool {
+        b.activity.lock().unwrap().marks.get(&ThreadKey::new(channel, ROOT)).done.is_some()
+    }
+
+    /// Written in again, a done thread loses its ✅ along with its place among the done ones on the
+    /// Home; the next `done` brings both back. Commands alone change neither.
+    #[tokio::test]
+    async fn a_done_thread_written_in_again_loses_its_check_until_the_next_done() {
+        let (d, slack, agent, clock) = flow_deps("uncheck");
+        let (mut b, mut fx) = Bridge::for_test(d);
+        rested_thread(&mut b, "the slide", done_check::Look::Closed);
+        say(&mut b, &mut fx, "1782000000.000200", "done").await;
+        assert_eq!((checks(&slack, "C1").as_str(), on_record_as_done(&b, "C1")), ("+", true));
+        for (ts, word) in [("1782000000.000210", "status"), ("1782000000.000220", "exit")] {
+            say(&mut b, &mut fx, ts, word).await;
+            assert_eq!((checks(&slack, "C1").as_str(), on_record_as_done(&b, "C1")), ("+", true), "{word}");
+        }
+        say(&mut b, &mut fx, "1782000000.000300", "one more thing").await;
+        assert_eq!((checks(&slack, "C1").as_str(), on_record_as_done(&b, "C1")), ("+-", false));
+        assert!(given_for(&b, "1782000000.000300").contains("one more thing"));
+        assert_eq!(agent.spawned.lock().unwrap().len(), 1);
+        // Asked of Slack once, not at every post
+        say(&mut b, &mut fx, "1782000000.000400", "and this").await;
+        assert_eq!(checks(&slack, "C1"), "+-");
+        let key = ThreadKey::new("C1", ROOT);
+        b.end_agent("C1", &key, ROOT, &LogCtx::default(), None, None, true).await;
+        clock.advance(60 * 60_000); // its turn is not waited for any longer
+        b.run_drains().await;
+        settle().await;
+        assert_eq!((checks(&slack, "C1").as_str(), on_record_as_done(&b, "C1")), ("+-+", true));
+    }
+
+    /// The same when another channel's Claude goes on in a thread it had closed as done.
+    #[tokio::test]
+    async fn a_request_that_goes_on_after_done_loses_its_check() {
+        let (d, slack, _agent, _clock) = flow_deps("uncheck-ask");
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "check it", crate::chat::DeliveryKind::Ask)).await;
+        settle().await;
+        assert_eq!(checks(&slack, "C_ADMIN"), "", "a thread just opened has nothing to take off");
+        b.on_inbound(&agent_msg(ROOT, "1782000000.000700", "", crate::chat::DeliveryKind::End)).await;
+        b.run_drains().await;
+        b.on_inbound(&agent_msg(ROOT, "1782000000.000800", "one more", crate::chat::DeliveryKind::Ask)).await;
+        settle().await;
+        assert_eq!((checks(&slack, "C_ADMIN").as_str(), on_record_as_done(&b, "C_ADMIN")), ("+-", false));
+    }
+
+    /// A ✅ from before a restart comes off too, also one the record knows nothing of: the thread was
+    /// written in again while agentgw still left it there.
+    #[tokio::test]
+    async fn a_check_from_an_earlier_process_comes_off() {
+        for on_record in [true, false] {
+            let (d, slack, _agent, _clock) = flow_deps(&format!("uncheck-restart-{on_record}"));
+            let (mut b, mut fx) = Bridge::for_test(d);
+            rested_thread(&mut b, "the slide", done_check::Look::Closed);
+            if on_record {
+                b.activity.lock().unwrap().marks.ended(&ThreadKey::new("C1", ROOT), true, 9);
+            }
+            say(&mut b, &mut fx, "1782000000.000300", "one more thing").await;
+            assert_eq!(checks(&slack, "C1"), "-", "on record: {on_record}");
+        }
+    }
+
+    /// Slack refusing to take the ✅ off does not keep the message from the agent.
+    #[tokio::test]
+    async fn a_check_that_stays_does_not_hold_up_the_message() {
+        let (mut d, _slack, agent, _clock) = flow_deps("uncheck-refused");
+        let refusing = Arc::new(FakeChat::failing());
+        d.slack = refusing.clone();
+        let (mut b, mut fx) = Bridge::for_test(d);
+        rested_thread(&mut b, "the slide", done_check::Look::Closed);
+        b.activity.lock().unwrap().marks.ended(&ThreadKey::new("C1", ROOT), true, 9);
+        say(&mut b, &mut fx, "1782000000.000300", "one more thing").await;
+        assert_eq!(checks(&refusing, "C1"), "-");
+        assert!(given_for(&b, "1782000000.000300").contains("one more thing"));
+        assert_eq!(agent.spawned.lock().unwrap().len(), 1);
     }
 
     /// A ✅ Slack refuses does not stop the ending: the farewell goes out all the same.

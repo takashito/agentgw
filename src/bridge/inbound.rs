@@ -911,7 +911,15 @@ impl Bridge {
         // A finished thread written in goes on again, and a person's words answer what they were asked.
         // The asking agent's word does too: in a thread it opened, it stands where the person would
         let answered = msg.from_agent.as_ref().is_none_or(|o| o.kind == crate::chat::DeliveryKind::Ask);
-        self.note_activity(|b, _| b.marks.moved(&key, answered));
+        let mut was_done = false;
+        self.note_activity(|b, _| {
+            was_done = b.marks.get(&key).done.is_some();
+            b.marks.moved(&key, answered);
+        });
+        // Not for the post that starts a thread: nothing can be on it yet
+        if was_done || msg.ts != root_ts {
+            self.done_marks.reopened(&self.deps.slack, &key, was_done);
+        }
         self.presence_add(&key, Reason::Turn);
         if answered {
             self.presence_remove(&key, &Reason::Question);

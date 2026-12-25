@@ -328,7 +328,7 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 |---|---|---|
 | 🛑 | `stop` | Stop the current turn (or react with 🛑) |
 | 👋 | `exit` · `bye` | End this thread's agent; your next message resumes it |
-| ✅ | `done` | Mark the thread done and end its agent. With open work in Linear, the agent checks what is left first (optional) |
+| ✅ | `done` | Mark the thread done (✅ on its first message) and end its agent. Write in it again and the ✅ comes off. With open work in Linear, the agent checks what is left first (optional) |
 | 🗜️ | `compact` | Compact the context |
 | 🧠 | `model` · `effort` · `mode` | Show or switch the model, effort level or permission mode (`manual`, `plan`, `edit`, `auto`) |
 | 📊 | `context` (`ctx`) · `usage` (`usg`) · `status` | Context usage · subscription usage · version, memory and running sessions |
@@ -399,7 +399,7 @@ See which threads need you, across every channel and machine.
 <summary>Details: the calendar, who sees the page, older apps</summary>
 
 - **The calendar** shows, in brackets, how many threads were finished each day. It opens on this week; pick another week or month from the menu over the days. The threads below go by when they were finished, newest first, or by channel. Press a day to see that day only; press it again, or pick **Whole month**, for the month. Saturday and Sunday share one button. While you filter, the days with a matching thread are green, and the days you picked are in square brackets.
-- **The day a thread counts for** is the day of `done` (for a scheduled task, the day its work ended). If you write in it again, it leaves the calendar until the next `done`.
+- **The day a thread counts for** is the day of `done` (for a scheduled task, the day its work ended). If you write in it again, it leaves the calendar, and the ✅ on its first message comes off, until the next `done`.
 - **Who sees the threads:** only the Owner — you, who sent the setup code. Others get one line that says so.
 - **Offline machines:** their threads are shown as they were last known, with that time.
 - **Older Slack apps:** the Home tab is off in apps created before 0.86. Apps created before 0.40 also need `app_home_opened` under **Event Subscriptions**.
