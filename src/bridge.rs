@@ -5215,19 +5215,22 @@ mod tests {
             say(&mut b, &mut fx, ts, word).await;
             assert_eq!((checks(&slack, "C1").as_str(), on_record_as_done(&b, "C1")), ("+", true), "{word}");
         }
+        // Slack says it is there already
+        say(&mut b, &mut fx, "1782000000.000230", "done").await;
+        assert_eq!((checks(&slack, "C1").as_str(), on_record_as_done(&b, "C1")), ("++", true));
         say(&mut b, &mut fx, "1782000000.000300", "one more thing").await;
-        assert_eq!((checks(&slack, "C1").as_str(), on_record_as_done(&b, "C1")), ("+-", false));
+        assert_eq!((checks(&slack, "C1").as_str(), on_record_as_done(&b, "C1")), ("++-", false));
         assert!(given_for(&b, "1782000000.000300").contains("one more thing"));
         assert_eq!(agent.spawned.lock().unwrap().len(), 1);
         // Asked of Slack once, not at every post
         say(&mut b, &mut fx, "1782000000.000400", "and this").await;
-        assert_eq!(checks(&slack, "C1"), "+-");
+        assert_eq!(checks(&slack, "C1"), "++-");
         let key = ThreadKey::new("C1", ROOT);
         b.end_agent("C1", &key, ROOT, &LogCtx::default(), None, None, true).await;
         clock.advance(60 * 60_000); // its turn is not waited for any longer
         b.run_drains().await;
         settle().await;
-        assert_eq!((checks(&slack, "C1").as_str(), on_record_as_done(&b, "C1")), ("+-+", true));
+        assert_eq!((checks(&slack, "C1").as_str(), on_record_as_done(&b, "C1")), ("++-+", true));
     }
 
     /// The same when another channel's Claude goes on in a thread it had closed as done.
