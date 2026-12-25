@@ -994,7 +994,7 @@ impl Fleet {
             return;
         }
         // Items its check found: after the instruction for the agent, and one line in its first post
-        let extras = self.check_extras(&task.id, &run.run_id);
+        let extras = crate::i18n::with(lang, || self.check_extras(&task.id, &run.run_id));
         let with_items = |mut n: Notice| {
             if let Some((_, line)) = &extras {
                 n.lines.push(vec![text(line.clone())]);

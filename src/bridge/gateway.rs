@@ -17713,6 +17713,17 @@ mod ask_tests {
     }
 
     #[tokio::test]
+    async fn the_line_of_new_items_is_in_the_tasks_language() {
+        let (r, work) = check_rig("check-lang");
+        add_check_task(&r, &work, serde_json::json!({"mode": "thread"})).await;
+        r.fleet.on_check_click(press(schedules::checks::ALLOW, "U_OWNER")).await;
+        answer(&work, "found");
+        check_at(&r, now_ms() + 11 * 60_000).await;
+        let said = calls(&r.api).join("\n");
+        assert!(said.contains("新しい物: ") && !said.contains("New: "), "{said}");
+    }
+
+    #[tokio::test]
     async fn items_a_run_failed_on_come_back_later() {
         let (mut r, work) = check_rig("check-retry");
         add_check_task(&r, &work, serde_json::json!({})).await;
