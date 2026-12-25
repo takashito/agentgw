@@ -30,6 +30,7 @@ in [README.md](README.md#release-notes).
 - The To-do list now uses Slack's official API instead of your Slack web sign-in. If you set it up with the sign-in, it goes on working until you run `agentgw todos` and paste a user token.
 
 ### Fixed
+- On a Mac, agentgw no longer stays offline after an update when macOS refuses to start the replaced program. It loads its service again by itself.
 - `agentgw add-machine` now works on a newly installed gateway. It stopped with "This machine has no name yet".
 - The installer's questions now appear before you answer them. Before, they showed up only afterwards.
 - On Linux, the installer now sets agentgw up to keep running after you log out, asking for your password when that needs `sudo`.

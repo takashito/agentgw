@@ -874,6 +874,10 @@ impl Bridge {
             "bridge",
             &format!("maintenance restart triggered ({source})"),
         );
+        // The file was just replaced: macOS may refuse to start the new one
+        if is_update_restart(source) {
+            crate::service::Service::guard_restart(Some(std::process::id()));
+        }
         // (d) An `update` the gateway is carrying through already says so in its one progress message:
         // going quietly here (and leaving a note so the successor's start is quiet too) keeps a
         // rollout from posting a stop and a start for every machine

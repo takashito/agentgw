@@ -56,6 +56,9 @@ pub enum RestartStep {
 // ── Execution ───────────────────────────────────────────────────────────────
 // This layer only calls the OS. Every decision lives in the pure functions above (which are tested).
 
+/// Run with `sh -c` by [`Service::guard_restart`].
+const LAUNCHD_GUARD: &str = include_str!("service/launchd-guard.sh");
+
 /// Subcommands accepted besides `serve`.
 /// (`install` / `uninstall` are setup's — see `setup::run`.)
 pub const COMMANDS: [&str; 4] = ["start", "restart", "shutdown", "status"];
@@ -303,6 +306,37 @@ impl Service {
 
     fn unit_of() -> String {
         std::env::var("AGENTGW_SERVICE_UNIT").unwrap_or_else(|_| DEFAULT_UNIT.to_string())
+    }
+
+    /// macOS, just before this process (`pid`, if any) steps down for a restart: leave a small shell script
+    /// behind that loads the service again if launchd refuses to start the replaced file (see
+    /// `launchd-guard.sh`). It does nothing when the service comes back on its own.
+    pub fn guard_restart(pid: Option<u32>) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let uid = Self::uid();
+        let log = crate::state_dir::StateDir::resolve().join("logs").join("service.err.log");
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", LAUNCHD_GUARD, "agentgw-launchd-guard"])
+            .arg(pid.map_or("-".to_string(), |p| p.to_string()))
+            .arg(format!("gui/{uid}/{}", Self::label()))
+            .arg(format!("gui/{uid}"))
+            .arg(Self::job_path())
+            .arg(log)
+            .arg("5")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // Its own process group: launchd ends the rest of the service's group with the service
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        if let Err(e) = cmd.spawn() {
+            crate::log::LogCtx::default().error("bridge", &format!("could not start the launchd guard: {e}"));
+        }
     }
 
     /// The `pid = N` line of `launchctl print`. It only appears while running, so None means
@@ -646,6 +680,7 @@ impl Service {
             }
         };
         let Some(pid) = Self::service_pid() else {
+            Self::guard_restart(None);
             let rc = force(&crate::t!("agentgw isn't running", "agentgw が動いていません"));
             return if rc == 0 { Self::came_back(None) } else { rc };
         };
@@ -820,6 +855,49 @@ mod tests {
             Service::status_line(false, "Unit bridge.service could not be found."),
             None
         );
+    }
+
+    /// The guard against a fake `launchctl` that says `state` until the service is loaded again.
+    #[cfg(unix)]
+    fn guard_against(state: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("launchd-guard-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state"), state).unwrap();
+        let fake = dir.join("launchctl");
+        let d = dir.display();
+        std::fs::write(&fake, format!("#!/bin/sh\necho \"$*\" >>{d}/calls\n[ \"$1\" = print ] && cat {d}/state\nexit 0\n")).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{d}:{}", std::env::var("PATH").unwrap_or_default());
+        std::process::Command::new("/bin/sh")
+            .args(["-c", LAUNCHD_GUARD, "guard", "-", "gui/501/x", "gui/501", "/x.plist"])
+            .arg(dir.join("log"))
+            .arg("0")
+            .env("PATH", path)
+            .status()
+            .unwrap();
+        std::fs::read_to_string(dir.join("calls")).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_service_launchd_refuses_to_start_is_loaded_again() {
+        // As a real Mac said it after an update (2026-12-26)
+        let calls = guard_against(
+            "\tstate = spawn scheduled\n\truns = 612\n\tlast exit code = 78: EX_CONFIG\n\tjob state = spawn failed\n\tproperties = keepalive | needs LWCR update | has LWCR\n",
+        );
+        assert_eq!(calls, "print gui/501/x\nbootout gui/501/x\nbootstrap gui/501 /x.plist\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_service_that_runs_or_restarts_by_itself_is_left_alone() {
+        let running = guard_against("\tstate = running\n\tpid = 42\n\tproperties = needs LWCR update\n");
+        assert_eq!(running, "print gui/501/x\n");
+        // A build that starts and falls over is the trial's business, not this one's
+        let crashing = guard_against("\tstate = spawn scheduled\n\tlast exit code = 1\n");
+        assert!(!crashing.contains("boot"), "{crashing}");
     }
 
     #[test]
