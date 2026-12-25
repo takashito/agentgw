@@ -382,11 +382,11 @@ See which threads need you, across every channel and machine.
 <summary>Details: which group a thread is in</summary>
 
 - 🔵 **Working:** Claude is on it.
-- 🔴 **Waiting for you:** Claude asked you something, needs a permission, or was stopped by a failure. It stays here until you write in the thread or press the button.
+- 🔴 **Waiting for you:** Claude asked you something (a reply that ends with a question counts), needs a permission, or was stopped by a failure. It stays here until you write in the thread or press the button.
 - 🟡 **Ready for your check:** Claude's work is over, or you ended the thread with `exit`. It stays here until `done`.
 - ✅ **Done:** finished in the last 7 days.
-- **[Scheduled tasks](#scheduled-tasks):** their threads move to ✅ by themselves, unless Claude needs you or you wrote in the thread.
-- **Threads another Claude asked for** ([requests](#claude-to-claude-requests)) are not listed. The thread that asked is shown as working or waiting instead.
+- **[Scheduled tasks](#scheduled-tasks):** their threads move to ✅ by themselves, unless Claude needs you. Once you write in one, it stays until `done`.
+- **Threads another Claude asked for** ([requests](#claude-to-claude-requests)) are normally not listed. The thread that asked is shown as working or waiting instead, and is told when one stops on a failure.
 - **Threads with no message left in Slack** are not listed.
 
 </details>
@@ -394,9 +394,9 @@ See which threads need you, across every channel and machine.
 <details>
 <summary>Details: the calendar, who sees the page, older apps</summary>
 
-- **The calendar** shows, in brackets, how many threads were finished each day. It opens on this week. Press a day to see that day only; press it again, or pick **Whole month**, for the month. Saturday and Sunday share one button.
+- **The calendar** shows, in brackets, how many threads were finished each day. It opens on this week; pick another week or month from the menu. Press a day to see that day only; press it again, or pick **Whole month**, for the month. Saturday and Sunday share one button.
 - **The day a thread counts for** is the day of `done` (for a scheduled task, the day its work ended). If you write in it again, it leaves the calendar until the next `done`.
-- **Who sees the threads:** only the Owner — you, who sent the setup code.
+- **Who sees the threads:** only the Owner — you, who sent the setup code. Others get one line that says so.
 - **Offline machines:** their threads are shown as they were last known, with that time.
 - **Older Slack apps:** the Home tab is off in apps created before 0.86. Apps created before 0.40 also need `app_home_opened` under **Event Subscriptions**.
 
@@ -404,9 +404,9 @@ See which threads need you, across every channel and machine.
 
 ### What needs you, in your Slack To-do list
 
-When Claude asks you a question, needs a decision, or has finished work for you to check, that message can also go into your own Slack To-do list. It is checked off when you answer in the thread. This is optional.
+When Claude asks you a question, needs a decision, or has finished work for you to check, that message can also go into your own Slack To-do list. It is checked off when you answer in the thread. This is optional, and covers only the channels the gateway handles itself.
 
-In a terminal on the gateway:
+In a terminal on the gateway (the machine that connects to Slack):
 
 - **Start:** run `agentgw todos` and follow the steps it shows. Run it again to check that it works.
 - **Stop:** run `agentgw todos off`. This also deletes the saved token.
@@ -417,8 +417,8 @@ It uses a token that lets agentgw see and change your To-dos. Before you start, 
 <summary>The token: what it allows, and where it is kept</summary>
 
 - **Why it is needed:** Slack keeps a To-do list per person, and a bot cannot reach yours. This token (a *user token*) lets the app act as you, with two permissions only: see your To-dos (`todos:read`), and add or change them (`todos:write`).
-- **What agentgw does with it:** it adds To-dos and checks off the ones it added. To find those, it may read through your list. It changes nothing else.
-- **Where it is kept:** in the gateway's `.env`. Claude on the gateway runs as the same user, so it could read that file, and with it see and change your To-dos.
+- **What agentgw does with it:** it adds To-dos and checks off the ones it added. To find those, it may read through your list. It changes nothing else, and Slack has no way for an app to delete a To-do.
+- **Where it is kept:** in the gateway's `.env`. Claude on the gateway runs as the same user as agentgw, so it could read that file, and with it see and change your To-dos.
 - **Other people who install the app** see the same two permissions on Slack's **Allow** page. Without a token on the gateway, agentgw does nothing with them.
 - **After `agentgw todos off`,** the token is gone from the gateway, but Slack has not revoked it. To-dos already in your list stay.
 - **When the token stops working,** agentgw says so once in Slack. Run `agentgw todos` again.
@@ -433,8 +433,9 @@ It uses a token that lets agentgw see and change your To-dos. Before you start, 
 - **Only some channels:** `agentgw todos only general my-project`. Direct messages are then left out too. `agentgw todos all` goes back to every channel. The choice is kept in the gateway's `.env` as `AGENTGW_OWNER_TODOS`.
 - **One To-do per thread:** a newer one checks off the older one. `done` and `exit` check it off too.
 - **Requests between Claudes:** only the thread that asked adds a To-do, so nothing is listed twice.
-- **Limit:** 60 an hour.
-- **Slack apps created before 0.86** lack the two permissions. `agentgw todos` shows where to add them.
+- **Limit:** 60 an hour. When a message does not go in, Claude is told why.
+- **Setting it up again:** the token is checked as you paste it, and no restart is needed. The installer can set it up too.
+- **Slack apps created before 0.86** lack the two permissions. `agentgw todos` shows where to add them: **OAuth & Permissions** → *User Token Scopes* → **Reinstall**.
 - **Workspaces that don't let apps use the To-do list:** the setup says so.
 - **Set up earlier with your Slack web sign-in?** It keeps working until you run `agentgw todos` and paste a token. The saved sign-in is then deleted.
 
@@ -585,7 +586,7 @@ flowchart LR
     B -->|"nothing new"| E["💤 No tokens,<br/>no post"]
 ```
 
-1. **Ask Claude in a thread:** *"Every 10 minutes, check for new meeting recordings and summarize each new one here. Use a check program."* Claude writes the program.
+1. **Ask Claude in a thread:** *"Every 10 minutes, check for new meeting recordings and summarize each new one here. Use a check program."* Claude writes the program and registers the task. Each time it finds something, a new thread has the result.
 2. **Press Allow.** agentgw shows the command it will run, and where. Nothing runs before you allow it.
 
 To stop it, ask Claude to remove the task.
@@ -622,9 +623,9 @@ Then ask Claude: *"Every 10 minutes, use `check.py` as the check program…"*. C
 - **Permission** is asked once for the same command in the same place. If the machine or folder changes, the task pauses until you allow it again. A change to the program's own contents is **not** asked about.
 - **How the program runs:** on the task's machine, in its folder, as the same user as agentgw. It gets no shell, no standard input, and none of agentgw's `AGENTGW_` settings. After `timeout_seconds` (60 by default, 300 at most) it is stopped, with everything it started.
 - **When the program fails,** it is tried again a minute later. If it still fails, agentgw says so once, then once a day, and once when it works again. An offline machine is reported after a day.
-- **When Claude's run fails,** the same items are handed over again after 10 minutes, 1 hour and 6 hours. After that, or if the run stopped at a permission prompt, agentgw says so and stops trying. To try again, ask Claude to pause and resume the task.
+- **When Claude's run fails,** the same items are handed over again after 10 minutes, 1 hour and 6 hours. After that, or if the run stopped at a permission prompt, agentgw says so and stops trying (at once in that case). To try again, ask Claude to pause and resume the task.
 - **Limits:** repeating tasks only, in a channel or a machine's folder, not in an existing thread. One run gets up to 20 items, and the rest wait for the next. One machine runs up to 4 programs at once.
-- **See the last check:** write `schedules` in Slack. A check that found nothing leaves no record.
+- **See the last check:** write `schedules` in Slack. It shows each task's command too. A check that found nothing leaves no record.
 
 </details>
 
@@ -731,12 +732,13 @@ Every GitHub release carries its notes from [CHANGELOG.md](CHANGELOG.md), and `s
 
 1. Rename `## [Unreleased]` to `## [x.y.z] - YYYY-MM-DD` (the version in `Cargo.toml`) and start a new empty `## [Unreleased]` above it.
 2. Group the changes under the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) headings, in this order, leaving out the empty ones: `### Added`, `### Changed`, `### Deprecated`, `### Removed`, `### Fixed`, `### Security`.
-3. Write one `- ` line per change a user can notice, in plain English, from the user's point of view. Keep it short. No issue numbers, internal jargon, internal function, tool or file names, machine names or people's names — the notes are public. Leave out refactoring and test-only changes.
+3. Start with one or two sentences for people who don't know agentgw: what it is, and what is new. If users have to do something after the update, say it in one place, right below. Then write one `- ` line per change a user can notice, in plain English, from the user's point of view. Keep it short. No issue numbers, internal jargon, internal function, tool or file names, machine names or people's names — the notes are public. Put one feature in one line, leave how to use it to this README, and leave out small changes nobody will notice, refactoring and test-only changes.
 4. Work from `git log v<previous>..HEAD`.
-5. Run `./scripts/release.sh --check` to see the notes as they will be published. Then `cargo dist`, `git push`, `./scripts/release.sh`.
-6. After the release, delete the branches already merged into `main`, locally and on GitHub (`git branch --merged main`, `git branch -r --merged origin/main`). A branch whose worktree is still in use, or has uncommitted changes, stays until that work is done.
+5. Run `./scripts/release.sh --check`. It prints the notes as they will be published, and their ID. Give the full text to a reader who doesn't know agentgw and fix what they don't understand. Then have someone other than the writer read it and approve that ID.
+6. `cargo dist`, `git push`, `./scripts/release.sh --notes-ok <id>`. It stops without the ID, and when the notes changed after they were approved.
+7. After the release, delete the branches already merged into `main`, locally and on GitHub (`git branch --merged main`, `git branch -r --merged origin/main`). A branch whose worktree is still in use, or has uncommitted changes, stays until that work is done.
 
-`scripts/release.sh` (and `scripts/deploy.sh`, through `scripts/preflight.sh`) stops when the release would take back a commit already on `main` or in the running build (`agentgw --build`). Merge it and build again, or pass `--force` when dropping it is intended. To fix the notes of a published release, edit its section and run `gh release edit v<x.y.z> --notes-file <file>` — never move the tag.
+`scripts/release.sh` (and `scripts/deploy.sh`, through `scripts/preflight.sh`) stops when the release would take back a commit already on `main` or in the running build (`agentgw --build`). Merge it and build again, or pass `--force` when dropping it is intended. To fix the notes of a published release, edit its section, have it read the same way, and run `gh release edit v<x.y.z> --notes-file <file>` — never move the tag.
 
 </details>
 

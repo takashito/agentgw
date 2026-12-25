@@ -173,3 +173,37 @@ fn top_level_help_is_an_answer_not_an_error() {
         assert!(text.contains("--help"), "{h}: {text}");
     }
 }
+
+/// Release notes go out only with the ID of a text somebody approved. Never gets as far as uploading:
+/// the approved case runs with `--check`.
+#[cfg(unix)]
+#[test]
+fn a_release_stops_until_its_notes_are_approved() {
+    let dir = std::env::temp_dir().join(format!("release-notes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("CHANGELOG.md");
+    let write = |line: &str| std::fs::write(&log, format!("## [{}] - 2026-01-01\n\n### Added\n- {line}\n", env!("CARGO_PKG_VERSION"))).unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("bash")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/release.sh"))
+            .args(args)
+            .env("AGENTGW_CHANGELOG", &log)
+            // Should the stop ever be missing, there is nothing here to upload
+            .env("CARGO_TARGET_DIR", &dir)
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+    };
+    write("A page.");
+    let (ok, said) = run(&["--check"]);
+    assert!(ok, "{said}");
+    let id = said.lines().find_map(|l| l.strip_prefix("==> Notes ID: ")).unwrap().to_string();
+
+    let (ok, said) = run(&[]);
+    assert!(!ok && said.contains("Nobody has approved these release notes yet"), "{said}");
+    assert!(run(&["--check", "--notes-ok", &id]).0);
+    write("A pages.");
+    let (ok, said) = run(&["--notes-ok", &id]);
+    assert!(!ok && said.contains("they changed since"), "{said}");
+    assert!(!run(&["--notes-ok"]).0);
+}

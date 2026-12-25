@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Upload the output of `cargo dist` to a GitHub release. **Doesn't build** (that's cargo dist's job).
 #
-#   scripts/release.sh
+#   scripts/release.sh --notes-ok <id>   # <id>: what --check printed for the notes that were read
 #
 #   scripts/release.sh --replace      # re-upload over a tag someone else's commit already has
 #
-#   scripts/release.sh --check        # only check the release notes and print them
+#   scripts/release.sh --check        # only check the release notes; print them and their ID
 #
 #   scripts/release.sh --force        # release even if it drops commits that are running (says which)
 #
@@ -19,6 +19,11 @@
 # stops if that section is missing, has no `### Added` / `Changed` / ... heading with `- ` lines
 # under it, or has Japanese in it — every release page has to say what changed, in English.
 #
+# Those checks can't tell whether the notes are any good, so somebody other than their writer reads
+# the full text first. `--check` prints an ID made from the text; the reader approves by giving that
+# ID back, and without it (or once a single character has changed) this stops. It guards against
+# forgetting to have them read, not against someone who skips the reader on purpose.
+#
 # The tag is the version in Cargo.toml. If the tag already exists **on this same commit**, the
 # assets are replaced — that is a retry. If it exists on a different commit, this stops: someone
 # else has released that version, and `update` compares version numbers, not binaries, so every
@@ -31,12 +36,16 @@ set -euo pipefail
 replace=0
 check_only=0
 force=0
-for arg in "$@"; do
+notes_ok=""
+while [ $# -gt 0 ]; do
+  arg="$1"; shift
   case "$arg" in
+    --notes-ok) notes_ok="${1:-}"; [ $# = 0 ] || shift
+      [ -n "$notes_ok" ] || { echo "--notes-ok needs the ID that --check printed" >&2; exit 2; } ;;
     --replace) replace=1 ;;
     --check) check_only=1 ;;
     --force) force=1 ;;
-    *) echo "Unknown argument: $arg (only --replace, --check, --force)" >&2; exit 2 ;;
+    *) echo "Unknown argument: $arg (only --notes-ok <id>, --replace, --check, --force)" >&2; exit 2 ;;
   esac
 done
 
@@ -82,6 +91,18 @@ issue_ids="$(grep -oE '\b[A-Z][A-Z0-9]+-[0-9]+\b' "$notes_file" | grep -Ev '^(UT
 [ -z "$issue_ids" ] || notes_stop "The notes for $ver have issue numbers in them: $issue_ids— write for users, without internal IDs."
 echo "==> Release notes for $tag"
 sed 's/^/  /' "$notes_file"
+if command -v sha256sum >/dev/null 2>&1; then notes_id="$(sha256sum "$notes_file")"; else notes_id="$(shasum -a 256 "$notes_file")"; fi
+notes_id="${notes_id:0:12}"
+echo "==> Notes ID: $notes_id"
+if [ -n "$notes_ok" ] && [ "$notes_ok" != "$notes_id" ]; then
+  echo "Stopped. The notes that were approved ($notes_ok) are not these ($notes_id) — they changed since. Have them read again." >&2
+  exit 1
+fi
+if [ -z "$notes_ok" ] && [ "$check_only" = 0 ]; then
+  echo "Stopped. Nobody has approved these release notes yet. Have someone other than their writer read the full text above," >&2
+  echo "then run this again with the ID they approved: scripts/release.sh --notes-ok <id>" >&2
+  exit 1
+fi
 if [ "$check_only" = 1 ]; then
   exit 0
 fi
