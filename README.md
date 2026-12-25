@@ -25,12 +25,17 @@ It drives the **official Claude Code CLI** on your own machines. Compared with C
 
 | | Remote Control | Claude Tag | agentgw |
 |---|:---:|:---:|:---:|
-| 🖥️ Runs on your own machines, with your local files, tools and MCP servers | ✅ | — | ✅ |
+| 🖥️ Runs on your own machines, with your local files, tools and MCP servers | ✅ | — ¹ | ✅ |
 | 💬 Work in Slack threads: reply to steer, stop mid-turn | — | ✅ | ✅ |
 | ✏️ Edit a Slack message to redo the request with the new text | — | — | ✅ |
-| 🚀 One background service per machine serves every project folder | Only the folder it starts in | — | ✅ |
-| ↩️ Reply to an old thread days later, even after a restart, to resume it | Up to ~4 h after the server stops | ✅ | ✅ |
+| 🚀 One background service per machine serves every project folder | Partly ² | — | ✅ |
+| ↩️ Reply to an old thread days later, even after a restart, to resume it | Partly ³ | ✅ | ✅ |
 | 👤 Works on Pro and Max plans | ✅ | — | ✅ |
+
+<sub>¹ On Team and Enterprise plans, a company can run Claude Tag on its own servers ([self-hosted environments](https://code.claude.com/docs/en/self-hosted-environments), public beta), but not on your own computer with your local files.<br>
+² `claude remote-control` in a terminal serves one folder. The Desktop app offers the folders you add, while it is open.<br>
+³ After Remote Control stops, you have to start or resume it on that machine first. Sessions of `claude remote-control` can be brought back for about 4 hours.<br>
+Checked against the [official docs](https://code.claude.com/docs/en/remote-control) on 2026-12-26.</sub>
 
 ## Features
 
@@ -361,82 +366,77 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 
 ## The bot's Home: every thread at a glance
 
-With several threads going, it is hard to see which ones need you. The bot's **Home** tab puts the threads of every channel and machine on one page: what Claude is working on, what waits for you, and what is finished.
+See which threads need you, across every channel and machine.
 
 <p align="center">
   <img src="assets/home-list.svg" width="410" alt="The list on the bot's Home: threads in four groups (working, waiting for you, ready for your check, done in the last 7 days), each sorted by channel.">
   <img src="assets/home-calendar.svg" width="410" alt="The calendar on the bot's Home: a month of dates with the number of threads finished on each, this week chosen, and the threads finished in it listed below.">
 </p>
 
-**Open it:** click the bot under **Apps** in Slack, then the **Home** tab. Press a title to go to its thread.
-
-**List** sorts the threads into four groups:
-
-- 🔵 **Working** — Claude is on it
-- 🔴 **Waiting for you** — Claude asked you something, needs a permission, or was stopped by a failure
-- 🟡 **Ready for your check** — Claude's work is over. Look at it, then write `done` in the thread
-- ✅ **Done** — finished in the last 7 days, mostly closed with `done`
-
-**Calendar** shows how many threads were done each day: the number in brackets after the date. It opens on this week, with those threads listed below. Press a day to see that day only, or pick another week or month from the menu.
-
-The page updates when you open it or press **🔄**, not while it stays open. Only the Owner — you, who sent the setup code — sees the threads.
+- **Open it:** click the bot under **Apps** in Slack, then the **Home** tab. No such tab? Turn on **App Home → Home Tab** in the Slack app's settings.
+- **Go to a thread:** press its title.
+- **Finish a thread:** when it is under 🟡 **Ready for your check**, look at the work and write `done` in the thread.
+- **Update the page:** press **🔄**, or open it again.
 
 <details>
-<summary>Details: which threads are listed, finish dates, offline machines</summary>
+<summary>Details: which group a thread is in</summary>
 
-- **Waiting for you** lasts until you write in the thread or press the button. A reply from Claude that ends with a question counts as asking you, and so does one it marks as needing you, finished work to check included. Slack marks the thread itself as waiting for you too.
-- **Threads started by a request from another Claude** ([requests](#claude-to-claude-requests)) are normally not listed. While one is working or waiting for you, the thread that sent the request is listed that way instead, unless that thread is already done. If one stops on a failure, the thread that sent the request is told.
-- **Threads opened by a [scheduled task](#scheduled-tasks)** move to ✅ by themselves when the work is over; no `done` is needed. If one asks you something, needs a permission or fails, it waits for you like any other. Once you write in it, it stays listed until `done`.
-- **A thread with no message left in Slack** is neither listed nor counted.
-- **A finish date** is the day of `done`, or for a scheduled task's thread the day its work ended. If you write in the thread again, it leaves the calendar until its next `done`. A thread ended with `exit` stays under 🟡 until `done`.
-- **Weekends:** Saturday and Sunday share one button. Press the selected day again, or pick **Whole month**, to list the whole month.
-- **Offline machines:** their threads are shown as of the machine's last answer, with that time.
-- **Who sees it:** anyone but the Owner gets one line saying that only the Owner can. The Home needs an agentgw set up as a gateway, which `install` does by default.
-- **No Home tab?** Turn on **App Home → Home Tab** in the Slack app (apps created before 0.86 have it off). An app created before 0.40 also needs `app_home_opened` under **Event Subscriptions**.
+- 🔵 **Working:** Claude is on it.
+- 🔴 **Waiting for you:** Claude asked you something, needs a permission, or was stopped by a failure. It stays here until you write in the thread or press the button.
+- 🟡 **Ready for your check:** Claude's work is over, or you ended the thread with `exit`. It stays here until `done`.
+- ✅ **Done:** finished in the last 7 days.
+- **[Scheduled tasks](#scheduled-tasks):** their threads move to ✅ by themselves, unless Claude needs you or you wrote in the thread.
+- **Threads another Claude asked for** ([requests](#claude-to-claude-requests)) are not listed. The thread that asked is shown as working or waiting instead.
+- **Threads with no message left in Slack** are not listed.
+
+</details>
+
+<details>
+<summary>Details: the calendar, who sees the page, older apps</summary>
+
+- **The calendar** shows, in brackets, how many threads were finished each day. It opens on this week. Press a day to see that day only; press it again, or pick **Whole month**, for the month. Saturday and Sunday share one button.
+- **The day a thread counts for** is the day of `done` (for a scheduled task, the day its work ended). If you write in it again, it leaves the calendar until the next `done`.
+- **Who sees the threads:** only the Owner — you, who sent the setup code.
+- **Offline machines:** their threads are shown as they were last known, with that time.
+- **Older Slack apps:** the Home tab is off in apps created before 0.86. Apps created before 0.40 also need `app_home_opened` under **Event Subscriptions**.
 
 </details>
 
 ### What needs you, in your Slack To-do list
 
-When Claude leaves you something to do — a question, a decision, finished work to check — that post can also go into your own Slack To-do list. This is an optional feature.
+When Claude asks you a question, needs a decision, or has finished work for you to check, that message can also go into your own Slack To-do list. It is checked off when you answer in the thread. This is optional.
 
-How it works:
+In a terminal on the gateway:
 
-1. Claude marks a post that needs something from you.
-2. The gateway adds that post to your To-do list, with your user token of the Slack app.
-3. When you write in the thread, or it ends (`done` or `exit`), the gateway checks the To-do off.
+- **Start:** run `agentgw todos` and follow the steps it shows. Run it again to check that it works.
+- **Stop:** run `agentgw todos off`. This also deletes the saved token.
 
-This covers the channels and direct messages the gateway itself handles, not those routed to another machine.
-
-**Why a user token:** Slack keeps a To-do list per person, and a bot cannot reach yours. The user token lets the app act as you, but only with the two permissions it has: seeing your To-dos (`todos:read`) and adding or changing them (`todos:write`). What to know:
-
-- agentgw adds To-dos and checks off the ones it added. To find one of those again, it may read through your list. It changes nothing else, and Slack has no way for an app to delete a To-do.
-- The token is saved in the gateway's `.env`. Claude there runs as the same user of that machine, so it could read the file, and with it see and change your To-dos.
-- Slack's **Allow** page lists the To-do permissions for everyone who installs the app. Without the token on the gateway, agentgw does nothing with them.
-- `agentgw todos off` deletes the token from the gateway. It does not revoke it at Slack.
-- Some workspaces don't let apps use the To-do list. The setup tells you when that is so.
-
-**Setting it up:** paste the token when the installer asks for it. Later, on the gateway:
-
-```bash
-agentgw todos       # set it up, or see whether it works (and enter a new token if not)
-agentgw todos only general my-project   # limit it to these channels (`agentgw todos all`: every channel again)
-agentgw todos off   # stop, and delete the saved token (To-dos already in your list stay)
-```
-
-The token is checked as you paste it: that it is yours, and that it reaches your To-do list. No restart is needed.
+It uses a token that lets agentgw see and change your To-dos. Before you start, see what that means under **The token** below.
 
 <details>
-<summary>Details: what goes in, limits, apps made earlier</summary>
+<summary>The token: what it allows, and where it is kept</summary>
 
-- **What goes in:** posts that Claude judges to leave you something to do (it marks them itself), questions with buttons, and links to sign in to a connector. Progress reports and permission prompts do not.
-- **From which channels:** every channel and direct message the gateway itself handles, not those routed to another machine. To limit it: `agentgw todos only <channels>` (direct messages are then left out too). It is kept in the gateway's `.env` as `AGENTGW_OWNER_TODOS`: `all`, or channel IDs.
-- **One per thread:** a newer To-do in a thread checks off the older one.
-- **Threads started by a request from another Claude** add nothing. The thread that sent the request does, so nothing is listed twice.
-- **Limit:** 60 an hour. When a post does not go in, Claude is told why.
-- **An app made before this feature** lacks the two permissions. `agentgw todos` shows where to add them: on the app's page, **OAuth & Permissions** → *User Token Scopes* → `todos:read` and `todos:write` → **Reinstall**.
-- **When the token stops working** (the app was removed, for example), agentgw says so once in Slack. Run `agentgw todos` again.
-- **Set up earlier with your Slack web sign-in?** That goes on working until you run `agentgw todos` and paste a user token; the saved sign-in is then deleted.
+- **Why it is needed:** Slack keeps a To-do list per person, and a bot cannot reach yours. This token (a *user token*) lets the app act as you, with two permissions only: see your To-dos (`todos:read`), and add or change them (`todos:write`).
+- **What agentgw does with it:** it adds To-dos and checks off the ones it added. To find those, it may read through your list. It changes nothing else.
+- **Where it is kept:** in the gateway's `.env`. Claude on the gateway runs as the same user, so it could read that file, and with it see and change your To-dos.
+- **Other people who install the app** see the same two permissions on Slack's **Allow** page. Without a token on the gateway, agentgw does nothing with them.
+- **After `agentgw todos off`,** the token is gone from the gateway, but Slack has not revoked it. To-dos already in your list stay.
+- **When the token stops working,** agentgw says so once in Slack. Run `agentgw todos` again.
+
+</details>
+
+<details>
+<summary>Details: which messages, which channels, older apps</summary>
+
+- **Which messages:** those Claude marks as needing you, questions with buttons, and links to sign in to a connector. Not progress reports or permission prompts.
+- **Which channels:** those the gateway handles itself, and direct messages. Not channels routed to another machine.
+- **Only some channels:** `agentgw todos only general my-project`. Direct messages are then left out too. `agentgw todos all` goes back to every channel. The choice is kept in the gateway's `.env` as `AGENTGW_OWNER_TODOS`.
+- **One To-do per thread:** a newer one checks off the older one. `done` and `exit` check it off too.
+- **Requests between Claudes:** only the thread that asked adds a To-do, so nothing is listed twice.
+- **Limit:** 60 an hour.
+- **Slack apps created before 0.86** lack the two permissions. `agentgw todos` shows where to add them.
+- **Workspaces that don't let apps use the To-do list:** the setup says so.
+- **Set up earlier with your Slack web sign-in?** It keeps working until you run `agentgw todos` and paste a token. The saved sign-in is then deleted.
 
 </details>
 
@@ -576,22 +576,24 @@ flowchart LR
 
 ### Check first, start Claude only when there is something new
 
-A task that runs every few minutes mostly finds nothing new, yet Claude starts and uses tokens each time. Give it a **check program**: a small program that looks first. Claude starts only when the program finds something.
+A task that runs every few minutes mostly finds nothing. Let a small program look first, and Claude starts only when there is something new.
 
 ```mermaid
 flowchart LR
-    A["⏰ The time<br/>comes"] --> B["🔎 The check<br/>program runs"]
-    B -->|"something new"| C["🤖 Claude starts<br/>with the new items"] --> D["💬 Slack"]
+    A["⏰ The time<br/>comes"] --> B["🔎 The program<br/>looks"]
+    B -->|"something new"| C["🤖 Claude starts"] --> D["💬 Slack"]
     B -->|"nothing new"| E["💤 No tokens,<br/>no post"]
 ```
 
-1. **Ask Claude in a thread:** *"Every 10 minutes, check for new meeting recordings and summarize each new one in this channel. Use a check program."* Claude writes the program and registers the task. Each time something new is found, one new thread in the channel has the result.
-2. **Press Allow.** agentgw posts which machine, folder and command it will run, with **Allow** and **Don't add** buttons. Until the Owner allows it, nothing runs.
+1. **Ask Claude in a thread:** *"Every 10 minutes, check for new meeting recordings and summarize each new one here. Use a check program."* Claude writes the program.
+2. **Press Allow.** agentgw shows the command it will run, and where. Nothing runs before you allow it.
+
+To stop it, ask Claude to remove the task.
 
 <details>
-<summary>Details: writing a check program yourself</summary>
+<summary>Details: writing the program yourself</summary>
 
-It can be any program that writes one JSON object to standard output:
+Any program works if it writes one JSON object to standard output:
 
 | | Exit code | Output |
 |---|---|---|
@@ -599,14 +601,17 @@ It can be any program that writes one JSON object to standard output:
 | Nothing new | 0 | `{"items": []}` |
 | Failed | not 0 | `{"error": "why"}` (optional) |
 
-- `id` is required and must stay the same for the same item. `title` is shown in Slack.
-- The program does not have to keep track of what is new to Claude. agentgw remembers the IDs it handed over, so returning the same items every time is fine.
-- Any other output counts as a failure, and so does printing nothing at all.
+- **`id`** is required, and must stay the same for the same item. **`title`** is shown in Slack.
+- **Returning old items is fine:** agentgw remembers the IDs it handed to Claude.
+- **Any other output,** or none, counts as a failure.
 
-Then ask Claude to add it: *"Every 10 minutes, use `tools/find_new_recordings.py` as the check program…"*. Claude passes it to its `schedule_add` tool like this:
+Then ask Claude: *"Every 10 minutes, use `check.py` as the check program…"*. Claude passes it to its `schedule_add` tool:
 
 ```json
-"check": { "command": ["python3", "tools/find_new_recordings.py"], "timeout_seconds": 60 }
+"check": {
+  "command": ["python3", "check.py"],
+  "timeout_seconds": 60
+}
 ```
 
 </details>
@@ -614,12 +619,12 @@ Then ask Claude to add it: *"Every 10 minutes, use `tools/find_new_recordings.py
 <details>
 <summary>Details: permission, failures, limits</summary>
 
-- **Permission:** the same command in the same place is asked about once. If the machine or folder changes, the task pauses until you allow it again. A change to the program's own contents is not asked about.
-- **When Claude's run fails,** its items are handed over again 10 minutes, 1 hour and 6 hours later. After that, or at once when the run stopped at a permission prompt, agentgw stops trying and says so; ask Claude to pause and resume the task to try again.
-- **When the check fails,** it is tried again a minute later. If it still fails, agentgw says so once, then once a day while it goes on, and once when it works again. A machine that is offline is reported only after a day.
-- **How it runs:** on the task's machine and in its folder, as the same user as agentgw, with no shell and no standard input, and without agentgw's own `AGENTGW_` settings. After `timeout_seconds` (default 60, at most 300) it is stopped, with everything it started.
-- **Limits:** only for tasks that repeat, not one-time ones; in a channel or a machine's folder, not an existing thread. At most 20 items go to one run (the rest go to later ones), and 4 check programs run at once per machine.
-- `schedules` shows each task's command and its last check. A time with nothing new leaves no run record.
+- **Permission** is asked once for the same command in the same place. If the machine or folder changes, the task pauses until you allow it again. A change to the program's own contents is **not** asked about.
+- **How the program runs:** on the task's machine, in its folder, as the same user as agentgw. It gets no shell, no standard input, and none of agentgw's `AGENTGW_` settings. After `timeout_seconds` (60 by default, 300 at most) it is stopped, with everything it started.
+- **When the program fails,** it is tried again a minute later. If it still fails, agentgw says so once, then once a day, and once when it works again. An offline machine is reported after a day.
+- **When Claude's run fails,** the same items are handed over again after 10 minutes, 1 hour and 6 hours. After that, or if the run stopped at a permission prompt, agentgw says so and stops trying. To try again, ask Claude to pause and resume the task.
+- **Limits:** repeating tasks only, in a channel or a machine's folder, not in an existing thread. One run gets up to 20 items, and the rest wait for the next. One machine runs up to 4 programs at once.
+- **See the last check:** write `schedules` in Slack. A check that found nothing leaves no record.
 
 </details>
 
