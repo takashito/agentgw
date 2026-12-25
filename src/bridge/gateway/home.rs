@@ -1430,6 +1430,24 @@ impl Fleet {
         true
     }
 
+    /// A thread is being ended: the page says so before the threads below it are closed.
+    pub(crate) fn thread_ended(&self, channel: &str, thread: &str, done: bool) {
+        let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        let row = b.answers.iter_mut().flatten().flat_map(|(m, a)| a.rows.iter_mut().map(move |r| (m, r))).find(|(_, r)| r.channel == channel && r.ts == thread);
+        let Some((machine, row)) = row else { return };
+        (row.state, row.since) = (if done { State::Done } else { State::Ended }, now);
+        row.talked = Some(now);
+        let machine = machine.clone();
+        b.since.get_or_insert((now, machine));
+        b.moved.notify_one();
+    }
+
+    /// Something the page is drawn from may have changed.
+    pub(crate) fn home_moved(&self) {
+        self.home.lock().unwrap_or_else(|e| e.into_inner()).moved.notify_one();
+    }
+
     /// A machine said by itself how its threads stand now.
     pub(crate) fn threads_changed(&self, machine: &str, threads: &Value) {
         let Ok(rows) = serde_json::from_value::<Vec<Row>>(threads["rows"].clone()) else { return };
@@ -1738,7 +1756,7 @@ impl Fleet {
                 }
             }
             self.get_ready().await;
-            self.home.lock().unwrap_or_else(|e| e.into_inner()).moved.notify_one();
+            self.home_moved();
             wait = ROUND;
         }
     }

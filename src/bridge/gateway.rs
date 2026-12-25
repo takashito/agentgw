@@ -4896,7 +4896,12 @@ impl Fleet {
                 self.schedule_reply(&channel, &thread_ts, &text, &outcome, &kind, &covers).await;
                 self.on_agent_reply_with(&channel, &thread_ts, &ts, text, needs_human, &outcome, posted_in_asker, &kind, files).await
             }
-            link::LinkFrame::AskEnded { channel, thread_ts, how, done } => self.on_ask_ended(&channel, &thread_ts, &how, done).await,
+            link::LinkFrame::AskEnded { channel, thread_ts, how, done } => {
+                // Closing the threads below takes seconds, and what the machine says next waits for it
+                self.thread_ended(&channel, &thread_ts, done || how == "done");
+                self.on_ask_ended(&channel, &thread_ts, &how, done).await;
+                self.home_moved();
+            }
             link::LinkFrame::Farewell { channel, thread_ts, line, done } => self.on_farewell(&channel, &thread_ts, &line, done).await,
             link::LinkFrame::NeedsHuman { channel, thread_ts, ts, closed_too, what, todo } => {
                 self.on_needs_human(&channel, &thread_ts, &ts, closed_too, &what, &todo).await

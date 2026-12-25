@@ -1317,3 +1317,17 @@ async fn done_on_another_machine_moves_the_thread_on_the_open_page() {
     println!("on the page {} ms after done", took.as_millis());
     assert!(took.as_millis() < 3_000, "{took:?}");
 }
+
+/// The page does not wait for the threads below to be closed.
+#[tokio::test]
+async fn a_thread_that_ends_is_shown_so_before_the_threads_below_are_closed() {
+    let (f, api) = fleet("ends");
+    f.draw_home("U_OWNER", Shown::default(), true, f.next_turn("U_OWNER")).await;
+    f.threads_changed("mac", &json!({"rows": [row("8.1", State::Idle, now_ms()), row("9.1", State::Idle, now_ms())]}));
+    f.thread_ended("C1", "8.1", true);
+    f.thread_ended("C1", "9.1", false);
+    f.thread_ended("C1", "not known", true);
+    assert!(f.draw_changes().await);
+    let page = homes(&api).pop().unwrap();
+    assert!(page.contains("7 days: 1") && page.contains("your check: 1"), "{page}");
+}
