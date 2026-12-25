@@ -369,14 +369,14 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 See which threads need you, across every channel and machine.
 
 <p align="center">
-  <img src="assets/home-list.svg" width="410" alt="The list on the bot's Home: threads in four groups (working, waiting for you, ready for your check, done in the last 7 days), each with the latest message first. Over them are the menu for the order and the field that filters by thread name.">
+  <img src="assets/home-list.svg" width="410" alt="The list on the bot's Home: threads in four groups (working, waiting for you, ready for your check, done in the last 7 days), each with the latest message first. Over them are the menu for the order and the Filter button.">
   <img src="assets/home-calendar.svg" width="410" alt="The calendar on the bot's Home: a month of dates with the number of threads finished on each, this week chosen, and the threads finished in it listed below.">
 </p>
 
 - **Open it:** click the bot under **Apps** in Slack, then the **Home** tab. No such tab? Turn on **App Home → Home Tab** in the Slack app's settings.
 - **Go to a thread:** press its title.
 - **Change the order:** the list starts **By latest message**, with the thread you or Claude wrote in last on top. The menu over it has **By channel** too. Your choice is kept the next time you open the page.
-- **Find a thread:** type part of its name in **Filter by thread name** and press Enter. Only matching threads are listed until you press **Clear filter**.
+- **Find a thread:** press **Filter** and type part of its name in the window that opens. Only matching threads are listed until you press **Clear filter**.
 - **Finish a thread:** when it is under 🟡 **Ready for your check**, look at the work and write `done` in the thread.
 - **Update the page:** press **🔄**, or open it again.
 

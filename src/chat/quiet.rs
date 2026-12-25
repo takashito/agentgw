@@ -152,6 +152,9 @@ impl Chat for Quiet {
         }
         self.inner.thread_root_gone(channel, thread_ts).await
     }
+    async fn open_window(&self, trigger: &str, view: serde_json::Value) -> Result<(), String> {
+        self.inner.open_window(trigger, view).await
+    }
     async fn publish_home(&self, user: &str, view: serde_json::Value) -> Result<(), String> {
         self.inner.publish_home(user, view).await
     }

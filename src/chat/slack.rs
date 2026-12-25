@@ -1470,6 +1470,16 @@ impl crate::chat::Chat for Api {
     async fn thread_root_gone(&self, channel: &str, thread_ts: &str) -> bool {
         Api::thread_root_gone(self, channel, thread_ts).await
     }
+    async fn open_window(&self, trigger: &str, view: serde_json::Value) -> Result<(), String> {
+        let req = serde_json::json!({"trigger_id": trigger, "view": view});
+        self.client
+            .open_session(&self.token)
+            .http_session_api
+            .http_post::<_, serde_json::Value>("views.open", &req, None)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
     /// As plain JSON: the library has no model for the newer blocks (`data_table`).
     async fn publish_home(&self, user: &str, view: serde_json::Value) -> Result<(), String> {
         let req = serde_json::json!({"user_id": user, "view": view});
@@ -1830,6 +1840,17 @@ async fn on_interaction_event(
 ) -> UserCallbackResult<()> {
     // Record **the fact that it arrived**. With Interactivity disabled in the Slack app, not a single line
     // shows up here — this one line tells whether "pressing does nothing" is on the settings side or ours
+    if let SlackInteractionEvent::ViewSubmission(ev) = &event {
+        let guard = state.read().await;
+        if let Some(fleet) = guard.get_user_state::<tokio::sync::mpsc::Sender<FleetEvent>>() {
+            for sent in sent_from_window(ev) {
+                if let Err(e) = fleet.send(sent).await {
+                    LogCtx::default().error("slack", &format!("fleet queue closed: {e}"));
+                }
+            }
+        }
+        return Ok(());
+    }
     let SlackInteractionEvent::BlockActions(ev) = event else {
         LogCtx::default().debug("slack", "interaction (not block_actions) — ignored");
         return Ok(());
@@ -1944,6 +1965,17 @@ fn home_events_of(frame: &str) -> Vec<FleetEvent> {
         return body["actions"].as_array().into_iter().flatten().map(|a| FleetEvent::Action { action: a.clone(), body: body.clone() }).collect();
     }
     Vec::new()
+}
+
+/// What a person sent from a window ([`Chat::open_window`]): a press for each of its fields, with what was typed.
+pub(crate) fn sent_from_window(ev: &SlackInteractionViewSubmissionEvent) -> Vec<FleetEvent> {
+    let body = serde_json::to_value(ev).unwrap_or_default();
+    let fields = body["view"]["state"]["values"].as_object().into_iter().flat_map(|v| v.values());
+    fields
+        .filter_map(|f| f.as_object())
+        .flatten()
+        .map(|(id, f)| FleetEvent::Action { action: serde_json::json!({"action_id": id, "value": f["value"]}), body: body.clone() })
+        .collect()
 }
 
 /// The bot token, kept in the listener's state so a post the library could not read can be read again.

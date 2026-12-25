@@ -405,10 +405,10 @@ fn a_list_goes_by_channel() {
     );
     let blocks = draw(&f, &by_channel());
     assert_eq!(listed(&blocks), ["thread 1.1", "thread 3.1", "thread 2.1"]);
-    let kinds: Vec<&str> = blocks[4..9].iter().map(|b| b["type"].as_str().unwrap()).collect();
+    let kinds: Vec<&str> = blocks[3..8].iter().map(|b| b["type"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["header", "section", "rich_text", "section", "rich_text"]);
-    assert_eq!((&blocks[5]["text"]["text"], &blocks[7]["text"]["text"]), (&json!("*<#C1>*  2件"), &json!("*<#C2>*  1件")));
-    let t = text(&blocks[6..7]);
+    assert_eq!((&blocks[4]["text"]["text"], &blocks[6]["text"]["text"]), (&json!("*<#C1>*  2件"), &json!("*<#C2>*  1件")));
+    let t = text(&blocks[5..6]);
     assert!(t.contains(&format!("\u{2002}{}\"", short_time(NOW - 1, NOW))) && t.contains("・許可待ち"), "{t}");
 }
 
@@ -505,7 +505,56 @@ fn a_filter_leaves_the_threads_with_it_in_the_name() {
     }
     let clear = draw(&f, &Shown::default().press("find", "ops")).into_iter().find_map(|b| b.get("accessory").cloned()).unwrap();
     assert_eq!(Shown::default().press("find", "ops").press(pressed(clear["action_id"].as_str().unwrap()).unwrap(), &chosen(&clear)), Shown::default());
-    assert!(draw(&f, &whole_month()).iter().all(|b| b["type"] != "input"), "the calendar has no filter");
+    let asks = |s: &Shown| text(&draw(&f, s)).contains("絞り込む");
+    assert!(asks(&Shown::default()) && asks(&Shown::default().press("group", "c")) && !asks(&whole_month()), "the calendar has no filter");
+    assert!(draw(&f, &Shown::default().press("find", "ops")).iter().all(|b| b["type"] != "input"), "nothing to type in stays on the page");
+}
+
+/// The filter is asked for in a window of its own; the page stays as it is until something is sent from it.
+#[tokio::test]
+async fn the_filter_is_asked_for_in_a_window() {
+    let (f, api) = fleet("window");
+    let was = Shown { by_channel: true, find: Some("old".into()), ..Default::default() };
+    let body = json!({"user": {"id": "U_OWNER"}, "trigger_id": "T.1", "view": {"type": "home", "private_metadata": serde_json::to_string(&was).unwrap()}});
+    assert!(f.take_home_press(&json!({"block_id": "5-1-0", "action_id": format!("home:{ASK}:4")}), &body));
+    let window = loop {
+        if let Some(w) = api.calls().iter().find_map(|c| c.strip_prefix("window T.1 ").map(str::to_string)) {
+            break serde_json::from_str::<Value>(&w).unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    assert!(homes(&api).is_empty(), "the page is not drawn anew under the window");
+    assert_eq!(window["blocks"].as_array().unwrap().len(), 1);
+    assert_eq!(window["blocks"][0]["element"]["initial_value"], "old");
+    for words in ["title", "submit", "close"] {
+        assert!(window[words]["text"].as_str().unwrap().chars().count() <= 24, "Slack's limit");
+    }
+
+    // As Slack sends it back, through the library's types
+    let mut v = window;
+    v["blocks"][0]["block_id"] = "b1".into();
+    v["blocks"][0]["optional"] = false.into();
+    v["blocks"][0]["element"]["dispatch_action_config"] = json!({"trigger_actions_on": ["on_enter_pressed"]});
+    for (k, x) in [("id", json!("V2")), ("team_id", json!("T1")), ("hash", json!("1.a")), ("callback_id", json!("")), ("external_id", json!("")), ("previous_view_id", Value::Null),
+        ("root_view_id", json!("V2")), ("app_id", json!("A1")), ("app_installed_team_id", json!("T1")), ("bot_id", json!("B1")), ("clear_on_close", json!(false)), ("notify_on_close", json!(false)),
+        ("state", json!({"values": {"b1": {"home:find": {"type": "plain_text_input", "value": "thread 1"}}}}))] {
+        v[k] = x;
+    }
+    let sent = json!({"type": "view_submission", "team": {"id": "T1", "domain": "d"}, "user": {"id": "U_OWNER", "username": "u", "name": "u", "team_id": "T1"}, "api_app_id": "A1", "token": "t",
+        "trigger_id": "1.2.a", "view": v, "response_urls": [], "is_enterprise_install": false, "enterprise": null});
+    let slack_morphism::prelude::SlackInteractionEvent::ViewSubmission(ev) = serde_json::from_value(sent).unwrap() else { panic!("not what was sent from a window") };
+    let sent = crate::chat::slack::sent_from_window(&ev);
+    let [crate::bridge::gateway::FleetEvent::Action { action, body }] = &sent[..] else { panic!("one field, one press") };
+    assert!(f.take_home_press(action, body));
+    for _ in 0..200 {
+        if let Some(h) = homes(&api).last() {
+            let page: Value = serde_json::from_str(h.strip_prefix("home U_OWNER ").unwrap()).unwrap();
+            assert_eq!(Shown::of(page["private_metadata"].as_str().unwrap()), Shown { find: Some("thread 1".into()), ..was });
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the page was not drawn");
 }
 
 /// Two buttons pressed in a row may both come from the page as it was before the first.
@@ -548,7 +597,7 @@ fn threads_below_are_not_listed() {
     let blocks = draw(&f, &Shown::default());
     assert_eq!(listed(&blocks), ["thread 1.1"]);
     assert!(!text(&blocks).contains("子"));
-    assert!(pressable(&blocks).iter().all(|e| ["button", "static_select", "plain_text_input"].contains(&e["type"].as_str().unwrap())));
+    assert!(pressable(&blocks).iter().all(|e| ["button", "static_select"].contains(&e["type"].as_str().unwrap())));
 }
 
 /// Threads of one name stand side by side: the time tells them apart.
@@ -574,7 +623,7 @@ fn a_group_has_a_page_of_its_own() {
     assert!(text(&blocks).contains("残り 13 件 →"));
     let blocks = draw(&f, &Shown::default().press("group", "c"));
     assert_eq!(listed(&blocks).len(), 25);
-    let back = &blocks[2]["elements"][0];
+    let back = &blocks[1]["elements"][0];
     assert_eq!((&back["text"]["text"], &back["action_id"]), (&json!("← 一覧に戻る"), &json!("home:list")));
 }
 
@@ -697,11 +746,11 @@ fn the_buttons_at_the_top_stay_in_place() {
     let (a, b) = (draw(&f, &list), draw(&f, &whole_month()));
     let ids = |b: &Value| b["elements"].as_array().unwrap().iter().map(|e| e["action_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!((&a[0]["type"], &b[0]["type"]), (&json!("actions"), &json!("actions")));
-    assert_eq!(ids(&a[0]), ["home:list", "home:done", "home:refresh", "home:order"]);
+    assert_eq!(ids(&a[0]), ["home:list", "home:done", "home:refresh", "home:order", "home:ask"]);
     assert_eq!(ids(&b[0]), ["home:list", "home:done", "home:refresh", "home:pick"]);
     let refresh = a[0]["elements"][2]["text"]["text"].as_str().unwrap();
     assert!(refresh.starts_with("🔄 ") && refresh.ends_with(" 時点"), "when it was read is on the button: {refresh}");
-    assert_eq!((refresh, &a[1]["type"]), (b[0]["elements"][2]["text"]["text"].as_str().unwrap(), &json!("input")));
+    assert_eq!((refresh, &a[1]["type"]), (b[0]["elements"][2]["text"]["text"].as_str().unwrap(), &json!("header")));
     assert_eq!(b[2 + weeks(&b).len() + 1]["type"], "header", "the list is right under the calendar");
     assert_eq!(b[1]["type"], "header", "the month is right under them");
     // Then the days of the week, one over each column, which cannot be pressed
@@ -994,12 +1043,6 @@ fn a_press_survives_the_librarys_types() {
     let picked = |id: &str, v: &str| json!({"type": "static_select", "action_id": id, "find": v, "selected_option": {"text": {"type": "plain_text", "text": "x", "emoji": true}, "value": v}});
     assert_eq!(through(&calendar, picked("home:pick", "d2026-12-23")).day.unwrap().to_string(), "2026-12-23");
     assert_eq!(through(&calendar, picked("home:pick:2", "w2026-12-21")).week.unwrap().to_string(), "2026-12-21");
-    // Enter in the field: Slack says `null` when it was emptied
-    let typed_in = |v: Value| json!({"type": "plain_text_input", "action_id": "home:find", "find": "home:find", "value": v});
-    let found = through(&Shown::default(), typed_in(json!("見積もり")));
-    assert_eq!(found.find.as_deref(), Some("見積もり"));
-    assert_eq!(through(&found, typed_in(Value::Null)), Shown::default());
-    assert!(through(&found, picked("home:order", BY_CHANNEL)).by_channel);
 }
 
 /// Draws the pages from a copy of a real state directory (`HOME_COPY`) into `HOME_OUT`, to look at them:
@@ -1067,6 +1110,9 @@ fn draw_a_real_home() {
         let v = view(blocks, &s);
         println!("{name}: {} blocks, {} bytes", v["blocks"].as_array().unwrap().len(), v.to_string().len());
         std::fs::write(out.join(format!("{name}.json")), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    }
+    for (name, s) in [("window", Shown::default()), ("window-found", Shown::default().press("find", "ops-2"))] {
+        std::fs::write(out.join(format!("{name}.json")), crate::i18n::with(lang, || find_window(&s)).to_string()).unwrap();
     }
     // Every page of every screen, for Slack to say whether it takes them
     let all = out.join("all");

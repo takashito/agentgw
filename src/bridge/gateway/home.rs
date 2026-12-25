@@ -475,7 +475,7 @@ impl Shown {
             "list" | "board" => Shown { by_channel: self.by_channel, find: self.find, ..Default::default() },
             "group" => Shown { by_channel: self.by_channel, find: self.find, group: Some(value.to_string()), ..Default::default() },
             "order" => Shown { by_channel: value == BY_CHANNEL, from: 0, ..self },
-            // Typed and Enter pressed; with nothing in the field, or by the button beside what it found, it is off
+            // From the window, or by the button beside what it found (it is off then)
             "find" => Shown { find: words_to_find(value), from: 0, ..self },
             "from" => Shown { from: value.parse().unwrap_or(0), ..self },
             // A button on pages drawn before the menu held the months
@@ -602,22 +602,29 @@ fn order(s: &Shown) -> Value {
     menu
 }
 
-/// The field over the list that filters it by name.
-fn find_field(s: &Shown) -> Value {
-    let mut field = json!({
-        "type": "plain_text_input",
-        "action_id": format!("{ACTION}{FIND}"),
-        "placeholder": {"type": "plain_text", "text": crate::t!("Part of a name, then Enter", "名前の一部を入れて Enter")},
-        "dispatch_action_config": {"trigger_actions_on": ["on_enter_pressed"]},
-    });
+/// The window that asks for a part of a name. What is typed there comes back as a press of [`FIND`] with
+/// this page's `Shown`. It is a window because a field on the page takes three lines: Slack puts a label
+/// over it and a hint under it, and neither can be left out.
+fn find_window(s: &Shown) -> Value {
+    let plain = |text: String| json!({"type": "plain_text", "text": text});
+    let mut field = json!({"type": "plain_text_input", "action_id": format!("{ACTION}{FIND}"), "max_length": FIND_MAX, "focus_on_load": true});
     if let Some(f) = &s.find {
         field["initial_value"] = f.as_str().into();
     }
-    let label = crate::t!("Filter by thread name", "スレッド名で絞り込む");
-    json!({"type": "input", "dispatch_action": true, "label": {"type": "plain_text", "text": label}, "element": field})
+    json!({
+        "type": "modal",
+        "title": plain(crate::t!("Filter threads", "スレッドを絞り込む")),
+        "submit": plain(crate::t!("Filter", "絞り込む")),
+        "close": plain(crate::t!("Cancel", "キャンセル")),
+        "private_metadata": serde_json::to_string(s).unwrap_or_default(),
+        "blocks": [{"type": "input", "label": plain(crate::t!("Part of the thread name", "スレッド名の一部")), "element": field}],
+    })
 }
 
-/// The action of [`find_field`].
+/// The button that opens [`find_window`].
+const ASK: &str = "ask";
+
+/// The action of the field in [`find_window`], and of the button that turns the filter off.
 const FIND: &str = "find";
 
 fn option(text: String, value: String) -> Value {
@@ -905,7 +912,10 @@ impl Scene<'_> {
             button(crate::t!("Calendar", "カレンダー"), "done", "", s.done),
             icon(&format!("🔄 {at}"), crate::t!("Refresh. {at}", "更新。{at}"), "refresh", String::new()),
         ];
-        top.push(if s.done { self.period(s) } else { order(s) });
+        match s.done {
+            true => top.push(self.period(s)),
+            false => top.extend([order(s), button(crate::t!("Filter", "絞り込む"), ASK, "", false)]),
+        }
         let mut out = vec![actions(top)];
         match s.done {
             true => self.draw_done(s, &mut out),
@@ -938,7 +948,6 @@ impl Scene<'_> {
 
     fn draw_state(&self, s: &Shown, out: &mut Vec<Value>) {
         let mut groups: Vec<(Group, Vec<usize>)> = Group::ALL.iter().map(|g| (*g, self.forest.roots_in(*g, self.now))).collect();
-        out.push(find_field(s));
         if let Some(find) = &s.find {
             let want = folded(find);
             for (_, threads) in &mut groups {
@@ -1202,7 +1211,7 @@ fn name_afresh(view: &mut Value, page: u64) {
     let now = now_ms();
     let mut i = 0;
     let mut name = |b: &mut Value| {
-        if b["type"] == "actions" || b["type"] == "input" || !b["accessory"].is_null() {
+        if b["type"] == "actions" || !b["accessory"].is_null() {
             b["block_id"] = format!("{now}-{page}-{i}").into();
             i += 1;
         }
@@ -1252,6 +1261,21 @@ impl Fleet {
             format!("came {on_the_way} ms after its action_ts, answered {answered} us later, taken up {} ms later", now_ms().saturating_sub(came))
         });
         rlog("info", &format!("home: press {name}: {}", timing.as_deref().unwrap_or("no times on it")));
+        if name == ASK {
+            let page = page_of(action).map(|p| format!("{user} {p}"));
+            let left = self.home.lock().unwrap_or_else(|e| e.into_inner()).left.clone();
+            let shown = left.filter(|(p, _)| Some(p) == page.as_ref()).map(|(_, s)| s);
+            let shown = shown.unwrap_or_else(|| Shown::of(view["private_metadata"].as_str().unwrap_or_default()));
+            let window = crate::i18n::with(crate::bridge::thread_lang::person(&user), || find_window(&shown));
+            let (fleet, trigger) = (self.clone(), body["trigger_id"].as_str().unwrap_or_default().to_string());
+            tokio::spawn(async move {
+                match fleet.api.open_window(&trigger, window).await {
+                    Ok(()) => rlog("info", "home: the filter's window is open"),
+                    Err(e) => rlog("error", &format!("home: Slack did not open the filter's window: {e}")),
+                }
+            });
+            return true;
+        }
         let shown = {
             let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
             // Pressed again before the page was drawn anew: it goes on from the press before
