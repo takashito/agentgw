@@ -620,13 +620,6 @@ fn find_field(s: &Shown) -> Value {
 /// The action of [`find_field`].
 const FIND: &str = "find";
 
-/// What stands in [`find_field`] on the page a press came from. `None` when Slack does not say, or it is empty.
-fn typed(view: &Value) -> Option<String> {
-    let id = format!("{ACTION}{FIND}");
-    let blocks = view["state"]["values"].as_object()?;
-    blocks.values().find_map(|b| b[&id]["value"].as_str()).and_then(words_to_find)
-}
-
 fn option(text: String, value: String) -> Value {
     json!({"text": {"type": "plain_text", "text": text, "emoji": true}, "value": value})
 }
@@ -1264,11 +1257,7 @@ impl Fleet {
             // Pressed again before the page was drawn anew: it goes on from the press before
             let page = page_of(action).map(|p| format!("{user} {p}"));
             let before = b.left.take().filter(|(p, _)| Some(p) == page.as_ref()).map(|(_, s)| s);
-            let shown = before.unwrap_or_else(|| {
-                let shown = Shown::of(view["private_metadata"].as_str().unwrap_or_default());
-                // Typed, and another button pressed instead of Enter
-                Shown { find: typed(view).or(shown.find.clone()), ..shown }
-            });
+            let shown = before.unwrap_or_else(|| Shown::of(view["private_metadata"].as_str().unwrap_or_default()));
             let shown = shown.press(name, &chosen(action));
             b.left = page.map(|p| (p, shown.clone()));
             shown

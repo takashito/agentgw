@@ -500,14 +500,6 @@ fn a_filter_leaves_the_threads_with_it_in_the_name() {
     assert!(draw(&f, &whole_month()).iter().all(|b| b["type"] != "input"), "the calendar has no filter");
 }
 
-/// Typed and another button pressed instead of Enter: it counts. A field Slack says nothing of changes nothing.
-#[test]
-fn what_stands_in_the_field_is_read_with_a_press() {
-    let view = |v: Value| json!({"state": {"values": {"1-1-1": {"home:order": {"type": "static_select"}}, "1-1-2": {"home:find": {"type": "plain_text_input", "value": v}}}}});
-    assert_eq!(typed(&view(json!(" ab  c "))).as_deref(), Some("ab c"));
-    assert_eq!((typed(&view(Value::Null)), typed(&json!({}))), (None, None));
-}
-
 /// Two buttons pressed in a row may both come from the page as it was before the first.
 #[tokio::test]
 async fn a_second_press_on_the_same_page_goes_on_from_the_first() {
@@ -994,6 +986,12 @@ fn a_press_survives_the_librarys_types() {
     let picked = |id: &str, v: &str| json!({"type": "static_select", "action_id": id, "find": v, "selected_option": {"text": {"type": "plain_text", "text": "x", "emoji": true}, "value": v}});
     assert_eq!(through(&calendar, picked("home:pick", "d2026-12-23")).day.unwrap().to_string(), "2026-12-23");
     assert_eq!(through(&calendar, picked("home:pick:2", "w2026-12-21")).week.unwrap().to_string(), "2026-12-21");
+    // Enter in the field: Slack says `null` when it was emptied
+    let typed_in = |v: Value| json!({"type": "plain_text_input", "action_id": "home:find", "find": "home:find", "value": v});
+    let found = through(&Shown::default(), typed_in(json!("見積もり")));
+    assert_eq!(found.find.as_deref(), Some("見積もり"));
+    assert_eq!(through(&found, typed_in(Value::Null)), Shown::default());
+    assert!(through(&found, picked("home:order", NEWEST)).newest);
 }
 
 /// Draws the pages from a copy of a real state directory (`HOME_COPY`) into `HOME_OUT`, to look at them:
