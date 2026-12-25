@@ -573,7 +573,6 @@ struct Scene<'a> {
     forest: &'a Forest,
     site: &'a str,
     now: u64,
-    read_at: u64,
     /// Machines that did not answer, and when they last did (0 = never).
     silent: &'a [(String, u64)],
     posts: &'a Posts,
@@ -619,10 +618,26 @@ fn menu(says: String, action: &str, lines: (&str, Vec<Value>)) -> Value {
     m
 }
 
-/// The menu of the list: the thread written in last first, or by channel.
+/// How much of the filter its button says, in halves of a Japanese letter.
+const FILTER_WIDE: usize = 20;
+
+fn cut_to(words: &str, wide: usize) -> String {
+    let mut left = wide;
+    let end = words.char_indices().find(|(_, c)| {
+        let w = if c.is_ascii() { 1 } else { 2 };
+        let over = w > left;
+        left = left.saturating_sub(w);
+        over
+    });
+    end.map_or_else(|| words.to_string(), |(i, _)| format!("{}…", &words[..i]))
+}
+
+/// The menu of the order: the newest thread first, or by channel.
 fn order(s: &Shown) -> Value {
+    // The calendar's days are those the threads were finished on, and so is the order under it
+    let newest = if s.done { crate::t!("Last finished first", "完了が新しい順") } else { crate::t!("By latest message", "最新のやり取り順") };
     let options = vec![
-        option(crate::t!("By latest message", "最新のやり取り順"), "newest".into()),
+        option(newest, "newest".into()),
         option(crate::t!("By channel", "チャンネルごと"), BY_CHANNEL.into()),
     ];
     let chosen = options[usize::from(s.by_channel)].clone();
@@ -936,17 +951,14 @@ impl Scene<'_> {
     }
 
     fn draw(&self, s: &Shown) -> Vec<Value> {
-        let (list, at) = (!s.done && s.group.is_none(), self.read_at_words());
-        // An `actions` block takes no words but those on its buttons
-        let mut top = vec![
+        let list = !s.done && s.group.is_none();
+        // One row beside a thread opened wide too, so what the list is filtered by goes on the button
+        let top = vec![
             button(crate::t!("List", "一覧"), "list", "", list),
             button(crate::t!("Calendar", "カレンダー"), "done", "", s.done),
-            icon(&format!("🔄 {at}"), crate::t!("Refresh. {at}", "更新。{at}"), "refresh", String::new()),
+            order(s),
+            self.filter(s),
         ];
-        if s.done {
-            top.push(self.period(s));
-        }
-        top.extend([order(s), button(crate::t!("Filter", "絞り込む"), ASK, "", false)]);
         let mut out = vec![actions(top)];
         match s.done {
             true => self.draw_done(s, &mut out),
@@ -958,11 +970,25 @@ impl Scene<'_> {
         out
     }
 
-    /// When this was read.
-    fn read_at_words(&self) -> String {
-        let (t, zone) = (WallClock::here(self.read_at).hhmm(), crate::clock::zone_abbrev_at(self.read_at));
-        let day = date_words(day_of(self.read_at), false);
-        crate::t!("As of {day} {t} {zone}", "{day} {t} {zone} 時点")
+    /// The button that opens the filter's window, or, while there is a filter, the one that says it and ends it.
+    fn filter(&self, s: &Shown) -> Value {
+        let Some(find) = &s.find else { return button(crate::t!("Filter", "絞り込む"), ASK, "", false) };
+        // The calendar has a number on every day and over its list, each of other days
+        let n = if s.done {
+            String::new()
+        } else {
+            let n = Group::ALL.iter().flat_map(|g| self.forest.roots_in(*g, self.now)).filter(|i| self.named(*i, s)).count();
+            crate::t!(" {n}", "{n}件")
+        };
+        let short = cut_to(find, FILTER_WIDE);
+        let mut b = icon(
+            &crate::t!("\u{201c}{short}\u{201d}{n} ✕", "「{short}」{n} ✕"),
+            crate::t!("Clear the filter \u{201c}{find}\u{201d}", "「{find}」での絞り込みを解除"),
+            FIND,
+            String::new(),
+        );
+        b["style"] = "primary".into();
+        b
     }
 
     /// The machines it could not be read from, a line for each.
@@ -989,13 +1015,11 @@ impl Scene<'_> {
 
     fn draw_state(&self, s: &Shown, out: &mut Vec<Value>) {
         let mut groups: Vec<(Group, Vec<usize>)> = Group::ALL.iter().map(|g| (*g, self.forest.roots_in(*g, self.now))).collect();
-        if let Some(find) = &s.find {
+        if s.find.is_some() {
             for (_, threads) in &mut groups {
                 threads.retain(|i| self.named(*i, s));
             }
-            let n: usize = groups.iter().map(|(_, t)| t.len()).sum();
-            out.push(filtered(crate::t!("Filtered by \u{201c}{find}\u{201d}: {n}", "「{find}」で絞り込み中: {n}件")));
-            if n == 0 {
+            if groups.iter().all(|(_, t)| t.is_empty()) {
                 out.push(context(crate::t!(
                     "None in this list. Threads finished more than {RECENT_DAYS} days ago are in the calendar.",
                     "この一覧にはありません。{RECENT_DAYS}日より前に完了したスレッドは、カレンダーで見られます。"
@@ -1046,7 +1070,7 @@ impl Scene<'_> {
         }
     }
 
-    /// The menu of the calendar: the months next to the one shown, the way back to this one, and its weeks.
+    /// The menu over the calendar, which says the month shown (the buttons under it say the week): the months next to the one shown, the way back to this one, and its weeks.
     fn period(&self, s: &Shown) -> Value {
         let finished = self.finished(s);
         let (this, month, last) = self.month(s);
@@ -1067,23 +1091,15 @@ impl Scene<'_> {
 
         let line = |words: String, n: usize, value: String| option(crate::t!("{words}: {n}", "{words} {n}件"), value);
         let mut weeks = vec![line(crate::t!("Whole month", "月全体"), count(month, last), "all".into())];
-        let mut chosen = None;
         for w in monday_of(month).iter_weeks().take_while(|w| *w <= last) {
             let (n, here) = (count(w, w + Days::new(6)), s.week == Some(w));
             if n > 0 || here {
                 weeks.push(line(week_in_menu(w), n, format!("w{w}")));
             }
-            if here {
-                chosen = weeks.last().cloned();
-            }
         }
         let group = |label: String, options: Vec<Value>| json!({"label": {"type": "plain_text", "text": label}, "options": options});
         let groups = vec![group(crate::t!("Another month", "月を移る"), months), group(crate::t!("Weeks of {}", "{}の週", name(month)), weeks)];
-        let mut menu = menu(crate::t!("Month or week", "月・週で選ぶ"), "pick", ("option_groups", groups));
-        if let Some(o) = chosen {
-            menu["initial_option"] = o;
-        }
-        menu
+        menu(month_name(month), "pick", ("option_groups", groups))
     }
 
     /// The first days of this month and of the one shown, and the last day of the one shown.
@@ -1096,11 +1112,6 @@ impl Scene<'_> {
     fn draw_done(&self, s: &Shown, out: &mut Vec<Value>) {
         let finished = self.finished(s);
         let (_, month, last) = self.month(s);
-        let month_name = |m: NaiveDate| {
-            let en = m.format("%B %Y").to_string();
-            let (y, mo) = (m.year(), m.month());
-            crate::t!("{en}", "{y}年{mo}月")
-        };
         let count = |a: NaiveDate, b: NaiveDate| finished.iter().filter(|(d, _)| (a..=b).contains(d)).count();
         let (what, from, to) = match (s.day, s.week) {
             (Some(d), _) => {
@@ -1112,23 +1123,29 @@ impl Scene<'_> {
             (None, Some(w)) => (crate::t!(" {}", "{} ", week_words(w)), w, w + Days::new(6)),
             (None, None) => (crate::t!(" in {}", "{} ", month_name(month)), month, last),
         };
-        if let Some(find) = &s.find {
-            let (n, en, mo) = (count(month, last), month.format("%B"), month.month());
-            out.push(filtered(crate::t!("Filtered by \u{201c}{find}\u{201d}: {n} in {en}", "「{find}」で絞り込み中: {mo}月は{n}件")));
-        }
-        out.push(header(month_name(month)));
+        out.push(actions(vec![self.period(s)]));
         out.push(weekdays());
         out.extend(calendar(month, last, s, count));
         let threads: Vec<usize> = finished.iter().filter(|(d, _)| (from..=to).contains(d)).map(|(_, i)| *i).collect();
         let n = threads.len();
         out.push(header(crate::t!("✅ Done{what}: {n}", "✅ {what}完了 {n}件")));
         if threads.is_empty() {
-            out.push(context(crate::t!("None", "ありません")));
+            let elsewhere = if s.find.is_some() { finished.len() - count(month, last) } else { 0 };
+            out.push(context(match elsewhere {
+                0 => crate::t!("None", "ありません"),
+                n => crate::t!("None. Other months have {n}.", "ありません。ほかの月に{n}件あります。"),
+            }));
             return;
         }
         // One is left for the machines that are away
         out.extend(self.page(&threads, MAX_BLOCKS - out.len() - 1, s));
     }
+}
+
+fn month_name(m: NaiveDate) -> String {
+    let en = m.format("%B %Y").to_string();
+    let (y, mo) = (m.year(), m.month());
+    crate::t!("{en}", "{y}年{mo}月")
 }
 
 fn week_words(w: NaiveDate) -> String {
@@ -1218,13 +1235,6 @@ fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDa
 
 // ── opening and pressing ────────────────────────────────────────────────────
 
-/// The line that says what the page is filtered by, with the button that ends it.
-fn filtered(says: String) -> Value {
-    let mut b = json!({"type": "section", "text": {"type": "plain_text", "emoji": false, "text": says}});
-    b["accessory"] = button(crate::t!("Clear filter", "絞り込みを解除"), FIND, "", false);
-    b
-}
-
 /// How a thread leaves "ready for your check".
 fn check_hint() -> Value {
     context(crate::t!("Claude's work is over. Write `done` in a thread to mark it done.", "Claude の作業は終わっています。スレッドに `done` と書くと完了になります。"))
@@ -1266,15 +1276,9 @@ fn name_blocks(view: &mut Value, page: &str) {
     }
 }
 
-/// What a person sees of `view`, to tell whether another one differs. (When it was read is not worth a drawing.)
+/// What a person sees of `view`, to tell whether another one differs.
 fn content(view: &Value) -> String {
-    let mut v = view.clone();
-    for e in v["blocks"].as_array_mut().into_iter().flatten().filter_map(|b| b["elements"].as_array_mut()).flatten() {
-        if e["action_id"] == format!("{ACTION}refresh") {
-            *e = Value::Null;
-        }
-    }
-    v.to_string()
+    view.to_string()
 }
 
 /// Which drawing of the page a press was on, by the name of its block.
@@ -1342,8 +1346,8 @@ impl Fleet {
             b.left = page.map(|p| (p, shown.clone()));
             shown
         };
-        let (fleet, afresh, turn) = (self.clone(), name == "refresh", self.next_turn(&user));
-        tokio::spawn(async move { fleet.draw_home(&user, shown, afresh, turn).await });
+        let (fleet, turn) = (self.clone(), self.next_turn(&user));
+        tokio::spawn(async move { fleet.draw_home(&user, shown, false, turn).await });
         true
     }
 
@@ -1500,7 +1504,7 @@ impl Fleet {
     }
 
     /// The threads as last read, those of machines that did not answer, and when that was.
-    fn threads(&self) -> (Vec<(Row, Option<u64>)>, Vec<(String, u64)>, u64) {
+    fn threads(&self) -> (Vec<(Row, Option<u64>)>, Vec<(String, u64)>) {
         let b = self.home.lock().unwrap_or_else(|e| e.into_inner());
         let answers = b.answers.clone().unwrap_or_default();
         let silent: Vec<(String, u64)> = b.silent.iter().map(|m| (m.clone(), answers.get(m).map_or(0, |a| a.at))).collect();
@@ -1511,13 +1515,13 @@ impl Fleet {
                 a.rows.into_iter().map(move |r| (r, as_of))
             })
             .collect();
-        (rows, silent, b.read_at)
+        (rows, silent)
     }
 
     async fn home_view(&self, shown: &Shown, lang: crate::i18n::Lang) -> Value {
         let asks = self.asks.lock().await.clone();
         let now = now_ms();
-        let (rows, silent, read_at) = self.threads();
+        let (rows, silent) = self.threads();
         let site = self.site(rows.first().map(|(r, _)| r)).await;
         let (mut posts, mut gone) = {
             let b = self.home.lock().unwrap_or_else(|e| e.into_inner());
@@ -1528,7 +1532,7 @@ impl Fleet {
         // Drawn until every link is known to open: once, then with the first message where the newest is
         // gone, then without the threads that have neither
         loop {
-            let scene = Scene { forest: &forest, site: &site, now, read_at, silent: &silent, posts: &posts, unsure: Default::default(), bare: Default::default() };
+            let scene = Scene { forest: &forest, site: &site, now, silent: &silent, posts: &posts, unsure: Default::default(), bare: Default::default() };
             let v = view(crate::i18n::with(lang, || scene.draw(shown)), shown);
             let (unsure, bare) = (scene.unsure.into_inner(), scene.bare.into_inner());
             if !unsure.is_empty() {
