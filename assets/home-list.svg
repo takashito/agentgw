@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="440" height="640" viewBox="0 0 440 640" role="img" aria-labelledby="title desc">
-<title id="title">The list on the bot's Home</title><desc id="desc">Threads in four groups, each sorted by channel: working, waiting for you, ready for your check, done in the last 7 days.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="574" viewBox="0 0 440 574" role="img" aria-labelledby="title desc">
+<title id="title">The list on the bot's Home</title><desc id="desc">Threads in four groups, each with the latest message first, under a menu for the order and a field that filters by thread name: working, waiting for you, ready for your check, done in the last 7 days.</desc>
 <style>
 text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans CJK JP", "Yu Gothic UI", Meiryo, Helvetica, Arial, sans-serif; fill: #d1d2d3; font-size: 13px; }
 .b { font-size: 12.5px; font-weight: 700; }
@@ -12,7 +12,7 @@ text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino San
 .tab { fill: #ababad; font-size: 12.5px; font-weight: 700; }
 .name { fill: #ffffff; font-size: 14px; font-weight: 700; }
 </style>
-<rect x="0.5" y="0.5" width="439" height="639" rx="10" fill="#1a1d21" stroke="#35373b"/>
+<rect x="0.5" y="0.5" width="439" height="573" rx="10" fill="#1a1d21" stroke="#35373b"/>
 <text x="16" y="25" class="name">agentgw</text>
 <text x="96" y="25" class="tab" style="fill:#fff">Home</text><rect x="94" y="38" width="40" height="2.5" rx="1" fill="#fff"/><text x="152" y="25" class="tab">Messages</text>
 <line x1="0" y1="40.5" x2="440" y2="40.5" stroke="#35373b"/>
@@ -24,36 +24,27 @@ text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino San
 <rect x="157" y="62" width="14" height="14" rx="3" fill="#1d9bd1"/><path d="M160.6 69 a3.5 3.5 0 0 1 6 -2.4 M167.4 69 a3.5 3.5 0 0 1 -6 2.4" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round"/><path d="M167.4 64.6 v2.8 h-2.8 z M160.6 73.4 v-2.8 h2.8 z" fill="#fff"/>
 <text x="176" y="73.5" class="b">As of Dec 18 14:05 JST</text>
 <rect x="16.5" y="91.5" width="150" height="29" rx="6" fill="none" stroke="#565856"/>
-<text x="26" y="110.5" style="font-size:12.5px">By channel</text><path d="M149 103.5 l4 4 l4 -4" fill="none" stroke="#d1d2d3" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="26" y="110.5" style="font-size:12.5px">By latest message</text><path d="M149 103.5 l4 4 l4 -4" fill="none" stroke="#d1d2d3" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="16" y="141" class="b">Filter by thread name</text>
 <rect x="16.5" y="149.5" width="407" height="31" rx="6" fill="none" stroke="#797c81"/>
 <text x="26" y="169.5" class="day" style="font-weight:400">Part of a name, then Enter</text>
-<g transform="translate(0,99)">
-<circle cx="23.5" cy="108.5" r="7" fill="#2f81f7"/>
-<text x="38" y="114" class="h">Working: 2</text>
-<rect x="14" y="125" width="65" height="17" rx="3" fill="#1d9bd1" fill-opacity=".14"/><text x="16" y="138" class="chan" textLength="61" lengthAdjust="spacingAndGlyphs">#web-app</text><text x="86" y="138">1</text>
-<circle cx="26" cy="153.5" r="1.9" fill="#d1d2d3"/><text x="38" y="158"><tspan class="link">Fix the flaky sign-in tests</tspan><tspan dx="9">14:04</tspan></text>
-<rect x="14" y="169" width="45" height="17" rx="3" fill="#1d9bd1" fill-opacity=".14"/><text x="16" y="182" class="chan" textLength="41" lengthAdjust="spacingAndGlyphs">#infra</text><text x="66" y="182">1</text>
-<circle cx="26" cy="197.5" r="1.9" fill="#d1d2d3"/><text x="38" y="202"><tspan class="link">Move the backups to the new disk</tspan><tspan dx="9">13:52</tspan></text>
-<circle cx="23.5" cy="226.5" r="7" fill="#e5484d"/>
-<text x="38" y="232" class="h">Waiting for you: 2</text>
-<rect x="14" y="243" width="65" height="17" rx="3" fill="#1d9bd1" fill-opacity=".14"/><text x="16" y="256" class="chan" textLength="61" lengthAdjust="spacingAndGlyphs">#web-app</text><text x="86" y="256">1</text>
-<circle cx="26" cy="271.5" r="1.9" fill="#d1d2d3"/><text x="38" y="276"><tspan class="link">Pick a color for the new button</tspan><tspan dx="9">13:30</tspan></text>
-<rect x="14" y="287" width="46" height="17" rx="3" fill="#1d9bd1" fill-opacity=".14"/><text x="16" y="300" class="chan" textLength="42" lengthAdjust="spacingAndGlyphs">#docs</text><text x="67" y="300">1</text>
-<circle cx="26" cy="315.5" r="1.9" fill="#d1d2d3"/><text x="38" y="320"><tspan class="link">Publish the user guide</tspan><tspan dx="9">11:20 · needs a permission</tspan></text>
-<circle cx="23.5" cy="344.5" r="7" fill="#f0b429"/>
-<text x="38" y="350" class="h">Ready for your check: 1</text>
-<text x="16" y="370" class="dim">Claude's work is over. Write <tspan style="fill:#e8912d">done</tspan> in a thread to mark it done.</text>
-<rect x="14" y="381" width="45" height="17" rx="3" fill="#1d9bd1" fill-opacity=".14"/><text x="16" y="394" class="chan" textLength="41" lengthAdjust="spacingAndGlyphs">#infra</text><text x="66" y="394">1</text>
-<circle cx="26" cy="409.5" r="1.9" fill="#d1d2d3"/><text x="38" y="414"><tspan class="link">Find out why the nightly job is slow</tspan><tspan dx="9">10:47</tspan></text>
+<circle cx="23.5" cy="206.5" r="7" fill="#2f81f7"/>
+<text x="38" y="212" class="h">Working: 2</text>
+<circle cx="26" cy="229.5" r="1.9" fill="#d1d2d3"/><text x="38" y="234"><tspan class="link">Fix the flaky sign-in tests</tspan><tspan dx="8" class="chan" style="font-weight:400">#web-app</tspan><tspan dx="8">14:04</tspan></text>
+<circle cx="26" cy="251.5" r="1.9" fill="#d1d2d3"/><text x="38" y="256"><tspan class="link">Move the backups to the new disk</tspan><tspan dx="8" class="chan" style="font-weight:400">#infra</tspan><tspan dx="8">13:52</tspan></text>
+<circle cx="23.5" cy="284.5" r="7" fill="#e5484d"/>
+<text x="38" y="290" class="h">Waiting for you: 2</text>
+<circle cx="26" cy="307.5" r="1.9" fill="#d1d2d3"/><text x="38" y="312"><tspan class="link">Pick a color for the new button</tspan><tspan dx="8" class="chan" style="font-weight:400">#web-app</tspan><tspan dx="8">13:30</tspan></text>
+<circle cx="26" cy="329.5" r="1.9" fill="#d1d2d3"/><text x="38" y="334"><tspan class="link">Publish the user guide</tspan><tspan dx="8" class="chan" style="font-weight:400">#docs</tspan><tspan dx="8">11:20 · needs a permission</tspan></text>
+<circle cx="23.5" cy="362.5" r="7" fill="#f0b429"/>
+<text x="38" y="368" class="h">Ready for your check: 1</text>
+<text x="16" y="388" class="dim">Claude's work is over. Write <tspan style="fill:#e8912d">done</tspan> in a thread to mark it done.</text>
+<circle cx="26" cy="405.5" r="1.9" fill="#d1d2d3"/><text x="38" y="410"><tspan class="link">Find out why the nightly job is slow</tspan><tspan dx="8" class="chan" style="font-weight:400">#infra</tspan><tspan dx="8">10:47</tspan></text>
 <rect x="16" y="431" width="15" height="15" rx="3" fill="#2f9e57"/><path d="M19.4 438.6 l3 3 l5.6 -6.4" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="38" y="444" class="h">Done in the last 7 days: 16</text>
-<rect x="14" y="455" width="46" height="17" rx="3" fill="#1d9bd1" fill-opacity=".14"/><text x="16" y="468" class="chan" textLength="42" lengthAdjust="spacingAndGlyphs">#docs</text><text x="67" y="468">6</text>
-<circle cx="26" cy="483.5" r="1.9" fill="#d1d2d3"/><text x="38" y="488"><tspan class="link">Translate the setup page</tspan><tspan dx="9">09:15</tspan></text>
-<circle cx="26" cy="503.5" r="1.9" fill="#d1d2d3"/><text x="38" y="508"><tspan class="link">Fix the broken links</tspan><tspan dx="9">Dec 17</tspan></text>
-<circle cx="26" cy="523.5" r="1.9" fill="#d1d2d3"/><text x="38" y="528"><tspan class="link">Shorten the install steps</tspan><tspan dx="9">Dec 17</tspan></text>
-<circle cx="26" cy="543.5" r="1.9" fill="#d1d2d3"/><text x="38" y="548"><tspan class="link">Redraw the network diagram</tspan><tspan dx="9">Dec 15</tspan></text>
-<circle cx="26" cy="563.5" r="1.9" fill="#d1d2d3"/><text x="38" y="568"><tspan class="link">Add a page of common questions</tspan><tspan dx="9">Dec 13</tspan></text>
-<circle cx="26" cy="583.5" r="1.9" fill="#d1d2d3"/><text x="38" y="588"><tspan class="link">Check the spelling</tspan><tspan dx="9">Dec 12</tspan></text>
-</g>
+<circle cx="26" cy="461.5" r="1.9" fill="#d1d2d3"/><text x="38" y="466"><tspan class="link">Translate the setup page</tspan><tspan dx="8" class="chan" style="font-weight:400">#docs</tspan><tspan dx="8">09:15</tspan></text>
+<circle cx="26" cy="483.5" r="1.9" fill="#d1d2d3"/><text x="38" y="488"><tspan class="link">Renew the web certificate</tspan><tspan dx="8" class="chan" style="font-weight:400">#infra</tspan><tspan dx="8">08:40</tspan></text>
+<circle cx="26" cy="505.5" r="1.9" fill="#d1d2d3"/><text x="38" y="510"><tspan class="link">Fix the broken links</tspan><tspan dx="8" class="chan" style="font-weight:400">#docs</tspan><tspan dx="8">Dec 17 18:02</tspan></text>
+<circle cx="26" cy="527.5" r="1.9" fill="#d1d2d3"/><text x="38" y="532"><tspan class="link">Shorten the install steps</tspan><tspan dx="8" class="chan" style="font-weight:400">#docs</tspan><tspan dx="8">Dec 17 11:36</tspan></text>
+<circle cx="26" cy="549.5" r="1.9" fill="#d1d2d3"/><text x="38" y="554"><tspan class="link">Clean up old log files</tspan><tspan dx="8" class="chan" style="font-weight:400">#infra</tspan><tspan dx="8">Dec 16 16:20</tspan></text>
 </svg>

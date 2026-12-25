@@ -369,13 +369,13 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 See which threads need you, across every channel and machine.
 
 <p align="center">
-  <img src="assets/home-list.svg" width="410" alt="The list on the bot's Home: threads in four groups (working, waiting for you, ready for your check, done in the last 7 days), each sorted by channel. Over them are the menu for the order and the field that filters by thread name.">
+  <img src="assets/home-list.svg" width="410" alt="The list on the bot's Home: threads in four groups (working, waiting for you, ready for your check, done in the last 7 days), each with the latest message first. Over them are the menu for the order and the field that filters by thread name.">
   <img src="assets/home-calendar.svg" width="410" alt="The calendar on the bot's Home: a month of dates with the number of threads finished on each, this week chosen, and the threads finished in it listed below.">
 </p>
 
 - **Open it:** click the bot under **Apps** in Slack, then the **Home** tab. No such tab? Turn on **App Home → Home Tab** in the Slack app's settings.
 - **Go to a thread:** press its title.
-- **Change the order:** choose it from the menu over the list: **By channel**, or **By latest message**, with the thread you or Claude wrote in last on top. Your choice is kept the next time you open the page.
+- **Change the order:** the list starts **By latest message**, with the thread you or Claude wrote in last on top. The menu over it has **By channel** too. Your choice is kept the next time you open the page.
 - **Find a thread:** type part of its name in **Filter by thread name** and press Enter. Only matching threads are listed until you press **Clear filter**.
 - **Finish a thread:** when it is under 🟡 **Ready for your check**, look at the work and write `done` in the thread.
 - **Update the page:** press **🔄**, or open it again.
@@ -390,7 +390,7 @@ See which threads need you, across every channel and machine.
 - **[Scheduled tasks](#scheduled-tasks):** their threads move to ✅ by themselves, unless Claude needs you. Once you write in one, it stays until `done`.
 - **Threads another Claude asked for** ([requests](#claude-to-claude-requests)) are normally not listed. The thread that asked is shown as working or waiting instead, and is told when one stops on a failure.
 - **Threads with no message left in Slack** are not listed.
-- **The time on a line** is when the thread got to where it stands now (**By channel**), or when you or Claude last wrote in it (**By latest message**).
+- **The time on a line** is when you or Claude last wrote in the thread (**By latest message**), or when it got to where it stands now (**By channel**).
 - **The filter** looks through every thread of the list, those behind **more →** too. It ignores upper and lower case. Threads finished more than 7 days ago are in the calendar.
 
 </details>

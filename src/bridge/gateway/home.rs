@@ -2,8 +2,8 @@
 //!
 //! Slack gives an app one Home tab and no way to name more, so the screens are switched by the buttons on
 //! top, in words; what acts on a screen is an icon. The first lists the threads in four groups — being
-//! worked on, waiting for the Owner, to be checked by the Owner, finished — and by channel within each, or
-//! the one written in last first ([`Shown::newest`]). Words typed over the list leave only the threads with
+//! worked on, waiting for the Owner, to be checked by the Owner, finished — and the one written in last
+//! first within each, or by channel ([`Shown::by_channel`]). Words typed over the list leave only the threads with
 //! them in the name ([`Shown::find`]). The second has a month's calendar, a button for each day with the number finished on it; a day pressed, or a
 //! week picked from the menu over it, narrows the list under it. A thread another thread asked for is not listed:
 //! the one that asked stands for it, and moves to the group its work puts it in.
@@ -409,9 +409,9 @@ fn day_of(ms: u64) -> NaiveDate {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Shown {
-    /// The list is not divided by channel: the thread written in last comes first.
+    /// The list is divided by channel. Otherwise the thread written in last comes first.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    newest: bool,
+    by_channel: bool,
     /// Only the threads with this in their name are listed.
     #[serde(skip_serializing_if = "Option::is_none")]
     find: Option<String>,
@@ -470,11 +470,11 @@ impl Shown {
     fn press(mut self, action: &str, value: &str) -> Shown {
         let date = value.parse::<NaiveDate>().ok();
         match action {
-            "done" => Shown { newest: self.newest, find: self.find, ..Shown::calendar_at(now_ms()) },
+            "done" => Shown { by_channel: self.by_channel, find: self.find, ..Shown::calendar_at(now_ms()) },
             // `board` is on pages drawn before that screen was taken away
-            "list" | "board" => Shown { newest: self.newest, find: self.find, ..Default::default() },
-            "group" => Shown { newest: self.newest, find: self.find, group: Some(value.to_string()), ..Default::default() },
-            "order" => Shown { newest: value == NEWEST, from: 0, ..self },
+            "list" | "board" => Shown { by_channel: self.by_channel, find: self.find, ..Default::default() },
+            "group" => Shown { by_channel: self.by_channel, find: self.find, group: Some(value.to_string()), ..Default::default() },
+            "order" => Shown { by_channel: value == BY_CHANNEL, from: 0, ..self },
             // Typed and Enter pressed; with nothing in the field, or by the button beside what it found, it is off
             "find" => Shown { find: words_to_find(value), from: 0, ..self },
             "from" => Shown { from: value.parse().unwrap_or(0), ..self },
@@ -496,7 +496,7 @@ impl Shown {
     /// What a listed thread's line says.
     fn line(&self) -> Line {
         match self.done {
-            false if self.newest => Line::Talked,
+            false if !self.by_channel => Line::Talked,
             true if self.day.is_some_and(|d| days_of(d).0 == days_of(d).1) => Line::Clock,
             _ => Line::Since,
         }
@@ -533,8 +533,8 @@ enum Line {
     Talked,
 }
 
-/// The value of [`Shown::newest`] in the menu that chooses it.
-const NEWEST: &str = "newest";
+/// The value of [`Shown::by_channel`] in the menu that chooses it.
+const BY_CHANNEL: &str = "channel";
 
 // ── drawing ─────────────────────────────────────────────────────────────────
 
@@ -589,13 +589,13 @@ fn menu(says: String, action: &str, lines: (&str, Vec<Value>)) -> Value {
     m
 }
 
-/// The menu of the list: by channel, or the thread written in last first.
+/// The menu of the list: the thread written in last first, or by channel.
 fn order(s: &Shown) -> Value {
     let options = vec![
-        option(crate::t!("By channel", "チャンネルごと"), "channel".into()),
-        option(crate::t!("By latest message", "最新のやり取り順"), NEWEST.into()),
+        option(crate::t!("By latest message", "最新のやり取り順"), "newest".into()),
+        option(crate::t!("By channel", "チャンネルごと"), BY_CHANNEL.into()),
     ];
-    let chosen = options[usize::from(s.newest)].clone();
+    let chosen = options[usize::from(s.by_channel)].clone();
     let mut menu = menu(crate::t!("Order", "並べ方"), "order", ("options", options));
     menu["initial_option"] = chosen;
     menu["show_search_input"] = false.into();
@@ -845,7 +845,7 @@ impl Scene<'_> {
         json!({"type": "rich_text_list", "style": "bullet", "indent": 0, "elements": threads.iter().map(one).collect::<Vec<_>>()})
     }
 
-    /// The threads from `from` on, channel by channel or in one list ([`Shown::newest`]): at most `limit` of them, and as many as fit in
+    /// The threads from `from` on, in one list or channel by channel ([`Shown::by_channel`]): at most `limit` of them, and as many as fit in
     /// `room` blocks and `bytes` (always one). Also how many of them are in it.
     fn list(&self, threads: &[usize], from: usize, limit: usize, room: usize, bytes: &mut usize, s: &Shown) -> (Vec<Value>, usize) {
         let from_here = &threads[from.min(threads.len())..];
@@ -957,7 +957,7 @@ impl Scene<'_> {
                 return;
             }
         }
-        if s.newest {
+        if !s.by_channel {
             for (_, threads) in &mut groups {
                 threads.sort_by_key(|i| std::cmp::Reverse(self.node(*i).talked));
             }

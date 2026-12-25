@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="440" height="640" viewBox="0 0 440 640" role="img" aria-labelledby="title desc">
-<title id="title">ボットのホームの一覧</title><desc id="desc">スレッドが4つに分かれ、それぞれチャンネルごとに並ぶ。上に並べ方の欄と、スレッド名で絞り込む欄がある: 作業中、Owner の返事・許可待ち、確認待ち、完了(最近7日)。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="574" viewBox="0 0 440 574" role="img" aria-labelledby="title desc">
+<title id="title">ボットのホームの一覧</title><desc id="desc">スレッドが4つに分かれ、それぞれ最後のやり取りが新しい順に並ぶ。上に並べ方の欄と、スレッド名で絞り込む欄がある: 作業中、Owner の返事・許可待ち、確認待ち、完了(最近7日)。</desc>
 <style>
 text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans CJK JP", "Yu Gothic UI", Meiryo, Helvetica, Arial, sans-serif; fill: #d1d2d3; font-size: 13px; }
 .b { font-size: 12.5px; font-weight: 700; }
@@ -12,7 +12,7 @@ text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino San
 .tab { fill: #ababad; font-size: 12.5px; font-weight: 700; }
 .name { fill: #ffffff; font-size: 14px; font-weight: 700; }
 </style>
-<rect x="0.5" y="0.5" width="439" height="639" rx="10" fill="#1a1d21" stroke="#35373b"/>
+<rect x="0.5" y="0.5" width="439" height="573" rx="10" fill="#1a1d21" stroke="#35373b"/>
 <text x="16" y="25" class="name">agentgw</text>
 <text x="96" y="25" class="tab" style="fill:#fff">ホーム</text><rect x="94" y="38" width="44" height="2.5" rx="1" fill="#fff"/><text x="158" y="25" class="tab">メッセージ</text>
 <line x1="0" y1="40.5" x2="440" y2="40.5" stroke="#35373b"/>
@@ -24,36 +24,27 @@ text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino San
 <rect x="165" y="62" width="14" height="14" rx="3" fill="#1d9bd1"/><path d="M168.6 69 a3.5 3.5 0 0 1 6 -2.4 M175.4 69 a3.5 3.5 0 0 1 -6 2.4" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round"/><path d="M175.4 64.6 v2.8 h-2.8 z M168.6 73.4 v-2.8 h2.8 z" fill="#fff"/>
 <text x="184" y="73.5" class="b">12月18日 14:05 JST 時点</text>
 <rect x="16.5" y="91.5" width="150" height="29" rx="6" fill="none" stroke="#565856"/>
-<text x="26" y="110.5" style="font-size:12.5px">チャンネルごと</text><path d="M149 103.5 l4 4 l4 -4" fill="none" stroke="#d1d2d3" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="26" y="110.5" style="font-size:12.5px">最新のやり取り順</text><path d="M149 103.5 l4 4 l4 -4" fill="none" stroke="#d1d2d3" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="16" y="141" class="b">スレッド名で絞り込む</text>
 <rect x="16.5" y="149.5" width="407" height="31" rx="6" fill="none" stroke="#797c81"/>
 <text x="26" y="169.5" class="day" style="font-weight:400">名前の一部を入れて Enter</text>
-<g transform="translate(0,99)">
-<circle cx="23.5" cy="108.5" r="7" fill="#2f81f7"/>
-<text x="38" y="114" class="h">作業中 2件</text>
-<rect x="14" y="125" width="65" height="17" rx="3" fill="#1d9bd1" fill-opacity=".14"/><text x="16" y="138" class="chan" textLength="61" lengthAdjust="spacingAndGlyphs">#web-app</text><text x="86" y="138">1件</text>
-<circle cx="26" cy="153.5" r="1.9" fill="#d1d2d3"/><text x="38" y="158"><tspan class="link">ときどき落ちるサインインのテストを直す</tspan><tspan dx="9">14:04</tspan></text>
-<rect x="14" y="169" width="45" height="17" rx="3" fill="#1d9bd1" fill-opacity=".14"/><text x="16" y="182" class="chan" textLength="41" lengthAdjust="spacingAndGlyphs">#infra</text><text x="66" y="182">1件</text>
-<circle cx="26" cy="197.5" r="1.9" fill="#d1d2d3"/><text x="38" y="202"><tspan class="link">バックアップを新しいディスクに移す</tspan><tspan dx="9">13:52</tspan></text>
-<circle cx="23.5" cy="226.5" r="7" fill="#e5484d"/>
-<text x="38" y="232" class="h">Owner の返事・許可待ち 2件</text>
-<rect x="14" y="243" width="65" height="17" rx="3" fill="#1d9bd1" fill-opacity=".14"/><text x="16" y="256" class="chan" textLength="61" lengthAdjust="spacingAndGlyphs">#web-app</text><text x="86" y="256">1件</text>
-<circle cx="26" cy="271.5" r="1.9" fill="#d1d2d3"/><text x="38" y="276"><tspan class="link">新しいボタンの色を決める</tspan><tspan dx="9">13:30</tspan></text>
-<rect x="14" y="287" width="46" height="17" rx="3" fill="#1d9bd1" fill-opacity=".14"/><text x="16" y="300" class="chan" textLength="42" lengthAdjust="spacingAndGlyphs">#docs</text><text x="67" y="300">1件</text>
-<circle cx="26" cy="315.5" r="1.9" fill="#d1d2d3"/><text x="38" y="320"><tspan class="link">利用ガイドを公開する</tspan><tspan dx="9">11:20・許可待ち</tspan></text>
-<circle cx="23.5" cy="344.5" r="7" fill="#f0b429"/>
-<text x="38" y="350" class="h">確認待ち 1件</text>
-<text x="16" y="370" class="dim">Claude の作業は終わっています。スレッドに <tspan style="fill:#e8912d">done</tspan> と書くと完了になります。</text>
-<rect x="14" y="381" width="45" height="17" rx="3" fill="#1d9bd1" fill-opacity=".14"/><text x="16" y="394" class="chan" textLength="41" lengthAdjust="spacingAndGlyphs">#infra</text><text x="66" y="394">1件</text>
-<circle cx="26" cy="409.5" r="1.9" fill="#d1d2d3"/><text x="38" y="414"><tspan class="link">夜間の処理が遅い原因を調べる</tspan><tspan dx="9">10:47</tspan></text>
+<circle cx="23.5" cy="206.5" r="7" fill="#2f81f7"/>
+<text x="38" y="212" class="h">作業中 2件</text>
+<circle cx="26" cy="229.5" r="1.9" fill="#d1d2d3"/><text x="38" y="234"><tspan class="link">ときどき落ちるサインインのテストを直す</tspan><tspan dx="8" class="chan" style="font-weight:400">#web-app</tspan><tspan dx="8">14:04</tspan></text>
+<circle cx="26" cy="251.5" r="1.9" fill="#d1d2d3"/><text x="38" y="256"><tspan class="link">バックアップを新しいディスクに移す</tspan><tspan dx="8" class="chan" style="font-weight:400">#infra</tspan><tspan dx="8">13:52</tspan></text>
+<circle cx="23.5" cy="284.5" r="7" fill="#e5484d"/>
+<text x="38" y="290" class="h">Owner の返事・許可待ち 2件</text>
+<circle cx="26" cy="307.5" r="1.9" fill="#d1d2d3"/><text x="38" y="312"><tspan class="link">新しいボタンの色を決める</tspan><tspan dx="8" class="chan" style="font-weight:400">#web-app</tspan><tspan dx="8">13:30</tspan></text>
+<circle cx="26" cy="329.5" r="1.9" fill="#d1d2d3"/><text x="38" y="334"><tspan class="link">利用ガイドを公開する</tspan><tspan dx="8" class="chan" style="font-weight:400">#docs</tspan><tspan dx="8">11:20・許可待ち</tspan></text>
+<circle cx="23.5" cy="362.5" r="7" fill="#f0b429"/>
+<text x="38" y="368" class="h">確認待ち 1件</text>
+<text x="16" y="388" class="dim">Claude の作業は終わっています。スレッドに <tspan style="fill:#e8912d">done</tspan> と書くと完了になります。</text>
+<circle cx="26" cy="405.5" r="1.9" fill="#d1d2d3"/><text x="38" y="410"><tspan class="link">夜間の処理が遅い原因を調べる</tspan><tspan dx="8" class="chan" style="font-weight:400">#infra</tspan><tspan dx="8">10:47</tspan></text>
 <rect x="16" y="431" width="15" height="15" rx="3" fill="#2f9e57"/><path d="M19.4 438.6 l3 3 l5.6 -6.4" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="38" y="444" class="h">完了(最近7日) 16件</text>
-<rect x="14" y="455" width="46" height="17" rx="3" fill="#1d9bd1" fill-opacity=".14"/><text x="16" y="468" class="chan" textLength="42" lengthAdjust="spacingAndGlyphs">#docs</text><text x="67" y="468">6件</text>
-<circle cx="26" cy="483.5" r="1.9" fill="#d1d2d3"/><text x="38" y="488"><tspan class="link">セットアップのページを翻訳する</tspan><tspan dx="9">09:15</tspan></text>
-<circle cx="26" cy="503.5" r="1.9" fill="#d1d2d3"/><text x="38" y="508"><tspan class="link">切れているリンクを直す</tspan><tspan dx="9">12/17</tspan></text>
-<circle cx="26" cy="523.5" r="1.9" fill="#d1d2d3"/><text x="38" y="528"><tspan class="link">インストールの手順を短くする</tspan><tspan dx="9">12/17</tspan></text>
-<circle cx="26" cy="543.5" r="1.9" fill="#d1d2d3"/><text x="38" y="548"><tspan class="link">ネットワークの図を描き直す</tspan><tspan dx="9">12/15</tspan></text>
-<circle cx="26" cy="563.5" r="1.9" fill="#d1d2d3"/><text x="38" y="568"><tspan class="link">よくある質問のページを足す</tspan><tspan dx="9">12/13</tspan></text>
-<circle cx="26" cy="583.5" r="1.9" fill="#d1d2d3"/><text x="38" y="588"><tspan class="link">誤字を直す</tspan><tspan dx="9">12/12</tspan></text>
-</g>
+<circle cx="26" cy="461.5" r="1.9" fill="#d1d2d3"/><text x="38" y="466"><tspan class="link">セットアップのページを翻訳する</tspan><tspan dx="8" class="chan" style="font-weight:400">#docs</tspan><tspan dx="8">09:15</tspan></text>
+<circle cx="26" cy="483.5" r="1.9" fill="#d1d2d3"/><text x="38" y="488"><tspan class="link">Web の証明書を更新する</tspan><tspan dx="8" class="chan" style="font-weight:400">#infra</tspan><tspan dx="8">08:40</tspan></text>
+<circle cx="26" cy="505.5" r="1.9" fill="#d1d2d3"/><text x="38" y="510"><tspan class="link">切れているリンクを直す</tspan><tspan dx="8" class="chan" style="font-weight:400">#docs</tspan><tspan dx="8">12/17 18:02</tspan></text>
+<circle cx="26" cy="527.5" r="1.9" fill="#d1d2d3"/><text x="38" y="532"><tspan class="link">インストールの手順を短くする</tspan><tspan dx="8" class="chan" style="font-weight:400">#docs</tspan><tspan dx="8">12/17 11:36</tspan></text>
+<circle cx="26" cy="549.5" r="1.9" fill="#d1d2d3"/><text x="38" y="554"><tspan class="link">古いログを片付ける</tspan><tspan dx="8" class="chan" style="font-weight:400">#infra</tspan><tspan dx="8">12/16 16:20</tspan></text>
 </svg>

@@ -8,8 +8,10 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Changed
+- **The list on the Home tab starts with the latest message.** The threads you or Claude wrote in last are on top, whatever their channel. To group them by channel as before, choose **By channel** from the new menu over the list.
+
 ### Added
-- **The list on the Home tab can go by the latest message.** The threads you or Claude wrote in last are on top, whatever their channel. Choose it from the new menu over the list.
 - **Find a thread by its name on the Home tab.** Type part of the name over the list and press Enter.
 
 ## [0.86.0] - 2026-12-26
