@@ -10,37 +10,26 @@ in [README.md](README.md#release-notes).
 
 ## [0.86.0] - 2026-12-26
 
+agentgw lets you work from Slack with Claude Code running on your own computers. One computer, the gateway, connects to Slack; you can add more, and use them all from the same Slack app.
+
+New in this version: a page in Slack that shows all your threads, scheduled tasks that start Claude only when there is something new, and installing with one line.
+
+**Already using agentgw?** Write `@agentgw update` in Slack. Two of the new features then need a step from you, if you want them:
+
+1. **The page with all your threads:** in a browser, open your Slack app's settings at [api.slack.com/apps](https://api.slack.com/apps), go to **App Home**, and turn on **Home Tab**.
+2. **Requests from Claude in your Slack To-do list:** run `agentgw todos` in a terminal on the gateway, and follow the steps it shows. If you set this up in an earlier version, it keeps working as it is.
+
 ### Added
-- The bot's Home tab in Slack lists your threads from every channel and machine in four groups: working, waiting for you, ready for your check, and done in the last 7 days. Only the Owner sees them.
-- The Home tab also has a calendar with the number of threads finished each day. Press a day, or pick a week, to list those threads.
-- On the Home tab, a thread opened by a scheduled task moves to Done by itself when its work is over, unless it needs you or you have written in it.
-- To get the Home tab in a Slack app you already have, turn on **App Home → Home Tab** in the app's settings.
-- A repeating scheduled task can run a small program of yours first, and start Claude only when the program finds something new. When there is nothing new, no tokens are used and nothing is posted. The Owner allows the program once with a button before it runs.
-- If a post meant for the Owner's Slack To-do list does not go in, Claude is told why.
-- The installer can set up your Slack To-do list with a user token of your Slack app. The step is optional; press Enter to skip it. Later, `agentgw todos` on the gateway does the same, with no files to edit and no restart. `agentgw todos only <channels>` limits it to some channels, and `agentgw todos off` stops it and deletes the saved token.
-- To use the To-do list with a Slack app you already have, run `agentgw todos` on the gateway: it shows the two permissions to add, `todos:read` and `todos:write`.
-- `agentgw next-steps` shows how to finish the setup in Slack: a link to the bot and the setup code.
+- **All your threads on one page.** In Slack, open the agentgw app and select the **Home** tab. It shows where Claude is working, where it is waiting for you, and what is done, for all channels and computers. [More](https://github.com/takashito/agentgw#the-bots-home-every-thread-at-a-glance)
+- **Scheduled tasks that start Claude only when there is something new.** For example, ask Claude in Slack to look for new meeting recordings every 10 minutes and summarize them. Claude writes a small program that does the looking. While it finds nothing, Claude does not start and uses no tokens. [More](https://github.com/takashito/agentgw#check-first-start-claude-only-when-there-is-something-new)
 
 ### Changed
-- When Claude ends its reply with a question to you, Slack now marks the thread as waiting for you until you answer.
-- Questions, decisions and finished work to check now go into the Owner's To-do list too, not only things to do. A question with buttons goes in when it is posted and is checked off when it is answered.
-- A thread that Claude in another channel asked for no longer adds to the Owner's To-do list. Only the thread that asked does, so the same request is not listed twice.
-- Up to 60 posts an hour can go into the Owner's To-do list. Before, it was 20.
-- The installer now says where to find each Slack token, checks each one with Slack as you paste it, and asks again when one is wrong. It offers to install Claude Code when it is missing, and ends by taking you to the bot in Slack.
-- Installing takes one line on every system: `curl … | sh` on macOS and Linux, `irm … | iex` in an administrator PowerShell on Windows. The installer for macOS and Linux runs in plain `sh`, and the earlier `bash -c "$(curl …)"` line still works.
-- When you become the bot's owner, its message in Slack now says what to try first.
-- The To-do list now uses Slack's official API instead of your Slack web sign-in. If you set it up with the sign-in, it goes on working until you run `agentgw todos` and paste a user token.
+- **Installing takes one line** on macOS, Linux and Windows. The installer then guides you through creating the Slack app, and checks each token as you paste it. The gateway must be a Mac or a Linux computer; a Windows PC can be added to it. [Quick start](https://github.com/takashito/agentgw#quick-start)
+- **More of what Claude needs from you goes into your Slack To-do list.** When Claude asks you a question, needs a decision, or has finished work for you to look at, that message is now added too. This is optional, and one command now sets it up. [More](https://github.com/takashito/agentgw#what-needs-you-in-your-slack-to-do-list)
 
 ### Fixed
-- On a Mac, when macOS refuses to start agentgw after an update, agentgw now loads its service again by itself instead of staying offline.
-- `agentgw add-machine` now works on a newly installed gateway. It stopped with "This machine has no name yet".
-- The installer's questions now appear before you answer them. Before, they showed up only afterwards.
-- On Linux, the installer now sets agentgw up to keep running after you log out, asking for your password when that needs `sudo`.
-- When the first sign-in to Claude fails, the bot now tells you to send the setup code again. Before, it told you to send `login`, which does not work until the bot has an owner.
-- `done` is no longer lost when agentgw restarts around the time you write it. The thread ends as it should.
-- If Claude is closed because nobody answered a question on its screen, a `done` you wrote in the meantime now ends the thread.
-- After a restart, messages from Claude in other channels and notices from agentgw are no longer treated as if a person wrote them.
-- Direct messages about usage limits and sign-in now stay in the language you write in. Before, a request between two Claudes in another language could change it.
+- On Linux, a new installation now keeps running after you log out of the computer.
+- Adding a second computer right after a new installation no longer fails.
 
 ## [0.85.0] - 2026-12-21
 
