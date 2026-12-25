@@ -369,7 +369,7 @@ Mention the bot followed by the command, or type it in a thread the bot is worki
 See which threads need you, across every channel and machine.
 
 <p align="center">
-  <img src="assets/home-list.svg" width="410" alt="The list on the bot's Home: threads in four groups (working, waiting for you, ready for your check, done in the last 7 days), each with the latest message first. Over them are the menu for the order and the Filter button.">
+  <img src="assets/home-list.svg" width="410" alt="The list on the bot's Home: threads in four groups (working, waiting for you, ready for your check, done in the last 7 days), each with the latest message first. Over them are a button that switches the order and the Filter button.">
   <img src="assets/home-calendar.svg" width="410" alt="The calendar on the bot's Home: a month of dates with the number of threads finished on each, this week chosen, and the threads finished in it listed below, newest first.">
 </p>
 

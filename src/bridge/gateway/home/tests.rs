@@ -1146,6 +1146,8 @@ fn draw_a_real_home() {
         ("found", list.clone().press("find", "ops-2")),
         ("found-channel", by_channel().press("find", "ops-2")),
         ("nothing", list.clone().press("find", "zzz")),
+        ("found-long", list.clone().press("find", "ホームの一覧に最新のやり取り順の表示を足す")),
+        ("done-long", Shown::calendar_at(now).press("find", "ホームの一覧に最新のやり取り順の表示を足す")),
         ("asking", list.clone().press(ASK, "")),
         ("asking-found", Shown { asking: true, ..list.clone().press("find", "ops-2") }),
         ("asking-done", Shown::calendar_at(now).press(ASK, "")),

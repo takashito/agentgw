@@ -369,7 +369,7 @@ irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1
 自分の返事を待っているスレッドが、全部のチャンネルとマシンの分まとめて分かります。
 
 <p align="center">
-  <img src="assets/home-list.ja.svg" width="410" alt="ボットのホームの一覧: スレッドが、作業中、Owner の返事・許可待ち、確認待ち、完了(最近7日)の4つに分かれ、それぞれ最後のやり取りが新しい順に並ぶ。上に、並べ方を選ぶ欄と、絞り込むボタンがある。">
+  <img src="assets/home-list.ja.svg" width="410" alt="ボットのホームの一覧: スレッドが、作業中、Owner の返事・許可待ち、確認待ち、完了(最近7日)の4つに分かれ、それぞれ最後のやり取りが新しい順に並ぶ。上に、押すと並べ方が替わるボタンと、絞り込むボタンがある。">
   <img src="assets/home-calendar.ja.svg" width="410" alt="ボットのホームのカレンダー: 日付ごとに完了した件数が並び、今週が選ばれていて、その週に完了したスレッドが、新しい順に下に並ぶ。">
 </p>
 
