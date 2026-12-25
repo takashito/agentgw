@@ -20,10 +20,10 @@ text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino San
 <text x="39.0" y="73.5" text-anchor="middle" class="b">List</text>
 <rect x="68.5" y="54.5" width="73" height="29" rx="6" fill="#3b7d57"/>
 <text x="105.0" y="73.5" text-anchor="middle" class="b on">Calendar</text>
-<rect x="148.5" y="54.5" width="150" height="29" rx="6" fill="none" stroke="#565856"/>
-<text x="158" y="73.5" style="font-size:12.5px">Last finished first</text><path d="M281 66.5 l4 4 l4 -4" fill="none" stroke="#d1d2d3" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-<rect x="305.5" y="54.5" width="52" height="29" rx="6" fill="none" stroke="#565856"/>
-<text x="331.5" y="73.5" text-anchor="middle" class="b">Filter</text>
+<rect x="148.5" y="54.5" width="82" height="29" rx="6" fill="none" stroke="#565856"/>
+<text x="189.5" y="73.5" text-anchor="middle" class="b">⇅ Newest</text>
+<rect x="237.5" y="54.5" width="52" height="29" rx="6" fill="none" stroke="#565856"/>
+<text x="263.5" y="73.5" text-anchor="middle" class="b">Filter</text>
 <rect x="16.5" y="92.5" width="165" height="29" rx="6" fill="none" stroke="#565856"/><text x="27" y="111.5">December 2026</text><path d="M162 105 l4 4 l4 -4" fill="none" stroke="#d1d2d3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
 <rect x="16.5" y="130.5" width="60" height="29" rx="6" fill="#222529"/>
 <text x="46.5" y="149.5" text-anchor="middle" class="day">Mon</text>

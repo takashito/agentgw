@@ -1105,6 +1105,9 @@ fn draw_a_real_home() {
         ("week", done.clone().press("pick", "w2026-12-21")),
         ("opened-found", Shown::calendar_at(now).press("find", "ops-2")),
         ("opened-channel", Shown::calendar_at(now).press("order", BY_CHANNEL)),
+        ("month-found", Shown { week: None, ..Shown::calendar_at(now) }.press("find", "vpn")),
+        ("day-found", Shown { week: None, day: Some(day_of(now) - Days::new(2)), ..Shown::calendar_at(now) }.press("find", "vpn")),
+        ("week-found", Shown::calendar_at(now).press("find", "vpn")),
         ("before", done.press("month", "2026-11-01")),
     ] {
         let blocks = crate::i18n::with(lang, || scene.draw(&s));
@@ -1278,6 +1281,33 @@ fn the_calendar_is_ordered_and_filtered_too() {
     assert!(found.contains("完了 2件") && !found.contains("train"), "{found}");
     let day = day_of(NOW).day();
     assert!(found.contains(&format!("{day}日 2")) || found.contains("日 2 "), "{found}");
+}
+
+/// Filtered, the color is on the days with a thread found, and the chosen ones are in brackets.
+#[test]
+fn a_filtered_calendar_colors_the_days_with_threads_found() {
+    let titled = |ts: &str, title: &str, at: u64| Row { title: title.into(), ..row(ts, State::Done, at) };
+    let other = NOW - 7 * 86_400_000;
+    let f = forest(vec![titled("1.1", "hotel", NOW), titled("2.1", "train", other)], &[]);
+    let days = |s: &Shown| -> Vec<(String, bool)> {
+        let blocks = draw(&f, s);
+        let all = blocks.iter().filter_map(|b| b["elements"].as_array()).flatten();
+        let days = all.filter(|b| b["type"] == "button" && b["value"].as_str().is_some_and(|v| v.starts_with('d') || v == "all"));
+        days.map(|b| (b["text"]["text"].as_str().unwrap().trim_matches(['\u{2007}', '\u{a0}']).to_string(), b["style"] == "primary")).collect()
+    };
+    let colored = |s: &Shown| days(s).into_iter().filter(|(_, c)| *c).map(|(w, _)| w).collect::<Vec<_>>();
+    let find = Some("hotel".to_string());
+    let month = Shown { find: find.clone(), ..whole_month() };
+    assert!(matches!(&colored(&month)[..], [one] if one.ends_with("日 1")), "{:?}", days(&month));
+    // The chosen day has none: it is in brackets, and the color stays where the thread is
+    let there = Shown { day: Some(day_of(other)), ..month.clone() };
+    assert_eq!(colored(&there), colored(&month));
+    let marked = |s: &Shown| days(s).into_iter().filter(|(w, _)| w.starts_with('[') && w.ends_with(']')).count();
+    assert_eq!((marked(&month), marked(&there)), (0, 1));
+    assert_eq!(marked(&Shown { week: Some(monday_of(day_of(NOW))), ..month.clone() }), 6);
+    // Not filtered, the color says what is chosen, as before
+    assert_eq!(colored(&Shown { find: None, ..there.clone() }).len(), 1);
+    assert_eq!(marked(&Shown { find: None, ..there }), 0);
 }
 
 /// `done` in a thread of another machine, all the way: its records, the frame as it goes over the link, the page.

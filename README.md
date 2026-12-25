@@ -375,7 +375,7 @@ See which threads need you, across every channel and machine.
 
 - **Open it:** click the bot under **Apps** in Slack, then the **Home** tab. No such tab? Turn on **App Home → Home Tab** in the Slack app's settings.
 - **Go to a thread:** press its title.
-- **Change the order:** the list starts **By latest message**, with the thread you or Claude wrote in last on top. The menu over it has **By channel** too. Your choice is kept the next time you open the page.
+- **Change the order:** the list starts with the thread you or Claude wrote in last. Press **⇅ Newest** over it to group the threads by channel, and **⇅ By channel** to go back. Your choice is kept the next time you open the page.
 - **Find a thread:** press **Filter** and type part of its name in the window that opens. Only matching threads are listed, on the calendar too. The button then shows what you typed; press it to clear the filter.
 - **Finish a thread:** when it is under 🟡 **Ready for your check**, look at the work and write `done` in the thread.
 - **No need to refresh:** the page updates by itself while it is open, usually within a few seconds. When you write `done` in a thread, it moves to the done list.
@@ -390,7 +390,7 @@ See which threads need you, across every channel and machine.
 - **[Scheduled tasks](#scheduled-tasks):** their threads move to ✅ by themselves, unless Claude needs you. Once you write in one, it stays until `done`.
 - **Threads another Claude asked for** ([requests](#claude-to-claude-requests)) are normally not listed. The thread that asked is shown as working or waiting instead, and is told when one stops on a failure.
 - **Threads with no message left in Slack** are not listed.
-- **The time on a line** is when you or Claude last wrote in the thread (**By latest message**), or when it got to where it stands now (**By channel**).
+- **The time on a line** is when you or Claude last wrote in the thread (**⇅ Newest**), or when it got to where it stands now (**⇅ By channel**).
 - **The filter** looks through every thread of the list, those behind **more →** too. It ignores upper and lower case. Threads finished more than 7 days ago are only in the calendar.
 
 </details>
@@ -398,7 +398,7 @@ See which threads need you, across every channel and machine.
 <details>
 <summary>Details: the calendar, who sees the page, older apps</summary>
 
-- **The calendar** shows, in brackets, how many threads were finished each day. It opens on this week; pick another week or month from the menu over the days. The threads below go by when they were finished, newest first, or by channel. Press a day to see that day only; press it again, or pick **Whole month**, for the month. Saturday and Sunday share one button.
+- **The calendar** shows, in brackets, how many threads were finished each day. It opens on this week; pick another week or month from the menu over the days. The threads below go by when they were finished, newest first, or by channel. Press a day to see that day only; press it again, or pick **Whole month**, for the month. Saturday and Sunday share one button. While you filter, the days with a matching thread are green, and the days you picked are in square brackets.
 - **The day a thread counts for** is the day of `done` (for a scheduled task, the day its work ended). If you write in it again, it leaves the calendar until the next `done`.
 - **Who sees the threads:** only the Owner — you, who sent the setup code. Others get one line that says so.
 - **Offline machines:** their threads are shown as they were last known, with that time.

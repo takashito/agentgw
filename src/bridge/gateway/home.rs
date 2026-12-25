@@ -563,7 +563,7 @@ enum Line {
     Finished,
 }
 
-/// The value of [`Shown::by_channel`] in the menu that chooses it.
+/// The value of [`Shown::by_channel`] on the button that chooses it.
 const BY_CHANNEL: &str = "channel";
 
 // ── drawing ─────────────────────────────────────────────────────────────────
@@ -633,19 +633,19 @@ fn cut_to(words: &str, wide: usize) -> String {
     end.map_or_else(|| words.to_string(), |(i, _)| format!("{}…", &words[..i]))
 }
 
-/// The menu of the order: the newest thread first, or by channel.
+/// The order the threads are in, on a button that changes it to the other one. A menu would be as wide as
+/// Slack makes every menu, whatever its words.
 fn order(s: &Shown) -> Value {
     // The calendar's days are those the threads were finished on, and so is the order under it
-    let newest = if s.done { crate::t!("Last finished first", "完了が新しい順") } else { crate::t!("By latest message", "最新のやり取り順") };
-    let options = vec![
-        option(newest, "newest".into()),
-        option(crate::t!("By channel", "チャンネルごと"), BY_CHANNEL.into()),
-    ];
-    let chosen = options[usize::from(s.by_channel)].clone();
-    let mut menu = menu(crate::t!("Order", "並べ方"), "order", ("options", options));
-    menu["initial_option"] = chosen;
-    menu["show_search_input"] = false.into();
-    menu
+    let newest = if s.done { crate::t!("last finished first", "完了が新しい順") } else { crate::t!("latest message first", "最新のやり取り順") };
+    let channels = crate::t!("by channel", "チャンネルごと");
+    let (says, now, next, value) = match s.by_channel {
+        true => (crate::t!("⇅ By channel", "⇅ チャンネルごと"), channels, newest, "newest"),
+        false => (crate::t!("⇅ Newest", "⇅ 新しい順"), newest, channels, BY_CHANNEL),
+    };
+    let mut b = button(says, "order", value, false);
+    b["accessibility_label"] = crate::t!("Order: {now}. Press for {next}", "並べ方: {now}。押すと{next}").into();
+    b
 }
 
 /// The window that asks for a part of a name. What is typed there comes back as a press of [`FIND`] with
@@ -653,7 +653,7 @@ fn order(s: &Shown) -> Value {
 /// over it and a hint under it, and neither can be left out.
 fn find_window(s: &Shown) -> Value {
     let plain = |text: String| json!({"type": "plain_text", "text": text});
-    let mut field = json!({"type": "plain_text_input", "action_id": format!("{ACTION}{FIND}"), "max_length": FIND_MAX, "focus_on_load": true});
+    let mut field = json!({"type": "plain_text_input", "action_id": format!("{ACTION}{FIND}"), "focus_on_load": true});
     if let Some(f) = &s.find {
         field["initial_value"] = f.as_str().into();
     }
@@ -1182,7 +1182,7 @@ fn in_the_middle(words: &str) -> String {
         let of = |c: char| match c {
             '0'..='9' | '–' => DIGIT,
             ' ' => SPACE,
-            '(' | ')' => 412,
+            '(' | ')' | '[' | ']' => 412,
             'A'..='z' => 772,
             _ => 1500,
         };
@@ -1223,11 +1223,20 @@ fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDa
             0 => crate::t!("{dates}", "{dates}日"),
             _ => crate::t!("{dates} ({n})", "{dates}日 {n}"),
         };
+        // Slack has one color to give. While the threads are filtered it shows where the ones found are,
+        // so the days whose threads are listed are told by brackets
+        let picked = chosen || s.week == Some(w);
+        let (words, colored) = match s.find {
+            Some(_) if picked => (format!("[{words}]"), n > 0),
+            Some(_) => (words, n > 0),
+            None => (words, picked),
+        };
         let words = if a == b { words } else { in_the_middle(&words) };
         let value = if chosen { "all".into() } else { format!("d{a}") };
-        let mut button = button(words, "pick", value, chosen || s.week == Some(w));
+        let mut button = button(words, "pick", value, colored);
         let name = if a == b { date_words(a, true) } else { crate::t!("{} and {}", "{}と{}", date_words(a, true), date_words(b, true)) };
-        button["accessibility_label"] = crate::t!("{name}: {n} done", "{name} 完了 {n}件").into();
+        let said = crate::t!("{name}: {n} done", "{name} 完了 {n}件");
+        button["accessibility_label"] = if picked { crate::t!("{said}, chosen", "{said}、選択中") } else { said }.into();
         button
     };
     let weeks = monday_of(month).iter_weeks().take_while(|w| *w <= last);
