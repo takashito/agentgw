@@ -398,6 +398,8 @@ pub mod link {
         /// gateway → machine: how every thread there stands, for the bot's Home. Answered with
         /// [`LinkFrame::ActivityRead`]. A machine too old to know it drops it.
         ReadThreads { req_id: String },
+        /// machine → gateway: the same, said by itself when it changed. An older gateway drops it.
+        ThreadsNow { threads: serde_json::Value },
         /// gateway → machine: run a scheduled task's check program in `folder` (empty = the home folder)
         /// and say how it ended. Answered with [`LinkFrame::ActivityRead`] (a [`crate::schedule_check::RawRun`]).
         /// Only sent to a machine that said [`LinkFrame::ChecksCapable`].
@@ -4818,6 +4820,7 @@ impl Fleet {
                     .await
             }
             link::LinkFrame::ChecksCapable {} => self.checks_capable(bridge_id, true),
+            link::LinkFrame::ThreadsNow { threads } => self.threads_changed(bridge_id, &threads),
             link::LinkFrame::KeychainSplit { split } => {
                 LogCtx::default().info("relay", &format!("machine {bridge_id}: keeps accounts apart in the Keychain: {split}"));
             }

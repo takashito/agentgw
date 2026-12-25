@@ -55,6 +55,9 @@ pub struct Marks {
     logs_read: u32,
     #[serde(skip)]
     path: Option<PathBuf>,
+    /// Goes up with every change.
+    #[serde(skip)]
+    pub changes: u64,
 }
 
 impl Marks {
@@ -138,7 +141,8 @@ impl Marks {
         self.save();
     }
 
-    fn save(&self) {
+    fn save(&mut self) {
+        self.changes += 1;
         let Some(path) = &self.path else { return };
         if let Ok(text) = serde_json::to_string(self)
             && let Err(e) = crate::state_dir::write_atomic_at(path, &text)

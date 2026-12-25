@@ -337,6 +337,20 @@ impl ActivityBook {
         }
     }
 
+    /// Another number once any thread stands differently for the person ([`ActivityBook::standing`]). Cheap:
+    /// a working agent changes the book many times a second, and hardly ever this.
+    pub fn standings(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let one = |(key, _): (&ThreadKey, &ThreadActivity)| {
+            let mut h = std::hash::DefaultHasher::new();
+            key.hash(&mut h);
+            let (state, since) = self.standing(key, true, false, u64::MAX);
+            (state as u8, since).hash(&mut h);
+            h.finish()
+        };
+        self.threads.iter().map(one).fold(self.marks.changes, u64::wrapping_add)
+    }
+
     /// What the thread's agent is doing, for another agent to read. `has_agent` is whether the
     /// thread still has an agent (threads.json); without one the state is `no_agent` whatever the
     /// book remembers. **Always has a `state` and a `summary`** — "nothing" is an answer too.

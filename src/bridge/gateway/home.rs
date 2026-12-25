@@ -40,6 +40,11 @@ const FRESH_MS: u64 = 60_000;
 /// How long a machine is waited for before it is shown as it last answered.
 const WAIT: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(200) } else { std::time::Duration::from_secs(4) };
 /// How often the machines are read with nobody looking, so one that goes away is not shown as of days ago.
+const PAGE: &str = "home-page.json";
+/// The least time between two drawings that nobody asked for. Slack takes over a hundred a minute.
+const GAP: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(20) } else { std::time::Duration::from_secs(2) };
+/// How long after Slack did not take a page it is sent again.
+const AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
 const ROUND: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// Slack's limit on a Home's blocks.
 const MAX_BLOCKS: usize = 100;
@@ -130,6 +135,28 @@ pub struct HomeBook {
     posts: Posts,
     /// [`GONE`], read with the answers.
     gone: Threads,
+    /// The Owner's page as Slack has it.
+    page: Option<Page>,
+    /// Told when a machine's threads changed.
+    moved: Arc<tokio::sync::Notify>,
+    /// When the first change that the page does not show yet came (ms), and from which machine.
+    since: Option<(u64, String)>,
+}
+
+/// A page Slack has, to be kept current while it is open. Slack does not say when it is closed.
+/// In a file ([`PAGE`]), so that a page left open goes on after a restart.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Page {
+    user: String,
+    shown: Shown,
+    /// What its blocks are named after ([`name_blocks`]).
+    name: String,
+    /// What is on it, without the names. Empty = not known.
+    #[serde(skip)]
+    content: String,
+    /// The person's turn it was drawn in ([`HomeBook::turns`]): a later one is about to be drawn.
+    #[serde(skip)]
+    turn: u64,
 }
 
 type Threads = std::collections::HashSet<(String, String)>;
@@ -467,7 +494,7 @@ impl Shown {
     }
 
     /// What it shows after a press of `action` (without [`ACTION`]) with `value`.
-    fn press(mut self, action: &str, value: &str) -> Shown {
+    fn press(self, action: &str, value: &str) -> Shown {
         let date = value.parse::<NaiveDate>().ok();
         match action {
             "done" => Shown { by_channel: self.by_channel, find: self.find, ..Shown::calendar_at(now_ms()) },
@@ -498,6 +525,7 @@ impl Shown {
         match self.done {
             false if !self.by_channel => Line::Talked,
             true if self.day.is_some_and(|d| days_of(d).0 == days_of(d).1) => Line::Clock,
+            true if !self.by_channel => Line::Finished,
             _ => Line::Since,
         }
     }
@@ -531,6 +559,8 @@ enum Line {
     Clock,
     /// Its channel, and when it was last written in.
     Talked,
+    /// When it was finished, with the time of day.
+    Finished,
 }
 
 /// The value of [`Shown::by_channel`] in the menu that chooses it.
@@ -822,6 +852,7 @@ impl Scene<'_> {
         let n = self.node(i);
         let time = match line {
             Line::Talked => time_words(n.talked, self.now),
+            Line::Finished => time_words(n.row.since, self.now),
             Line::Clock => WallClock::here(n.row.since).hhmm(),
             Line::Since if self.forest.twins.contains(&i) => time_words(n.row.since, self.now),
             Line::Since => short_time(n.row.since, self.now),
@@ -834,12 +865,12 @@ impl Scene<'_> {
         format!("\u{2002}{time}{more}")
     }
 
-    /// Threads as a list: the title, which opens the thread, its channel when `line` says so, and its [`Scene::tail`].
-    fn bullets(&self, threads: &[usize], line: Line) -> Value {
+    /// Threads as a list: the title, which opens the thread, its channel when no heading says it (not `by_channel`), and its [`Scene::tail`].
+    fn bullets(&self, threads: &[usize], line: Line, by_channel: bool) -> Value {
         let one = |i: &usize| {
             let n = self.node(*i);
             let mut elements = vec![self.title_link(n)];
-            if line == Line::Talked {
+            if !by_channel {
                 elements.push(words("\u{2002}".into()));
                 elements.push(match crate::chat::slack::SlackId::is_dm(&n.row.channel) {
                     true => words(self.place(&n.row)),
@@ -861,8 +892,8 @@ impl Scene<'_> {
         let mut held = 0;
         for i in from_here.iter().take(limit) {
             let channel = self.node(*i).row.channel.as_str();
-            let size: usize = self.bullets(&[*i], line).to_string().len();
-            let new = line != Line::Talked && !channels.contains(&channel);
+            let size: usize = self.bullets(&[*i], line, s.by_channel).to_string().len();
+            let new = s.by_channel && !channels.contains(&channel);
             // Two blocks for each channel: its heading and its threads
             if held > 0 && ((new && 2 * (channels.len() + 1) > room) || size > *bytes) {
                 break;
@@ -874,13 +905,13 @@ impl Scene<'_> {
             held += 1;
         }
         let mut out = Vec::new();
-        if line == Line::Talked {
-            out.push(json!({"type": "rich_text", "elements": [self.bullets(&from_here[..held], line)]}));
+        if !s.by_channel {
+            out.push(json!({"type": "rich_text", "elements": [self.bullets(&from_here[..held], line, false)]}));
             return (out, held);
         }
         for (_, says, here) in self.by_channel(&from_here[..held], threads) {
             out.push(section(format!("*{}*{says}", self.place(&self.node(here[0]).row))));
-            out.push(json!({"type": "rich_text", "elements": [self.bullets(&here, line)]}));
+            out.push(json!({"type": "rich_text", "elements": [self.bullets(&here, line, true)]}));
         }
         (out, held)
     }
@@ -912,10 +943,10 @@ impl Scene<'_> {
             button(crate::t!("Calendar", "カレンダー"), "done", "", s.done),
             icon(&format!("🔄 {at}"), crate::t!("Refresh. {at}", "更新。{at}"), "refresh", String::new()),
         ];
-        match s.done {
-            true => top.push(self.period(s)),
-            false => top.extend([order(s), button(crate::t!("Filter", "絞り込む"), ASK, "", false)]),
+        if s.done {
+            top.push(self.period(s));
         }
+        top.extend([order(s), button(crate::t!("Filter", "絞り込む"), ASK, "", false)]);
         let mut out = vec![actions(top)];
         match s.done {
             true => self.draw_done(s, &mut out),
@@ -946,18 +977,24 @@ impl Scene<'_> {
         self.silent.iter().map(line).collect()
     }
 
+    /// Whether the thread has in its name what the list is filtered by.
+    fn named(&self, i: usize, s: &Shown) -> bool {
+        s.find.as_ref().is_none_or(|f| folded(&whole_title(&self.node(i).row.title)).contains(&folded(f)))
+    }
+
+    /// The finished threads the calendar counts and lists, with the day each was finished, newest first.
+    fn finished(&self, s: &Shown) -> Vec<(NaiveDate, usize)> {
+        self.forest.finished().into_iter().filter(|(_, i)| self.named(*i, s)).collect()
+    }
+
     fn draw_state(&self, s: &Shown, out: &mut Vec<Value>) {
         let mut groups: Vec<(Group, Vec<usize>)> = Group::ALL.iter().map(|g| (*g, self.forest.roots_in(*g, self.now))).collect();
         if let Some(find) = &s.find {
-            let want = folded(find);
             for (_, threads) in &mut groups {
-                threads.retain(|i| folded(&whole_title(&self.node(*i).row.title)).contains(&want));
+                threads.retain(|i| self.named(*i, s));
             }
             let n: usize = groups.iter().map(|(_, t)| t.len()).sum();
-            let mut found = json!({"type": "section", "text": {"type": "plain_text", "emoji": false,
-                "text": crate::t!("Filtered by \u{201c}{find}\u{201d}: {n}", "「{find}」で絞り込み中: {n}件")}});
-            found["accessory"] = button(crate::t!("Clear filter", "絞り込みを解除"), FIND, "", false);
-            out.push(found);
+            out.push(filtered(crate::t!("Filtered by \u{201c}{find}\u{201d}: {n}", "「{find}」で絞り込み中: {n}件")));
             if n == 0 {
                 out.push(context(crate::t!(
                     "None in this list. Threads finished more than {RECENT_DAYS} days ago are in the calendar.",
@@ -1011,7 +1048,7 @@ impl Scene<'_> {
 
     /// The menu of the calendar: the months next to the one shown, the way back to this one, and its weeks.
     fn period(&self, s: &Shown) -> Value {
-        let finished = self.forest.finished();
+        let finished = self.finished(s);
         let (this, month, last) = self.month(s);
         let count = |a: NaiveDate, b: NaiveDate| finished.iter().filter(|(d, _)| (a..=b).contains(d)).count();
         let name = |m: NaiveDate| {
@@ -1057,7 +1094,7 @@ impl Scene<'_> {
     }
 
     fn draw_done(&self, s: &Shown, out: &mut Vec<Value>) {
-        let finished = self.forest.finished();
+        let finished = self.finished(s);
         let (_, month, last) = self.month(s);
         let month_name = |m: NaiveDate| {
             let en = m.format("%B %Y").to_string();
@@ -1075,6 +1112,10 @@ impl Scene<'_> {
             (None, Some(w)) => (crate::t!(" {}", "{} ", week_words(w)), w, w + Days::new(6)),
             (None, None) => (crate::t!(" in {}", "{} ", month_name(month)), month, last),
         };
+        if let Some(find) = &s.find {
+            let (n, en, mo) = (count(month, last), month.format("%B"), month.month());
+            out.push(filtered(crate::t!("Filtered by \u{201c}{find}\u{201d}: {n} in {en}", "「{find}」で絞り込み中: {mo}月は{n}件")));
+        }
         out.push(header(month_name(month)));
         out.push(weekdays());
         out.extend(calendar(month, last, s, count));
@@ -1177,6 +1218,13 @@ fn calendar(month: NaiveDate, last: NaiveDate, s: &Shown, count: impl Fn(NaiveDa
 
 // ── opening and pressing ────────────────────────────────────────────────────
 
+/// The line that says what the page is filtered by, with the button that ends it.
+fn filtered(says: String) -> Value {
+    let mut b = json!({"type": "section", "text": {"type": "plain_text", "emoji": false, "text": says}});
+    b["accessory"] = button(crate::t!("Clear filter", "絞り込みを解除"), FIND, "", false);
+    b
+}
+
 /// How a thread leaves "ready for your check".
 fn check_hint() -> Value {
     context(crate::t!("Claude's work is over. Write `done` in a thread to mark it done.", "Claude の作業は終わっています。スレッドに `done` と書くと完了になります。"))
@@ -1205,20 +1253,28 @@ fn pressed(action_id: &str) -> Option<&str> {
 /// Pages drawn since the start.
 static NAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Names never used before for the blocks that hold a choice: under an old name, Slack may keep showing
-/// what was chosen there instead of what this page says.
-fn name_afresh(view: &mut Value, page: u64) {
-    let now = now_ms();
-    let mut i = 0;
-    let mut name = |b: &mut Value| {
-        if b["type"] == "actions" || !b["accessory"].is_null() {
-            b["block_id"] = format!("{now}-{page}-{i}").into();
-            i += 1;
-        }
-    };
-    for b in view["blocks"].as_array_mut().into_iter().flatten() {
-        name(b);
+/// A name never used before for the blocks of a page: under an old one, Slack may keep showing what was
+/// chosen there instead of what this page says.
+fn new_name() -> String {
+    format!("{}-{}", now_ms(), NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The same page drawn again keeps its names, so that Slack changes what is on it in place.
+fn name_blocks(view: &mut Value, page: &str) {
+    for (i, b) in view["blocks"].as_array_mut().into_iter().flatten().enumerate() {
+        b["block_id"] = format!("{page}-{i}").into();
     }
+}
+
+/// What a person sees of `view`, to tell whether another one differs. (When it was read is not worth a drawing.)
+fn content(view: &Value) -> String {
+    let mut v = view.clone();
+    for e in v["blocks"].as_array_mut().into_iter().flatten().filter_map(|b| b["elements"].as_array_mut()).flatten() {
+        if e["action_id"] == format!("{ACTION}refresh") {
+            *e = Value::Null;
+        }
+    }
+    v.to_string()
 }
 
 /// Which drawing of the page a press was on, by the name of its block.
@@ -1322,7 +1378,8 @@ impl Fleet {
         let lang = crate::bridge::thread_lang::person(user);
         if self.owner().as_deref() != Some(user) {
             let said = crate::i18n::with(lang, || crate::t!("Only the Owner of this agentgw can see its threads here.", "ここにスレッドが出るのは、この agentgw の Owner だけです。"));
-            return self.publish(user, view(vec![section(said)], &Shown::default()), "").await;
+            self.publish(user, view(vec![section(said)], &Shown::default()), "").await;
+            return;
         }
         let start = std::time::Instant::now();
         // A press is answered with what is known. When that is old, the machines are asked after it
@@ -1333,32 +1390,112 @@ impl Fleet {
         }
         let read = start.elapsed().as_millis();
         let page = self.home_view(&shown, lang).await;
-        self.publish(user, page, &format!("read {read} ms, made {} ms, ", start.elapsed().as_millis() - read)).await;
+        let took = format!("read {read} ms, made {} ms, ", start.elapsed().as_millis() - read);
+        self.publish_page(user, page, &shown, new_name(), turn, &took).await;
         drop(one);
         if !old {
             return;
         }
-        let before = self.known();
         self.read_threads(true).await;
-        let _one = gate.lock().await;
-        if self.known() != before && latest() {
-            let page = self.home_view(&shown, lang).await;
-            self.publish(user, page, "again with what the machines say now, ").await;
+        self.draw_changes().await;
+    }
+
+    /// Send the Owner's page, and remember it as the one to keep current. Whether Slack took it.
+    async fn publish_page(&self, user: &str, mut view: Value, shown: &Shown, name: String, turn: u64, took: &str) -> bool {
+        let content = content(&view);
+        name_blocks(&mut view, &name);
+        let sent = self.publish(user, view, took).await;
+        let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
+        if !sent {
+            // The page before stays, and what it was to show is tried again
+            let left = b.page.get_or_insert_with(|| Page { user: user.into(), name: name.clone(), ..Default::default() });
+            (left.shown, left.name, left.content, left.turn) = (shown.clone(), name, String::new(), turn);
+            return false;
+        }
+        b.since = None;
+        let saved = b.page.as_ref().is_some_and(|p| p.name == name && p.user == user);
+        let page = Page { user: user.into(), shown: shown.clone(), name, content, turn };
+        if !saved
+            && let Ok(text) = serde_json::to_string(&page)
+            && let Err(e) = crate::state_dir::write_atomic_mode(&self.dir.join(PAGE), &text, Some(0o600))
+        {
+            rlog("error", &format!("home: {PAGE} save failed: {e}"));
+        }
+        b.page = Some(page);
+        true
+    }
+
+    /// A machine said by itself how its threads stand now.
+    pub(crate) fn threads_changed(&self, machine: &str, threads: &Value) {
+        let Ok(rows) = serde_json::from_value::<Vec<Row>>(threads["rows"].clone()) else { return };
+        let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
+        // Nothing was read yet: the first reading takes this in too
+        let Some(answers) = b.answers.as_mut() else { return };
+        let answer = answers.entry(machine.to_string()).or_default();
+        let same = answer.rows == rows;
+        *answer = Answer { at: now_ms(), rows };
+        let back = b.silent.iter().any(|m| m == machine);
+        b.silent.retain(|m| m != machine);
+        if !same || back {
+            b.since.get_or_insert_with(|| (now_ms(), machine.to_string()));
+            b.moved.notify_one();
         }
     }
 
-    /// What the machines said last, without when.
-    fn known(&self) -> (BTreeMap<String, Vec<Row>>, Vec<String>) {
-        let b = self.home.lock().unwrap_or_else(|e| e.into_inner());
-        (b.answers.iter().flatten().map(|(m, a)| (m.clone(), a.rows.clone())).collect(), b.silent.clone())
+    /// Draw the page that is open anew when what is on it changed. `false` = Slack did not take it.
+    async fn draw_changes(&self) -> bool {
+        let gate = self.home.lock().unwrap_or_else(|e| e.into_inner()).gate.clone();
+        let _one = gate.lock().await;
+        let (page, since) = {
+            let b = self.home.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(page) = b.page.clone() else { return true };
+            // Pressed since: that press draws it
+            if b.turns.get(&page.user).copied().unwrap_or_default() != page.turn {
+                return true;
+            }
+            (page, b.since.clone())
+        };
+        if self.owner().as_deref() != Some(page.user.as_str()) {
+            return true;
+        }
+        let view = self.home_view(&page.shown, crate::bridge::thread_lang::person(&page.user)).await;
+        if content(&view) == page.content {
+            self.home.lock().unwrap_or_else(|e| e.into_inner()).since = None;
+            return true;
+        }
+        let why = since.map_or_else(String::new, |(at, m)| format!("{m} said {} ms ago that its threads changed, ", now_ms().saturating_sub(at)));
+        self.publish_page(&page.user, view, &page.shown, page.name.clone(), page.turn, &why).await
     }
 
-    async fn publish(&self, user: &str, view: Value, took: &str) {
+    /// Keep the page that is open as things stand, with nobody pressing anything.
+    pub async fn keep_home_current(self: Arc<Self>) {
+        let moved = {
+            let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
+            b.page = std::fs::read_to_string(self.dir.join(PAGE)).ok().and_then(|s| serde_json::from_str(&s).ok());
+            b.moved.clone()
+        };
+        loop {
+            moved.notified().await;
+            if !self.draw_changes().await {
+                tokio::time::sleep(AGAIN).await;
+                moved.notify_one();
+            }
+            tokio::time::sleep(GAP).await;
+        }
+    }
+
+    async fn publish(&self, user: &str, view: Value, took: &str) -> bool {
         let blocks = view["blocks"].as_array().map_or(0, Vec::len);
         let start = std::time::Instant::now();
         match self.api.publish_home(user, view).await {
-            Ok(()) => rlog("info", &format!("home: drawn for {user} ({blocks} blocks, {took}sent {} ms)", start.elapsed().as_millis())),
-            Err(e) => rlog("error", &format!("home: Slack refused the page for {user}: {e}")),
+            Ok(()) => {
+                rlog("info", &format!("home: drawn for {user} ({blocks} blocks, {took}sent {} ms)", start.elapsed().as_millis()));
+                true
+            }
+            Err(e) => {
+                rlog("error", &format!("home: Slack refused the page for {user}: {e}"));
+                false
+            }
         }
     }
 
@@ -1390,7 +1527,7 @@ impl Fleet {
         let mut asked = Threads::new();
         // Drawn until every link is known to open: once, then with the first message where the newest is
         // gone, then without the threads that have neither
-        let mut v = loop {
+        loop {
             let scene = Scene { forest: &forest, site: &site, now, read_at, silent: &silent, posts: &posts, unsure: Default::default(), bare: Default::default() };
             let v = view(crate::i18n::with(lang, || scene.draw(shown)), shown);
             let (unsure, bare) = (scene.unsure.into_inner(), scene.bare.into_inner());
@@ -1408,9 +1545,7 @@ impl Fleet {
                 gone.extend(found);
                 forest = Forest::without(&gone, rows.clone(), &asks, now);
             }
-        };
-        name_afresh(&mut v, NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        v
+        }
     }
 
     /// Learn ahead of a press what a page needs from Slack: whether the threads can be linked to, and which
@@ -1537,6 +1672,7 @@ impl Fleet {
                 return;
             }
         }
+        let started = now_ms();
         let others = self.links.connected().into_iter().filter(|m| *m != self.self_id);
         let asked = futures_util::future::join_all(others.map(|m| async move {
             let got = self.read_on_within(&m, WAIT, |req_id| link::LinkFrame::ReadThreads { req_id }).await;
@@ -1556,7 +1692,10 @@ impl Fleet {
         let mut answered = Vec::new();
         for (m, v) in got {
             if let Some(rows) = v.and_then(|v| serde_json::from_value::<Vec<Row>>(v["rows"].clone()).ok()) {
-                answers.insert(m.clone(), Answer { at: now, rows });
+                // What it said by itself in the meantime is newer than its answer
+                if answers.get(&m).is_none_or(|a| a.at < started) {
+                    answers.insert(m.clone(), Answer { at: now, rows });
+                }
                 answered.push(m);
             }
         }
@@ -1577,9 +1716,24 @@ impl Fleet {
     pub async fn drive_home(self: Arc<Self>) {
         // The machines connect again in the first seconds after a start
         let mut wait = std::time::Duration::from_secs(5);
+        let connected = || {
+            let mut m = self.links.connected();
+            m.sort();
+            m
+        };
+        let mut there = connected();
         loop {
-            tokio::time::sleep(wait).await;
+            // A machine that came or went is on the page too. One that restarts is back in a moment
+            let until = tokio::time::Instant::now() + wait;
+            while tokio::time::Instant::now() < until {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let now = connected();
+                if now != std::mem::replace(&mut there, now.clone()) {
+                    break;
+                }
+            }
             self.get_ready().await;
+            self.home.lock().unwrap_or_else(|e| e.into_inner()).moved.notify_one();
             wait = ROUND;
         }
     }

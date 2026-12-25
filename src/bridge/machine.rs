@@ -523,6 +523,7 @@ impl FromRelay {
             | F::KeychainSplit { .. }
             | F::MachineVersion { .. }
             | F::ChecksCapable { .. }
+            | F::ThreadsNow { .. }
             | F::StartUpdate { .. }
             | F::UpdateFailed { .. }
             | F::RenameMachine { .. }

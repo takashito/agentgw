@@ -1750,6 +1750,7 @@ impl Bridge {
             tokio::spawn(fleet.clone().drive_boards());
             tokio::spawn(fleet.clone().drive_topics());
             tokio::spawn(fleet.clone().drive_home());
+            tokio::spawn(fleet.clone().keep_home_current());
             // Stops owed to the gateway's own threads from before a restart (a machine's go out when
             // it reports in)
             tokio::spawn({
@@ -1998,6 +1999,10 @@ impl Bridge {
             report_folders(&b.deps.dir, up, &Host::name().await, Some(&link_address));
             // It runs scheduled tasks' check programs (after its version, which clears what it said before)
             let _ = up.send(crate::bridge::gateway::link::LinkFrame::ChecksCapable {});
+        }
+        // The bot's Home follows what happens here
+        if let Some(up) = &b.ask_gateway {
+            tokio::spawn(tell_threads(b.deps.dir.clone(), agent.clone(), activity.clone(), up.clone()));
         }
         // The issue a thread carries, looked at when a person writes `done`: a machine asks its gateway
         b.issues = match (up_is_linked, gateway_ask.clone()) {
@@ -2578,6 +2583,40 @@ fn live_here(dir: &crate::state_dir::StateDir, agent: Option<&crate::agent::Agen
         agent.map(|a| a.windows().into_iter().map(|w| w.name).collect()).unwrap_or_default();
     let alive = |sid: &str| names.contains(&crate::agent::SessionId::from(sid.to_string()).window_name());
     crate::bridge::gateway::accounts::live_counts(&threads, &alive)
+}
+
+/// Tell the gateway how the threads here stand each time that changes, so that the bot's Home shows it.
+async fn tell_threads(
+    dir: crate::state_dir::StateDir,
+    agent: crate::agent::AgentRef,
+    activity: crate::bridge::activity::ActivityRef,
+    up: mpsc::UnboundedSender<crate::bridge::gateway::link::LinkFrame>,
+) {
+    /// How soon a change is noticed.
+    const LOOK: std::time::Duration = std::time::Duration::from_millis(500);
+    /// Read anyway after this many looks: an agent's window that went away changes nothing on record.
+    const READ_ANYWAY: u32 = 60;
+    let file = dir.join("threads.json");
+    let (mut seen, mut told, mut looks) = (None, None, 0);
+    loop {
+        tokio::time::sleep(LOOK).await;
+        let standings = activity.lock().map(|b| b.standings()).unwrap_or_default();
+        let now = (std::fs::metadata(&file).ok().and_then(|m| m.modified().ok()), standings);
+        looks += 1;
+        if seen == Some(now) && looks < READ_ANYWAY {
+            continue;
+        }
+        (seen, looks) = (Some(now), 0);
+        let (d, a, book) = (dir.clone(), agent.clone(), activity.clone());
+        let Ok(threads) = tokio::task::spawn_blocking(move || threads_here(&d, Some(&a), &book, crate::clock::now_ms())).await else { continue };
+        if told.as_ref() == Some(&threads) {
+            continue;
+        }
+        if up.send(crate::bridge::gateway::link::LinkFrame::ThreadsNow { threads: threads.clone() }).is_err() {
+            return;
+        }
+        told = Some(threads);
+    }
 }
 
 /// How every thread this machine runs stands, for the bot's Home (`gateway::home::Row`).

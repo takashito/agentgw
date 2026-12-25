@@ -506,7 +506,7 @@ fn a_filter_leaves_the_threads_with_it_in_the_name() {
     let clear = draw(&f, &Shown::default().press("find", "ops")).into_iter().find_map(|b| b.get("accessory").cloned()).unwrap();
     assert_eq!(Shown::default().press("find", "ops").press(pressed(clear["action_id"].as_str().unwrap()).unwrap(), &chosen(&clear)), Shown::default());
     let asks = |s: &Shown| text(&draw(&f, s)).contains("絞り込む");
-    assert!(asks(&Shown::default()) && asks(&Shown::default().press("group", "c")) && !asks(&whole_month()), "the calendar has no filter");
+    assert!(asks(&Shown::default()) && asks(&Shown::default().press("group", "c")) && asks(&whole_month()), "on every screen");
     assert!(draw(&f, &Shown::default().press("find", "ops")).iter().all(|b| b["type"] != "input"), "nothing to type in stays on the page");
 }
 
@@ -747,7 +747,7 @@ fn the_buttons_at_the_top_stay_in_place() {
     let ids = |b: &Value| b["elements"].as_array().unwrap().iter().map(|e| e["action_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!((&a[0]["type"], &b[0]["type"]), (&json!("actions"), &json!("actions")));
     assert_eq!(ids(&a[0]), ["home:list", "home:done", "home:refresh", "home:order", "home:ask"]);
-    assert_eq!(ids(&b[0]), ["home:list", "home:done", "home:refresh", "home:pick"]);
+    assert_eq!(ids(&b[0]), ["home:list", "home:done", "home:refresh", "home:pick", "home:order", "home:ask"]);
     let refresh = a[0]["elements"][2]["text"]["text"].as_str().unwrap();
     assert!(refresh.starts_with("🔄 ") && refresh.ends_with(" 時点"), "when it was read is on the button: {refresh}");
     assert_eq!((refresh, &a[1]["type"]), (b[0]["elements"][2]["text"]["text"].as_str().unwrap(), &json!("header")));
@@ -1009,7 +1009,7 @@ fn a_press_survives_the_librarys_types() {
     );
     let through = |s: &Shown, action: Value| -> Shown {
         let mut v = view(crate::i18n::with(Lang::Ja, || Scene { forest: &f, site: "https://w.slack.com", now: NOW, read_at: NOW, silent: &[], posts: none(), unsure: Default::default(), bare: Default::default() }.draw(s)), s);
-        name_afresh(&mut v, 1);
+        name_blocks(&mut v, &new_name());
         // Slack sends the page back with a name for every block
         for (i, b) in v["blocks"].as_array_mut().unwrap().iter_mut().enumerate() {
             b["block_id"] = if b["block_id"].is_string() { b["block_id"].clone() } else { format!("x{i}").into() };
@@ -1203,4 +1203,75 @@ async fn the_home_is_in_the_language_the_owner_last_wrote_in() {
     later().await;
     note("C2", "2.1", "Please look into this one for me");
     assert!(!drawn().await, "and the other way round");
+}
+
+/// A page left open follows the threads with nobody pressing anything, and stays the page it was.
+#[tokio::test]
+async fn an_open_page_follows_the_threads() {
+    let (f, api) = fleet("follows");
+    tokio::spawn(f.clone().keep_home_current());
+    let count = |n: usize| {
+        let api = api.clone();
+        async move {
+            for _ in 0..200 {
+                if homes(&api).len() >= n {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            homes(&api)
+        }
+    };
+    let says = |rows: Vec<Row>| f.threads_changed("mac", &json!({"rows": rows}));
+    let names = |page: &str| -> Vec<String> {
+        page.split("\"block_id\":\"").skip(1).map(|s| s.split('"').next().unwrap().to_string()).collect()
+    };
+    let shown = Shown { by_channel: true, find: Some("thread".into()), ..Default::default() };
+    f.draw_home("U_OWNER", shown, true, f.next_turn("U_OWNER")).await;
+    says(vec![row("2.1", State::Idle, NOW)]);
+    let got = count(2).await;
+    assert!(got[1].contains("thread 2.1") && !got[0].contains("thread 2.1"), "{}", got[1]);
+    // The same names, or an open menu would close
+    assert!(!names(&got[0]).is_empty() && names(&got[1]).starts_with(&names(&got[0])[..2]), "{got:?}");
+    // What was chosen is kept
+    assert!(got[1].contains("by_channel") && got[1].contains("絞り込み中") | got[1].contains("Filtered by"), "{}", got[1]);
+    // `done` moves the thread
+    says(vec![row("2.1", State::Done, now_ms())]);
+    assert!(count(3).await.len() == 3);
+    // The same again, or what the page does not show, draws nothing
+    says(vec![row("2.1", State::Done, now_ms() - 1)]);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(homes(&api).len(), 3);
+    // A press on its way is not drawn over
+    f.next_turn("U_OWNER");
+    says(vec![row("2.1", State::Idle, NOW), row("3.1", State::Idle, NOW)]);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(homes(&api).len(), 3);
+    // After a restart the page goes on as it was
+    let (mut g, api) = crate::bridge::gateway::tests::a_fleet_with(f.dir.clone(), api.clone());
+    Arc::get_mut(&mut g).unwrap().threads_here = f.threads_here.clone();
+    tokio::spawn(g.clone().keep_home_current());
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let _ = api;
+    g.read_threads(true).await;
+    g.threads_changed("mac", &json!({"rows": [row("2.1", State::Idle, NOW), row("4.1", State::Idle, NOW)]}));
+    let got = count(4).await;
+    assert!(got[3].contains("thread 4.1") && got[3].contains("by_channel"), "{}", got[3]);
+    assert_eq!(names(&got[3])[0], names(&got[0])[0]);
+}
+
+/// The calendar's list goes newest first or by channel, and its numbers are those of the filtered threads.
+#[test]
+fn the_calendar_is_ordered_and_filtered_too() {
+    let titled = |ts: &str, title: &str, channel: &str| Row { title: title.into(), channel: channel.into(), ..row(ts, State::Done, NOW) };
+    let f = forest(vec![titled("1.1", "hotel one", "C1"), titled("2.1", "train", "C2"), titled("3.1", "Hotel two", "C2")], &[]);
+    let text = |s: &Shown| Value::Array(draw(&f, s)).to_string();
+    let all = text(&whole_month());
+    assert!(all.contains("完了 3件") && all.contains(r#""channel_id":"C2""#) && !all.contains("*<#C2>*"), "{all}");
+    let grouped = text(&Shown { by_channel: true, ..whole_month() });
+    assert!(grouped.contains("*<#C2>*"), "{grouped}");
+    let found = text(&Shown { find: Some("hotel".into()), ..whole_month() });
+    assert!(found.contains("完了 2件") && !found.contains("train"), "{found}");
+    let day = day_of(NOW).day();
+    assert!(found.contains(&format!("{day}日 2")) || found.contains("日 2 "), "{found}");
 }
