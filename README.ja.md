@@ -162,13 +162,21 @@ flowchart LR
 
 ワークスペースを選び、**Next** → **Create** と押します。設定は全部入っています。アプリのページは開いたままにしておいてください。トークンがそのページのどこにあるかは、インストーラが案内します。
 
-**2️⃣ ゲートウェイに入れる** — 常に動いているマシン(自宅サーバー、NAS、小さな VM など)の端末か、ssh でつないだ先で実行します。
+**2️⃣ インストールする** — 最初はゲートウェイ(常に動いている Mac か Linux のマシン。自宅サーバー、NAS、小さな VM など)に入れます。1行を貼るだけです。
 
-```bash
-AGENTGW_LANG=ja bash -c "$(curl -fsSL https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.sh)"
+🍎 **macOS** / 🐧 **Linux** — そのマシンの端末か、ssh でつないだ先で:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.sh | AGENTGW_LANG=ja sh
 ```
 
-あとは、画面の案内のとおりに1つずつ進めます(途中で、そのマシンのパスワードを `sudo` のために尋ねられることがあります)。このマシンの役割を尋ねられたら、Enter(ゲートウェイ)を押します。続けて、アプリのページにあるトークンを尋ねられます。
+🪟 **Windows** — 追加のマシンとしてだけ使えます。ゲートウェイが動いてから入れます([先に要る物](#windows-マシン))。**管理者として実行**で開いた PowerShell で(画面の文は英語です):
+
+```powershell
+irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 | iex
+```
+
+ゲートウェイでは、画面の案内のとおりに1つずつ進めます(途中で、そのマシンのパスワードを `sudo` のために尋ねられることがあります)。tmux が無ければ入り、Claude Code が無ければ、入れるかを尋ねられます。このマシンの役割を尋ねられたら、Enter(ゲートウェイ)を押します。続けて、アプリのページにあるトークンを尋ねられます。
 
 | | アプリのページのどこにあるか | 始まり |
 |---|---|---|
@@ -188,8 +196,16 @@ AGENTGW_LANG=ja bash -c "$(curl -fsSL https://raw.githubusercontent.com/takashit
 - **ゲートウェイ:** すべての通信が通るので、眠るとすべてのマシンが応答しなくなります。持ち歩くノート PC は、マシンの1つにするのがおすすめです。スリープ中は切れ、起きるとつながり直します。
 - **途中でインストーラを閉じた時:** セットアップコードが出る前なら、インストールのコマンドをもう一度実行すると、続きから進めます。出た後なら、agentgw はもう動いています。`~/.local/bin/agentgw next-steps` で、リンクとセットアップコードをもう一度出せます。
 - **`agentgw: command not found` と出る時:** 本体は `~/.local/bin/agentgw` です。このとおりに打つか、マシンにログインし直してください(多くの環境では、その後は短い名前で使えます)。
+- **`curl: command not found` と出る時:** 先に curl を入れます(Debian・Ubuntu では `sudo apt install curl`)。
 - **`sudo`:** そのマシンのパスワードを尋ねられることがあります。tmux を入れる時と、Linux でログアウト後も agentgw を動かし続けるためです。
-- **`curl … | bash` ではなく `bash -c "$(curl …)"`:** パイプで渡すと端末が切り離され、インストーラがトークンを尋ねられません。
+- **中身を見てから実行する時:** ダウンロードして、読んでから、そのファイルを実行します。
+
+  ```sh
+  curl -fsSLO https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.sh
+  less install.sh
+  AGENTGW_LANG=ja sh install.sh
+  ```
+
 - **API キー:** マシンの Claude Code に API キーが設定されていれば、エージェントはそれを使います。agentgw 自体はモデルの認証情報を扱いません。
 - **ソースからビルドする:**
 
@@ -275,19 +291,25 @@ Windows はマシンとして使えます(ゲートウェイにはできませ�
 
 ```mermaid
 flowchart LR
-    A["🏠 ゲートウェイ<br/>add-machine --print win-box"] -->|"🔑 接続文字列<br/>(人に見せない)"| B["🪟 PC: 管理者の PowerShell<br/>install.ps1"] --> C["💬 Slack<br/>route win-box:C:\path"]
+    A["🪟 PC: 管理者の PowerShell<br/>1行のインストーラ"] --> B["🏠 ゲートウェイ<br/>add-machine --print win-box"] -->|"🔑 接続文字列<br/>(人に見せない)"| C["🪟 PC<br/>貼る"] --> D["💬 Slack<br/>route win-box:C:\path"]
 ```
 
+先に要る物: 動いているゲートウェイ、ゲートウェイと PC の両方に入れた [Tailscale](https://tailscale.com/download)(またはゲートウェイの公開のアドレス)、PC に入れてサインインした [Claude Code の CLI](https://claude.com/claude-code)。
+
+PC で PowerShell を**管理者として実行**で開き、次の1行を貼ります。インストーラが名前を尋ね、ゲートウェイで実行するコマンドを出します。そのコマンドで出た接続文字列を貼ります。
+
 ```powershell
-irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 -OutFile install.ps1
-powershell -ExecutionPolicy Bypass -File install.ps1
+irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 | iex
 ```
+
+続けて、PC の起動時に agentgw を動かすために、Windows のアカウントのパスワードを尋ねられます。**Done** と出たら、ゲートウェイの `~/.local/bin/agentgw status` に PC が並びます。使う時は、ボットのいる Slack のチャンネルで `@agentgw route win-box:C:\path\to\project` と書きます。
 
 <details>
 <summary>詳しく: 動作要件、サービス、シェル</summary>
 
 - **動作要件:** Windows 11(ARM64 / x86_64)。スタンドアロン版の Claude Code CLI(サインイン済み)。[psmux](https://github.com/marlocarlo/psmux)(無ければ `winget` で入ります)。Tailscale 経由か `AGENTGW_LINK_PUBLIC_URL` でゲートウェイに届くこと。受信ポートは開けません。
 - **インストーラ:** Windows PowerShell 5.1 と PowerShell 7 のどちらでも動きます。psmux と Claude Code を確かめ、CPU に合うバイナリを落としてチェックサムを照合し、マシン名と接続文字列を尋ねて、サービスを登録します。
+- **中身を見てから実行する時:** `irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 -OutFile install.ps1` でダウンロードし、`install.ps1` を読んでから、`powershell -ExecutionPolicy Bypass -File install.ps1` で実行します。
 - **サービス:** タスクスケジューラのタスク `com.agentgw.bridge` として、誰もサインインしていなくても起動時から動きます。登録には管理者権限とアカウントのパスワードが要ります。パスワードはタスクスケジューラに渡すだけで、agentgw は保存しません。`restart`・`shutdown`・`start`・`status`・`uninstall`・`update` は macOS・Linux と同じです。以後の更新は `update` で届きます。
 - **シェル:** Claude Code の Bash ツールは、Git Bash があればそれを使います。PowerShell ツールは PowerShell 7 があれば 7、無ければ Windows PowerShell 5.1 です。Microsoft Store 版の PowerShell 7 は、対話のサインインが無いと起動できないので使いません。見つかったシェルは `agentgw status` に出ます。
 

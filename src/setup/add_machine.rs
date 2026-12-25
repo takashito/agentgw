@@ -400,6 +400,7 @@ pub fn route_for_unreachable_machine(
 fn print_connection(child: &str) -> Result<String, String> {
     let dir = StateDir::resolve();
     let inlet = ensure_inlet(&dir)?;
+    not_the_gateway(child, &inlet.name)?;
     let env = RelayCli::env_of(&dir);
     let listen = env.get("AGENTGW_LINK_LISTEN").map(String::as_str);
     let (tailnet, _) = tailnet_identity(ssh::tailscale_json().as_deref());
@@ -411,8 +412,8 @@ fn print_connection(child: &str) -> Result<String, String> {
     )
     .ok_or_else(|| {
         crate::t!(
-            "No route to offer: this gateway is not on a tailnet and has no AGENTGW_LINK_PUBLIC_URL.",
-            "渡せる経路がありません: このゲートウェイは tailnet に居らず、AGENTGW_LINK_PUBLIC_URL もありません。"
+            "The new machine has no way to reach this gateway yet. Install Tailscale on both (https://tailscale.com/download) and sign in to the same account, then run this again. If this gateway has a public address, set AGENTGW_LINK_PUBLIC_URL in .env instead.",
+            "新しいマシンから、このゲートウェイにつなぐ方法がまだありません。両方に Tailscale(https://tailscale.com/download)を入れ、同じアカウントでサインインしてから、もう一度実行してください。このゲートウェイに公開のアドレスがある時は、代わりに .env の AGENTGW_LINK_PUBLIC_URL に書いてください。"
         )
     })?;
     let link = crate::bridge::state::Link { kind: kind.to_string(), link_url: url.clone(), ..Default::default() };
@@ -426,9 +427,9 @@ fn print_connection(child: &str) -> Result<String, String> {
     });
     Ok(crate::t!(
         "Connection string for `{child}` (it will dial {url}):\n\n{conn}\n\n\
-         Paste it when install.ps1 asks, on that machine. It is a secret: it lets a machine join this gateway.",
+         Paste it when the installer asks, on that machine. It is a secret: it lets a machine join this gateway.",
         "`{child}` 用の接続文字列({url} につなぎます):\n\n{conn}\n\n\
-         そのマシンで install.ps1 に訊かれたら貼ってください。秘密です(これでこのゲートウェイに参加できます)。"
+         そのマシンで、インストーラに訊かれたら貼ってください。秘密です(これでこのゲートウェイに参加できます)。"
     ))
 }
 
@@ -544,6 +545,7 @@ async fn add_child(
 
     // 4. Prepare the gateway's listener and key
     let inlet = ensure_inlet(&dir)?;
+    not_the_gateway(&child, &inlet.name)?;
 
     // 5. Work out **the order to try**, by measuring from the machine — which is the side that dials.
     //    Measuring says who answers; only a real link says it works, so what is measured is an order,
@@ -722,16 +724,20 @@ fn ensure_inlet(dir: &StateDir) -> Result<Listener, String> {
     );
     let (token, minted) =
         RelayCli::key_for_invite(env.get("AGENTGW_LINK_TOKEN").map(String::as_str));
-    let name = env
-        .get("AGENTGW_BRIDGE_ID")
-        .cloned()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            crate::t!(
-                "This machine has no name yet (AGENTGW_BRIDGE_ID in .env). Run `agentgw install` first.",
-                "このマシンにはまだ名前がありません(.env の AGENTGW_BRIDGE_ID)。先に `agentgw install` を実行してください。"
-            )
-        })?;
+    let (name, named) = gateway_name(&env, &this_host()).ok_or_else(|| {
+        crate::t!(
+            "This machine is not set up as a gateway yet. Run `agentgw install` first.",
+            "このマシンは、まだゲートウェイとして設定されていません。先に `agentgw install` を実行してください。"
+        )
+    })?;
+    if named {
+        RelayCli::write_env(dir, &[("AGENTGW_BRIDGE_ID", name.clone())])
+            .map_err(|e| crate::t!("Couldn't write .env: {e}", ".env が書けません: {e}"))?;
+        ok(&crate::t!("this gateway will be called `{name}`", "このゲートウェイの名前は `{name}`"));
+        if !minted {
+            crate::service::Service::run_quiet("restart", &[]);
+        }
+    }
     if minted {
         RelayCli::write_env(dir, &[("AGENTGW_LINK_TOKEN", token.clone())])
             .map_err(|e| crate::t!("Couldn't write .env: {e}", ".env が書けません: {e}"))?;
@@ -746,6 +752,37 @@ fn ensure_inlet(dir: &StateDir) -> Result<Listener, String> {
         token,
         name,
     })
+}
+
+/// What this machine calls itself.
+fn this_host() -> String {
+    std::process::Command::new("hostname")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// The gateway's name, and whether it still has to be written down. **`install` doesn't ask a gateway
+/// for one** (alone it needs none), so the first machine added gives it the hostname, which is what
+/// it has been showing all along. `None` when this isn't a gateway that has been set up.
+fn gateway_name(env: &std::collections::HashMap<String, String>, host: &str) -> Option<(String, bool)> {
+    let has = |k: &str| env.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if let Some(name) = has("AGENTGW_BRIDGE_ID") {
+        return Some((name, false));
+    }
+    has("SLACK_BOT_TOKEN")?;
+    (!host.is_empty()).then(|| (host.to_string(), true))
+}
+
+/// Two machines with one name would take each other's messages.
+fn not_the_gateway(child: &str, gateway: &str) -> Result<(), String> {
+    match child == gateway {
+        true => Err(crate::t!(
+            "`{child}` is this gateway's own name. Choose another name for the new machine.",
+            "`{child}` は、このゲートウェイの名前です。新しいマシンには別の名前を付けてください。"
+        )),
+        false => Ok(()),
+    }
 }
 
 /// Write down how a machine connects — **the one place it is written**. `true` = it changed, so the
@@ -1192,6 +1229,15 @@ mod tests {
         );
         assert_eq!(tailnet_identity(None), (String::new(), String::new()));
         assert_eq!(tailnet_identity(Some("not json")), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn a_new_gateway_takes_its_hostname_as_its_name() {
+        let env = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(gateway_name(&env(&[("SLACK_BOT_TOKEN", "x")]), "home"), Some(("home".into(), true)));
+        assert_eq!(gateway_name(&env(&[("AGENTGW_BRIDGE_ID", "hub")]), "home"), Some(("hub".into(), false)));
+        assert_eq!(gateway_name(&env(&[]), "home"), None, "never set up");
+        assert!(not_the_gateway("home", "home").is_err() && not_the_gateway("win-box", "home").is_ok());
     }
 
     #[test]

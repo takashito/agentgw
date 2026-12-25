@@ -31,6 +31,26 @@ fn add_machine_answers_with_its_own_usage() {
     assert!(text.contains("usage: agentgw add-machine"), "{text}");
 }
 
+/// `install.sh` has to run in whatever `sh` is (dash on Debian and Ubuntu, bash 3.2 on macOS), as a
+/// file and piped in. A bad argument goes through its start and stops before it touches anything.
+#[cfg(unix)]
+#[test]
+fn the_installer_runs_in_plain_sh() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install.sh");
+    for run in ["sh \"$S\" --bogus", "cat \"$S\" | sh -s -- --bogus", "sh -c \"$(cat \"$S\")\" sh --bogus", "bash \"$S\" --bogus"] {
+        let out = Command::new("sh")
+            .args(["-c", run])
+            .env("S", script)
+            .env("AGENTGW_LANG", "en")
+            .env("AGENTGW_STATE_DIR", std::env::temp_dir().join("agentgw-no-such-state"))
+            .output()
+            .expect("sh");
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{run}: {text}");
+        assert!(text.contains("usage: install.sh"), "{run}: {text}");
+    }
+}
+
 #[test]
 fn link_answers_with_its_own_usage() {
     let (_, text) = agentgw(&["link", "not-a-connection-string"]);

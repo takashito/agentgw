@@ -25,10 +25,12 @@ in [README.md](README.md#release-notes).
 - A thread that Claude in another channel asked for no longer adds to the Owner's To-do list. Only the thread that asked does, so the same request is not listed twice.
 - Up to 60 posts an hour can go into the Owner's To-do list. Before, it was 20.
 - The installer now says where to find each Slack token, checks each one with Slack as you paste it, and asks again when one is wrong. It offers to install Claude Code when it is missing, and ends by taking you to the bot in Slack.
+- Installing takes one line on every system: `curl … | sh` on macOS and Linux, `irm … | iex` in an administrator PowerShell on Windows. The installer for macOS and Linux runs in plain `sh`, and the earlier `bash -c "$(curl …)"` line still works.
 - When you become the bot's owner, its message in Slack now says what to try first.
 - The To-do list now uses Slack's official API instead of your Slack web sign-in. If you set it up with the sign-in, it goes on working until you run `agentgw todos` and paste a user token.
 
 ### Fixed
+- `agentgw add-machine` now works on a newly installed gateway. It stopped with "This machine has no name yet".
 - The installer's questions now appear before you answer them. Before, they showed up only afterwards.
 - On Linux, the installer now sets agentgw up to keep running after you log out, asking for your password when that needs `sudo`.
 - When the first sign-in to Claude fails, the bot now tells you to send the setup code again. Before, it told you to send `login`, which does not work until the bot has an owner.

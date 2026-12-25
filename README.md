@@ -162,13 +162,21 @@ flowchart LR
 
 Choose your workspace, then **Next** → **Create**. Every setting is already filled in. Keep the app's page open: the installer tells you where on it the tokens are.
 
-**2️⃣ Install on the gateway** — a machine that stays on (a home server, a NAS, a small VM). In its terminal, or over ssh:
+**2️⃣ Install** — first on the gateway: a Mac or Linux machine that stays on (a home server, a NAS, a small VM). Paste one line:
 
-```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.sh)"
+🍎 **macOS** / 🐧 **Linux** — in the machine's terminal, or over ssh:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.sh | sh
 ```
 
-It walks you through everything, one step at a time (it may ask for your password on that machine once, for `sudo`). When it asks what role this machine plays, press Enter (gateway). Then it asks for the tokens from the app's page:
+🪟 **Windows** — only as an extra machine, once the gateway runs ([what you need first](#windows-machines)). In PowerShell opened with **Run as administrator**:
+
+```powershell
+irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 | iex
+```
+
+On the gateway, the installer walks you through everything, one step at a time (it may ask for your password on that machine once, for `sudo`). It installs tmux if it is missing, and offers to install Claude Code. When it asks what role this machine plays, press Enter (gateway). Then it asks for the tokens from the app's page:
 
 | | Where on the app's page | Starts with |
 |---|---|---|
@@ -188,8 +196,16 @@ Each token is checked with Slack as you paste it. If one is wrong, the installer
 - **The gateway:** everything goes through it, so when it sleeps every machine goes quiet. A laptop you carry works better as a machine: it drops off when it sleeps and comes back when it wakes.
 - **Closed the installer too early?** Before the setup code appeared: run the install command again, and it goes on where you stopped. After that, agentgw is already running, and `~/.local/bin/agentgw next-steps` shows the link and the setup code again.
 - **`agentgw: command not found`:** the program is `~/.local/bin/agentgw`. Type the full path, or log in again (most systems then find it by its short name).
+- **`curl: command not found`:** install it first (`sudo apt install curl` on Debian and Ubuntu).
 - **`sudo`:** the installer may ask for your password on that machine: to install tmux, and on Linux to keep agentgw running after you log out.
-- **`bash -c "$(curl …)"`, not `curl … | bash`:** piping takes the terminal away, and the installer can't ask for your tokens.
+- **Read the script before running it:** download it, look at it, then run the file:
+
+  ```sh
+  curl -fsSLO https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.sh
+  less install.sh
+  sh install.sh
+  ```
+
 - **API key:** if Claude Code on a machine uses one, agents use it. agentgw itself never sees model credentials.
 - **Build from source:**
 
@@ -275,19 +291,25 @@ Windows can be a machine (not the gateway). It is installed on the PC itself, no
 
 ```mermaid
 flowchart LR
-    A["🏠 Gateway<br/>add-machine --print win-box"] -->|"🔑 connection string<br/>(keep it secret)"| B["🪟 PC: admin PowerShell<br/>install.ps1"] --> C["💬 Slack<br/>route win-box:C:\path"]
+    A["🪟 PC: admin PowerShell<br/>the one-line installer"] --> B["🏠 Gateway<br/>add-machine --print win-box"] -->|"🔑 connection string<br/>(keep it secret)"| C["🪟 PC<br/>paste it"] --> D["💬 Slack<br/>route win-box:C:\path"]
 ```
 
+You need first: a running gateway, [Tailscale](https://tailscale.com/download) on the gateway and the PC (or a public address for the gateway), and the [Claude Code CLI](https://claude.com/claude-code) on the PC, signed in.
+
+Then, on the PC, open PowerShell with **Run as administrator** and paste this line. The installer asks for a name, shows the command to run on the gateway, and asks for the connection string that command prints:
+
 ```powershell
-irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 -OutFile install.ps1
-powershell -ExecutionPolicy Bypass -File install.ps1
+irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 | iex
 ```
+
+Windows then asks for your account password, to start agentgw with the PC. At **Done**, `~/.local/bin/agentgw status` on the gateway lists the PC. To use it, write `@agentgw route win-box:C:\path\to\project` in a Slack channel the bot is in.
 
 <details>
 <summary>Details: requirements, service, shells</summary>
 
 - **Requirements:** Windows 11 (ARM64 or x86_64); the standalone Claude Code CLI, signed in; [psmux](https://github.com/marlocarlo/psmux) (installed with `winget` if missing); the gateway reachable over Tailscale or at `AGENTGW_LINK_PUBLIC_URL`. No inbound ports are opened.
 - **Installer:** works in Windows PowerShell 5.1 and PowerShell 7. It checks psmux and Claude Code, downloads the binary for the CPU, verifies its checksum, asks for the machine name and the connection string, and registers the service.
+- **Read the script before running it:** `irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 -OutFile install.ps1`, look at `install.ps1`, then `powershell -ExecutionPolicy Bypass -File install.ps1`.
 - **Service:** a scheduled task, `com.agentgw.bridge`, that starts at boot whether or not anyone is signed in. Registering it needs administrator rights and the account password, which goes to Task Scheduler and is not stored by agentgw. `restart`, `shutdown`, `start`, `status`, `uninstall` and `update` work as on macOS and Linux; later updates come through `update`.
 - **Shells:** Claude Code's Bash tool uses Git Bash when installed; its PowerShell tool uses PowerShell 7 when available, otherwise Windows PowerShell 5.1. The Microsoft Store edition of PowerShell 7 can't start without an interactive sign-in and is not used. `agentgw status` shows the shells found.
 

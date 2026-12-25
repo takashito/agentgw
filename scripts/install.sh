@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Install agentgw: fetch the binary → put it in ~/.local/bin → check tmux and claude
 #                  → write the service definition → start it.
 #
@@ -14,9 +14,12 @@
 # **This is for the first install.** Later versions arrive with `update` (in Slack, or
 # `agentgw update` on the gateway), which replaces the binary on every machine in turn.
 #
-# A new machine installs with this one line (**not `curl … | bash`** — stdin would no
-# longer be the terminal, and `agentgw install` could not ask for the tokens):
-#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.sh)"
+# A new machine installs with this one line:
+#   curl -fsSL https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.sh | sh
+# `sh -c "$(curl …)"`, `bash -c "$(curl …)"` and a downloaded file work too.
+#
+# **Plain POSIX sh**: `sh` is dash on Debian and Ubuntu and bash 3.2 on macOS. No arrays, no `[[`,
+# no `local`, no `pipefail`.
 #
 # Asking for tokens, writing .env and generating the plist/unit happen in `agentgw install`
 # (which has unit tests).
@@ -28,8 +31,23 @@
 #   AGENTGW_TAG            release tag to fetch (default: the latest release)
 #   AGENTGW_LANG           ja for Japanese messages (default: English)
 #   PREFIX                 where the binary goes (default: ~/.local/bin)
-set -euo pipefail
+set -eu
 
+# **The braces make sh read the whole file before it runs any of it.** Piped in, the script itself is
+# on stdin: half a download must not run, and stdin is given back to the terminal below.
+{
+# dash doesn't run the EXIT trap when a signal ends it; bash does
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Piped in (`curl … | sh`): the questions are answered at the terminal, so read from there. Only when
+# someone is watching, and tried in a subshell first: a failed `exec` redirection ends a POSIX shell
+case "${0##*/}" in
+  sh|-sh|bash|-bash|dash|ash|ksh|zsh|-zsh)
+    if [ ! -t 0 ] && [ -t 1 ] && (exec </dev/tty) 2>/dev/null; then exec </dev/tty; fi ;;
+esac
+
+raw="https://raw.githubusercontent.com/${AGENTGW_REPO:-takashito/agentgw}/main/scripts/install.sh"
 state_dir="${AGENTGW_STATE_DIR:-$HOME/.local/state/agentgw}"
 
 # Same rule as the binary: AGENTGW_LANG from the environment, then from the state .env.
@@ -49,8 +67,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --from)   from="$2"; shift 2 ;;
     --from=*) from="${1#--from=}"; shift ;;
-    *)        say "usage: scripts/install.sh [--from <binary>]" \
-                  "使い方: scripts/install.sh [--from <バイナリ>]" >&2; exit 2 ;;
+    *)        say "usage: install.sh [--from <binary>]" \
+                  "使い方: install.sh [--from <バイナリ>]" >&2; exit 2 ;;
   esac
 done
 
@@ -101,7 +119,7 @@ if [ -e "$state_dir/bridge.sock" ]; then
 2つの接続に振り分けるので、どちらのボットも返事をしたりしなかったりします。
 
 別のディレクトリを指定してやり直してください:
-  AGENTGW_STATE_DIR=\$HOME/.local/state/agentgw-dev ./scripts/install.sh
+  curl -fsSL $raw | AGENTGW_LANG=ja AGENTGW_STATE_DIR=\$HOME/.local/state/agentgw-dev sh
 EOS
   else
     cat >&2 <<EOS
@@ -113,7 +131,7 @@ Installing here would open a second connection to the same Slack app. Slack spli
 messages between the two, so both bots would answer only some of the time.
 
 Choose another directory and run again:
-  AGENTGW_STATE_DIR=\$HOME/.local/state/agentgw-dev ./scripts/install.sh
+  curl -fsSL $raw | AGENTGW_STATE_DIR=\$HOME/.local/state/agentgw-dev sh
 EOS
   fi
   exit 1
@@ -179,8 +197,8 @@ if [ -z "$binary" ]; then
     say "Stopped. There is no ready-made agentgw for this kind of machine yet ($(uname -sm)). Build it from source: https://github.com/takashito/agentgw#quick-start (under Details), or use an Apple Silicon Mac or an x86_64 Linux machine." \
         "中止しました。この種類のマシン($(uname -sm))用の、できあいの agentgw はまだありません。ソースから作るか(https://github.com/takashito/agentgw/blob/main/README.ja.md のクイックスタートの「詳細」)、Apple Silicon の Mac か x86_64 の Linux で使ってください。" >&2
   elif [ -z "$triple" ]; then
-    say "Stopped. agentgw doesn't run on this system ($(uname -sm)). It runs on macOS and Linux, and on Windows as an extra machine (see the README)." \
-        "中止しました。この OS では動きません($(uname -sm))。macOS と Linux で動きます。Windows は2台目からのマシンとして使えます(README を見てください)。" >&2
+    say "Stopped. agentgw doesn't run on this system ($(uname -sm)). It runs on macOS and Linux, and on Windows as an extra machine: https://github.com/takashito/agentgw#windows-machines" \
+        "中止しました。この OS では動きません($(uname -sm))。macOS と Linux で動きます。Windows は2台目からのマシンとして使えます: https://github.com/takashito/agentgw/blob/main/README.ja.md#windows-マシン" >&2
   elif ! command -v curl >/dev/null 2>&1; then
     say "Stopped. curl is needed. Install it, then run this again." \
         "中止しました。curl が要ります。入れてから、もう一度実行してください。" >&2
@@ -189,8 +207,8 @@ if [ -z "$binary" ]; then
         "中止しました。agentgw をダウンロードできませんでした。このマシンから https://github.com につながるかを確かめて、もう一度実行してください。" >&2
     say "  Tried: $url" "  試した URL: $url" >&2
   fi
-  say "  To install a binary you have, pass it: scripts/install.sh --from <binary>" \
-      "  手元のバイナリを入れるなら名指ししてください: scripts/install.sh --from <バイナリ>" >&2
+  say "  To install a binary you have, pass it: curl -fsSL $raw | sh -s -- --from <binary>" \
+      "  手元のバイナリを入れるなら名指ししてください: curl -fsSL $raw | AGENTGW_LANG=ja sh -s -- --from <バイナリ>" >&2
   exit 1
 fi
 
@@ -380,3 +398,5 @@ case "${role}" in
     ;;
   *) show_status ;;
 esac
+exit 0
+}

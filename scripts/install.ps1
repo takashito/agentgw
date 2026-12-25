@@ -1,6 +1,9 @@
 # Install agentgw on Windows as a machine: check psmux and Claude Code -> fetch the binary
 # -> connect to the gateway -> register the scheduled task and start it.
 #
+#   irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 | iex
+#
+# Or from a file, which also takes options:
 #   powershell -ExecutionPolicy Bypass -File install.ps1 [-From <agentgw.exe>] [-Name <name>] [-ConnectionFile <file>]
 #
 # Windows joins as a **machine** only; the gateway stays elsewhere. On the gateway, make the
@@ -26,6 +29,11 @@ param(
     # A file holding the connection string, instead of pasting it (deleted once it is used)
     [string]$ConnectionFile
 )
+# **Through `iex` this runs inside the user's own session.** The script block keeps its settings and
+# functions out of it, and stopping is a throw: `exit` would close the window, the reason with it
+$stop = 'agentgw install stopped'
+$stateBefore = $env:AGENTGW_STATE_DIR
+try { & {
 $ErrorActionPreference = 'Stop'
 # Runs in the Windows PowerShell 5.1 every Windows has, as well as in PowerShell 7. Hence: ASCII only
 # (5.1 reads a script without a BOM as the ANSI code page), TLS 1.2 by hand, -UseBasicParsing
@@ -34,7 +42,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 function Say([string]$s) { Write-Host $s }
 function Ok([string]$s) { Write-Host "  ok $s" }
-function Fail([string]$s) { Write-Host "  x $s" -ForegroundColor Red; exit 1 }
+function Fail([string]$s) { Write-Host "  x $s" -ForegroundColor Red; throw $stop }
 
 $repo = if ($env:AGENTGW_REPO) { $env:AGENTGW_REPO } else { 'takashito/agentgw' }
 $stateDir = if ($env:AGENTGW_STATE_DIR) { $env:AGENTGW_STATE_DIR } else { Join-Path $env:LOCALAPPDATA 'agentgw' }
@@ -72,7 +80,7 @@ Ok "psmux: $((& $tmux -V | Select-Object -First 1))"
 # 2. Claude Code, the standalone CLI (not the one inside the desktop app)
 $claude = Join-Path $bin 'claude.exe'
 if (-not (Test-Path $claude)) {
-    Fail "Claude Code is not installed at $claude. Install it with: irm https://claude.ai/install.ps1 | iex - then run ``claude`` once to sign in, and run this again."
+    Fail "Claude Code is not installed at $claude. `n`n    1. Install it:  irm https://claude.ai/install.ps1 | iex`n    2. Sign in:     claude`n    3. Run this installer again"
 }
 Ok "Claude Code: $((& $claude --version 2>&1 | Out-String).Trim())"
 if (-not (Test-Path (Join-Path $HOME '.claude\.credentials.json'))) {
@@ -143,3 +151,10 @@ Start-Sleep 5
 & $exe status
 Say "`nDone. On the gateway, ``~/.local/bin/agentgw status`` lists this machine once it has connected."
 Say "To use it, write this in a Slack channel the bot is in:  @<bot> route ${Name}:C:\path\to\project"
+} } catch {
+    # Fail has already said why
+    if ($_.Exception.Message -ne $stop) { Write-Host "  x $($_.Exception.Message)" -ForegroundColor Red }
+    if ($PSCommandPath) { exit 1 }
+} finally {
+    $env:AGENTGW_STATE_DIR = $stateBefore
+}
