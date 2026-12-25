@@ -748,9 +748,9 @@ fn the_buttons_at_the_top_stay_in_place() {
     assert_eq!((ids(&b[0]), ids(&b[1])), (ids(&a[0]), vec!["home:pick".to_string()]), "the month is right under them");
     assert_eq!(a[1]["type"], "header");
     // A filter takes no row of its own
-    let found = |s: &Shown| draw(&f, &s.clone().press("find", "thread 1.1 と、とても長い名前のスレッド"));
+    let found = |s: &Shown| draw(&f, &s.clone().press("find", "ホテルの予約の確認と変更"));
     assert_eq!((found(&list).len(), found(&whole_month()).len()), (2, b.len()), "nothing found, and that said");
-    assert_eq!(found(&list)[0]["elements"][3]["text"]["text"], "「thread 1.1 と、とて…」0件 ✕");
+    assert_eq!(found(&list)[0]["elements"][3]["text"]["text"], "「ホテルの予約…」0件 ✕");
     assert_eq!(b[2 + weeks(&b).len() + 1]["type"], "header", "the list is right under the calendar");
     // Then the days of the week, one over each column, which cannot be pressed
     assert_eq!(b[2]["elements"].as_array().unwrap().len(), weeks(&b)[0].len());

@@ -618,8 +618,9 @@ fn menu(says: String, action: &str, lines: (&str, Vec<Value>)) -> Value {
     m
 }
 
-/// How much of the filter its button says, in halves of a Japanese letter.
-const FILTER_WIDE: usize = 20;
+/// How much of the filter its button says, in halves of a Japanese letter: so much that the row stays one
+/// beside a thread, with a number of three digits after it.
+const FILTER_WIDE: usize = 12;
 
 fn cut_to(words: &str, wide: usize) -> String {
     let mut left = wide;
