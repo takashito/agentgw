@@ -553,8 +553,6 @@ pub trait Chat: Send + Sync + 'static {
     async fn has_message(&self, channel: &str, ts: &str) -> Option<bool>;
     /// Show `view` (`{type: home, blocks, …}`) to `user` as the bot's Home.
     async fn publish_home(&self, user: &str, view: serde_json::Value) -> Result<(), String>;
-    /// Open a window over what the person looks at, in answer to their press (`trigger` is good for 3 seconds).
-    async fn open_window(&self, trigger: &str, view: serde_json::Value) -> Result<(), String>;
     async fn channel_display_name(&self, channel: &str) -> Option<String>;
     /// A channel's (name, topic, purpose), for agents choosing where to ask.
     async fn channel_info(&self, channel: &str) -> Result<(String, String, String), String>;
@@ -898,9 +896,6 @@ pub mod fake {
         }
         async fn publish_home(&self, user: &str, view: serde_json::Value) -> Result<(), String> {
             self.record(format!("home {user} {view}"))
-        }
-        async fn open_window(&self, trigger: &str, view: serde_json::Value) -> Result<(), String> {
-            self.record(format!("window {trigger} {view}"))
         }
         async fn get_permalink(&self, c: &str, ts: &str) -> Result<String, String> {
             self.record(format!("permalink {c} {ts}"))?;

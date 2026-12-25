@@ -510,51 +510,99 @@ fn a_filter_leaves_the_threads_with_it_in_the_name() {
     assert!(draw(&f, &Shown::default().press("find", "ops")).iter().all(|b| b["type"] != "input"), "nothing to type in stays on the page");
 }
 
-/// The filter is asked for in a window of its own; the page stays as it is until something is sent from it.
-#[tokio::test]
-async fn the_filter_is_asked_for_in_a_window() {
-    let (f, api) = fleet("window");
-    let was = Shown { by_channel: true, find: Some("old".into()), ..Default::default() };
-    let body = json!({"user": {"id": "U_OWNER"}, "trigger_id": "T.1", "view": {"type": "home", "private_metadata": serde_json::to_string(&was).unwrap()}});
-    assert!(f.take_home_press(&json!({"block_id": "5-1-0", "action_id": format!("home:{ASK}:4")}), &body));
-    let window = loop {
-        if let Some(w) = api.calls().iter().find_map(|c| c.strip_prefix("window T.1 ").map(str::to_string)) {
-            break serde_json::from_str::<Value>(&w).unwrap();
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    };
-    assert!(homes(&api).is_empty(), "the page is not drawn anew under the window");
-    assert_eq!(window["blocks"].as_array().unwrap().len(), 1);
-    assert_eq!(window["blocks"][0]["element"]["initial_value"], "old");
-    for words in ["title", "submit", "close"] {
-        assert!(window[words]["text"].as_str().unwrap().chars().count() <= 24, "Slack's limit");
-    }
-
-    // As Slack sends it back, through the library's types
-    let mut v = window;
-    v["blocks"][0]["block_id"] = "b1".into();
-    v["blocks"][0]["optional"] = false.into();
-    v["blocks"][0]["element"]["dispatch_action_config"] = json!({"trigger_actions_on": ["on_enter_pressed"]});
-    for (k, x) in [("id", json!("V2")), ("team_id", json!("T1")), ("hash", json!("1.a")), ("callback_id", json!("")), ("external_id", json!("")), ("previous_view_id", Value::Null),
-        ("root_view_id", json!("V2")), ("app_id", json!("A1")), ("app_installed_team_id", json!("T1")), ("bot_id", json!("B1")), ("clear_on_close", json!(false)), ("notify_on_close", json!(false)),
-        ("state", json!({"values": {"b1": {"home:find": {"type": "plain_text_input", "value": "thread 1"}}}}))] {
+/// What Slack asks while somebody types `typed` in the field of `page`, through the library's types: it reads
+/// the whole page, and could not answer about one it has no model for.
+fn typing(page: &Value, typed: &str) -> Value {
+    let mut v = page.clone();
+    for (k, x) in [("id", json!("V1")), ("team_id", json!("T1")), ("hash", json!("1.a")), ("callback_id", json!("")), ("external_id", json!("")), ("previous_view_id", Value::Null), ("root_view_id", json!("V1")),
+        ("app_id", json!("A1")), ("app_installed_team_id", json!("T1")), ("bot_id", json!("B1")), ("title", json!({"type": "plain_text", "text": "View Title", "emoji": true})), ("clear_on_close", json!(false)),
+        ("notify_on_close", json!(false)), ("close", Value::Null), ("submit", Value::Null), ("state", json!({"values": {}}))] {
         v[k] = x;
     }
-    let sent = json!({"type": "view_submission", "team": {"id": "T1", "domain": "d"}, "user": {"id": "U_OWNER", "username": "u", "name": "u", "team_id": "T1"}, "api_app_id": "A1", "token": "t",
-        "trigger_id": "1.2.a", "view": v, "response_urls": [], "is_enterprise_install": false, "enterprise": null});
-    let slack_morphism::prelude::SlackInteractionEvent::ViewSubmission(ev) = serde_json::from_value(sent).unwrap() else { panic!("not what was sent from a window") };
-    let sent = crate::chat::slack::sent_from_window(&ev);
-    let [crate::bridge::gateway::FleetEvent::Action { action, body }] = &sent[..] else { panic!("one field, one press") };
-    assert!(f.take_home_press(action, body));
-    for _ in 0..200 {
-        if let Some(h) = homes(&api).last() {
+    let ask = json!({"type": "block_suggestion", "team": {"id": "T1", "domain": "d"}, "user": {"id": "U_OWNER", "username": "u", "name": "u", "team_id": "T1"}, "api_app_id": "A1", "token": "t",
+        "container": {"type": "view", "view_id": "V1"}, "enterprise": null, "is_enterprise_install": false, "action_id": "home:find", "block_id": page["blocks"][0]["block_id"], "value": typed, "view": v});
+    match serde_json::from_value(ask).expect("the library reads the page") {
+        slack_morphism::prelude::SlackInteractionEvent::BlockSuggestion(ev) => serde_json::to_value(ev).unwrap(),
+        _ => panic!("not what is asked while typing"),
+    }
+}
+
+/// The page drawn last, once it is `like` that.
+async fn page_like(api: &crate::chat::fake::FakeChat, like: impl Fn(&Shown) -> bool) -> (Value, Shown) {
+    for _ in 0..400 {
+        if let Some(h) = homes(api).last() {
             let page: Value = serde_json::from_str(h.strip_prefix("home U_OWNER ").unwrap()).unwrap();
-            assert_eq!(Shown::of(page["private_metadata"].as_str().unwrap()), Shown { find: Some("thread 1".into()), ..was });
-            return;
+            let shown = Shown::of(page["private_metadata"].as_str().unwrap());
+            if like(&shown) {
+                return (page, shown);
+            }
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    panic!("the page was not drawn");
+    panic!("no such page was drawn: {:?}", homes(api).last());
+}
+
+/// The field stands in the row of buttons while it is wanted. What is typed filters the threads under it
+/// right away, and Enter — a press of the one line it offers — ends the typing.
+#[tokio::test]
+async fn enter_filters_by_what_was_typed() {
+    let (f, api) = fleet("enter");
+    let was = Shown { by_channel: true, ..Default::default() };
+    let press = |page: &str, action: Value| {
+        let mut a = action;
+        a["block_id"] = page.into();
+        assert!(f.take_home_press(&a, &json!({"user": {"id": "U_OWNER"}, "view": {"type": "home", "private_metadata": serde_json::to_string(&was).unwrap()}})));
+    };
+    press("5-1-0", json!({"action_id": format!("home:{ASK}:3")}));
+    let (page, shown) = page_like(&api, |s| s.asking).await;
+    assert_eq!(shown, Shown { asking: true, ..was.clone() });
+    let row = page["blocks"][0]["elements"].as_array().unwrap();
+    assert_eq!(row.iter().map(|e| e["type"].as_str().unwrap()).collect::<Vec<_>>(), ["button", "button", "external_select", "button"]);
+    assert_eq!((&row[2]["focus_on_load"], &row[2]["min_query_length"]), (&json!(true), &json!(1)));
+
+    // A Japanese reading nobody named a thread by: no line, so that Enter waits for what it is turned into
+    assert!(f.suggest(&typing(&page, "すれっど")).await.is_empty());
+    let lines = f.suggest(&typing(&page, " Thread  1 ")).await;
+    let [(says, value)] = &lines[..] else { panic!("one line: {lines:?}") };
+    assert!(says.contains("Thread 1") && says.contains('1') && says.chars().count() <= 75, "{says}");
+    let (under, _) = page_like(&api, |s| s.asking && s.find.as_deref() == Some("Thread 1")).await;
+    assert_eq!(under["blocks"][0], page["blocks"][0], "the row is the same, name and all, or Slack would drop what is typed");
+
+    // It is not drawn under somebody's hands for a change elsewhere
+    let drawn = homes(&api).len();
+    assert!(f.draw_changes().await);
+    assert_eq!(homes(&api).len(), drawn);
+
+    let block = under["blocks"][0]["block_id"].as_str().unwrap().to_string();
+    press(&block, json!({"action_id": "home:find", "selected_option": {"value": value}}));
+    let (page, shown) = page_like(&api, |s| !s.asking).await;
+    assert_eq!(shown, Shown { find: Some("Thread 1".into()), ..was });
+    assert!(page["blocks"][0].to_string().contains("Thread 1"), "the button says it");
+}
+
+/// Enter pressed before the line is there chooses nothing, and is not told: the field goes away by itself.
+/// More typing before that keeps it.
+#[tokio::test]
+async fn an_enter_pressed_too_soon_filters_too() {
+    let (f, api) = fleet("soon");
+    f.take_home_press(&json!({"block_id": "5-1-0", "action_id": format!("home:{ASK}")}), &json!({"user": {"id": "U_OWNER"}, "view": {"type": "home", "private_metadata": ""}}));
+    let (page, _) = page_like(&api, |s| s.asking).await;
+    assert_eq!(f.suggest(&typing(&page, "thr")).await.len(), 1);
+    tokio::time::sleep(SETTLE / 2).await;
+    assert_eq!(f.suggest(&typing(&page, "thread 1")).await.len(), 1);
+    tokio::time::sleep(SETTLE * 3 / 4).await;
+    page_like(&api, |s| s.asking && s.find.as_deref() == Some("thread 1")).await;
+    let (_, shown) = page_like(&api, |s| !s.asking).await;
+    assert_eq!(shown, Shown { find: Some("thread 1".into()), ..Default::default() });
+}
+
+/// The ways out of the field without filtering, and the other buttons beside it.
+#[test]
+fn any_press_puts_the_field_away() {
+    let asking = Shown { find: Some("ops".into()), ..Shown::default().press(ASK, "") };
+    assert_eq!(asking.clone().press(STOP, ""), Shown::default(), "what was typed is let go");
+    assert_eq!(asking.clone().press("list", ""), Shown::default().press("find", "ops"));
+    assert!(asking.press("done", "") == Shown::calendar_at(now_ms()).press("find", "ops"));
 }
 
 /// Two buttons pressed in a row may both come from the page as it was before the first.
@@ -1098,6 +1146,9 @@ fn draw_a_real_home() {
         ("found", list.clone().press("find", "ops-2")),
         ("found-channel", by_channel().press("find", "ops-2")),
         ("nothing", list.clone().press("find", "zzz")),
+        ("asking", list.clone().press(ASK, "")),
+        ("asking-found", Shown { asking: true, ..list.clone().press("find", "ops-2") }),
+        ("asking-done", Shown::calendar_at(now).press(ASK, "")),
         ("check", list.press("group", "c")),
         ("done", done.clone()),
         ("opened", Shown::calendar_at(now)),
@@ -1114,9 +1165,6 @@ fn draw_a_real_home() {
         let v = view(blocks, &s);
         println!("{name}: {} blocks, {} bytes", v["blocks"].as_array().unwrap().len(), v.to_string().len());
         std::fs::write(out.join(format!("{name}.json")), serde_json::to_string_pretty(&v).unwrap()).unwrap();
-    }
-    for (name, s) in [("window", Shown::default()), ("window-found", Shown::default().press("find", "ops-2"))] {
-        std::fs::write(out.join(format!("{name}.json")), crate::i18n::with(lang, || find_window(&s)).to_string()).unwrap();
     }
     // Every page of every screen, for Slack to say whether it takes them
     let all = out.join("all");
