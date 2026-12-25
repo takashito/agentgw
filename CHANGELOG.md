@@ -8,6 +8,8 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+## [0.86.0] - 2026-12-26
+
 ### Added
 - The bot's Home tab in Slack lists your threads from every channel and machine in four groups: working, waiting for you, ready for your check, and done in the last 7 days. Only the Owner sees them.
 - The Home tab also has a calendar with the number of threads finished each day. Press a day, or pick a week, to list those threads.
@@ -30,7 +32,7 @@ in [README.md](README.md#release-notes).
 - The To-do list now uses Slack's official API instead of your Slack web sign-in. If you set it up with the sign-in, it goes on working until you run `agentgw todos` and paste a user token.
 
 ### Fixed
-- On a Mac, agentgw no longer stays offline after an update when macOS refuses to start the replaced program. It loads its service again by itself.
+- On a Mac, when macOS refuses to start agentgw after an update, agentgw now loads its service again by itself instead of staying offline.
 - `agentgw add-machine` now works on a newly installed gateway. It stopped with "This machine has no name yet".
 - The installer's questions now appear before you answer them. Before, they showed up only afterwards.
 - On Linux, the installer now sets agentgw up to keep running after you log out, asking for your password when that needs `sudo`.
