@@ -44,11 +44,6 @@ fn draw(f: &Forest, s: &Shown) -> Vec<Value> {
     v["blocks"].as_array().unwrap().clone()
 }
 
-/// The buttons over the screen.
-fn top(blocks: &[Value]) -> &Value {
-    &blocks[0]["rows"][0]["items"][0]["block"]
-}
-
 /// Slack's rules that a page of ours could break.
 fn slack_takes(v: &Value) {
     fn check(v: &Value) {
@@ -508,11 +503,28 @@ fn a_filter_leaves_the_threads_with_it_in_the_name() {
         let rest = draw(&f, &Shown::default().press("order", order).press("find", "daily").press("group", "c"));
         assert_eq!(listed(&rest).len(), 30);
     }
-    let clear = top(&draw(&f, &Shown::default().press("find", "ops")))["elements"][3].clone();
+    let clear = draw(&f, &Shown::default().press("find", "ops"))[0]["elements"][3].clone();
     assert_eq!(Shown::default().press("find", "ops").press(pressed(clear["action_id"].as_str().unwrap()).unwrap(), &chosen(&clear)), Shown::default());
     let asks = |s: &Shown| text(&draw(&f, s)).contains("絞り込む");
     assert!(asks(&Shown::default()) && asks(&Shown::default().press("group", "c")) && asks(&whole_month()), "on every screen");
-    assert!(!json!(draw(&f, &Shown::default().press("find", "ops"))).to_string().contains("\"input\""), "nothing to type in stays on the page");
+    assert!(draw(&f, &Shown::default().press("find", "ops")).iter().all(|b| b["type"] != "input"), "nothing to type in stays on the page");
+}
+
+/// What Slack asks while somebody types `typed` in the field of `page`, through the library's types: it reads
+/// the whole page, and could not answer about one it has no model for.
+fn typing(page: &Value, typed: &str) -> Value {
+    let mut v = page.clone();
+    for (k, x) in [("id", json!("V1")), ("team_id", json!("T1")), ("hash", json!("1.a")), ("callback_id", json!("")), ("external_id", json!("")), ("previous_view_id", Value::Null), ("root_view_id", json!("V1")),
+        ("app_id", json!("A1")), ("app_installed_team_id", json!("T1")), ("bot_id", json!("B1")), ("title", json!({"type": "plain_text", "text": "View Title", "emoji": true})), ("clear_on_close", json!(false)),
+        ("notify_on_close", json!(false)), ("close", Value::Null), ("submit", Value::Null), ("state", json!({"values": {}}))] {
+        v[k] = x;
+    }
+    let ask = json!({"type": "block_suggestion", "team": {"id": "T1", "domain": "d"}, "user": {"id": "U_OWNER", "username": "u", "name": "u", "team_id": "T1"}, "api_app_id": "A1", "token": "t",
+        "container": {"type": "view", "view_id": "V1"}, "enterprise": null, "is_enterprise_install": false, "action_id": "home:find", "block_id": page["blocks"][0]["block_id"], "value": typed, "view": v});
+    match serde_json::from_value(ask).expect("the library reads the page") {
+        slack_morphism::prelude::SlackInteractionEvent::BlockSuggestion(ev) => serde_json::to_value(ev).unwrap(),
+        _ => panic!("not what is asked while typing"),
+    }
 }
 
 /// The page drawn last, once it is `like` that.
@@ -530,99 +542,93 @@ async fn page_like(api: &crate::chat::fake::FakeChat, like: impl Fn(&Shown) -> b
     panic!("no such page was drawn: {:?}", homes(api).last());
 }
 
-/// What `items` of the row over a page's screen hold: its buttons, and the field while it is there.
-fn over(page: &Value) -> Vec<Value> {
-    assert_eq!((&page["blocks"][0]["type"], page["blocks"][0]["rows"].as_array().unwrap().len()), (&json!("layout"), 1));
-    page["blocks"][0]["rows"][0]["items"].as_array().unwrap().iter().map(|i| i["block"].clone()).collect()
-}
-
-/// A press as Slack sends it from `page`: `block` is where on it, and the library has no part in reading it.
-fn press_on(f: &Arc<Fleet>, page: &Value, block: &Value, action: Value) {
-    let mut a = action;
-    a["block_id"] = block["block_id"].clone();
-    let frame = json!({"payload": {"type": "block_actions", "user": {"id": "U_OWNER"}, "view": page, "actions": [a]}});
-    assert!(f.take_home_press(&frame["payload"]["actions"][0], &frame["payload"]));
-}
-
-/// The page with the field on it, after a press of the button that brings it on a page that shows `was`.
-async fn page_with_field(f: &Arc<Fleet>, api: &crate::chat::fake::FakeChat, was: &Shown) -> Value {
-    let page = json!({"type": "home", "private_metadata": serde_json::to_string(was).unwrap()});
-    press_on(f, &page, &json!({"block_id": "5-1-0.0"}), json!({"action_id": format!("home:{ASK}")}));
-    let (page, shown) = page_like(api, |s| s.asking).await;
-    assert_eq!(shown, Shown { asking: true, ..was.clone() });
-    page
-}
-
-/// What the field sends at Enter.
-fn enter(typed: &str) -> Value {
-    json!({"type": "plain_text_input", "action_id": "home:find", "value": typed})
-}
-
-/// The field stands beside the buttons while it is wanted, and one Enter filters by what was typed. The
-/// buttons keep their place on the page before it, with it and after it.
+/// The field stands in the row of buttons while it is wanted. What is typed filters the threads under it
+/// right away, and Enter — a press of the one line it offers — ends the typing.
 #[tokio::test]
 async fn enter_filters_by_what_was_typed() {
     let (f, api) = fleet("enter");
     let was = Shown { by_channel: true, ..Default::default() };
-    let page = page_with_field(&f, &api, &was).await;
-    let [buttons, field] = &over(&page)[..] else { panic!("{page}") };
-    let ids = |b: &Value| b["elements"].as_array().unwrap().iter().map(|e| e["action_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-    assert_eq!(ids(buttons), ["home:list", "home:done", "home:order"]);
-    let element = &field["element"];
-    assert_eq!((&field["type"], &field["dispatch_action"], &element["type"], &element["focus_on_load"]), (&json!("input"), &json!(true), &json!("plain_text_input"), &json!(true)));
-    assert!(element["dispatch_action_config"].is_null(), "sent while typing, it could not be told from Enter");
-    assert_ne!(buttons["block_id"], field["block_id"]);
+    let press = |page: &str, action: Value| {
+        let mut a = action;
+        a["block_id"] = page.into();
+        assert!(f.take_home_press(&a, &json!({"user": {"id": "U_OWNER"}, "view": {"type": "home", "private_metadata": serde_json::to_string(&was).unwrap()}})));
+    };
+    press("5-1-0", json!({"action_id": format!("home:{ASK}:3")}));
+    let (page, shown) = page_like(&api, |s| s.asking).await;
+    assert_eq!(shown, Shown { asking: true, ..was.clone() });
+    let row = page["blocks"][0]["elements"].as_array().unwrap();
+    assert_eq!(row.iter().map(|e| e["type"].as_str().unwrap()).collect::<Vec<_>>(), ["button", "button", "button", "external_select"]);
+    assert_eq!((&row[3]["focus_on_load"], &row[3]["min_query_length"]), (&json!(true), &json!(1)));
+    assert_eq!(row[2]["action_id"].as_str().and_then(pressed), Some("order"), "the order stays where it was");
+
+    // A Japanese reading nobody named a thread by: no line, so that Enter waits for what it is turned into
+    assert!(f.suggest(&typing(&page, "すれっど")).await.is_empty());
+    let lines = f.suggest(&typing(&page, " Thread  1 ")).await;
+    let [(says, value)] = &lines[..] else { panic!("one line: {lines:?}") };
+    assert!(says.contains("Thread 1") && says.contains('1') && says.chars().count() <= 75, "{says}");
+    let (under, _) = page_like(&api, |s| s.asking && s.find.as_deref() == Some("Thread 1")).await;
+    assert_eq!(under["blocks"][0], page["blocks"][0], "the row is the same, name and all, or Slack would drop what is typed");
 
     // It is not drawn under somebody's hands for a change elsewhere
     let drawn = homes(&api).len();
     assert!(f.draw_changes().await);
     assert_eq!(homes(&api).len(), drawn);
 
-    press_on(&f, &page, field, enter(" Thread  1 "));
-    // Once more, before the page is drawn anew
-    press_on(&f, &page, field, enter(" Thread  1 "));
-    let found = Shown { find: Some("Thread 1".into()), ..was };
+    let block = under["blocks"][0]["block_id"].as_str().unwrap().to_string();
+    press(&block, json!({"action_id": "home:find", "selected_option": {"value": value}}));
     let (page, shown) = page_like(&api, |s| !s.asking).await;
-    assert_eq!(shown, found);
-    let [buttons] = &over(&page)[..] else { panic!("the field is gone: {page}") };
-    assert_eq!(ids(buttons), ["home:list", "home:done", "home:order", "home:find"]);
-    assert!(buttons.to_string().contains("Thread 1"), "the button says it");
-    // What was to take the field away does not end the filter
-    tokio::time::sleep(QUIET * 3 / 2).await;
-    assert_eq!(page_like(&api, |_| true).await.1, found);
+    assert_eq!(shown, Shown { find: Some("Thread 1".into()), ..was });
+    assert!(page["blocks"][0].to_string().contains("Thread 1"), "the button says it");
 }
 
-/// Enter with nothing typed takes the field away.
-#[tokio::test]
-async fn an_enter_with_nothing_typed_filters_nothing() {
-    let (f, api) = fleet("empty");
-    let page = page_with_field(&f, &api, &Shown::default()).await;
-    press_on(&f, &page, &over(&page)[1], json!({"type": "plain_text_input", "action_id": "home:find", "value": null}));
-    assert_eq!(page_like(&api, |s| !s.asking).await.1, Shown::default());
+fn ask_for_field(f: &Arc<Fleet>, was: &Shown) {
+    let body = json!({"user": {"id": "U_OWNER"}, "view": {"type": "home", "private_metadata": serde_json::to_string(was).unwrap()}});
+    assert!(f.take_home_press(&json!({"block_id": "5-1-0", "action_id": format!("home:{ASK}")}), &body));
 }
 
-/// Slack does not say that the field was left, so it goes away after a while, and the page is as it was.
+/// Slack does not say that the field was left, so it goes away when nothing more is typed, and the page is as
+/// it was before. More typing keeps it, with words nobody named a thread by too.
 #[tokio::test]
-async fn a_field_without_enter_goes_away() {
+async fn typing_without_enter_is_let_go() {
     let (f, api) = fleet("quiet");
     let was = Shown { by_channel: true, ..Default::default() };
-    let page = page_with_field(&f, &api, &was).await;
-    tokio::time::sleep(QUIET / 2).await;
-    assert!(page_like(&api, |_| true).await.1.asking);
-    assert_eq!(page_like(&api, |s| !s.asking).await.1, was);
-    // An Enter that was on its way when it went counts
-    press_on(&f, &page, &over(&page)[1], enter("thread 1"));
-    assert_eq!(page_like(&api, |s| s.find.is_some()).await.1, Shown { find: Some("thread 1".into()), ..was });
+    ask_for_field(&f, &was);
+    let (page, _) = page_like(&api, |s| s.asking).await;
+    for typed in ["thr", "すれっど", "thread 1"] {
+        f.suggest(&typing(&page, typed)).await;
+        tokio::time::sleep(QUIET * 6 / 10).await;
+    }
+    page_like(&api, |s| s.asking && s.find.as_deref() == Some("thread 1")).await;
+    let (_, shown) = page_like(&api, |s| !s.asking).await;
+    assert_eq!(shown, was);
 }
 
-/// Any other button does what it says, without the field.
+/// Enter pressed before Slack shows the line chooses nothing. The field is still there, and the next Enter does.
+#[tokio::test]
+async fn the_line_can_be_chosen_after_an_enter_too_soon() {
+    let (f, api) = fleet("soon");
+    ask_for_field(&f, &Shown::default());
+    let (page, _) = page_like(&api, |s| s.asking).await;
+    let lines = f.suggest(&typing(&page, "thread 1")).await;
+    let (under, _) = page_like(&api, |s| s.asking && s.find.is_some()).await;
+    tokio::time::sleep(QUIET / 2).await;
+    let body = json!({"user": {"id": "U_OWNER"}, "view": {"type": "home", "private_metadata": under["private_metadata"]}});
+    f.take_home_press(&json!({"block_id": under["blocks"][0]["block_id"], "action_id": "home:find", "selected_option": {"value": lines[0].1}}), &body);
+    let (_, shown) = page_like(&api, |s| !s.asking).await;
+    assert_eq!(shown, Shown { find: Some("thread 1".into()), ..Default::default() });
+    // What was to end the typing does not end the filter
+    tokio::time::sleep(QUIET).await;
+    page_like(&api, |s| *s == shown).await;
+}
+
+/// Any other button does what it says, without what was typed.
 #[test]
-fn any_press_takes_the_field_away() {
-    let asking = Shown::default().press(ASK, "");
+fn any_press_lets_go_of_what_was_typed() {
+    let asking = Shown { find: Some("ops".into()), ..Shown::default().press(ASK, "") };
     assert_eq!(asking.clone().press("list", ""), Shown::default());
     assert_eq!(asking.clone().press("order", BY_CHANNEL), by_channel());
     assert!(asking.clone().press("done", "") == Shown::calendar_at(now_ms()));
-    assert_eq!(asking.press("find", "ops"), Shown::default().press("find", "ops"));
+    assert_eq!(asking.press("find", "ops"), Shown::default().press("find", "ops"), "Enter keeps it");
 }
 
 /// Two buttons pressed in a row may both come from the page as it was before the first.
@@ -703,7 +709,7 @@ fn the_board_that_was_is_the_list() {
     assert_eq!(Shown::of(r#"{"board":true,"group":"c"}"#).press("list", ""), Shown::default());
     assert_eq!(whole_month().press("pick", "d2026-12-21").press("board", ""), Shown::default());
     let f = forest(vec![row("1.1", State::Idle, NOW)], &[]);
-    let top = top(&draw(&f, &old))["elements"].as_array().unwrap().iter().take(2).map(|b| b["text"]["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let top = draw(&f, &old)[0]["elements"].as_array().unwrap().iter().take(2).map(|b| b["text"]["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!(top[..2], ["一覧", "カレンダー"]);
 }
 
@@ -781,7 +787,7 @@ fn the_menu_goes_from_month_to_month() {
     let f = forest(vec![row("1.1", State::Done, NOW)], &[]);
     let menu_of = |s: &Shown| {
         let blocks = draw(&f, s);
-        assert_eq!(blocks.iter().filter(|b| b["type"] == "actions").count(), 2 + weeks(&blocks).len(), "{blocks:?}");
+        assert_eq!(blocks.iter().filter(|b| b["type"] == "actions").count(), 3 + weeks(&blocks).len(), "{blocks:?}");
         blocks[1]["elements"][0].clone()
     };
     let lines = |s: &Shown| -> Vec<(String, String)> {
@@ -811,14 +817,14 @@ fn the_buttons_at_the_top_stay_in_place() {
     let list = Shown::default();
     let (a, b) = (draw(&f, &list), draw(&f, &whole_month()));
     let ids = |b: &Value| b["elements"].as_array().unwrap().iter().map(|e| e["action_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-    assert_eq!((&a[0]["type"], &b[0]["type"]), (&json!("layout"), &json!("layout")), "the only kind of row that can hold the field too");
-    assert_eq!(ids(top(&a)), ["home:list", "home:done", "home:order", "home:ask"]);
-    assert_eq!((ids(top(&b)), ids(&b[1])), (ids(top(&a)), vec!["home:pick".to_string()]), "the month is right under them");
+    assert_eq!((&a[0]["type"], &b[0]["type"]), (&json!("actions"), &json!("actions")));
+    assert_eq!(ids(&a[0]), ["home:list", "home:done", "home:order", "home:ask"]);
+    assert_eq!((ids(&b[0]), ids(&b[1])), (ids(&a[0]), vec!["home:pick".to_string()]), "the month is right under them");
     assert_eq!(a[1]["type"], "header");
     // A filter takes no row of its own
     let found = |s: &Shown| draw(&f, &s.clone().press("find", "ホテルの予約の確認と変更"));
     assert_eq!((found(&list).len(), found(&whole_month()).len()), (2, b.len()), "nothing found, and that said");
-    assert_eq!(top(&found(&list))["elements"][3]["text"]["text"], "「ホテルの予約…」0件 ✕");
+    assert_eq!(found(&list)[0]["elements"][3]["text"]["text"], "「ホテルの予約…」0件 ✕");
     assert_eq!(b[2 + weeks(&b).len() + 1]["type"], "header", "the list is right under the calendar");
     // Then the days of the week, one over each column, which cannot be pressed
     assert_eq!(b[2]["elements"].as_array().unwrap().len(), weeks(&b)[0].len());
@@ -1105,8 +1111,6 @@ fn a_press_survives_the_librarys_types() {
     };
     let list = json!({"type": "button", "action_id": "home:list", "find": "home:list", "text": {"type": "plain_text", "text": "x"}});
     assert_eq!(through(&Shown::default(), list), Shown::default());
-    let typed = json!({"type": "plain_text_input", "action_id": "home:find", "find": "plain_text_input", "value": "会議"});
-    assert_eq!(through(&Shown::default().press(ASK, ""), typed).find.as_deref(), Some("会議"), "what Enter sends");
     crate::clock::set_owner_zone("Asia/Tokyo");
     let calendar = whole_month();
     let picked = |id: &str, v: &str| json!({"type": "static_select", "action_id": id, "find": v, "selected_option": {"text": {"type": "plain_text", "text": "x", "emoji": true}, "value": v}});
@@ -1171,7 +1175,9 @@ fn draw_a_real_home() {
         ("found-long", list.clone().press("find", "ホームの一覧に最新のやり取り順の表示を足す")),
         ("done-long", Shown::calendar_at(now).press("find", "ホームの一覧に最新のやり取り順の表示を足す")),
         ("asking", list.clone().press(ASK, "")),
+        ("asking-found", Shown { asking: true, ..list.clone().press("find", "ops-2") }),
         ("asking-done", Shown::calendar_at(now).press(ASK, "")),
+        ("asking-done-found", Shown { asking: true, ..Shown::calendar_at(now).press("find", "ops-2") }),
         ("asking-channel", list.clone().press("order", BY_CHANNEL).press(ASK, "")),
         ("check", list.press("group", "c")),
         ("done", done.clone()),
