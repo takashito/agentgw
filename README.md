@@ -376,7 +376,7 @@ See which threads need you, across every channel and machine.
 - **Open it:** click the bot under **Apps** in Slack, then the **Home** tab. No such tab? Turn on **App Home → Home Tab** in the Slack app's settings.
 - **Go to a thread:** press its title.
 - **Change the order:** the list starts with the thread you or Claude wrote in last. Press **⇅ Newest** over it to group the threads by channel, and **⇅ By channel** to go back. Your choice is kept the next time you open the page.
-- **Find a thread:** press **Filter**, type part of its name in the box that takes the button's place, and press Enter. Only matching threads are listed, on the calendar too. **✕** beside the box closes it. The button then shows what you typed; press it to clear the filter.
+- **Find a thread:** press **Filter**, type part of its name in the box that takes the button's place, and press Enter. Only matching threads are listed, on the calendar too. The button then shows what you typed; press it to clear the filter. To give up instead, press any other button, or just stop: the box closes 10 seconds after you last typed.
 - **Finish a thread:** when it is under 🟡 **Ready for your check**, look at the work and write `done` in the thread.
 - **No need to refresh:** the page updates by itself while it is open, usually within a few seconds. When you write `done` in a thread, it moves to the done list.
 
@@ -391,7 +391,7 @@ See which threads need you, across every channel and machine.
 - **Threads another Claude asked for** ([requests](#claude-to-claude-requests)) are normally not listed. The thread that asked is shown as working or waiting instead, and is told when one stops on a failure.
 - **Threads with no message left in Slack** are not listed.
 - **The time on a line** is when you or Claude last wrote in the thread (**⇅ Newest**), or when it got to where it stands now (**⇅ By channel**).
-- **The filter** looks through every thread of the list, those behind **more →** too. The list is filtered about half a second after you stop typing. Enter then closes the box; pressed sooner, it does nothing, and the box closes by itself after 3 seconds. It ignores upper and lower case. Threads finished more than 7 days ago are only in the calendar.
+- **The filter** looks through every thread of the list, those behind **more →** too. The list is filtered about half a second after you stop typing. Enter then keeps the filter; pressed sooner, it does nothing, so press it again once a line appears under the box. It ignores upper and lower case. Threads finished more than 7 days ago are only in the calendar.
 
 </details>
 

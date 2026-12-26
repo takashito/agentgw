@@ -501,15 +501,21 @@ impl Shown {
     /// What it shows after a press of `action` (without [`ACTION`]) with `value`.
     fn press(self, action: &str, value: &str) -> Shown {
         let date = value.parse::<NaiveDate>().ok();
-        // Whatever is pressed, the field has done its work
-        let was = Shown { asking: false, ..self };
-        was.pressed(action, value, date)
+        self.let_go().pressed(action, value, date)
+    }
+
+    /// Without the field. Only Enter keeps what was typed in it: anything else lets go of it, and of what the
+    /// threads were filtered by meanwhile.
+    fn let_go(self) -> Shown {
+        match self.asking {
+            true => Shown { asking: false, find: None, from: 0, ..self },
+            false => self,
+        }
     }
 
     fn pressed(self, action: &str, value: &str, date: Option<NaiveDate>) -> Shown {
         match action {
             ASK => Shown { asking: true, ..self },
-            STOP => Shown { find: None, from: 0, ..self },
             "done" => Shown { by_channel: self.by_channel, find: self.find, ..Shown::calendar_at(now_ms()) },
             // `board` is on pages drawn before that screen was taken away
             "list" | "board" => Shown { by_channel: self.by_channel, find: self.find, ..Default::default() },
@@ -676,18 +682,12 @@ fn find_field() -> Value {
 /// The button that puts [`find_field`] in its place.
 const ASK: &str = "ask";
 
-/// The button that takes it away again.
-const STOP: &str = "stop";
-
 /// The action of [`find_field`], and of the button that turns the filter off.
 const FIND: &str = "find";
 
-/// How long after the last words that found something the field goes away by itself. An Enter pressed before
-/// Slack has shown the line for them chooses nothing, and nothing says that it was pressed.
-const SETTLE: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 150 } else { 3_000 });
-
-/// How long the field stays with nothing typed.
-const UNUSED: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long the field stays after the last typing in it. Slack does not say when it is left (a press beside it,
+/// Esc), nor when Enter was pressed before it showed a line to choose, so this is what ends a typing given up.
+const QUIET: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 1_000 } else { 10_000 });
 
 fn option(text: String, value: String) -> Value {
     json!({"text": {"type": "plain_text", "text": text, "emoji": true}, "value": value})
@@ -971,11 +971,7 @@ impl Scene<'_> {
         let list = !s.done && s.group.is_none();
         // One row beside a thread opened wide too, so what the list is filtered by goes on the button
         let mut top = vec![button(crate::t!("List", "一覧"), "list", "", list), button(crate::t!("Calendar", "カレンダー"), "done", "", s.done)];
-        // The field is wide, so the order makes room for it
-        match s.asking {
-            true => top.extend([find_field(), icon("✕", crate::t!("Close the filter", "絞り込みをやめる"), STOP, String::new())]),
-            false => top.extend([order(s), self.filter(s)]),
-        }
+        top.extend([order(s), if s.asking { find_field() } else { self.filter(s) }]);
         let mut out = vec![actions(top)];
         match s.done {
             true => self.draw_done(s, &mut out),
@@ -1371,7 +1367,7 @@ impl Fleet {
             let asking = shown.asking;
             fleet.draw_home(&user, shown, false, turn).await;
             if asking {
-                fleet.leave_field(UNUSED, typed, None).await;
+                fleet.leave_field(typed).await;
             }
         });
         true
@@ -1381,7 +1377,7 @@ impl Fleet {
     /// none when no thread has them, which Slack says itself (and Enter then waits for the words that come
     /// after, such as those a Japanese reading is about to be turned into). Each is its text and its value.
     ///
-    /// The threads on the page are filtered by them right away, whether or not Enter follows.
+    /// The threads on the page are filtered by them right away, for as long as the field is there.
     pub(crate) async fn suggest(self: &Arc<Self>, body: &Value) -> Vec<(String, String)> {
         let start = std::time::Instant::now();
         let user = body["user"]["id"].as_str().unwrap_or_default();
@@ -1411,13 +1407,10 @@ impl Fleet {
         rlog("info", &format!("home: asked for lines while typing: {n} found, answered in {} ms", start.elapsed().as_millis()));
         let (fleet, found) = (self.clone(), any.then(|| shown.clone()));
         tokio::spawn(async move {
-            match found {
-                Some(shown) => {
-                    fleet.filter_under_field(&shown, typed).await;
-                    fleet.leave_field(SETTLE, typed, shown.find).await;
-                }
-                None => fleet.leave_field(UNUSED, typed, None).await,
+            if let Some(shown) = found {
+                fleet.filter_under_field(&shown, typed).await;
             }
+            fleet.leave_field(typed).await;
         });
         if !any {
             return Vec::new();
@@ -1450,14 +1443,12 @@ impl Fleet {
         (b.turns.get(&page.user).copied().unwrap_or_default() == page.turn).then_some(page)
     }
 
-    /// Take the field away after `wait`, unless something was typed or pressed by then. The page is left
-    /// filtered by `find`.
-    async fn leave_field(&self, wait: std::time::Duration, typed: u64, find: Option<String>) {
-        tokio::time::sleep(wait).await;
+    /// Take the field away after [`QUIET`], unless something was typed or pressed by then.
+    async fn leave_field(&self, typed: u64) {
+        tokio::time::sleep(QUIET).await;
         let Some(page) = self.page_with_field(typed) else { return };
         let turn = self.next_turn(&page.user);
-        let shown = page.shown.press(FIND, &find.unwrap_or_default());
-        self.draw_home(&page.user, shown, false, turn).await;
+        self.draw_home(&page.user, page.shown.let_go(), false, turn).await;
     }
 
     /// The bot's page was opened. Only its Home tab is ours to draw (the event comes for the others too).
@@ -1465,7 +1456,7 @@ impl Fleet {
         if event["tab"].as_str() != Some("home") {
             return;
         }
-        let shown = Shown { from: 0, group: None, asking: false, ..Shown::of(event["view"]["private_metadata"].as_str().unwrap_or_default()) };
+        let shown = Shown { from: 0, group: None, ..Shown::of(event["view"]["private_metadata"].as_str().unwrap_or_default()).let_go() };
         let user = event["user"].as_str().unwrap_or_default().to_string();
         let (fleet, turn) = (self.clone(), self.next_turn(&user));
         tokio::spawn(async move { fleet.draw_home(&user, shown, true, turn).await });
@@ -1609,7 +1600,7 @@ impl Fleet {
             b.page = std::fs::read_to_string(self.dir.join(PAGE)).ok().and_then(|s| serde_json::from_str(&s).ok());
             // The restart let go of what was to take the field away
             if let Some(p) = b.page.as_mut().filter(|p| p.shown.asking) {
-                p.shown.asking = false;
+                p.shown = std::mem::take(&mut p.shown).let_go();
                 b.moved.notify_one();
             }
             b.moved.clone()

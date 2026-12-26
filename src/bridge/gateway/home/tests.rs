@@ -557,8 +557,9 @@ async fn enter_filters_by_what_was_typed() {
     let (page, shown) = page_like(&api, |s| s.asking).await;
     assert_eq!(shown, Shown { asking: true, ..was.clone() });
     let row = page["blocks"][0]["elements"].as_array().unwrap();
-    assert_eq!(row.iter().map(|e| e["type"].as_str().unwrap()).collect::<Vec<_>>(), ["button", "button", "external_select", "button"]);
-    assert_eq!((&row[2]["focus_on_load"], &row[2]["min_query_length"]), (&json!(true), &json!(1)));
+    assert_eq!(row.iter().map(|e| e["type"].as_str().unwrap()).collect::<Vec<_>>(), ["button", "button", "button", "external_select"]);
+    assert_eq!((&row[3]["focus_on_load"], &row[3]["min_query_length"]), (&json!(true), &json!(1)));
+    assert_eq!(row[2]["action_id"].as_str().and_then(pressed), Some("order"), "the order stays where it was");
 
     // A Japanese reading nobody named a thread by: no line, so that Enter waits for what it is turned into
     assert!(f.suggest(&typing(&page, "すれっど")).await.is_empty());
@@ -580,29 +581,54 @@ async fn enter_filters_by_what_was_typed() {
     assert!(page["blocks"][0].to_string().contains("Thread 1"), "the button says it");
 }
 
-/// Enter pressed before the line is there chooses nothing, and is not told: the field goes away by itself.
-/// More typing before that keeps it.
-#[tokio::test]
-async fn an_enter_pressed_too_soon_filters_too() {
-    let (f, api) = fleet("soon");
-    f.take_home_press(&json!({"block_id": "5-1-0", "action_id": format!("home:{ASK}")}), &json!({"user": {"id": "U_OWNER"}, "view": {"type": "home", "private_metadata": ""}}));
-    let (page, _) = page_like(&api, |s| s.asking).await;
-    assert_eq!(f.suggest(&typing(&page, "thr")).await.len(), 1);
-    tokio::time::sleep(SETTLE / 2).await;
-    assert_eq!(f.suggest(&typing(&page, "thread 1")).await.len(), 1);
-    tokio::time::sleep(SETTLE * 3 / 4).await;
-    page_like(&api, |s| s.asking && s.find.as_deref() == Some("thread 1")).await;
-    let (_, shown) = page_like(&api, |s| !s.asking).await;
-    assert_eq!(shown, Shown { find: Some("thread 1".into()), ..Default::default() });
+fn ask_for_field(f: &Arc<Fleet>, was: &Shown) {
+    let body = json!({"user": {"id": "U_OWNER"}, "view": {"type": "home", "private_metadata": serde_json::to_string(was).unwrap()}});
+    assert!(f.take_home_press(&json!({"block_id": "5-1-0", "action_id": format!("home:{ASK}")}), &body));
 }
 
-/// The ways out of the field without filtering, and the other buttons beside it.
+/// Slack does not say that the field was left, so it goes away when nothing more is typed, and the page is as
+/// it was before. More typing keeps it, with words nobody named a thread by too.
+#[tokio::test]
+async fn typing_without_enter_is_let_go() {
+    let (f, api) = fleet("quiet");
+    let was = Shown { by_channel: true, ..Default::default() };
+    ask_for_field(&f, &was);
+    let (page, _) = page_like(&api, |s| s.asking).await;
+    for typed in ["thr", "すれっど", "thread 1"] {
+        f.suggest(&typing(&page, typed)).await;
+        tokio::time::sleep(QUIET * 6 / 10).await;
+    }
+    page_like(&api, |s| s.asking && s.find.as_deref() == Some("thread 1")).await;
+    let (_, shown) = page_like(&api, |s| !s.asking).await;
+    assert_eq!(shown, was);
+}
+
+/// Enter pressed before Slack shows the line chooses nothing. The field is still there, and the next Enter does.
+#[tokio::test]
+async fn the_line_can_be_chosen_after_an_enter_too_soon() {
+    let (f, api) = fleet("soon");
+    ask_for_field(&f, &Shown::default());
+    let (page, _) = page_like(&api, |s| s.asking).await;
+    let lines = f.suggest(&typing(&page, "thread 1")).await;
+    let (under, _) = page_like(&api, |s| s.asking && s.find.is_some()).await;
+    tokio::time::sleep(QUIET / 2).await;
+    let body = json!({"user": {"id": "U_OWNER"}, "view": {"type": "home", "private_metadata": under["private_metadata"]}});
+    f.take_home_press(&json!({"block_id": under["blocks"][0]["block_id"], "action_id": "home:find", "selected_option": {"value": lines[0].1}}), &body);
+    let (_, shown) = page_like(&api, |s| !s.asking).await;
+    assert_eq!(shown, Shown { find: Some("thread 1".into()), ..Default::default() });
+    // What was to end the typing does not end the filter
+    tokio::time::sleep(QUIET).await;
+    page_like(&api, |s| *s == shown).await;
+}
+
+/// Any other button does what it says, without what was typed.
 #[test]
-fn any_press_puts_the_field_away() {
+fn any_press_lets_go_of_what_was_typed() {
     let asking = Shown { find: Some("ops".into()), ..Shown::default().press(ASK, "") };
-    assert_eq!(asking.clone().press(STOP, ""), Shown::default(), "what was typed is let go");
-    assert_eq!(asking.clone().press("list", ""), Shown::default().press("find", "ops"));
-    assert!(asking.press("done", "") == Shown::calendar_at(now_ms()).press("find", "ops"));
+    assert_eq!(asking.clone().press("list", ""), Shown::default());
+    assert_eq!(asking.clone().press("order", BY_CHANNEL), by_channel());
+    assert!(asking.clone().press("done", "") == Shown::calendar_at(now_ms()));
+    assert_eq!(asking.press("find", "ops"), Shown::default().press("find", "ops"), "Enter keeps it");
 }
 
 /// Two buttons pressed in a row may both come from the page as it was before the first.
@@ -1151,6 +1177,8 @@ fn draw_a_real_home() {
         ("asking", list.clone().press(ASK, "")),
         ("asking-found", Shown { asking: true, ..list.clone().press("find", "ops-2") }),
         ("asking-done", Shown::calendar_at(now).press(ASK, "")),
+        ("asking-done-found", Shown { asking: true, ..Shown::calendar_at(now).press("find", "ops-2") }),
+        ("asking-channel", list.clone().press("order", BY_CHANNEL).press(ASK, "")),
         ("check", list.press("group", "c")),
         ("done", done.clone()),
         ("opened", Shown::calendar_at(now)),
