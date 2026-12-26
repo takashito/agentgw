@@ -1105,6 +1105,8 @@ fn a_press_survives_the_librarys_types() {
     };
     let list = json!({"type": "button", "action_id": "home:list", "find": "home:list", "text": {"type": "plain_text", "text": "x"}});
     assert_eq!(through(&Shown::default(), list), Shown::default());
+    let typed = json!({"type": "plain_text_input", "action_id": "home:find", "find": "plain_text_input", "value": "会議"});
+    assert_eq!(through(&Shown::default().press(ASK, ""), typed).find.as_deref(), Some("会議"), "what Enter sends");
     crate::clock::set_owner_zone("Asia/Tokyo");
     let calendar = whole_month();
     let picked = |id: &str, v: &str| json!({"type": "static_select", "action_id": id, "find": v, "selected_option": {"text": {"type": "plain_text", "text": "x", "emoji": true}, "value": v}});
