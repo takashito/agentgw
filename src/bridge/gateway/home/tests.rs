@@ -6,7 +6,7 @@ const DAY: u64 = 86_400_000;
 const NOW: u64 = 1_797_994_800_000;
 
 fn row(ts: &str, state: State, since: u64) -> Row {
-    Row { channel: "C1".into(), ts: ts.into(), title: format!("thread {ts}"), last_ts: None, state, asked_by: None, by_run: false, since, talked: None }
+    Row { channel: "C1".into(), ts: ts.into(), title: format!("thread {ts}"), last_ts: None, state, asked_by: None, by_run: false, asked: None, still: false, since, talked: None }
 }
 
 fn ask(parent: &str, open: bool, outstanding: bool, last_kind: Option<&str>) -> (String, AskedFrom) {
@@ -256,6 +256,56 @@ fn a_thread_below_that_needs_the_owner_brings_the_top_one_up() {
     // What it asks in words is for the thread on top, which asks the Owner itself
     let f = forest(vec![row("1.1", State::Idle, NOW), row("2.1", State::Question, NOW)], &[("2.1", ask("1.1", true, false, None))]);
     assert_eq!((place(&f, "1.1"), place(&f, "2.1")), ((Group::Check, Why::Over), (Group::Check, Why::AskedBack)));
+}
+
+/// While anything under it is at work, a thread with an open question is at work, and it is back with the
+/// Owner once all of that is over. The list by channel, the filter and the counts go by the same.
+#[test]
+fn an_open_question_is_behind_the_work_below() {
+    let asks = [("2.1", ask("1.1", true, true, None)), ("3.1", ask("2.1", true, true, None))];
+    let of = |top: State, child: State, below: State| forest(vec![row("1.1", top, NOW - 9), row("2.1", child, NOW - DAY), row("3.1", below, NOW)], &asks);
+    let top = |f: &Forest| place(f, "1.1");
+    let f = of(State::Question, State::Working, State::Done);
+    assert_eq!(top(&f), (Group::Working, Why::Below));
+    for s in [Shown::default(), by_channel(), Shown::default().press("find", "1.1"), by_channel().press("find", "1.1")] {
+        let t = text(&draw(&f, &s));
+        assert!(t.contains("作業中 1") && t.contains("thread 1.1"), "{t}");
+    }
+    assert_eq!(top(&of(State::Question, State::Idle, State::Working)), (Group::Working, Why::Below), "two threads down");
+    // All of it is over, was finished or failed, or stopped with its answer owed
+    for (child, below) in [(State::Idle, State::Done), (State::Done, State::Done), (State::Ended, State::Failed)] {
+        let f = of(State::Question, child, below);
+        assert_eq!((top(&f), f.nodes[0].row.since), ((Group::Owner, Why::Question), NOW - 9), "{child:?} {below:?}");
+    }
+    // What stops the work itself is the Owner's at once
+    assert_eq!(top(&of(State::Permission, State::Working, State::Done)), (Group::Owner, Why::Permission));
+    assert_eq!(top(&of(State::Choice, State::Working, State::Done)), (Group::Owner, Why::Choice));
+    assert_eq!(top(&of(State::Failed, State::Working, State::Done)), (Group::Owner, Why::Failed));
+    assert_eq!(top(&of(State::Question, State::Working, State::Permission)), (Group::Owner, Why::Question));
+    assert_eq!(top(&of(State::Idle, State::Working, State::Permission)), (Group::Owner, Why::BelowAsks));
+    // A question further down with nobody on record to take it up waits behind the work as well
+    let f = |state| {
+        let below = Row { asked_by: Some(("C1".into(), "1.1".into())), ..row("2.1", State::Question, NOW - 5) };
+        forest(vec![row("1.1", state, NOW), below], &[])
+    };
+    assert_eq!(top(&f(State::Working)), (Group::Working, Why::Working));
+    assert_eq!(top(&f(State::Idle)), (Group::Owner, Why::BelowAsks));
+}
+
+/// A thread that hangs, or whose machine went away while it worked, hides no question for good.
+#[test]
+fn work_nobody_sees_any_more_hides_no_question() {
+    let asks = HashMap::from([("2.1".to_string(), ask("1.1", true, true, None))]);
+    let of = |child: Row, as_of| Forest::of(vec![(row("1.1", State::Question, NOW), None), (child, as_of)], &asks, NOW);
+    let child = row("2.1", State::Working, NOW);
+    assert_eq!(place(&of(child.clone(), None), "1.1").0, Group::Working);
+    assert_eq!(place(&of(child.clone(), Some(NOW - DAY)), "1.1"), (Group::Owner, Why::Question));
+    assert_eq!(place(&of(Row { still: true, ..child }, None), "1.1"), (Group::Owner, Why::Question));
+    // Its own work, last heard of before its machine went away
+    let own = Row { asked: Some(NOW - 7), ..row("1.1", State::Working, NOW) };
+    let f = Forest::of(vec![(own.clone(), Some(NOW))], &HashMap::new(), NOW);
+    assert_eq!((place(&f, "1.1"), f.nodes[0].row.since), ((Group::Owner, Why::Question), NOW - 7));
+    assert_eq!(place(&forest(vec![own], &[]), "1.1"), (Group::Working, Why::Working));
 }
 
 #[test]
@@ -1137,7 +1187,15 @@ fn draw_a_real_home() {
     let t = std::time::Instant::now();
     // What every machine said last, as the page itself has it. This machine's own alone counts too few
     let rows: Vec<Row> = match std::fs::read_to_string(dir.join(FILE)) {
-        Ok(text) => serde_json::from_str::<BTreeMap<String, Answer>>(&text).unwrap().into_values().flat_map(|a| a.rows).collect(),
+        Ok(text) => {
+            // `HOME_SELF=<machine>`: how the threads of the machine the copy is of stand is worked out anew
+            let me = std::env::var("HOME_SELF").unwrap_or_default();
+            let mut all: BTreeMap<String, Answer> = serde_json::from_str(&text).unwrap();
+            if let Some(a) = all.get_mut(&me) {
+                a.rows = serde_json::from_value(crate::bridge::threads_here(&dir, None, &book, now)["rows"].clone()).unwrap();
+            }
+            all.into_values().flat_map(|a| a.rows).collect()
+        }
         Err(_) => {
             println!("no {FILE} in the copy: the other machines' threads are missing");
             serde_json::from_value(crate::bridge::threads_here(&dir, None, &book, now)["rows"].clone()).unwrap()
@@ -1154,9 +1212,9 @@ fn draw_a_real_home() {
     for g in Group::ALL {
         println!("{g:?}: {}", f.roots.iter().filter(|i| f.nodes[**i].group == g).count());
     }
-    for i in f.roots.iter().filter(|i| f.nodes[**i].group == Group::Owner) {
+    for i in f.roots.iter().filter(|i| matches!(f.nodes[**i].group, Group::Owner | Group::Working)) {
         let n = &f.nodes[*i];
-        println!("OWNER {} {} {} | {:?} | {}", n.row.channel, n.row.ts, time_words(n.row.since, now), n.why, plain_title(&n.row.title));
+        println!("{:?} {} {} {} | {:?} | {}", n.group, n.row.channel, n.row.ts, time_words(n.row.since, now), n.why, plain_title(&n.row.title));
     }
     let titles: Vec<_> = f.nodes.iter().map(|n| plain_title(&n.row.title)).map(|t| (link_words(&t), t)).collect();
     std::fs::write(out.join("titles.json"), serde_json::to_string(&titles).unwrap()).unwrap();

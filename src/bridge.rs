@@ -2662,6 +2662,8 @@ pub(crate) fn threads_here(
                 state,
                 asked_by: e.asked_from.as_ref().map(|a| (a.channel.clone(), a.thread_ts.clone())),
                 by_run: e.opened_by_run.is_some(),
+                asked: mark.asked,
+                still: state == crate::bridge::gateway::home::State::Working && book.still(&key, now),
                 since: since.unwrap_or_else(|| crate::bridge::gateway::board::ts_ms(e.last_ts.as_deref().unwrap_or(ts))),
                 talked: talked.into_iter().flatten().max(),
             })
@@ -2671,7 +2673,7 @@ pub(crate) fn threads_here(
         let (channel, ts) = key.split();
         let Some(ts) = ts.filter(|ts| !threads.entries.contains_key(ts)) else { continue };
         let (state, Some(since)) = book.standing(&key, false, false, now) else { continue };
-        rows.push(crate::bridge::gateway::home::Row { channel, ts, title: kept.title.clone(), last_ts: None, state, asked_by: kept.asked_by.clone(), by_run: false, since, talked: book.marks.talked_at(&key).max(Some(since)) });
+        rows.push(crate::bridge::gateway::home::Row { channel, ts, title: kept.title.clone(), last_ts: None, state, asked_by: kept.asked_by.clone(), by_run: false, asked: None, still: false, since, talked: book.marks.talked_at(&key).max(Some(since)) });
     }
     serde_json::json!({"rows": rows})
 }
@@ -7192,6 +7194,8 @@ mod tests {
         b.on_inbound(&other).await;
         b.activity.lock().unwrap().turn_start(&key, 0);
         settle().await;
+        assert_eq!(standing(&b), crate::bridge::gateway::home::State::Working);
+        b.activity.lock().unwrap().turn_end(&key, 0);
         assert_eq!(standing(&b), crate::bridge::gateway::home::State::Question, "still the person's to answer");
         b.on_disposition(say("受け取りました。", "progress")).await;
         settle().await;
@@ -7206,6 +7210,24 @@ mod tests {
         b.on_disposition(say("進めました。", "")).await;
         settle().await;
         assert_eq!(last(&slack), format!("status C1 {ROOT} idle"));
+    }
+
+    /// The turn ends with a build running in the background: the thread is at work until that is over.
+    #[tokio::test]
+    async fn a_turn_that_leaves_a_build_running_is_at_work_on_the_home() {
+        use crate::bridge::gateway::home::State;
+        let (d, _slack, agent, _clock) = flow_deps("left-running");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let sid = running_thread(&mut b, &agent).await;
+        let mut said = dispo("reply", &[ROOT], Some("この順で進めてよいですか?"), &sid);
+        said.channel_id = "C1".into();
+        b.on_disposition(said).await;
+        for (tasks, state) in [(serde_json::json!([{"id": "b1", "type": "shell", "status": "running"}]), State::Working), (serde_json::json!([]), State::Question)] {
+            let payload = serde_json::json!({"stop_hook_active": false, "background_tasks": tasks});
+            b.on_hook(HookEvent { kind: "stop".into(), session_id: sid.clone(), payload, respond: None }).await;
+            let now = b.deps.clock.now_ms();
+            assert_eq!(b.activity.lock().unwrap().standing(&ThreadKey::new("C1", ROOT), true, false, now).0, state);
+        }
     }
 
     /// In a thread another agent opened, whatever a reply asks is that agent's to answer or to take to

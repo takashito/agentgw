@@ -9,6 +9,7 @@ in [README.md](README.md#release-notes).
 ## [Unreleased]
 
 ### Changed
+- **On the Home tab, a thread is under Working for as long as Claude works in it**, even if you have not answered a question there yet. It moves to **Waiting for you** when the work is over.
 - **The Home tab updates by itself while it is open.** For example, a thread moves to the done list a few seconds after you write `done` in it. The 🔄 button is gone.
 - **The list on the Home tab starts with the latest message.** The threads you or Claude wrote in last are on top, whatever their channel. To group them by channel as before, press the new **⇅ Newest** button over the list. The calendar can be grouped by channel too.
 - **Writing in a finished thread takes its ✅ off.** The ✅ that `done` puts on the first message now goes away when the thread is taken up again, by you or by Claude in another channel. The next `done` puts it back.

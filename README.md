@@ -383,12 +383,13 @@ See which threads need you, across every channel and machine.
 <details>
 <summary>Details: which group a thread is in</summary>
 
-- 🔵 **Working:** Claude is on it.
-- 🔴 **Waiting for you:** Claude asked you something (a reply that ends with a question counts), needs a permission, or was stopped by a failure. It stays here until you write in the thread or press the button.
+- 🔵 **Working:** Claude, or another Claude it asked, is at work. If there is also a question you have not answered, the thread goes to 🔴 when the work is over.
+- 🔴 **Waiting for you:** Claude asked you something (a reply that ends with a question counts), needs a permission, or was stopped by a failure. It stays here until you write in the thread or press the button. If Claude goes on working after a question, the thread is under 🔵 for that time.
 - 🟡 **Ready for your check:** Claude's work is over, or you ended the thread with `exit`. It stays here until `done`.
 - ✅ **Done:** finished in the last 7 days.
 - **[Scheduled tasks](#scheduled-tasks):** their threads move to ✅ by themselves, unless Claude needs you. Once you write in one, it stays until `done`.
 - **Threads another Claude asked for** ([requests](#claude-to-claude-requests)) are normally not listed. The thread that asked is shown as working or waiting instead, and is told when one stops on a failure.
+- **Work with no activity for 30 minutes, or on a computer that is offline**, does not count as work when there is a question for you: the thread is in 🔴.
 - **Threads with no message left in Slack** are not listed.
 - **The time on a line** is when you or Claude last wrote in the thread (**⇅ Newest**), or when it got to where it stands now (**⇅ By channel**).
 - **The filter** looks through every thread of the list, those behind **more →** too. The list is filtered about half a second after you stop typing. Enter then keeps the filter; pressed sooner, it does nothing, so press it again once a line appears under the box. It ignores upper and lower case. Threads finished more than 7 days ago are only in the calendar.

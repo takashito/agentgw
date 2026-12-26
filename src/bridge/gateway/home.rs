@@ -39,12 +39,15 @@ pub const ACTION: &str = "home:";
 const FRESH_MS: u64 = 60_000;
 /// How long a machine is waited for before it is shown as it last answered.
 const WAIT: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(200) } else { std::time::Duration::from_secs(4) };
-/// How often the machines are read with nobody looking, so one that goes away is not shown as of days ago.
 const PAGE: &str = "home-page.json";
 /// The least time between two drawings that nobody asked for. Slack takes over a hundred a minute.
 const GAP: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(20) } else { std::time::Duration::from_secs(2) };
 /// How long after Slack did not take a page it is sent again.
 const AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often the open page is looked at with nothing told: a thread that stopped without its answer, say,
+/// is known by the time that passed alone.
+const LOOK: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often the machines are read with nobody looking, so one that goes away is not shown as of days ago.
 const ROUND: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// Slack's limit on a Home's blocks.
 const MAX_BLOCKS: usize = 100;
@@ -97,6 +100,12 @@ pub struct Row {
     /// Opened for a scheduled run, and no person has written in it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_run: bool,
+    /// The question to the person that is still open, also while the thread is at work (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<u64>,
+    /// At work by the record, with no sign of it for long.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub still: bool,
     /// Since when (ms); for a finished thread, when it was finished.
     pub since: u64,
     /// When it was last written in, by a person or its Claude (ms). A machine from before this was sent says nothing.
@@ -310,7 +319,11 @@ impl Forest {
             })
             .collect();
         let mut f = Forest::default();
-        for (row, as_of) in latest.into_values() {
+        for (mut row, as_of) in latest.into_values() {
+            // Whether it is still at work cannot be known: the question is what is left
+            if let (State::Working, Some(_), Some(asked)) = (row.state, as_of, row.asked) {
+                (row.state, row.since) = (State::Question, asked);
+            }
             let (group, why) = own_place(&row, ask_of(&row), now);
             f.nodes.push(Node { talked: row.talked_at(), row, group, why, as_of, kids: Vec::new() });
         }
@@ -340,17 +353,22 @@ impl Forest {
                 _ => f.roots.push(i),
             }
         }
-        // A thread whose own work is over is still under way while one it asked is
+        // A thread that is not at work itself is still under way while one it asked is
         let own: Vec<(Group, Why, u64)> = f.nodes.iter().map(|n| (n.group, n.why, n.row.since)).collect();
+        // Not by one that hangs, or whose machine is away: the thread on top would be under way for good
+        let moving: Vec<bool> = f.nodes.iter().map(|n| n.group == Group::Working && n.as_of.is_none() && !n.row.still).collect();
         for i in 0..f.nodes.len() {
-            let below: Vec<(Group, Why, u64)> = f.below(i).into_iter().map(|k| own[k]).collect();
-            // Nor may a question further down be missed because the thread on top is busy or over. A
+            let below = f.below(i);
+            let works_below = matches!(own[i].1, Why::Over | Why::Question | Why::AskedBack) && below.iter().any(|k| moving[*k]);
+            // A prompt further down has stopped the work there, and may not be missed because the thread on
+            // top is busy or over. A question in words waits until the work is over, as one on top does. A
             // failure below is left to the thread that asked, which is told of it
-            let asks = below.iter().filter(|(g, w, _)| *g == Group::Owner && *w != Why::Failed).map(|(_, _, t)| *t).min();
+            let waits = |w: Why| w != Why::Failed && !(w == Why::Question && (moving[i] || works_below));
+            let asks = below.iter().map(|k| own[*k]).filter(|(g, w, _)| *g == Group::Owner && waits(*w)).map(|(_, _, t)| t).min();
             let n = &mut f.nodes[i];
             if let Some(t) = asks.filter(|_| matches!(n.group, Group::Check | Group::Working)) {
                 (n.group, n.why, n.row.since) = (Group::Owner, Why::BelowAsks, t);
-            } else if n.why == Why::Over && below.iter().any(|(g, _, _)| *g == Group::Working) {
+            } else if works_below && asks.is_none() {
                 (n.group, n.why) = (Group::Working, Why::Below);
             } else if n.row.by_run && n.row.state == State::Idle && n.group == Group::Check {
                 // Nobody is there to mark it done, and it asks the Owner for nothing
@@ -1606,7 +1624,7 @@ impl Fleet {
             b.moved.clone()
         };
         loop {
-            moved.notified().await;
+            let _ = tokio::time::timeout(LOOK, moved.notified()).await;
             if !self.draw_changes().await {
                 tokio::time::sleep(AGAIN).await;
                 moved.notify_one();

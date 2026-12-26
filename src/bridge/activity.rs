@@ -61,6 +61,9 @@ struct ThreadActivity {
     /// The agent started something in this turn that goes on after the turn ends and wakes it
     /// again: a background command or subagent, a monitor, a wakeup, or an ask of another channel.
     waits_in_turn: bool,
+    /// The turn ended with work of its own still running (a command or a subagent in the background),
+    /// which wakes the agent again when it is over.
+    background: bool,
     last_activity_ms: u64,
     session_ended: bool,
     /// The agent's window went away in the middle of its work (it crashed, or its tmux server did).
@@ -80,6 +83,10 @@ pub const FILE: &str = "activity.json";
 
 /// How long a thread with no activity keeps its row in the file.
 const KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
+
+/// How long work goes without a sign before it no longer counts as under way: a command left running for
+/// good (a server) or an agent that hangs must not hide a question to the person behind "working".
+const STILL_MS: u64 = 30 * 60_000;
 
 /// One row per thread this Bridge has seen work in. **Kept in [`FILE`] across restarts**: held in
 /// memory only, a restart (every deploy) left an agent that had already stopped reading `idle`
@@ -122,6 +129,7 @@ impl ActivityBook {
             row.waits_in_turn = false;
         }
         row.in_turn = true;
+        row.background = false;
         row.turn_ended_ms = None;
         row.turn_failed = None;
         row.session_ended = false;
@@ -133,10 +141,16 @@ impl ActivityBook {
     pub fn turn_end(&mut self, key: &ThreadKey, now: u64) {
         let row = self.row(key, now);
         row.in_turn = false;
+        row.background = false;
         row.turn_ended_ms = Some(now);
         row.running.clear();
         row.waiting_for_person = false;
         row.person_told = false;
+    }
+
+    /// The turn that just ended left work of its own running ([`runs_on`]).
+    pub fn left_running(&mut self, key: &ThreadKey, now: u64) {
+        self.row(key, now).background = true;
     }
 
     /// The turn failed (`StopFailure`); `why` is its error type.
@@ -311,6 +325,7 @@ impl ActivityBook {
         let mark = self.marks.get(key);
         let row = self.threads.get(key);
         let started = |r: &ThreadActivity| r.turn_started_ms.or(Some(r.last_activity_ms));
+        let at_work = row.is_some_and(|r| alive && !dialog && !r.lost && (r.in_turn || !r.running.is_empty() || r.background) && !r.session_ended && !self.still(key, now));
         if let Some(t) = mark.done {
             return (State::Done, Some(t));
         }
@@ -319,12 +334,14 @@ impl ActivityBook {
                 let state = if r.permission.is_some() { State::Permission } else { State::Choice };
                 return (state, Some(r.last_activity_ms));
             }
-            // Nothing but the person's words ends this wait: not another thread's answer, nor the turn it starts
-            _ if mark.asked.is_some() && mark.ended.is_none() => return (State::Question, mark.asked),
+            // Nothing but the person's words settles the question: not another thread's answer, nor the turn it
+            // starts. While the agent is at work the thread is shown so, and goes back to waiting after it
+            _ if mark.asked.is_some() && mark.ended.is_none() && !at_work => return (State::Question, mark.asked),
             _ if dialog && alive => return (State::Choice, row.map(|r| r.last_activity_ms)),
             Some(r) if (r.in_turn || !r.running.is_empty()) && !r.session_ended => {
                 return if alive && !r.lost { (State::Working, started(r)) } else { (State::Failed, Some(r.last_activity_ms.min(now))) };
             }
+            Some(r) if at_work => return (State::Working, started(r)),
             _ => {}
         }
         if let Some(t) = mark.ended {
@@ -337,6 +354,11 @@ impl ActivityBook {
         }
     }
 
+    /// Whether the thread's agent has given no sign for so long that its work may have stopped.
+    pub fn still(&self, key: &ThreadKey, now: u64) -> bool {
+        self.threads.get(key).is_some_and(|r| now.saturating_sub(r.last_activity_ms) >= STILL_MS)
+    }
+
     /// Another number once any thread stands differently for the person ([`ActivityBook::standing`]). Cheap:
     /// a working agent changes the book many times a second, and hardly ever this.
     pub fn standings(&self) -> u64 {
@@ -344,7 +366,7 @@ impl ActivityBook {
         let one = |(key, _): (&ThreadKey, &ThreadActivity)| {
             let mut h = std::hash::DefaultHasher::new();
             key.hash(&mut h);
-            let (state, since) = self.standing(key, true, false, u64::MAX);
+            let (state, since) = self.standing(key, true, false, 0);
             (state as u8, since).hash(&mut h);
             h.finish()
         };
@@ -461,6 +483,13 @@ fn with_clock(mut out: serde_json::Value, now: u64) -> serde_json::Value {
     out["now"] = crate::clock::iso8601_shown(now).into();
     out["time_zone"] = crate::clock::zone_label().into();
     out
+}
+
+/// Whether the turn a `Stop` hook ends leaves work of the agent's own running. A monitor or a scheduled
+/// wakeup waits for something else to happen, which may be days away.
+pub fn runs_on(stop: &serde_json::Value) -> bool {
+    let tasks = stop["background_tasks"].as_array();
+    tasks.into_iter().flatten().any(|t| t["status"] == "running" && matches!(t["type"].as_str(), Some("shell" | "subagent" | "workflow")))
 }
 
 fn first_line(s: &str) -> &str {
@@ -971,5 +1000,62 @@ mod tests {
         assert_eq!((s["last_tool"]["tool"].as_str(), s["last_tool"]["outcome"].as_str()), (Some("Bash"), Some("error")));
         assert_eq!(b.snapshot(&old, true, week + 5_000)["state"], "idle", "idle for over a week: not kept");
         let _ = std::fs::remove_dir_all(dir.path());
+    }
+
+    /// A question stays the person's to answer, and is shown so once nothing is at work any more.
+    #[test]
+    fn a_question_is_behind_the_work_and_comes_back_after_it() {
+        use crate::bridge::gateway::home::State;
+        let mut b = ActivityBook::default();
+        let at = |b: &ActivityBook, now: u64| b.standing(&key(), true, false, now);
+        b.turn_start(&key(), 1_000);
+        b.marks.asked(&key(), 2_000);
+        assert_eq!(at(&b, 3_000), (State::Working, Some(1_000)));
+        assert_eq!(b.standing(&key(), true, true, 3_000).0, State::Question, "stopped at a choice");
+        assert_eq!(b.standing(&key(), false, false, 3_000).0, State::Question, "its agent went away");
+        let working = b.standings();
+        b.turn_end(&key(), 4_000);
+        assert_eq!(at(&b, 5_000), (State::Question, Some(2_000)));
+        assert_ne!(b.standings(), working, "the page is told");
+
+        // Another thread's answer sets it to work, up to a permission prompt
+        b.turn_start(&key(), 10_000);
+        assert_eq!(at(&b, 11_000).0, State::Working);
+        b.waiting_for_person(&key(), true, 12_000);
+        assert_eq!(at(&b, 13_000).0, State::Choice);
+        b.permission(&key(), Some(serde_json::json!({})), 14_000);
+        assert_eq!(at(&b, 15_000).0, State::Permission);
+        b.permission(&key(), None, 16_000);
+        b.waiting_for_person(&key(), false, 16_000);
+        assert_eq!(at(&b, 17_000).0, State::Working);
+
+        // It hangs: the question is not hidden for good
+        assert_eq!(at(&b, 16_000 + STILL_MS).0, State::Question);
+        b.turn_failed(&key(), "overloaded", 20_000);
+        assert_eq!(at(&b, 21_000).0, State::Question);
+    }
+
+    /// The turn is over and a build it started is not: that is work too, with a question open or not.
+    #[test]
+    fn what_a_turn_left_running_is_work() {
+        use crate::bridge::gateway::home::State;
+        let left = |kind: &str, status: &str| runs_on(&serde_json::json!({"background_tasks": [{"id": "b1", "type": kind, "status": status}]}));
+        assert!(left("shell", "running") && left("subagent", "running"));
+        assert!(!left("monitor", "running") && !left("shell", "completed") && !runs_on(&serde_json::json!({})));
+
+        let mut b = ActivityBook::default();
+        b.turn_start(&key(), 1_000);
+        b.turn_end(&key(), 2_000);
+        b.left_running(&key(), 2_000);
+        assert_eq!(b.standing(&key(), true, false, 3_000), (State::Working, Some(1_000)));
+        assert_eq!(b.standing(&key(), false, false, 3_000).0, State::Idle);
+        assert_eq!(b.standing(&key(), true, false, 2_000 + STILL_MS).0, State::Idle, "a server left running");
+        b.marks.asked(&key(), 1_500);
+        assert_eq!(b.standing(&key(), true, false, 3_000).0, State::Working);
+        assert_eq!(b.standing(&key(), true, false, 2_000 + STILL_MS).0, State::Question);
+        // It ends, and wakes the agent
+        b.turn_start(&key(), 5_000);
+        b.turn_end(&key(), 6_000);
+        assert_eq!(b.standing(&key(), true, false, 7_000).0, State::Question);
     }
 }

@@ -831,7 +831,13 @@ impl Bridge {
                     if let slack::StickyAction::Delete(ts) = self.sticky.on_turn_end(key) {
                         self.delete_sticky(key, ts);
                     }
-                    self.note_activity(|b, now| b.turn_end(key, now));
+                    let runs_on = crate::bridge::activity::runs_on(&ev.payload);
+                    self.note_activity(|b, now| {
+                        b.turn_end(key, now);
+                        if runs_on {
+                            b.left_running(key, now);
+                        }
+                    });
                     self.report_plan(key);
                     self.report_quiet_end(key);
                     // A scheduled run with no Slack thread ends with its turn: a result was sent up by
