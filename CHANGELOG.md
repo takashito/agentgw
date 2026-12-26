@@ -8,14 +8,22 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
-### Changed
-- **On the Home tab, a thread is under Working for as long as Claude works in it**, even if you have not answered a question there yet. It moves to **Waiting for you** when the work is over.
-- **The Home tab updates by itself while it is open.** For example, a thread moves to the done list a few seconds after you write `done` in it. The 🔄 button is gone.
-- **The list on the Home tab starts with the latest message.** The threads you or Claude wrote in last are on top, whatever their channel. To group them by channel as before, press the new **⇅ Newest** button over the list. The calendar can be grouped by channel too.
-- **Writing in a finished thread takes its ✅ off.** The ✅ that `done` puts on the first message now goes away when the thread is taken up again, by you or by Claude in another channel. The next `done` puts it back.
+## [0.87.0] - 2026-12-26
+
+agentgw lets you work from Slack with Claude Code running on your own computers. You talk to Claude in Slack threads, and the **Home** tab of the agentgw app in Slack lists all of them: where Claude is working, where it is waiting for you, and what is done.
+
+New in this version: the Home tab updates by itself, shows the threads with the latest messages first, and can find a thread by its name.
+
+**Already using agentgw?** Write `@agentgw update` in Slack. If the app has no Home tab yet, open your Slack app's settings at [api.slack.com/apps](https://api.slack.com/apps), go to **App Home**, and turn on **Home Tab**.
 
 ### Added
-- **Find a thread by its name on the Home tab.** Press **Filter** over the list or the calendar, type part of the name and press Enter.
+- **Find a thread by its name.** On the Home tab, press **Filter**, type part of the name and press Enter. It works in the list of threads and in the calendar, which shows the finished threads by day. [More](https://github.com/takashito/agentgw#the-bots-home-every-thread-at-a-glance)
+
+### Changed
+- **On the Home tab, a thread is under Working for as long as Claude works in it**, even if you have not answered a question there yet. It moves to **Waiting for you** when the work is over.
+- **The Home tab updates by itself while it is open.** For example, when you write `done` in a thread to finish it, the thread moves to the done list within a few seconds. The 🔄 button that refreshed the page is gone.
+- **The threads with the latest messages come first**, whatever their channel. The new button above the list says the order, **⇅ Newest**; press it to group the threads by channel, as before.
+- **Writing in a finished thread removes its ✅.** agentgw puts a ✅ on the first message of a thread when you finish it. The ✅ now goes away when you, or Claude in another channel, write in the thread again, and comes back when you finish it again.
 
 ## [0.86.0] - 2026-12-26
 
