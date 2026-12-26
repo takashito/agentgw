@@ -3845,13 +3845,6 @@ impl Fleet {
                     None => self.on_event(&name, &event).await,
                 }
             }
-            FleetEvent::Suggest { body, answer } => {
-                let fleet = self.clone();
-                tokio::spawn(async move {
-                    // It stopped waiting: nobody is told
-                    let _ = answer.send(fleet.suggest(&body).await).await;
-                });
-            }
             FleetEvent::Action { action, body } => {
                 if self.take_home_press(&action, &body) {
                     return;

@@ -1669,11 +1669,6 @@ pub enum FleetEvent {
         action: serde_json::Value,
         body: serde_json::Value,
     },
-    /// Somebody types in a menu that asks for its lines. `answer` takes them, each its text and its value.
-    Suggest {
-        body: serde_json::Value,
-        answer: tokio::sync::mpsc::Sender<Vec<(String, String)>>,
-    },
 }
 
 /// Events the gateway forwards to a machine. **Only those the Bridge knows how to handle** — kinds not listed here
@@ -1828,38 +1823,16 @@ pub fn connection_warning(num_connections: u32) -> Option<String> {
     })
 }
 
-/// The lines for a menu that asks for them while somebody types in it. They go back in the answer to the
-/// event itself, for which Slack waits three seconds.
-async fn suggested(ev: &SlackInteractionBlockSuggestionEvent, state: &SlackClientEventsUserState) -> SlackInteractionResponse {
-    let fleet = state.read().await.get_user_state::<tokio::sync::mpsc::Sender<FleetEvent>>().cloned();
-    let (answer, mut lines) = tokio::sync::mpsc::channel(1);
-    if let Some(fleet) = fleet {
-        let body = serde_json::to_value(ev).unwrap_or_default();
-        if let Err(e) = fleet.send(FleetEvent::Suggest { body, answer }).await {
-            LogCtx::default().error("slack", &format!("fleet queue closed: {e}"));
-        }
-    }
-    let lines = tokio::time::timeout(std::time::Duration::from_millis(2_500), lines.recv()).await;
-    if lines.is_err() {
-        LogCtx::default().error("slack", "no lines in time for a menu that asked for them");
-    }
-    let options = lines.ok().flatten().unwrap_or_default().into_iter().map(|(text, value)| SlackBlockChoiceItem::new(text.into(), value)).collect();
-    SlackBlockSuggestionResponse::Options(SlackBlockSuggestionOptions::new(options)).into()
-}
-
 async fn on_interaction_event(
     event: SlackInteractionEvent,
     _client: Arc<SlackHyperClient>,
     state: SlackClientEventsUserState,
-) -> UserCallbackResult<SlackInteractionResponse> {
+) -> UserCallbackResult<()> {
     // Record **the fact that it arrived**. With Interactivity disabled in the Slack app, not a single line
     // shows up here — this one line tells whether "pressing does nothing" is on the settings side or ours
-    if let SlackInteractionEvent::BlockSuggestion(ev) = &event {
-        return Ok(suggested(ev, &state).await);
-    }
     let SlackInteractionEvent::BlockActions(ev) = event else {
         LogCtx::default().debug("slack", "interaction (not block_actions) — ignored");
-        return Ok(SlackInteractionResponse::Empty);
+        return Ok(());
     };
     let by = ev
         .user
@@ -1890,7 +1863,7 @@ async fn on_interaction_event(
                     LogCtx::default().error("slack", &format!("fleet queue closed: {e}"));
                 }
             }
-            return Ok(SlackInteractionResponse::Empty);
+            return Ok(());
         }
     }
     LogCtx::default().debug(
@@ -1916,7 +1889,7 @@ async fn on_interaction_event(
             None => LogCtx::default().error("slack", "no perm-click channel in listener state"),
         }
     }
-    Ok(SlackInteractionResponse::Empty)
+    Ok(())
 }
 
 /// Catch-all for when slack-morphism **could not read an event and dropped it**. The default handler

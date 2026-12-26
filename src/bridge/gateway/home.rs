@@ -139,8 +139,6 @@ pub struct HomeBook {
     page: Option<Page>,
     /// Told when a machine's threads changed.
     moved: Arc<tokio::sync::Notify>,
-    /// Counts what is typed in the page's field, so that what was to follow words typed before is let go.
-    typed: u64,
     /// When the first change that the page does not show yet came (ms), and from which machine.
     since: Option<(u64, String)>,
 }
@@ -504,13 +502,9 @@ impl Shown {
         self.let_go().pressed(action, value, date)
     }
 
-    /// Without the field. Only Enter keeps what was typed in it: anything else lets go of it, and of what the
-    /// threads were filtered by meanwhile.
+    /// Without the field. Only Enter keeps what was typed in it: anything else lets go of it.
     fn let_go(self) -> Shown {
-        match self.asking {
-            true => Shown { asking: false, find: None, from: 0, ..self },
-            false => self,
-        }
+        Shown { asking: false, ..self }
     }
 
     fn pressed(self, action: &str, value: &str, date: Option<NaiveDate>) -> Shown {
@@ -667,16 +661,44 @@ fn order(s: &Shown) -> Value {
     b
 }
 
-/// The field a part of a name is typed in: a menu that asks for its lines ([`Fleet::suggest`]), because
-/// that is the only thing to type in that Slack draws in a row of buttons, and Enter chooses its line.
+/// The field a part of a name is typed in. Slack sends what is in it at Enter, however soon after the typing
+/// (a menu that asks for its lines drops an Enter pressed before it has them), and not at the Enter that ends
+/// the writing of a Japanese word. It is not told to send while typing: that looks the same as Enter.
+///
+/// The label cannot be empty, and one that shows would take a line of its own.
 fn find_field() -> Value {
     json!({
-        "type": "external_select",
-        "action_id": format!("{ACTION}{FIND}"),
-        "placeholder": {"type": "plain_text", "text": crate::t!("Part of a name", "スレッド名の一部")},
-        "min_query_length": 1,
-        "focus_on_load": true,
+        "type": "input",
+        "dispatch_action": true,
+        "label": {"type": "plain_text", "text": "\u{200b}"},
+        "element": {
+            "type": "plain_text_input",
+            "action_id": format!("{ACTION}{FIND}"),
+            "placeholder": {"type": "plain_text", "text": crate::t!("Part of a name", "スレッド名の一部")},
+            "focus_on_load": true,
+        },
     })
+}
+
+/// The row over every screen. It is a `layout` with and without the field: only that has a field beside
+/// buttons, and its buttons stand 8 pixels off those of a plain row, so they would move as the field comes and goes.
+///
+/// Beside a thread opened wide too, the buttons with the longest order fit next to the field in a `wide` item only.
+/// With the short one, the field is wider and nearer to them.
+fn top_row(s: &Shown, buttons: Vec<Value>, field: Option<Value>) -> Value {
+    let width = if field.is_some() && !s.by_channel { "standard" } else { "wide" };
+    let mut items = vec![json!({"width": width, "block": actions(buttons)})];
+    items.extend(field.map(|f| json!({"width": "narrow", "block": f})));
+    json!({"type": "layout", "label": crate::t!("Screen, order and filter", "画面・並べ方・絞り込み"), "rows": [{"items": items}]})
+}
+
+/// `block`, or the blocks in it when it is a `layout`.
+fn parts(block: &mut Value) -> Vec<&mut Value> {
+    if block["type"] != "layout" {
+        return vec![block];
+    }
+    let rows = block["rows"].as_array_mut().into_iter().flatten();
+    rows.filter_map(|r| r["items"].as_array_mut()).flatten().map(|i| &mut i["block"]).collect()
 }
 
 /// The button that puts [`find_field`] in its place.
@@ -685,9 +707,9 @@ const ASK: &str = "ask";
 /// The action of [`find_field`], and of the button that turns the filter off.
 const FIND: &str = "find";
 
-/// How long the field stays after the last typing in it. Slack does not say when it is left (a press beside it,
-/// Esc), nor when Enter was pressed before it showed a line to choose, so this is what ends a typing given up.
-const QUIET: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 1_000 } else { 10_000 });
+/// How long the field stays without Enter. Slack does not say that somebody types in it or that it is left
+/// (a press beside it, Esc), so this is what ends a typing given up, and it is long enough to type a name.
+const QUIET: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 1_000 } else { 60_000 });
 
 fn option(text: String, value: String) -> Value {
     json!({"text": {"type": "plain_text", "text": text, "emoji": true}, "value": value})
@@ -971,8 +993,11 @@ impl Scene<'_> {
         let list = !s.done && s.group.is_none();
         // One row beside a thread opened wide too, so what the list is filtered by goes on the button
         let mut top = vec![button(crate::t!("List", "一覧"), "list", "", list), button(crate::t!("Calendar", "カレンダー"), "done", "", s.done)];
-        top.extend([order(s), if s.asking { find_field() } else { self.filter(s) }]);
-        let mut out = vec![actions(top)];
+        top.push(order(s));
+        if !s.asking {
+            top.push(self.filter(s));
+        }
+        let mut out = vec![top_row(s, top, s.asking.then(find_field))];
         match s.done {
             true => self.draw_done(s, &mut out),
             false => self.draw_state(s, &mut out),
@@ -1273,9 +1298,9 @@ fn check_hint() -> Value {
 /// Slack refuses the whole page over two buttons of one block with the same `action_id`: a repeated one gets
 /// a number, which a press leaves out again ([`pressed`]).
 fn tell_apart(block: &mut Value) {
-    let elements = block.get_mut("elements").and_then(|e| e.as_array_mut());
+    let elements = parts(block).into_iter().filter_map(|b| b.get_mut("elements")?.as_array_mut());
     let mut seen: HashMap<String, usize> = HashMap::new();
-    for b in elements.into_iter().flatten() {
+    for b in elements.flatten() {
         let Some(id) = b["action_id"].as_str().map(String::from) else { continue };
         let n = seen.entry(id.clone()).or_default();
         *n += 1;
@@ -1303,6 +1328,11 @@ fn new_name() -> String {
 fn name_blocks(view: &mut Value, page: &str) {
     for (i, b) in view["blocks"].as_array_mut().into_iter().flatten().enumerate() {
         b["block_id"] = format!("{page}-{i}").into();
+        if b["type"] == "layout" {
+            for (j, part) in parts(b).into_iter().enumerate() {
+                part["block_id"] = format!("{page}-{i}.{j}").into();
+            }
+        }
     }
 }
 
@@ -1351,7 +1381,7 @@ impl Fleet {
             format!("came {on_the_way} ms after its action_ts, answered {answered} us later, taken up {} ms later", now_ms().saturating_sub(came))
         });
         rlog("info", &format!("home: press {name}: {}", timing.as_deref().unwrap_or("no times on it")));
-        let (shown, typed) = {
+        let shown = {
             let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
             // Pressed again before the page was drawn anew: it goes on from the press before
             let page = page_of(action).map(|p| format!("{user} {p}"));
@@ -1359,94 +1389,30 @@ impl Fleet {
             let shown = before.unwrap_or_else(|| Shown::of(view["private_metadata"].as_str().unwrap_or_default()));
             let shown = shown.press(name, &chosen(action));
             b.left = page.map(|p| (p, shown.clone()));
-            b.typed += 1;
-            (shown, b.typed)
+            shown
         };
         let (fleet, turn) = (self.clone(), self.next_turn(&user));
         tokio::spawn(async move {
             let asking = shown.asking;
             fleet.draw_home(&user, shown, false, turn).await;
             if asking {
-                fleet.leave_field(typed).await;
+                fleet.leave_field(turn).await;
             }
         });
         true
     }
 
-    /// The lines for the page's field while somebody types in it: one that filters by the words typed, or
-    /// none when no thread has them, which Slack says itself (and Enter then waits for the words that come
-    /// after, such as those a Japanese reading is about to be turned into). Each is its text and its value.
-    ///
-    /// The threads on the page are filtered by them right away, for as long as the field is there.
-    pub(crate) async fn suggest(self: &Arc<Self>, body: &Value) -> Vec<(String, String)> {
-        let start = std::time::Instant::now();
-        let user = body["user"]["id"].as_str().unwrap_or_default();
-        if body["action_id"].as_str().and_then(pressed) != Some(FIND) || self.owner().as_deref() != Some(user) {
-            return Vec::new();
-        }
-        let shown = Shown::of(body["view"]["private_metadata"].as_str().unwrap_or_default());
-        let Some(words) = words_to_find(body["value"].as_str().unwrap_or_default()) else { return Vec::new() };
-        let (rows, silent) = self.threads();
-        let (posts, gone) = {
-            let b = self.home.lock().unwrap_or_else(|e| e.into_inner());
-            (b.posts.clone(), b.gone.clone())
-        };
-        let asks = self.asks.lock().await.clone();
-        let now = now_ms();
-        let forest = Forest::without(&gone, rows, &asks, now);
-        let scene = Scene { forest: &forest, site: "", now, silent: &silent, posts: &posts, unsure: Default::default(), bare: Default::default() };
-        let shown = Shown { find: Some(words.clone()), asking: true, from: 0, ..shown };
-        let n = scene.found(&shown);
-        // What this screen does not have may be on the other one, and the page says so
-        let any = n > 0 || scene.found(&Shown { done: !shown.done, ..shown.clone() }) > 0;
-        let typed = {
-            let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
-            b.typed += 1;
-            b.typed
-        };
-        rlog("info", &format!("home: asked for lines while typing: {n} found, answered in {} ms", start.elapsed().as_millis()));
-        let (fleet, found) = (self.clone(), any.then(|| shown.clone()));
-        tokio::spawn(async move {
-            if let Some(shown) = found {
-                fleet.filter_under_field(&shown, typed).await;
-            }
-            fleet.leave_field(typed).await;
-        });
-        if !any {
-            return Vec::new();
-        }
-        let short = crate::text::truncate_chars(&words, 40);
-        let says = crate::i18n::with(crate::bridge::thread_lang::person(user), || crate::t!("Filter by \u{201c}{short}\u{201d}: {n}", "「{short}」で絞り込む {n}件"));
-        vec![(says, words)]
-    }
-
-    /// Draw the open page with its threads filtered as in `shown`. Its blocks keep their names, so the
-    /// field keeps what is typed in it.
-    async fn filter_under_field(&self, shown: &Shown, typed: u64) {
-        let gate = self.home.lock().unwrap_or_else(|e| e.into_inner()).gate.clone();
-        let _one = gate.lock().await;
-        let Some(page) = self.page_with_field(typed) else { return };
-        if page.shown == *shown {
-            return;
-        }
-        let view = self.home_view(shown, crate::bridge::thread_lang::person(&page.user)).await;
-        // Enter, or more words, may have come meanwhile
-        if self.page_with_field(typed).is_some() {
-            self.publish_page(&page.user, view, shown, page.name, page.turn, "filtered while typing, ").await;
-        }
-    }
-
-    /// The open page, when its field is still there and nothing was typed or pressed since `typed`.
-    fn page_with_field(&self, typed: u64) -> Option<Page> {
-        let b = self.home.lock().unwrap_or_else(|e| e.into_inner());
-        let page = b.page.clone().filter(|p| p.shown.asking && b.typed == typed)?;
-        (b.turns.get(&page.user).copied().unwrap_or_default() == page.turn).then_some(page)
-    }
-
-    /// Take the field away after [`QUIET`], unless something was typed or pressed by then.
-    async fn leave_field(&self, typed: u64) {
+    /// Take the field that came in `turn` away after [`QUIET`], unless something was pressed by then.
+    async fn leave_field(&self, turn: u64) {
         tokio::time::sleep(QUIET).await;
-        let Some(page) = self.page_with_field(typed) else { return };
+        let page = {
+            let b = self.home.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(page) = b.page.clone().filter(|p| p.shown.asking && p.turn == turn) else { return };
+            if b.turns.get(&page.user) != Some(&turn) {
+                return;
+            }
+            page
+        };
         let turn = self.next_turn(&page.user);
         self.draw_home(&page.user, page.shown.let_go(), false, turn).await;
     }
