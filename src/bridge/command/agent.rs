@@ -100,8 +100,8 @@ fn login_not_started_reply(start_error: Option<&str>, screen: &str, machine: &st
     let (shell, shell_ja) = if cfg!(windows) { (" in PowerShell", "の PowerShell ") } else { ("", "") };
     let next = match had_owner {
         true => crate::t!(
-            "{again} If it fails the same way, sign in on *{machine}* itself: run this there{shell}, then send `{login}` here.\n```\n{command}\n```",
-            "{again} 同じように失敗するときは、 *{machine}* {shell_ja}で次を実行してサインインし、そのあとここに `{login}` と送ってください。\n```\n{command}\n```"
+            "{again}\nIf it fails the same way, sign in on *{machine}* itself: run this there{shell}, then send `{login}` here.\n```\n{command}\n```",
+            "{again}\n同じように失敗するときは、 *{machine}* {shell_ja}で次を実行してサインインし、そのあとここに `{login}` と送ってください。\n```\n{command}\n```"
         ),
         // The first time, the usual reason is that Claude Code isn't there at all
         false => crate::t!(
@@ -2159,7 +2159,7 @@ mod tests {
         let r = login_not_started_reply(None, "claude auth login\nSomething new >", "dock", true, Some("personal"), "X=1 claude auth login");
         assert!(r.contains("no sign-in link appeared on *dock* within 20 seconds"), "{r}");
         assert!(r.contains("```\nclaude auth login\nSomething new >\n```"), "{r}");
-        assert!(r.contains("Send `login personal` to try again"), "{r}");
+        assert!(r.contains("Send `login personal` to try again.\nIf it fails the same way"), "{r}");
         assert!(r.contains("then send `login personal` here.\n```\nX=1 claude auth login\n```"), "{r}");
         // The session would not open: the error, no empty screen box
         let r = login_not_started_reply(Some("tmux: no server"), "", "dock", true, None, "claude auth login");
