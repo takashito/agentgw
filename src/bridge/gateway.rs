@@ -15875,6 +15875,62 @@ mod ask_tests {
         assert!(!rewritten.contains(":warning:"), "{rewritten}");
     }
 
+    /// **What a connected server asks to be allowed reaches the Owner with its own answers**, in the
+    /// thread's language: nobody but the Owner picks one, and the one pressed goes to the machine as
+    /// the server named it.
+    #[tokio::test]
+    async fn a_servers_permission_reaches_the_owner_with_its_own_answers() {
+        for (lang, ts, parts, wrong) in [
+            (crate::i18n::Lang::Ja, "8.8", ["今回だけ許可", "この操作は今後も許可", "許可しない", "24時間"], "Allow once\""),
+            (crate::i18n::Lang::En, "8.9", ["Allow once", "Always allow this tool", "Don't allow", "24 hours"], "許可"),
+        ] {
+            let (mut r, thread, seen) = perm_rig_from(&format!("server-{ts}"), "on", Ok("pressed".into()), ts).await;
+            crate::bridge::thread_lang::set("C1", ts, lang);
+            let ask = link::LinkFrame::PermAsk {
+                conf_id: "s1".into(),
+                channel: "C2".into(),
+                thread_ts: thread.clone(),
+                ts: "9.9".into(),
+                tool: String::new(),
+                input: serde_json::json!({
+                    "rows": ["Allow once", "Always allow this tool", "Don't allow"],
+                    "screen": ["This agent needs your permission to read content.", "Allow it?", "search_threads", "query: from:alice"],
+                    "waits_hours": 24,
+                }),
+                shown: "MCP server \u{201c}gmail\u{201d} requests your input".into(),
+                what: "its Claude waits for a permission".into(),
+                todo: "Open it and pick.".into(),
+                closed_too: false,
+            };
+            r.fleet.on_machine_frame("parent", ask).await;
+            let held = r.fleet.perms.lock().unwrap()["s1"].hold_until_ms;
+            r.fleet.escalate_lead_perms(held).await;
+            let told = r.msgs.try_recv().expect("the asking agent is told").text;
+            assert!(told.contains("Allow once / Always allow this tool / Don't allow"), "{told}");
+            let refused = r.fleet.answer_permission("parent", "C1", ts, "s1", true, false, "it is needed").await.unwrap_err();
+            assert!(refused.contains("escalate"), "{refused}");
+            r.fleet.answer_permission("parent", "C1", ts, "s1", false, true, "the Owner decides").await.unwrap();
+            let notice = calls(&r.api).into_iter().find(|c| c.starts_with(&format!("post_blocks C1 {ts} "))).expect("the Owner is asked");
+            println!("{notice}\n");
+            for part in parts {
+                assert!(notice.contains(part), "missing {part}: {notice}");
+            }
+            assert!(!notice.contains(wrong), "{wrong}: {notice}");
+            assert!(notice.contains("gmail") && notice.contains("search_threads"), "{notice}");
+            r.fleet
+                .on_owner_perm_click(PermClick {
+                    req_id: "s1".into(),
+                    action: format!("{}2", crate::chat::slack::OWNER_PICK),
+                    by: "U_OWNER".into(),
+                    state: serde_json::Value::Null,
+                    value: String::new(),
+                    message_ts: "9.7".into(),
+                })
+                .await;
+            assert_eq!(seen.lock().unwrap().clone(), vec![("s1".to_string(), false, false, "<@U_OWNER> pick=Don't allow".to_string())]);
+        }
+    }
+
     /// The agent was stopped while the Owner's notice was up (its ask closed): the notice says so in
     /// its language and loses its buttons, instead of claiming the Claude went on.
     #[tokio::test]

@@ -692,6 +692,7 @@ On Windows, the binary is `%USERPROFILE%\.local\bin\agentgw.exe` and state is in
 - 🗝️ **The link secret is a password:** whoever has it can join as a machine. `add-machine` sends it over ssh stdin.
 - ✋ **Tool calls can ask first:** in `manual` mode, approve once, for the thread, for the channel, or deny.
 - 🚪 **Machines open no ports.** The gateway listens on `127.0.0.1:8787` plus the one address a machine needs, never `0.0.0.0`. No TLS: keep it inside your network, Tailscale or an ssh tunnel.
+- 🔌 **Connected services can ask too.** When an MCP server asks for a permission or for details, its choices and fields appear in the thread, and only the Owner can answer. With no answer in 24 hours, it is cancelled; nothing is allowed.
 - 🍎 **macOS signing:** the installer creates a self-signed identity once, so permission grants survive upgrades.
 
 ## Limitations

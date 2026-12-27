@@ -8,6 +8,9 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Added
+- **Answer what a connected service asks, from Slack.** A service Claude uses (an MCP server, such as Gmail) can ask for your permission or for details before it goes on. Every choice is now in the thread as a button, and a form can be filled in there. You can also decline or cancel it.
+
 ### Fixed
 - **Adding a Windows PC no longer stops at psmux**, the program agentgw keeps its Claude sessions in on Windows. Recent versions of winget, the Windows package installer, refused to install it from an administrator window. If psmux still cannot be installed, the installer now shows the reason and what to do next.
 - **A Windows account without a password can be used.** The installer used to stop with an error when the password was left empty.
