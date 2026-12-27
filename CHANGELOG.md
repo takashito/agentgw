@@ -8,13 +8,21 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+## [0.88.1] - 2026-12-28
+
+agentgw lets you work from Slack with Claude Code running on your own computers. You talk to Claude in Slack threads.
+
+This version fixes `login` and `logout`, the Slack messages that sign Claude Code in and out.
+
+**Already using agentgw?** Write `@agentgw update` in Slack. Nothing else is needed.
+
 ### Fixed
-- **`login` works on a Windows PC where Claude Code is not on the PATH.** It used to stop without showing the sign-in link. `logout` works there too: it used to say it had signed out without doing so.
-- **When `login` cannot show the link, the reply gives a command you can run as it is on that computer**, for the account you were signing in to.
-- **A `login` you leave unfinished no longer blocks the channel.** Your next messages used to be taken for the sign-in code and got no answer. They now start conversations as usual, also when the sign-in failed.
-- **You can sign in from two channels at the same time.** A `login` left unfinished in one channel used to refuse every other one until agentgw restarted. A new `login` in the same channel still replaces the open one, and now says so in its thread.
-- **`logout` says so when it could not sign you out**, and leaves your conversations running.
-- **The notice that a channel's account is not signed in on a computer** comes once instead of after every restart, and tells you how to stay on the account in use.
+- **`login` works on a Windows PC where Claude Code is not on the PATH.** It used to stop without showing the sign-in link. `logout` works there too: it used to say you were signed out when you were not.
+- **When `login` cannot show the sign-in link, the reply gives a command to copy and run on the computer where Claude Code runs**, for the account you were signing in to.
+- **A `login` you leave unfinished no longer blocks the channel.** Messages you sent after it used to be taken for the sign-in code and got no answer. Claude now answers them as usual, even if the sign-in failed.
+- **You can sign in from two channels at the same time.** An unfinished `login` in one channel used to block `login` in all other channels until agentgw restarted. A new `login` in the same channel still replaces the unfinished one, and the old thread now tells you so.
+- **If `logout` fails, it now tells you**, and your conversations keep running.
+- **You are told only once, not after every restart, that the account chosen for a channel is not signed in on a computer.** The message also says how to keep using the account Claude is using now.
 
 ## [0.88.0] - 2026-12-28
 
