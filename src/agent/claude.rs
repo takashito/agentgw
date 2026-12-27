@@ -248,6 +248,9 @@ impl Claude {
     ///   line is capped at 32K characters and goes through two rounds of quoting (CreateProcess,
     ///   then PowerShell). `Get-Content -Raw` hands it over as one argument, newlines and all;
     ///   `-Encoding UTF8` because 5.1 would read a file without a BOM as the ANSI code page
+    /// - PowerShell before 7.3 drops the double quotes inside an argument, which cut the message at
+    ///   the first one (`<channel source="…"`: the agent got no body, 2026-12-27). It gets a copy
+    ///   of the file with them escaped ([`Self::for_old_pwsh`])
     #[cfg_attr(not(windows), allow(dead_code))]
     fn launch_line_pwsh(
         claude: &str,
@@ -260,7 +263,8 @@ impl Claude {
     ) -> String {
         let q = Self::pwsh_quote;
         format!(
-            "$env:AGENTGW_SESSION_ID={}; & {} --settings {} --mcp-config {} {}{}{} (Get-Content -Raw -Encoding UTF8 -LiteralPath {})",
+            "$env:AGENTGW_SESSION_ID={}; & {} --settings {} --mcp-config {} {}{}{} \
+             (Get-Content -Raw -Encoding UTF8 -LiteralPath $(if ($PSVersionTable.PSVersion -ge '7.3') {{ {} }} else {{ {} }}))",
             q(mode.session_id()),
             q(claude),
             q(hooks_file),
@@ -271,7 +275,35 @@ impl Claude {
             style.map(|d| format!("--plugin-dir {} ", q(d))).unwrap_or_default(),
             mode.flag(),
             q(prompt_file),
+            q(&Self::old_pwsh_file(prompt_file)),
         )
+    }
+
+    /// The copy of a first-message file that PowerShell before 7.3 hands over.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn old_pwsh_file(prompt_file: &str) -> String {
+        format!("{prompt_file}.escaped")
+    }
+
+    /// `text` so that PowerShell before 7.3 hands it to a program unchanged: it puts the argument in
+    /// double quotes and leaves the ones inside as they are, so each is escaped here, with the
+    /// backslashes right before it doubled (the rule Windows programs split a command line by). A
+    /// backslash at the very end would escape the closing quote; a line break after it keeps it apart.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn for_old_pwsh(text: &str) -> String {
+        let mut out = String::with_capacity(text.len() + 64);
+        let mut backslashes = 0;
+        for c in text.chars() {
+            if c == '"' {
+                out.extend(std::iter::repeat_n('\\', backslashes + 1));
+            }
+            backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+            out.push(c);
+        }
+        if backslashes > 0 {
+            out.push('\n');
+        }
+        out
     }
 
     /// `AGENTGW_TZ` in front of the launch line: the zone times are shown in (the Owner's — see
@@ -360,8 +392,11 @@ impl Claude {
             }
         }
         let path = dir.join(format!("{session}.txt"));
-        std::fs::write(&path, prompt).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(path.to_string_lossy().into_owned())
+        let file = path.to_string_lossy().into_owned();
+        for (at, text) in [(file.clone(), prompt.to_string()), (Self::old_pwsh_file(&file), Self::for_old_pwsh(prompt))] {
+            std::fs::write(&at, text).map_err(|e| format!("{at}: {e}"))?;
+        }
+        Ok(file)
     }
 
     /// Shell single-quoting. A `'` inside is closed and reopened as `'\''`.
@@ -1106,6 +1141,7 @@ impl Claude {
         let mut trust_answered = false;
         // How many times Down moved to Yes. A cap so we do not keep selecting if the screen layout changes again
         let mut trust_moves = 0;
+        let mut trust_unread = 0;
         // **confirm needs a latch too.** The watch is not folded up after answering confirm,
         // so without a latch it would keep firing Enter every second
         // until the screen goes away
@@ -1171,7 +1207,19 @@ impl Claude {
                             );
                             trust_answered = true;
                         }
-                        _ => {
+                        // Enter picks whatever is selected, and that may be exit: read again, and in
+                        // the end leave it to the thread
+                        None => {
+                            trust_unread += 1;
+                            if trust_unread >= TRUST_UNREAD_MAX {
+                                ctx.error(
+                                    "spawn",
+                                    &format!("{w}: workspace-trust dialog: cannot tell which answer is selected — not answering"),
+                                );
+                                trust_answered = true;
+                            }
+                        }
+                        Some(true) => {
                             if let Err(e) = self.tmux.send_enter(w) {
                                 ctx.error("spawn", &format!("{w}: trust dialog Enter failed: {e}"));
                             }
@@ -2159,6 +2207,8 @@ impl crate::agent::Agent for Claude {
 
 /// Down presses allowed on the trust dialog before giving up (No, then Yes, has needed one).
 const TRUST_MOVES_MAX: u32 = 3;
+/// How many reads of a trust dialog with no readable selection before the watch stops trying.
+const TRUST_UNREAD_MAX: usize = 5;
 /// Enter presses on the first-run screens in one watch (two screens on 2.1.336; room for a third)
 const ONBOARDING_PRESSES_MAX: u32 = 5;
 /// Deadline for giving up on the headless probe (`ms = 60_000`).
@@ -2949,7 +2999,7 @@ mod tests {
         );
         assert_eq!(
             line,
-            r"$env:AGENTGW_SESSION_ID='sid-1'; & 'C:\Users\o''neil\.local\bin\claude.exe' --settings 'C:\rt\worker-hooks.json' --mcp-config 'C:\rt\mcp\sid-1.json' --session-id sid-1 (Get-Content -Raw -Encoding UTF8 -LiteralPath 'C:\rt\prompts\sid-1.txt')"
+            r"$env:AGENTGW_SESSION_ID='sid-1'; & 'C:\Users\o''neil\.local\bin\claude.exe' --settings 'C:\rt\worker-hooks.json' --mcp-config 'C:\rt\mcp\sid-1.json' --session-id sid-1 (Get-Content -Raw -Encoding UTF8 -LiteralPath $(if ($PSVersionTable.PSVersion -ge '7.3') { 'C:\rt\prompts\sid-1.txt' } else { 'C:\rt\prompts\sid-1.txt.escaped' }))"
         );
         let resume = Claude::launch_line_pwsh("claude.exe", &SessionMode::Resume { from: "old".into(), id: "old".into() }, "h", "m", None, None, "p");
         assert!(resume.contains(" --resume old "), "{resume}");
@@ -2967,6 +3017,14 @@ mod tests {
             with.contains(r" --mcp-config 'm' --append-system-prompt-file 'C:\Users\o''neil\AppData\Local\agentgw\system-prompt.md' --plugin-dir 'C:\Users\o''neil\AppData\Local\agentgw\output-style' --session-id s "),
             "{with}"
         );
+    }
+
+    #[test]
+    fn a_message_for_old_powershell_has_its_quotes_escaped() {
+        assert_eq!(Claude::for_old_pwsh("本文\n<c id=\"1\">"), "本文\n<c id=\\\"1\\\">");
+        assert_eq!(Claude::for_old_pwsh(r#"C:\a\"b"#), r#"C:\a\\\"b"#);
+        assert_eq!(Claude::for_old_pwsh(r"ends in \"), "ends in \\\n");
+        assert_eq!(Claude::for_old_pwsh("plain"), "plain");
     }
 
     /// The Owner's zone rides in front of the launch line as `AGENTGW_TZ`, for hooks to read; with no
@@ -3832,6 +3890,15 @@ mod tests {
         let keys = keys.lock().unwrap();
         let sent: Vec<&str> = keys.iter().map(|k| k.rsplit(' ').next().unwrap_or("")).collect();
         assert_eq!(sent, ["Down", "Enter"], "{keys:?}");
+    }
+
+    #[tokio::test]
+    async fn a_trust_dialog_with_no_readable_selection_is_not_answered() {
+        let unread = " Trust this folder?\n * No, exit\n   Yes, I trust this folder\n";
+        let (keys, c) = claude_showing(vec![unread]);
+        c.watch_spawn_screens(&Window::of("1-1"), WATCH_MS, 1, &LogCtx::default()).await;
+        let keys = keys.lock().unwrap();
+        assert!(!keys.iter().any(|k| k.ends_with("Enter")), "Enter could pick exit: {keys:?}");
     }
 
     #[tokio::test]

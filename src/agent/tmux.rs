@@ -78,6 +78,29 @@ fn psmux_in(winget: &std::path::Path) -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// A captured pane, with Claude Code's plain marker read as its usual one (Windows only).
+fn as_drawn(pane: String) -> String {
+    if cfg!(windows) { with_usual_marker(pane) } else { pane }
+}
+
+/// Claude Code marks the input box and the selected row of a question with `❯`, and everything that
+/// reads its screen looks for that. In a terminal it takes for one with few characters it draws `>`
+/// instead (2.1.358 on a Windows 10 PC, 2026-12-27). **Only when the pane has no `❯` at all**: next to
+/// one, a line starting with `>` is just text.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn with_usual_marker(pane: String) -> String {
+    if pane.contains('\u{276f}') {
+        return pane;
+    }
+    let marked = |line: &str| {
+        let text = line.trim_start();
+        let after = text.strip_prefix('>')?;
+        (after.is_empty() || after.starts_with([' ', '\u{a0}', '\r', '\n']))
+            .then(|| format!("{}\u{276f}{after}", &line[..line.len() - text.len()]))
+    };
+    pane.split_inclusive('\n').map(|l| marked(l).unwrap_or_else(|| l.to_string())).collect()
+}
+
 /// The name of agentgw's psmux server on Windows (`-L`), so its windows never mix with a psmux
 /// the user has open.
 #[cfg(windows)]
@@ -271,7 +294,7 @@ impl Tmux {
 
     /// The visible text of the window. TUI state (/compact progress, model name) is read from here.
     pub fn capture(&self, w: &Window) -> Result<String, String> {
-        (self.run)(&["capture-pane", "-p", "-t", w.as_str()])
+        (self.run)(&["capture-pane", "-p", "-t", w.as_str()]).map(as_drawn)
     }
 
     /// Reads including scrollback. `claude auth login` returns to the shell right after printing
@@ -285,6 +308,7 @@ impl Tmux {
             "-t",
             w.as_str(),
         ])
+        .map(as_drawn)
     }
 
     /// One tmux key name (`Escape` / `Enter` / `BTab` = shift+tab).
@@ -448,6 +472,19 @@ impl Tmux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The home folder's trust question as 2.1.358 draws it with few characters (2026-12-27).
+    #[test]
+    fn the_plain_marker_is_read_as_the_usual_one() {
+        let plain = " Trust this folder?\n > No, exit\n   Yes, I trust this folder\n";
+        let read = with_usual_marker(plain.into());
+        assert_eq!(read, " Trust this folder?\n \u{276f} No, exit\n   Yes, I trust this folder\n");
+        assert_eq!(crate::agent::screen::Pane::new(&read).trust_selected_is_yes(), Some(false));
+        assert_eq!(with_usual_marker("---\n> \u{a0}\n---".into()), "---\n\u{276f} \u{a0}\n---", "the input box");
+        for same in ["> quoted\n\u{276f} \n", ">> x\n>x\n"] {
+            assert_eq!(with_usual_marker(same.into()), same);
+        }
+    }
 
     #[test]
     fn psmux_is_found_with_winget_links_and_without() {
