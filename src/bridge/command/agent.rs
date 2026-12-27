@@ -152,7 +152,8 @@ pub(in crate::bridge) async fn sign_out(agent: &dyn crate::agent::Agent, folder:
 /// The reply when `logout` did not work: nothing changed, why, and what to do next. `command` signs
 /// out by hand on that machine.
 pub(in crate::bridge) fn not_signed_out_text(machine: &str, account: Option<&str>, why: &str, command: &str) -> String {
-    let logout = account.map_or_else(|| "logout".to_string(), |name| format!("logout {name}"));
+    // Named, because a bare `logout` is about the channel's account, which may be another one
+    let logout = format!("logout {}", account.unwrap_or(crate::accounts::DEFAULT));
     let (what, what_ja) = match account {
         Some(name) => (format!("`{name}`"), format!("`{name}` を")),
         None => ("Claude Code".to_string(), "Claude Code から".to_string()),

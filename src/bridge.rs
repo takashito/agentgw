@@ -11864,7 +11864,7 @@ mod tests {
             b.on_cmd_fx(f).await;
         }
         settle().await;
-        assert!(said("Couldn't sign Claude Code out"), "{:?}", slack.calls());
+        assert!(said("Couldn't sign Claude Code out") && said("`logout default`"), "{:?}", slack.calls());
         assert!(!said("Signed "), "{:?}", slack.calls());
         // The command failed, but nothing is signed in any more: that is signed out
         agent.signed_out_dirs.lock().unwrap().push(Some(dir.to_string_lossy().into_owned()));
