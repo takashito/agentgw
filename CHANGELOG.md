@@ -8,6 +8,10 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Fixed
+- **`login` works on a Windows PC where Claude Code is not on the PATH.** It used to stop without showing the sign-in link. `logout`, `usage` and `context` work there too.
+- **When `login` cannot show the link, the reply gives a command you can run as it is on that computer**, for the account you were signing in to.
+
 ## [0.88.0] - 2026-12-28
 
 agentgw lets you work from Slack with Claude Code running on your own computers. You talk to Claude in Slack threads.

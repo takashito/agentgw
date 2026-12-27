@@ -1044,6 +1044,9 @@ pub trait Agent: Send + Sync + 'static {
     fn context_report(&self, raw: &str) -> Option<ContextReport>;
     fn usage_rows(&self, raw: &str) -> Option<Vec<UsageRow>>;
 
+    /// The shell command that signs in to the account in `config_dir` (`None` = agentgw's own),
+    /// for a person to run on this machine as it is (PowerShell on Windows).
+    fn sign_in_command(&self, config_dir: Option<&str>) -> String;
     fn login_begin(&self, cwd: &str) -> Result<(), String>;
     /// [`Agent::login_begin`] into the account whose config folder is `config_dir`.
     fn login_begin_as(&self, cwd: &str, config_dir: Option<&str>) -> Result<(), String> {
@@ -1439,6 +1442,9 @@ pub mod fake {
         }
         fn usage_rows(&self, _r: &str) -> Option<Vec<UsageRow>> {
             self.usage.lock().unwrap().clone()
+        }
+        fn sign_in_command(&self, config_dir: Option<&str>) -> String {
+            super::claude::Claude::real().sign_in_command(config_dir)
         }
         fn login_begin(&self, _c: &str) -> Result<(), String> {
             Ok(())

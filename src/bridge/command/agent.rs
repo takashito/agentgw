@@ -83,7 +83,8 @@ fn login_screen_report(screen: &str, code: &str) -> String {
 /// The reply when no sign-in link could be shown: why (the session would not start, or no link
 /// appeared — with what the screen said instead), and what to do next, including the way round
 /// agentgw when the retry fails the same way (a Claude Code whose sign-in screen it cannot read).
-fn login_not_started_reply(start_error: Option<&str>, screen: &str, machine: &str, had_owner: bool) -> String {
+/// `command` signs in by hand on that machine, whole (its path and the account's folder included).
+fn login_not_started_reply(start_error: Option<&str>, screen: &str, machine: &str, had_owner: bool, account: Option<&str>, command: &str) -> String {
     let why = match start_error {
         Some(e) => crate::t!(
             "Couldn't start the sign-in: the sign-in session on *{machine}* would not open ({e}).",
@@ -94,11 +95,13 @@ fn login_not_started_reply(start_error: Option<&str>, screen: &str, machine: &st
             "サインインを始められませんでした: *{machine}* で {URL_POLL_MAX} 秒たってもサインインのリンクが出ませんでした。"
         ),
     };
-    let again = sign_in_again(had_owner);
+    let again = sign_in_again(had_owner, account);
+    let login = login_words(account);
+    let (shell, shell_ja) = if cfg!(windows) { (" in PowerShell", "の PowerShell ") } else { ("", "") };
     let next = match had_owner {
         true => crate::t!(
-            "{again} If it fails the same way, sign in on *{machine}* itself by running `claude auth login` there.",
-            "{again} 同じように失敗するときは、 *{machine}* の上で `claude auth login` を実行してサインインしてください。"
+            "{again} If it fails the same way, sign in on *{machine}* itself: run this there{shell}, then send `{login}` here.\n```\n{command}\n```",
+            "{again} 同じように失敗するときは、 *{machine}* {shell_ja}で次を実行してサインインし、そのあとここに `{login}` と送ってください。\n```\n{command}\n```"
         ),
         // The first time, the usual reason is that Claude Code isn't there at all
         false => crate::t!(
@@ -116,11 +119,18 @@ fn login_not_started_reply(start_error: Option<&str>, screen: &str, machine: &st
     }
 }
 
+/// What to send to sign in to `account`. The name is there because a bare `login` means the
+/// channel's account, which may be another one.
+fn login_words(account: Option<&str>) -> String {
+    account.map_or_else(|| "login".to_string(), |name| format!("login {name}"))
+}
+
 /// How to start the sign-in over. Before there is an Owner, `login` only asks for the setup code, so the
 /// code itself is what to send.
-fn sign_in_again(had_owner: bool) -> String {
+fn sign_in_again(had_owner: bool, account: Option<&str>) -> String {
+    let login = login_words(account);
     match had_owner {
-        true => crate::t!("Send `login` to try again.", "`login` と送ってやり直してください。"),
+        true => crate::t!("Send `{login}` to try again.", "`{login}` と送ってやり直してください。"),
         false => crate::t!("Send the setup code again to get a new link.", "セットアップコードをもう一度送ると、新しいリンクが出ます。"),
     }
 }
@@ -1205,7 +1215,14 @@ impl Bridge {
                         bound: None,
                     })
                     .await;
-                let text = login_not_started_reply(started.err().as_deref(), &screen, &machine, had_owner);
+                let text = login_not_started_reply(
+                    started.err().as_deref(),
+                    &screen,
+                    &machine,
+                    had_owner,
+                    folder.as_ref().map(|(n, _)| n.as_str()),
+                    &agent.sign_in_command(folder.as_ref().map(|(_, d)| d.as_str())),
+                );
                 api.post_now(&channel, &reply_ts, text, &key).await;
                 return;
             };
@@ -1309,13 +1326,13 @@ impl Bridge {
                     crate::t!(
                         "Sign-in did not finish within {CODE_POLL_MAX} seconds. {}",
                         "{CODE_POLL_MAX}秒たってもサインインが終わりませんでした。{}",
-                        sign_in_again(had_owner)
+                        sign_in_again(had_owner, account.as_ref().map(|(n, _)| n.as_str()))
                     )
                 } else {
                     crate::t!(
                         "Sign-in failed — the code may be wrong or expired. {}",
                         "サインインできませんでした。コードが違うか、期限が切れた可能性があります。{}",
-                        sign_in_again(had_owner)
+                        sign_in_again(had_owner, account.as_ref().map(|(n, _)| n.as_str()))
                     )
                 };
                 let text = if screen.is_empty() {
@@ -2139,16 +2156,17 @@ mod tests {
     #[test]
     fn a_sign_in_that_cannot_start_says_why_and_what_next() {
         // No link appeared: show what the screen said, and the way round agentgw
-        let r = login_not_started_reply(None, "claude auth login\nSomething new >", "dock", true);
+        let r = login_not_started_reply(None, "claude auth login\nSomething new >", "dock", true, Some("personal"), "X=1 claude auth login");
         assert!(r.contains("no sign-in link appeared on *dock* within 20 seconds"), "{r}");
         assert!(r.contains("```\nclaude auth login\nSomething new >\n```"), "{r}");
-        assert!(r.contains("Send `login` to try again"), "{r}");
-        assert!(r.contains("running `claude auth login` there"), "{r}");
+        assert!(r.contains("Send `login personal` to try again"), "{r}");
+        assert!(r.contains("then send `login personal` here.\n```\nX=1 claude auth login\n```"), "{r}");
         // The session would not open: the error, no empty screen box
-        let r = login_not_started_reply(Some("tmux: no server"), "", "dock", true);
+        let r = login_not_started_reply(Some("tmux: no server"), "", "dock", true, None, "claude auth login");
         assert!(r.contains("would not open (tmux: no server)"), "{r}");
-        assert!(!r.contains("```"), "{r}");
-        assert!(r.contains("`claude auth login`"), "{r}");
+        assert!(!r.contains("The sign-in screen said"), "{r}");
+        assert!(r.contains("Send `login` to try again"), "{r}");
+        assert!(r.contains("```\nclaude auth login\n```"), "{r}");
     }
 
     fn sample_now() -> WallClock {

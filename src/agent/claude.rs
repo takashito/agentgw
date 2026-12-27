@@ -1683,6 +1683,28 @@ impl Claude {
         None
     }
 
+    /// The `claude` to run outside an agent's window (sign-in, sign-out, status, usage). On Windows
+    /// it is the same program agents are started with ([`Self::claude_bin`]): the official installer
+    /// does not put its folder on the PATH, so `claude` alone may not be found.
+    fn cli() -> String {
+        #[cfg(windows)]
+        return Self::claude_bin();
+        #[cfg(not(windows))]
+        "claude".to_string()
+    }
+
+    /// The shell line that signs in to the account in `config_dir`: what agentgw types into the
+    /// sign-in window, and what a person can run themselves. On Windows it is PowerShell and names
+    /// the program by its path. That also goes round the `claude` function psmux defines in its
+    /// windows, which falls back to a bare `claude.exe` when the PATH has no Claude Code.
+    fn sign_in_line(windows: bool, claude: &str, config_dir: Option<&str>) -> String {
+        if windows {
+            Self::with_config_pwsh(config_dir, format!("& {} auth login", Self::pwsh_quote(claude)))
+        } else {
+            Self::with_config_sh(config_dir, format!("{claude} auth login"))
+        }
+    }
+
     /// Runs headless `claude` once and returns stdout (`probe`).
     ///
     /// Removing `AGENTGW_SESSION_ID` is the key — if it stays, the child process's hooks claim to be the agent
@@ -1690,21 +1712,14 @@ impl Claude {
     /// `kill_on_drop` cleans up after a timeout.
     /// argv asking for `/context` (`--fork-session` keeps the main session clean).
     pub fn context_argv(session_id: &str) -> Vec<String> {
-        [
-            "claude",
-            "--resume",
-            session_id,
-            "--fork-session",
-            "-p",
-            "/context",
-        ]
-        .map(str::to_string)
-        .to_vec()
+        let mut argv = vec![Self::cli()];
+        argv.extend(["--resume", session_id, "--fork-session", "-p", "/context"].map(str::to_string));
+        argv
     }
 
     /// argv asking for `/usage`. It is about the whole account, so no session is needed.
     pub fn usage_argv() -> Vec<String> {
-        ["claude", "-p", "/usage"].map(str::to_string).to_vec()
+        vec![Self::cli(), "-p".to_string(), "/usage".to_string()]
     }
 
     /// Starts sign-in. The caller waits with [`Claude::login_url`] **until the URL appears**.
@@ -1713,10 +1728,7 @@ impl Claude {
     pub fn login_begin(&self, cwd: &str, config_dir: Option<&str>) -> Result<(), String> {
         // Start clean every time — drop leftovers, then start in a wide pane (so the URL prints on one line)
         self.login_kill();
-        #[cfg(not(windows))]
-        let line = Self::with_config_sh(config_dir, "claude auth login".to_string());
-        #[cfg(windows)]
-        let line = Self::with_config_pwsh(config_dir, "claude auth login".to_string());
+        let line = Self::sign_in_line(cfg!(windows), &Self::cli(), config_dir);
         self.login_start(cwd).and_then(|()| {
             self.tmux
                 .send_command(&self.login_window(), &line)
@@ -1758,7 +1770,7 @@ impl Claude {
     /// Signs out. Runs the real command once. `Failed` is a non-zero exit (its content describes the
     /// exit status), `Errored` is a failure to launch at all — the caller shows different text for each.
     pub async fn logout(&self, config_dir: Option<&str>) -> Result<(), ProbeErr> {
-        let mut cmd = tokio::process::Command::new("claude");
+        let mut cmd = tokio::process::Command::new(Self::cli());
         if let Some(d) = config_dir {
             cmd.env("CLAUDE_CONFIG_DIR", d);
         }
@@ -1792,7 +1804,7 @@ impl Claude {
 
     /// [`Claude::auth_status`] without an agent at hand.
     pub async fn auth_status_in(config_dir: Option<&str>) -> Option<crate::agent::AuthStatus> {
-        let mut cmd = tokio::process::Command::new("claude");
+        let mut cmd = tokio::process::Command::new(Self::cli());
         if let Some(d) = config_dir {
             cmd.env("CLAUDE_CONFIG_DIR", d);
         }
@@ -2234,6 +2246,10 @@ impl crate::agent::Agent for Claude {
 
     fn usage_rows(&self, raw: &str) -> Option<Vec<super::UsageRow>> {
         Pane::new(raw).usage_rows()
+    }
+
+    fn sign_in_command(&self, config_dir: Option<&str>) -> String {
+        Self::sign_in_line(cfg!(windows), &Self::cli(), config_dir)
     }
 
     fn login_begin(&self, cwd: &str) -> Result<(), String> {
@@ -3083,6 +3099,11 @@ mod tests {
             line,
             r"$env:AGENTGW_SESSION_ID='sid-1'; & 'C:\Users\o''neil\.local\bin\claude.exe' --settings 'C:\rt\worker-hooks.json' --mcp-config 'C:\rt\mcp\sid-1.json' --session-id sid-1 (Get-Content -Raw -Encoding UTF8 -LiteralPath $(if ($PSVersionTable.PSVersion -ge '7.3') { 'C:\rt\prompts\sid-1.txt' } else { 'C:\rt\prompts\sid-1.txt.escaped' }))"
         );
+        assert_eq!(
+            Claude::sign_in_line(true, r"C:\Users\o'neil\.local\bin\claude.exe", Some(r"C:\s\.claude-U1-acc")),
+            r"$env:CLAUDE_CONFIG_DIR='C:\s\.claude-U1-acc'; & 'C:\Users\o''neil\.local\bin\claude.exe' auth login"
+        );
+        assert_eq!(Claude::sign_in_line(false, "claude", None), "claude auth login");
         let resume = Claude::launch_line_pwsh(false, "claude.exe", &SessionMode::Resume { from: "old".into(), id: "old".into() }, "h", "m", None, None, "p");
         assert!(resume.contains(" --resume old "), "{resume}");
         // The rules for the system prompt go before the session flag, quoted like every path
