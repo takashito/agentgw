@@ -11,8 +11,8 @@ in [README.md](README.md#release-notes).
 ### Fixed
 - **Adding a Windows PC no longer stops at psmux**, the program agentgw keeps its Claude sessions in on Windows. Recent versions of winget, the Windows package installer, refused to install it from an administrator window. If psmux still cannot be installed, the installer now shows the reason and what to do next.
 - **A Windows account without a password can be used.** The installer used to stop with an error when the password was left empty.
-- **On some Windows PCs, Claude now starts in your home folder, and gets the whole first message.** Claude used to stop at once when a channel was set to the home folder, and the first message of a thread could arrive empty.
-- **On Windows 10, choosing an answer to Claude's question from Slack and changing its permission mode work.** The arrow keys agentgw presses for you never reached Claude there.
+- **On Windows 10, Claude now starts in your home folder.** It used to stop at Claude Code's question whether to trust the folder.
+- **On Windows, the first message of a thread reaches Claude whole.** With Windows PowerShell 5.1, the one that comes with Windows, the message was cut off at its start.
 
 ## [0.87.0] - 2026-12-26
 
