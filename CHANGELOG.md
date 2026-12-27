@@ -11,6 +11,9 @@ in [README.md](README.md#release-notes).
 ### Fixed
 - **`login` works on a Windows PC where Claude Code is not on the PATH.** It used to stop without showing the sign-in link. `logout` works there too: it used to say it had signed out without doing so.
 - **When `login` cannot show the link, the reply gives a command you can run as it is on that computer**, for the account you were signing in to.
+- **A `login` you leave unfinished no longer blocks the channel.** Your next messages used to be taken for the sign-in code and got no answer. They now start conversations as usual, also when the sign-in failed.
+- **`logout` says so when it could not sign you out**, and leaves your conversations running.
+- **The notice that a channel's account is not signed in on a computer** comes once instead of after every restart, and tells you how to stay on the account in use.
 
 ## [0.88.0] - 2026-12-28
 

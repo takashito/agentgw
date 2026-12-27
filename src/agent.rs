@@ -1047,6 +1047,8 @@ pub trait Agent: Send + Sync + 'static {
     /// The shell command that signs in to the account in `config_dir` (`None` = agentgw's own),
     /// for a person to run on this machine as it is (PowerShell on Windows).
     fn sign_in_command(&self, config_dir: Option<&str>) -> String;
+    /// The one that signs that account out.
+    fn sign_out_command(&self, config_dir: Option<&str>) -> String;
     fn login_begin(&self, cwd: &str) -> Result<(), String>;
     /// [`Agent::login_begin`] into the account whose config folder is `config_dir`.
     fn login_begin_as(&self, cwd: &str, config_dir: Option<&str>) -> Result<(), String> {
@@ -1123,6 +1125,8 @@ pub mod fake {
         pub logged_out: Mutex<Vec<Option<String>>>,
         /// Sign-in codes handed to `login_submit_code`.
         pub submitted_codes: Mutex<Vec<String>>,
+        /// Why `claude auth logout` fails (`None` = it works).
+        pub logout_fails: Mutex<Option<String>>,
         /// What `login_required` answers for every window (the sign-in screen is up).
         pub login_screen: std::sync::atomic::AtomicBool,
         /// When set, `deliver` fails the way tmux does when the window can't be found.
@@ -1446,6 +1450,9 @@ pub mod fake {
         fn sign_in_command(&self, config_dir: Option<&str>) -> String {
             super::claude::Claude::real().sign_in_command(config_dir)
         }
+        fn sign_out_command(&self, config_dir: Option<&str>) -> String {
+            super::claude::Claude::real().sign_out_command(config_dir)
+        }
         fn login_begin(&self, _c: &str) -> Result<(), String> {
             Ok(())
         }
@@ -1464,7 +1471,10 @@ pub mod fake {
         }
         async fn logout_as(&self, config_dir: Option<String>) -> Result<(), ProbeErr> {
             self.logged_out.lock().unwrap().push(config_dir);
-            Ok(())
+            match self.logout_fails.lock().unwrap().clone() {
+                Some(why) => Err(ProbeErr::Errored(why)),
+                None => Ok(()),
+            }
         }
     }
 }

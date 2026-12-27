@@ -654,6 +654,8 @@ pub(super) struct SignIn {
     /// Sign-in waiting for a code: channel → the person who started it. **Only one at a time**
     /// (there is one login session — letting a second through would make the first person Owner via the later code)
     pending: HashMap<String, String>,
+    /// The thread that sign-in was started in: where its link is, and its code is asked for.
+    thread_ts: String,
     /// Whether a sign-out is running. Prevents a double `logout` from running `claude auth logout` twice,
     /// with the second teardown tripping over the first one's cleanup
     signing_out: bool,
@@ -691,7 +693,10 @@ pub(super) enum CmdFx {
     /// An account's sign-in or sign-out finished: what the sign-in watch knows changes with it.
     AccountSignedIn { name: String, signed_in: bool, email: String },
     LogoutFinished {
-        ok: bool,
+        /// `Err` = still signed in (or nothing says otherwise), and why.
+        result: Result<(), String>,
+        /// The config folder it was about (`None` = agentgw's own).
+        folder: Option<String>,
         channel: String,
         thread_ts: String,
     },

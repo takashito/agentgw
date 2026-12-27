@@ -29,6 +29,8 @@ const URL_POLL_MAX: u32 = 20;
 /// Seconds to wait for the verdict on a pasted code. 30 was too short to tell a slow exchange from a
 /// stuck one: two sign-ins on a Windows machine ran out with neither a success nor an error on screen.
 const CODE_POLL_MAX: u32 = 90;
+/// Longest wait for `claude auth logout`.
+const LOGOUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The sign-in screen's last lines for the failure reply, with the pasted code (and its `#state`)
 /// masked: the code is single-use, but it has no business sitting in a channel.
@@ -117,6 +119,49 @@ fn login_not_started_reply(start_error: Option<&str>, screen: &str, machine: &st
             crate::t!("The sign-in screen said:", "サインインの画面の表示:")
         )
     }
+}
+
+/// The sign-in code in a message, if there is one: `code#state`, one long word. Outside the thread
+/// that asked for it, only a message that is nothing else counts. In that thread the code may have
+/// words around it, or have lost its second half (the sign-in then says it is wrong).
+fn pasted_code(text: &str, in_its_thread: bool) -> Option<&str> {
+    let is_code = |w: &str| w.len() >= 20 && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~#".contains(&b));
+    let mut words = text.split_whitespace();
+    if in_its_thread {
+        return words.find(|w| is_code(w));
+    }
+    let only = words.next().filter(|w| is_code(w) && w.contains('#'))?;
+    words.next().is_none().then_some(only)
+}
+
+/// Signs the account in `folder` out. `Err` is why it did not work. A command that failed although
+/// nothing is signed in any more did its job.
+pub(in crate::bridge) async fn sign_out(agent: &dyn crate::agent::Agent, folder: Option<String>) -> Result<(), String> {
+    let why = match tokio::time::timeout(LOGOUT_TIMEOUT, agent.logout_as(folder.clone())).await {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(ProbeErr::Failed(status))) => format!("claude auth logout: exit {status}"),
+        Ok(Err(ProbeErr::Errored(e))) => format!("claude auth logout: {e}"),
+        Err(_) => format!("claude auth logout: no answer in {}s", LOGOUT_TIMEOUT.as_secs()),
+    };
+    match agent.auth_status(folder).await {
+        Some(a) if !a.logged_in => Ok(()),
+        _ => Err(why),
+    }
+}
+
+/// The reply when `logout` did not work: nothing changed, why, and what to do next. `command` signs
+/// out by hand on that machine.
+pub(in crate::bridge) fn not_signed_out_text(machine: &str, account: Option<&str>, why: &str, command: &str) -> String {
+    let logout = account.map_or_else(|| "logout".to_string(), |name| format!("logout {name}"));
+    let (what, what_ja) = match account {
+        Some(name) => (format!("`{name}`"), format!("`{name}` を")),
+        None => ("Claude Code".to_string(), "Claude Code から".to_string()),
+    };
+    let (shell, shell_ja) = if cfg!(windows) { (" in PowerShell", "の PowerShell ") } else { ("", "") };
+    crate::t!(
+        "Couldn't sign {what} out on *{machine}* ({why}). Its conversations keep running.\nSend `{logout}` to try again. If it fails the same way, run this on *{machine}* itself{shell}, then send `{logout}` here.\n```\n{command}\n```",
+        "*{machine}* の {what_ja}サインアウトできませんでした({why})。会話は止めていません。\n`{logout}` と送ってやり直してください。同じように失敗するときは、 *{machine}* {shell_ja}で次を実行し、そのあとここに `{logout}` と送ってください。\n```\n{command}\n```"
+    )
 }
 
 /// What to send to sign in to `account`. The name is there because a bare `login` means the
@@ -1058,8 +1103,20 @@ impl Bridge {
             if user != sender {
                 return false; // a bystander never gets to touch the code prompt
             }
+            // Once there is an Owner the channel is in use: a `login` left open must not take what
+            // is said there for its code (2026-12-28: every message after it went into the sign-in
+            // window, and none got an answer)
+            let code = if self.access.owner.is_empty() {
+                msg.text.trim().to_string()
+            } else {
+                let body = crate::bridge::command::Message::new(&msg.text, self.bot_user_id.as_deref());
+                match pasted_code(&body.cleaned(), reply_ts == self.sign_in.thread_ts) {
+                    Some(c) => c.to_string(),
+                    None => return false,
+                }
+            };
             ctx.info("bridge", &format!("slack-events: login code from {sender} ({venue} {ch})"));
-            self.submit_code(ch, msg.text.trim().to_string(), reply_ts, user);
+            self.submit_code(ch, code, reply_ts, user);
             return true;
         }
         if !self.access.owner.is_empty() {
@@ -1164,6 +1221,7 @@ impl Bridge {
         };
         self.sign_in.account = folder.clone();
         self.sign_in.pending.insert(channel.clone(), user.clone());
+        self.sign_in.thread_ts.clone_from(&reply_ts);
         let (api, cmd_tx, home) = (self.deps.slack.clone(), self.cmd_tx.clone(), Host::home());
         // Sign-in takes tens of seconds (show the URL, then wait for the code) — keep the shimmer up the whole time
         let thinking = self.presence_hold(&ThreadKey::new(&channel, &reply_ts), Reason::Command("login"));
@@ -1381,40 +1439,19 @@ impl Bridge {
         let agent = self.deps.agent.clone();
         // Once `login` signed the Owner's `default` folder in, that is the one bare `logout` signs out
         let folder = self.logout_folder();
-        if folder.is_some() {
-            self.on_account_signed_in(crate::accounts::DEFAULT, false, String::new());
-        }
         crate::i18n::spawn(async move {
             let _thinking = thinking; // Drop = clear
             let ctx = LogCtx::default();
             ctx.info("bridge", "logout: signing out (claude auth logout)");
-            let ok = match agent.logout_as(folder.clone()).await {
-                Ok(()) => {
-                    if let Some(dir) = &folder {
-                        crate::accounts::unmark_signed_in(std::path::Path::new(dir));
-                    }
-                    ctx.info("bridge", "logout: claude auth logout OK");
-                    true
-                }
-                Err(ProbeErr::Failed(status)) => {
-                    ctx.error(
-                        "bridge",
-                        &format!("logout: 'claude auth logout' exited {status}"),
-                    );
-                    false
-                }
-                Err(ProbeErr::Errored(e)) => {
-                    ctx.error(
-                        "bridge",
-                        &format!("logout: 'claude auth logout' threw: {e}"),
-                    );
-                    false
-                }
-            };
-            // Run the cleanup whether or not the sign-out succeeded — agents half-surviving is worse
+            let result = sign_out(agent.as_ref(), folder.clone()).await;
+            match &result {
+                Ok(()) => ctx.info("bridge", "logout: claude auth logout OK"),
+                Err(why) => ctx.error("bridge", &format!("logout: {why}")),
+            }
             let _ = cmd_tx
                 .send(CmdFx::LogoutFinished {
-                    ok,
+                    result,
+                    folder,
                     channel,
                     thread_ts,
                 })
@@ -1566,23 +1603,30 @@ impl Bridge {
                 self.start_missing_pool_workers(&ctx);
             }
             CmdFx::LogoutFinished {
-                ok,
+                result,
+                folder,
                 channel,
                 thread_ts,
             } => {
-                self.teardown_all_workers(
-                    "logout",
-                    &format!(" (claude auth logout ok={ok})"),
-                    &ctx,
-                )
-                .await;
+                let key = ThreadKey::new(&channel, &thread_ts);
+                // Still signed in: the conversations keep running on it
+                if let Err(why) = result {
+                    self.sign_in.signing_out = false;
+                    let command = self.deps.agent.sign_out_command(folder.as_deref());
+                    self.post(&channel, &thread_ts, not_signed_out_text(&self.machine_name, None, &why, &command), &key);
+                    return;
+                }
+                if let Some(dir) = &folder {
+                    crate::accounts::unmark_signed_in(std::path::Path::new(dir));
+                    self.on_account_signed_in(crate::accounts::DEFAULT, false, String::new());
+                }
+                self.teardown_all_workers("logout", "", &ctx).await;
                 // The Owner stays: `logout` signs this machine's Claude Code out, nothing more. Clearing
                 // the Owner left every machine dropping all messages as `no-owner`, and `login` in the
                 // channel along with them (seen 2026-11-28)
                 self.sign_in.pending.clear();
                 self.sign_in.signing_out = false;
                 ctx.info("bridge", "logout: signed out; Owner kept");
-                let key = ThreadKey::new(&channel, &thread_ts);
                 let machine = &self.machine_name;
                 self.post(
                     &channel,
@@ -2137,6 +2181,23 @@ mod tests {
     // The drawing test calls one reader (`renders_context_report`). The parser's own net
     // lives in `mod tests` of `agent/claude.rs`.
     use crate::agent::screen::Pane;
+
+    #[test]
+    fn only_a_code_is_read_as_the_sign_in_code() {
+        let code = "PwjqVahVDDuJLYaVCRaZ#XqSukjgt3MWXEdKHh";
+        for (text, there, elsewhere) in [
+            (code.to_string(), Some(code), Some(code)),
+            (format!("this is it: {code}"), Some(code), None),
+            ("PwjqVahVDDuJLYaVCRaZ".into(), Some("PwjqVahVDDuJLYaVCRaZ"), None),
+            ("never mind".into(), None, None),
+            ("login personal".into(), None, None),
+            ("https://example.com/some/long/page#part".into(), None, None),
+            ("次の会話です。返事をください".into(), None, None),
+        ] {
+            assert_eq!(pasted_code(&text, true), there, "{text}");
+            assert_eq!(pasted_code(&text, false), elsewhere, "{text}");
+        }
+    }
 
     #[test]
     fn the_login_failure_report_masks_the_pasted_code() {

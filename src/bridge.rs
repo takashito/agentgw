@@ -11009,7 +11009,7 @@ mod tests {
             m
         };
         let mut msgs = vec![said("<@U_BOT> login")];
-        msgs.push(said("abc-123#xyz")); // the code pasted after the link
+        msgs.push(said("abc-123_4567890defghij#xyz-890")); // the code pasted after the link
         for t in ["account", "account acc-eu", "account default", "account nope", "logout acc-eu"] {
             msgs.push(said(t));
         }
@@ -11051,7 +11051,7 @@ mod tests {
     async fn logout_keeps_the_owner() {
         let (d, slack, _agent, _clock) = flow_deps("logout-keeps-owner");
         let (mut b, _fx) = Bridge::for_test(d);
-        b.on_cmd_fx(CmdFx::LogoutFinished { ok: true, channel: "C1".into(), thread_ts: ROOT.into() })
+        b.on_cmd_fx(CmdFx::LogoutFinished { result: Ok(()), folder: None, channel: "C1".into(), thread_ts: ROOT.into() })
             .await;
         settle().await;
         assert_eq!(b.access.owner, "U_OWNER");
@@ -11778,16 +11778,99 @@ mod tests {
         *agent.signed_in.lock().unwrap() = Some(Some(false));
         let (mut b, _fx) = Bridge::for_test(d);
         b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> login")).await;
-        let mut code = channel_msg("1782000002.000100", "U_OWNER", "abc-123#xyz");
+        let mut code = channel_msg("1782000002.000100", "U_OWNER", "abc-123_4567890defghij#xyz-890");
         code.thread_ts = Some("1782000001.000100".into());
         b.on_inbound(&code).await;
         settle().await;
-        assert_eq!(*agent.submitted_codes.lock().unwrap(), ["abc-123#xyz"]);
+        assert_eq!(*agent.submitted_codes.lock().unwrap(), ["abc-123_4567890defghij#xyz-890"]);
         assert!(
-            !agent.delivered.lock().unwrap().iter().any(|(_, t)| t.contains("abc-123#xyz")),
+            !agent.delivered.lock().unwrap().iter().any(|(_, t)| t.contains("abc-123_4567890defghij#xyz-890")),
             "the code must not reach the agent"
         );
         assert!(agent.spawned.lock().unwrap().is_empty(), "no agent started for the code");
+    }
+
+    /// A `login` left open takes only its code: other messages in the channel start conversations,
+    /// and a command in its own thread is still a command. (Seen 2026-12-28 on a real Claude Code:
+    /// each later message was typed into the sign-in window and got no answer.)
+    #[tokio::test]
+    async fn a_sign_in_left_open_does_not_swallow_the_next_conversations() {
+        let (d, slack, agent, _clock) = flow_deps("login-left-open");
+        *agent.signed_in.lock().unwrap() = Some(Some(false));
+        let (mut b, _fx) = Bridge::for_test(d);
+        choose_account(&mut b, "eu");
+        b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> login eu")).await;
+        settle().await;
+        assert!(b.sign_in.awaiting_code("C1"));
+        b.on_inbound(&channel_msg("1782000002.000100", "U_OWNER", "<@U_BOT> fix the tests")).await;
+        settle().await;
+        assert!(agent.submitted_codes.lock().unwrap().is_empty(), "{:?}", agent.submitted_codes);
+        let spawned: Vec<_> = agent.spawned.lock().unwrap().iter().map(|s| s.config_dir.clone()).collect();
+        assert_eq!(spawned, [None], "it runs on default");
+        assert!(slack.calls().iter().any(|c| c.contains("`account default`")), "and says so: {:?}", slack.calls());
+        // The code still gets through, wherever it is pasted
+        b.on_inbound(&channel_msg("1782000003.000100", "U_OWNER", "abc-123_4567890defghij#xyz-890")).await;
+        settle().await;
+        assert_eq!(*agent.submitted_codes.lock().unwrap(), ["abc-123_4567890defghij#xyz-890"]);
+    }
+
+    fn choose_account(b: &mut Bridge, name: &str) {
+        b.accounts.map.insert("C1".into(), serde_json::json!({"name": name}));
+    }
+
+    /// The missing-account notice comes once per channel and account, also over a restart, and again
+    /// only after the account had been signed in here.
+    #[tokio::test]
+    async fn a_restart_does_not_repeat_the_missing_account_notice() {
+        let (d, _slack, _agent, _clock) = flow_deps("missing-told");
+        let dir = d.dir.path().to_path_buf();
+        let (mut b, _fx) = Bridge::for_test(d);
+        choose_account(&mut b, "eu");
+        assert!(b.first_time_missing("C1", "eu"));
+        assert!(b.first_time_missing("C2", "eu") && b.first_time_missing("C1", "jp"));
+        let (mut d, slack, _agent, _clock) = flow_deps("missing-told-2");
+        d.dir = crate::state_dir::StateDir::at(dir);
+        let (mut b, _fx) = Bridge::for_test(d);
+        choose_account(&mut b, "eu");
+        let key = ThreadKey::new("C1", ROOT);
+        assert_eq!(b.new_conversation_account(&key, "C1"), Ok(("default".into(), None)));
+        settle().await;
+        assert!(slack.calls().is_empty(), "told again: {:?}", slack.calls());
+        b.on_account_signed_in("eu", true, String::new());
+        b.new_conversation_account(&key, "C1").unwrap();
+        settle().await;
+        assert_eq!(slack.calls().len(), 1, "{:?}", slack.calls());
+        assert!(!b.first_time_missing("C1", "jp"), "the other account is still told");
+    }
+
+    /// A `logout` that failed says so, and nothing is stopped or marked signed out.
+    #[tokio::test]
+    async fn a_logout_that_failed_does_not_say_signed_out() {
+        let (d, slack, agent, _clock) = flow_deps("logout-fails");
+        *agent.logout_fails.lock().unwrap() = Some("program not found".into());
+        let dir = crate::accounts::folder(d.dir.path(), "U_OWNER", "eu");
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::accounts::mark_signed_in(&dir);
+        let (mut b, mut fx) = Bridge::for_test(d);
+        b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> logout eu")).await;
+        settle().await;
+        assert!(crate::accounts::holds_sign_in(&dir) && !b.accounts.signed_out.contains("eu"));
+        let said = |s: &str| slack.calls().iter().any(|c| c.contains(s));
+        assert!(said("Couldn't sign `eu` out") && said("program not found") && said("auth logout"), "{:?}", slack.calls());
+        // The machine's own sign-in answers the same way
+        b.on_inbound(&channel_msg("1782000002.000100", "U_OWNER", "<@U_BOT> logout")).await;
+        settle().await;
+        while let Ok(f) = fx.try_recv() {
+            b.on_cmd_fx(f).await;
+        }
+        settle().await;
+        assert!(said("Couldn't sign Claude Code out"), "{:?}", slack.calls());
+        assert!(!said("Signed "), "{:?}", slack.calls());
+        // The command failed, but nothing is signed in any more: that is signed out
+        agent.signed_out_dirs.lock().unwrap().push(Some(dir.to_string_lossy().into_owned()));
+        b.on_inbound(&channel_msg("1782000003.000100", "U_OWNER", "<@U_BOT> logout eu")).await;
+        settle().await;
+        assert!(said("Signed `eu` out"), "{:?}", slack.calls());
     }
 
     /// **Not a test of behaviour: a measurement.** Runs the start-up work on a copy of a real state

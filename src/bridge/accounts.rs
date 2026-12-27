@@ -22,6 +22,10 @@ use std::collections::{HashMap, HashSet};
 /// How often the gateway's choices are read again.
 const READ_EVERY_MS: u64 = 2 * 60_000;
 
+/// The channels told that their account is missing here (`{"<channel>": ["<account>"]}`). A file,
+/// so that a restart does not tell them again.
+const MISSING_TOLD_FILE: &str = "account-missing-told.json";
+
 #[derive(Default)]
 pub struct AccountState {
     /// Where to ask the gateway. `None` = a Bridge on its own: every channel uses `default`.
@@ -31,8 +35,6 @@ pub struct AccountState {
     pub read_at_ms: u64,
     /// Accounts the sign-in watch found signed out (a credentials file can outlive its sign-in).
     pub signed_out: HashSet<String>,
-    /// (channel, account) pairs whose thread was told the account is missing here — once each.
-    pub missing_told: HashSet<(String, String)>,
     /// The config folder each warm pool agent was started with. A pool agent is only handed to a
     /// conversation that would run on the same one.
     pub pool_dirs: HashMap<String, Option<String>>,
@@ -245,10 +247,13 @@ impl Bridge {
     /// text to answer with when it cannot run.
     pub(super) fn new_conversation_account(&mut self, key: &ThreadKey, channel: &str) -> Result<(String, Option<String>), String> {
         let name = self.channel_account(channel);
-        if self.account_choice(&name) == Choice::Missing {
-            let told = (channel.to_string(), name.clone());
-            if self.accounts.missing_told.insert(told)
-                && let (ch, Some(ts)) = key.split()
+        let choice = self.account_choice(&name);
+        if let Choice::Folder(dir) = &choice {
+            accounts::was_signed_in(dir); // also one signed in outside `login`
+        }
+        if choice == Choice::Missing {
+            if let (ch, Some(ts)) = key.split()
+                && self.first_time_missing(channel, &name)
             {
                 let machine = self.machine_name.clone();
                 self.post(&ch, &ts, missing_notice(&name, &machine), key);
@@ -257,6 +262,40 @@ impl Bridge {
             return self.account_dir(accounts::DEFAULT).map(|d| (accounts::DEFAULT.to_string(), d)).map_err(|n| signed_out_notice(&n));
         }
         self.account_dir(&name).map(|d| (name, d)).map_err(|n| signed_out_notice(&n))
+    }
+
+    /// Whether `channel` has not been told yet that `name` is missing here; it counts as told from now.
+    pub(super) fn first_time_missing(&self, channel: &str, name: &str) -> bool {
+        let mut told = self.deps.dir.read_json_or(MISSING_TOLD_FILE, serde_json::json!({}));
+        if !told.is_object() {
+            told = serde_json::json!({});
+        }
+        let mut names: Vec<String> = serde_json::from_value(told[channel].clone()).unwrap_or_default();
+        if names.iter().any(|n| n == name) {
+            return false;
+        }
+        names.push(name.to_string());
+        told[channel] = names.into();
+        self.write_missing_told(&told);
+        true
+    }
+
+    /// `name` is signed in here now: should it go missing again, that is news again.
+    fn forget_missing_told(&self, name: &str) {
+        let mut told = self.deps.dir.read_json_or(MISSING_TOLD_FILE, serde_json::json!({}));
+        let before = told.clone();
+        for names in told.as_object_mut().into_iter().flat_map(|m| m.values_mut()).filter_map(|v| v.as_array_mut()) {
+            names.retain(|n| n != name);
+        }
+        if told != before {
+            self.write_missing_told(&told);
+        }
+    }
+
+    fn write_missing_told(&self, told: &serde_json::Value) {
+        if let Err(e) = self.deps.dir.write_json_atomic(MISSING_TOLD_FILE, told) {
+            LogCtx::default().error("bridge", &format!("accounts: could not write {MISSING_TOLD_FILE}: {e}"));
+        }
     }
 
     /// What the conversation of thread `root_ts` is woken on: the account it started on.
@@ -443,11 +482,11 @@ pub fn signed_out_notice(name: &str) -> String {
     )
 }
 
-/// The thread is told once: the account its channel chose is not on this machine (T10).
+/// The thread is told once: the account its channel chose is not signed in on this machine (T10).
 pub fn missing_notice(name: &str, machine: &str) -> String {
     crate::t!(
-        "This channel is set to `{name}`, but {machine} has no such account, so this conversation uses `default`. Send `login {name}` here to add it.",
-        "このチャンネルは `{name}` を使う設定ですが、{machine} にそのアカウントが無いので、この会話は `default` で動かします。ここで `login {name}` と送ると足せます。"
+        "This channel is set to `{name}`, but {machine} isn't signed in to it yet, so this conversation runs on `default`.\n• To use `{name}`: send `login {name}`\n• To stay on `default`: send `account default`",
+        "このチャンネルは `{name}` を使う設定ですが、{machine} ではまだ `{name}` にサインインしていないので、この会話は `default` で動かします。\n• `{name}` を使う: `login {name}` と送る\n• このまま `default` を使う: `account default` と送る"
     )
 }
 
@@ -458,6 +497,8 @@ impl Bridge {
     pub(super) fn on_account_signed_in(&mut self, name: &str, signed_in: bool, email: String) {
         if signed_in {
             self.accounts.signed_out.remove(name);
+            accounts::was_signed_in(&accounts::folder(self.deps.dir.path(), &self.access.owner, name));
+            self.forget_missing_told(name);
         } else {
             self.accounts.signed_out.insert(name.to_string());
         }
@@ -546,6 +587,15 @@ impl Bridge {
         (!self.access.owner.is_empty() && accounts::holds_sign_in(&dir)).then(|| dir.to_string_lossy().into_owned())
     }
 
+    /// The answer to a command about an account that is missing here: never made, or made by a
+    /// `login` that was not finished (`account` lists that one).
+    fn missing_text(&self, name: &str) -> String {
+        match accounts::folder(self.deps.dir.path(), &self.access.owner, name).is_dir() {
+            true => not_signed_in_text(&self.machine_name, name),
+            false => no_such_account_text(&self.machine_name, name),
+        }
+    }
+
     /// `logout <name>`: signs that account out and stops the conversations running on it. The
     /// others keep running.
     pub(super) async fn account_logout(&mut self, channel: &str, root_ts: &str, name: &str) {
@@ -564,22 +614,21 @@ impl Bridge {
             self.user_logout(channel, root_ts);
             return;
         }
-        if !dir.is_dir() {
-            self.post(channel, root_ts, no_such_account_text(&machine, name), &key);
+        if self.account_choice(name) == Choice::Missing {
+            self.post(channel, root_ts, self.missing_text(name), &key);
             return;
         }
         let ctx = LogCtx::default();
         let _thinking = self.presence_hold(&key, crate::bridge::turn::Reason::Command("logout"));
-        let out = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            self.deps.agent.logout_as(Some(dir.to_string_lossy().into_owned())),
-        )
-        .await;
-        match out {
-            Ok(Ok(())) => ctx.info("bridge", &format!("logout: account {name} signed out")),
-            Ok(Err(e)) => ctx.error("bridge", &format!("logout: account {name}: {e:?}")),
-            Err(_) => ctx.error("bridge", &format!("logout: account {name}: claude auth logout did not return in 30s")),
+        let folder = dir.to_string_lossy().into_owned();
+        if let Err(why) = crate::bridge::command::agent::sign_out(self.deps.agent.as_ref(), Some(folder.clone())).await {
+            ctx.error("bridge", &format!("logout: account {name}: {why}"));
+            let command = self.deps.agent.sign_out_command(Some(&folder));
+            let text = crate::bridge::command::agent::not_signed_out_text(&machine, Some(name), &why, &command);
+            self.post(channel, root_ts, text, &key);
+            return;
         }
+        ctx.info("bridge", &format!("logout: account {name} signed out"));
         accounts::unmark_signed_in(&dir);
         self.on_account_signed_in(name, false, String::new());
         // Its conversations stop; their records stay, so `login` and a new message carry on
@@ -723,7 +772,7 @@ impl Bridge {
         }
         match self.account_choice(name) {
             Choice::Missing => {
-                self.post(channel, root_ts, no_such_account_text(&machine, name), &key);
+                self.post(channel, root_ts, self.missing_text(name), &key);
                 return;
             }
             Choice::SignedOut => {
@@ -1216,6 +1265,8 @@ pub(crate) fn sample_texts() -> Vec<(&'static str, String)> {
         ("T7 no such account (thread)", no_such_account_text("dock", "acc-us")),
         ("T8 not signed in (thread)", not_signed_in_text("dock", "acc-jp")),
         ("T9 logout acc-jp (thread)", signed_out_text("dock", "acc-jp")),
+        ("T9b logout acc-jp failed (thread)", crate::bridge::command::agent::not_signed_out_text("dock", Some("acc-jp"), "claude auth logout: exit 1", "claude auth logout")),
+        ("T9c logout failed (thread)", crate::bridge::command::agent::not_signed_out_text("dock", None, "claude auth logout: exit 1", "claude auth logout")),
         ("T10 account missing here (thread, once)", missing_notice("acc-jp", "winpc")),
         ("T10b account signed out, request not run (thread)", signed_out_notice("acc-jp")),
         ("T11 limit (Owner's DM)", l::limit_dm_text("dock", "acc-jp", "alice@example.org", &["<#C1>".into(), "<#C2>".into()], reset)),

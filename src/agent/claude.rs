@@ -1698,10 +1698,15 @@ impl Claude {
     /// the program by its path. That also goes round the `claude` function psmux defines in its
     /// windows, which falls back to a bare `claude.exe` when the PATH has no Claude Code.
     fn sign_in_line(windows: bool, claude: &str, config_dir: Option<&str>) -> String {
+        Self::auth_line(windows, claude, config_dir, "login")
+    }
+
+    /// `claude auth <verb>` for the account in `config_dir`, as a shell line.
+    fn auth_line(windows: bool, claude: &str, config_dir: Option<&str>, verb: &str) -> String {
         if windows {
-            Self::with_config_pwsh(config_dir, format!("& {} auth login", Self::pwsh_quote(claude)))
+            Self::with_config_pwsh(config_dir, format!("& {} auth {verb}", Self::pwsh_quote(claude)))
         } else {
-            Self::with_config_sh(config_dir, format!("{claude} auth login"))
+            Self::with_config_sh(config_dir, format!("{claude} auth {verb}"))
         }
     }
 
@@ -2250,6 +2255,10 @@ impl crate::agent::Agent for Claude {
 
     fn sign_in_command(&self, config_dir: Option<&str>) -> String {
         Self::sign_in_line(cfg!(windows), &Self::cli(), config_dir)
+    }
+
+    fn sign_out_command(&self, config_dir: Option<&str>) -> String {
+        Self::auth_line(cfg!(windows), &Self::cli(), config_dir, "logout")
     }
 
     fn login_begin(&self, cwd: &str) -> Result<(), String> {

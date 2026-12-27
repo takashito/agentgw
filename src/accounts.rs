@@ -19,6 +19,9 @@ pub const DEFAULT: &str = "default";
 /// Written into an account's folder once `login` signed it in. On macOS the sign-in itself is in
 /// the Keychain, so the folder has nothing else to show it.
 const SIGNED_IN_MARK: &str = ".agentgw-signed-in";
+/// In a folder `login` made and no sign-in has finished in yet. A folder without it that holds no
+/// sign-in had one before: that one is signed out, not missing.
+const NEVER_SIGNED_IN_MARK: &str = ".agentgw-never-signed-in";
 
 /// Folders shared with the ordinary config folder. Made in the ordinary folder when missing, so
 /// a conversation record or task list written on one account is where every other account looks.
@@ -166,6 +169,12 @@ pub fn holds_sign_in(dir: &Path) -> bool {
 /// Leaves the mark that `login` signed this folder in.
 pub fn mark_signed_in(dir: &Path) {
     let _ = std::fs::write(dir.join(SIGNED_IN_MARK), crate::clock::iso8601(crate::clock::now_ms()));
+    was_signed_in(dir);
+}
+
+/// Remembers that this folder held a sign-in once, so that losing it later reads as signed out.
+pub fn was_signed_in(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(NEVER_SIGNED_IN_MARK));
 }
 
 /// Takes the mark away again (`logout <name>`).
@@ -182,7 +191,8 @@ pub enum Choice {
     /// `CLAUDE_CONFIG_DIR` is set for it).
     Inherited,
     /// The channel picked an account this machine does not have (a Lead's choice reaching a repo
-    /// channel on another machine). It runs on `default`, and the thread is told once.
+    /// channel on another machine), or one whose first `login` was never finished. It runs on
+    /// `default`, and the thread is told once.
     Missing,
     /// The account is here but signed out. **It does not run** — accounts are kept apart on
     /// purpose (one per company), so running it on another account silently is the wrong answer.
@@ -202,7 +212,7 @@ pub fn choose(state: &Path, owner: &str, name: &str, signed_out: &dyn Fn(&str) -
     if name == DEFAULT && !holds_sign_in(&dir) {
         return Choice::Inherited;
     }
-    if !dir.is_dir() {
+    if !dir.is_dir() || (!holds_sign_in(&dir) && dir.join(NEVER_SIGNED_IN_MARK).is_file()) {
         return Choice::Missing;
     }
     if !holds_sign_in(&dir) || signed_out(name) {
@@ -237,7 +247,11 @@ pub fn prepare(state: &Path, owner: &str, name: &str, base: &Path) -> Result<Pat
         return Err(format!("not an account name: {name}"));
     }
     let dir = folder(state, owner, name);
+    let new = !dir.is_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if new {
+        let _ = std::fs::write(dir.join(NEVER_SIGNED_IN_MARK), "");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -455,8 +469,13 @@ mod tests {
         assert_eq!(choose(&s, "U1", "acc-jp", &none), Choice::Missing);
         assert_eq!(config_dir(&s, "U1", "acc-jp", &none), Ok(None), "missing -> default -> inherited");
         let jp = prepare(&s, "U1", "acc-jp", &temp("base-c")).unwrap();
-        assert_eq!(choose(&s, "U1", "acc-jp", &none), Choice::SignedOut);
-        assert_eq!(config_dir(&s, "U1", "acc-jp", &none), Err("acc-jp".to_string()));
+        assert_eq!(choose(&s, "U1", "acc-jp", &none), Choice::Missing, "its first sign-in never finished");
+        assert_eq!(config_dir(&s, "U1", "acc-jp", &none), Ok(None));
+        mark_signed_in(&jp);
+        unmark_signed_in(&jp);
+        assert_eq!(choose(&s, "U1", "acc-jp", &none), Choice::SignedOut, "it was signed in once");
+        prepare(&s, "U1", "acc-jp", &temp("base-c2")).unwrap();
+        assert_eq!(config_dir(&s, "U1", "acc-jp", &none), Err("acc-jp".to_string()), "a new `login` left open does not change that");
         std::fs::write(jp.join(".credentials.json"), "{}").unwrap();
         assert_eq!(config_dir(&s, "U1", "acc-jp", &none), Ok(Some(jp.clone())));
         assert_eq!(config_dir(&s, "U1", "acc-jp", &|n| n == "acc-jp"), Err("acc-jp".to_string()), "the watch saw it expire");
