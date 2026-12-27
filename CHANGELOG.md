@@ -13,6 +13,7 @@ in [README.md](README.md#release-notes).
 - **A Windows account without a password can be used.** The installer used to stop with an error when the password was left empty.
 - **On Windows 10, Claude now starts in your home folder.** It used to stop at Claude Code's question whether to trust the folder.
 - **On Windows, the first message of a thread reaches Claude whole.** With Windows PowerShell 5.1, the one that comes with Windows, the message was cut off at its start.
+- **When Claude stops at its first screen, the thread now says so** and what to do next. The message used to wait there without a word.
 
 ## [0.87.0] - 2026-12-26
 

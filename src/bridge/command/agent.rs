@@ -1601,7 +1601,8 @@ impl Bridge {
                                     session_id: Some(session_id.clone()),
                                     thread_key: Some(key.clone()),
                                 };
-                                self.agent_never_started(&key, &session_id, &ctx);
+                                let text = self.stopped_before_reading();
+                                self.agent_never_started(&key, &session_id, text, &ctx);
                             }
                             // A warm pool agent: nobody is waiting on it. Refilling the pool is its own job
                             None => {
@@ -1612,6 +1613,29 @@ impl Bridge {
                                 );
                             }
                         }
+                    }
+                    // Its window is closed: nothing gets it past that screen, and left there it would be
+                    // handed the thread's next message too
+                    SpawnOutcome::Stuck => {
+                        if !self.workers.is_starting(&session_id) {
+                            return;
+                        }
+                        let ctx = LogCtx { session_id: Some(session_id.clone()), thread_key: key.clone() };
+                        ctx.error("bridge", &format!("{what} is stuck at a start-up screen — closing its window"));
+                        let Some(key) = key else {
+                            // Another one would end at the same screen
+                            self.give_up_pool_agent(&session_id, "stuck at a start-up screen", &ctx);
+                            return;
+                        };
+                        let name = crate::agent::SessionId::from(session_id.clone()).window_name();
+                        let windows = self.windows_named(&name);
+                        self.close_windows(&windows, &ctx);
+                        let machine = &self.machine_name;
+                        let text = crate::t!(
+                            "Claude Code could not start on *{machine}*. It stopped at its first screen, and your message was not read. Send it again. If it still does not start, change the folder with `cd <folder>`.",
+                            "*{machine}* の Claude Code が、最初の画面で止まって起動できませんでした。このメッセージはまだ読まれていません。もう一度送ってください。それでも起動しない時は、`cd <フォルダ>` で作業フォルダを変えてください。"
+                        );
+                        self.agent_never_started(&key, &session_id, text, &ctx);
                     }
                     // The pane is only a **suspicion**. Confirming it is the existing /usage watch's job,
                     // so just move its deadline into the past so the next flush checks. **Never use 0** —
@@ -1643,21 +1667,8 @@ impl Bridge {
                         // Kept, it looked ready (its hooks fire) and the next new thread was handed to an
                         // agent that can do nothing. The slot is given up rather than refilled every
                         // sweep into the same screen; a successful `login` refills it
-                        if key.is_none()
-                            && let Some(pool_key) = self.workers.drop_pool_of_session(&session_id)
-                        {
-                            let name = crate::agent::SessionId::from(session_id.clone()).window_name();
-                            let windows = self.windows_named(&name);
-                            self.close_windows(&windows, &ctx);
-                            self.workers.forget(&session_id);
-                            self.workers.mark_gave_up(pool_key.clone());
-                            ctx.info(
-                                "bridge",
-                                &format!(
-                                    "pool: gave up on {pool_key} until the next sign-in — its agent \
-                                     session={session_id} is at the sign-in screen"
-                                ),
-                            );
+                        if key.is_none() {
+                            self.give_up_pool_agent(&session_id, "at the sign-in screen", &ctx);
                         }
                         self.post_notice(
                             &crate::t!(

@@ -253,6 +253,7 @@ impl Claude {
     ///   of the file with them escaped ([`Self::for_old_pwsh`])
     #[cfg_attr(not(windows), allow(dead_code))]
     fn launch_line_pwsh(
+        windows_10: bool,
         claude: &str,
         mode: &SessionMode,
         hooks_file: &str,
@@ -263,8 +264,13 @@ impl Claude {
     ) -> String {
         let q = Self::pwsh_quote;
         format!(
-            "$env:AGENTGW_SESSION_ID={}; & {} --settings {} --mcp-config {} {}{}{} \
+            "{}$env:AGENTGW_SESSION_ID={}; & {} --settings {} --mcp-config {} {}{}{} \
              (Get-Content -Raw -Encoding UTF8 -LiteralPath $(if ($PSVersionTable.PSVersion -ge '7.3') {{ {} }} else {{ {} }}))",
+            // Told it is in tmux, Claude Code wraps some of what it sends the terminal in `ESC P tmux; ...`.
+            // The console of Windows 10 does not know that form and writes `tmux;` on the screen, over
+            // the selected row of the home folder's trust question, which then could not be read
+            // (19045, 2026-12-27)
+            if windows_10 { "Remove-Item env:TMUX -ErrorAction Ignore; " } else { "" },
             q(mode.session_id()),
             q(claude),
             q(hooks_file),
@@ -480,6 +486,7 @@ impl Claude {
         let line = Self::with_config_pwsh(req.config_dir.as_deref(), Self::with_zone_pwsh(
             tz.as_deref(),
             Self::launch_line_pwsh(
+                super::tmux::on_windows_10(),
                 &Self::claude_bin(),
                 &mode,
                 &req.hooks_file,
@@ -1152,6 +1159,7 @@ impl Claude {
         let mut onboarding_answered: Option<&'static str> = None;
         let mut onboarding_presses = 0;
         let mut unknown_modal_reads = 0;
+        let mut last = String::new();
         while std::time::Instant::now() < deadline {
             // **Do not watch a window we cannot read.** If the window is gone (the agent exited), no screen to answer
             // will appear. Reading on would pile up one error line per round
@@ -1205,7 +1213,7 @@ impl Claude {
                                 "spawn",
                                 &format!("{w}: workspace-trust dialog: could not select Yes — not answering"),
                             );
-                            trust_answered = true;
+                            return stuck_or_asked(&pane);
                         }
                         // Enter picks whatever is selected, and that may be exit: read again, and in
                         // the end leave it to the thread
@@ -1216,7 +1224,7 @@ impl Claude {
                                     "spawn",
                                     &format!("{w}: workspace-trust dialog: cannot tell which answer is selected — not answering"),
                                 );
-                                trust_answered = true;
+                                return stuck_or_asked(&pane);
                             }
                         }
                         Some(true) => {
@@ -1282,7 +1290,12 @@ impl Claude {
                 }
                 SpawnScreen::None_ => unknown_modal_reads = 0,
             }
+            last = pane;
             tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
+        }
+        if Pane::new(&last).spawn_screen() != SpawnScreen::None_ {
+            ctx.error("spawn", &format!("{w}: a start-up screen is still up at the end of the watch"));
+            return stuck_or_asked(&last);
         }
         if answered {
             SpawnOutcome::Answered
@@ -2205,6 +2218,12 @@ impl crate::agent::Agent for Claude {
     }
 }
 
+/// How a watch ends on a start-up screen it could not answer. A screen that reads as a question is put
+/// to the thread with buttons by the screen watch, as soon as this one lets go of the window.
+fn stuck_or_asked(pane: &str) -> SpawnOutcome {
+    if Pane::new(pane).dialog().is_some() { SpawnOutcome::NoScreen } else { SpawnOutcome::Stuck }
+}
+
 /// Down presses allowed on the trust dialog before giving up (No, then Yes, has needed one).
 const TRUST_MOVES_MAX: u32 = 3;
 /// How many reads of a trust dialog with no readable selection before the watch stops trying.
@@ -2989,6 +3008,7 @@ mod tests {
     #[test]
     fn the_windows_launch_line_is_powershell() {
         let line = Claude::launch_line_pwsh(
+            false,
             r"C:\Users\o'neil\.local\bin\claude.exe",
             &SessionMode::New("sid-1".into()),
             r"C:\rt\worker-hooks.json",
@@ -3001,10 +3021,11 @@ mod tests {
             line,
             r"$env:AGENTGW_SESSION_ID='sid-1'; & 'C:\Users\o''neil\.local\bin\claude.exe' --settings 'C:\rt\worker-hooks.json' --mcp-config 'C:\rt\mcp\sid-1.json' --session-id sid-1 (Get-Content -Raw -Encoding UTF8 -LiteralPath $(if ($PSVersionTable.PSVersion -ge '7.3') { 'C:\rt\prompts\sid-1.txt' } else { 'C:\rt\prompts\sid-1.txt.escaped' }))"
         );
-        let resume = Claude::launch_line_pwsh("claude.exe", &SessionMode::Resume { from: "old".into(), id: "old".into() }, "h", "m", None, None, "p");
+        let resume = Claude::launch_line_pwsh(false, "claude.exe", &SessionMode::Resume { from: "old".into(), id: "old".into() }, "h", "m", None, None, "p");
         assert!(resume.contains(" --resume old "), "{resume}");
         // The rules for the system prompt go before the session flag, quoted like every path
         let with = Claude::launch_line_pwsh(
+            false,
             "claude.exe",
             &SessionMode::New("s".into()),
             "h",
@@ -3017,6 +3038,9 @@ mod tests {
             with.contains(r" --mcp-config 'm' --append-system-prompt-file 'C:\Users\o''neil\AppData\Local\agentgw\system-prompt.md' --plugin-dir 'C:\Users\o''neil\AppData\Local\agentgw\output-style' --session-id s "),
             "{with}"
         );
+        // On Windows 10 Claude Code is not told it is in tmux
+        let old = Claude::launch_line_pwsh(true, "claude.exe", &SessionMode::New("s".into()), "h", "m", None, None, "p");
+        assert!(old.starts_with("Remove-Item env:TMUX -ErrorAction Ignore; $env:AGENTGW_SESSION_ID='s'; & "), "{old}");
     }
 
     #[test]
@@ -3896,9 +3920,24 @@ mod tests {
     async fn a_trust_dialog_with_no_readable_selection_is_not_answered() {
         let unread = " Trust this folder?\n * No, exit\n   Yes, I trust this folder\n";
         let (keys, c) = claude_showing(vec![unread]);
-        c.watch_spawn_screens(&Window::of("1-1"), WATCH_MS, 1, &LogCtx::default()).await;
+        let started = std::time::Instant::now();
+        let out = c.watch_spawn_screens(&Window::of("1-1"), 60_000, 1, &LogCtx::default()).await;
+        assert_eq!(out, SpawnOutcome::Stuck, "nobody else can answer it either: the thread is told");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
         let keys = keys.lock().unwrap();
         assert!(!keys.iter().any(|k| k.ends_with("Enter")), "Enter could pick exit: {keys:?}");
+    }
+
+    /// Down never lands: the question is readable, so the thread gets it with buttons, at once.
+    #[tokio::test]
+    async fn a_trust_dialog_that_stays_on_no_is_left_to_the_thread() {
+        use crate::agent::screen::tests::TRUST_PANE_NO_FIRST;
+        let (keys, c) = claude_showing(vec![TRUST_PANE_NO_FIRST]);
+        let started = std::time::Instant::now();
+        let out = c.watch_spawn_screens(&Window::of("1-1"), 60_000, 1, &LogCtx::default()).await;
+        assert_eq!(out, SpawnOutcome::NoScreen);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(!keys.lock().unwrap().iter().any(|k| k.ends_with("Enter")));
     }
 
     #[tokio::test]

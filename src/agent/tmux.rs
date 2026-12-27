@@ -122,7 +122,7 @@ fn typed_key(key: &str) -> Option<&'static str> {
 
 /// Windows 11 starts at build 22000, and its console takes the keys as psmux sends them.
 #[cfg(windows)]
-fn on_windows_10() -> bool {
+pub(crate) fn on_windows_10() -> bool {
     static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OLD.get_or_init(|| {
         std::process::Command::new("cmd")
