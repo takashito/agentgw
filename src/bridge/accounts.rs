@@ -1258,6 +1258,7 @@ pub(crate) fn sample_texts() -> Vec<(&'static str, String)> {
         ("T1 login acc-jp (thread)", login_url_text("dock", Some("acc-jp"), "https://claude.ai/oauth/authorize?…")),
         ("T1 login (thread)", login_url_text("dock", Some("default"), "https://claude.ai/oauth/authorize?…")),
         ("T1b sign-in replaced by a new one in the channel (its thread)", crate::bridge::command::agent::login_replaced_text(Some("acc-jp"))),
+        ("T1c signed in from another channel (thread of the open sign-in)", crate::bridge::command::agent::signed_in_elsewhere_text(Some("acc-jp"))),
         ("T2 signed in, default (thread)", signed_in_text("dock", "default", "alice@example.com")),
         ("T2 signed in, acc-jp (thread)", signed_in_text("dock", "acc-jp", "alice@example.org")),
         ("T4 account <name>, conversations running (thread)", switched_text("acc-eu", "alice@example.com", 2)),

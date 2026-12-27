@@ -170,8 +170,17 @@ pub(in crate::bridge) fn login_replaced_text(account: Option<&str>) -> String {
     let who = account.unwrap_or(crate::accounts::DEFAULT);
     let login = login_words(account);
     crate::t!(
-        "This sign-in to `{who}` was stopped, because a new `login` was started in another thread of this channel. The link above no longer works. To sign in to `{who}` here after all, send `{login}` again.",
-        "この `{who}` のサインインは、同じチャンネルの別のスレッドで新しい `login` を始めたので、終わりにしました。上のリンクはもう使えません。ここで `{who}` にサインインするには、もう一度 `{login}` と送ってください。"
+        "This sign-in to `{who}` was stopped, because a new `login` was started in another thread of this channel. If a link was shown here, it no longer works. To sign in to `{who}`, send `{login}` again.",
+        "同じチャンネルの別のスレッドで新しい `login` を始めたので、この `{who}` のサインインは終わりにしました。ここにリンクが出ていても、もう使えません。 `{who}` にサインインするには、もう一度 `{login}` と送ってください。"
+    )
+}
+
+/// Said in the thread of a sign-in to `account` that another channel finished first.
+pub(in crate::bridge) fn signed_in_elsewhere_text(account: Option<&str>) -> String {
+    let who = account.unwrap_or(crate::accounts::DEFAULT);
+    crate::t!(
+        "`{who}` is signed in now, from another channel, so this sign-in was stopped. You don't need its link any more.",
+        "`{who}` は、別のチャンネルでサインインが済みました。このサインインは終わりにしたので、リンクを開く必要はありません。"
     )
 }
 
@@ -1214,12 +1223,8 @@ impl Bridge {
         };
         let (seat, replaced) = (login.seat.clone(), login.replaced.clone());
         if let Some(old) = self.sign_in.pending.insert(channel.clone(), login) {
-            old.replaced.store(true, std::sync::atomic::Ordering::SeqCst);
-            self.deps.agent.login_kill(&old.seat);
-            if old.thread_ts != reply_ts {
-                let text = login_replaced_text(old.account.as_ref().map(|(n, _)| n.as_str()));
-                self.post(&channel, &old.thread_ts, text, &ThreadKey::new(&channel, &old.thread_ts));
-            }
+            let say = (old.thread_ts != reply_ts).then_some(login_replaced_text as fn(Option<&str>) -> String);
+            self.end_login(&channel, &old, say);
         }
         let (api, cmd_tx, home) = (self.deps.slack.clone(), self.cmd_tx.clone(), Host::home());
         // Sign-in takes tens of seconds (show the URL, then wait for the code) — keep the shimmer up the whole time
@@ -1296,6 +1301,18 @@ impl Bridge {
                 ),
             );
         });
+    }
+
+    /// Stops an open sign-in: its window closes, the tasks watching it end quietly, and what
+    /// `say` makes of its account goes to its thread, in that thread's language.
+    fn end_login(&self, channel: &str, login: &crate::bridge::command::Login, say: Option<fn(Option<&str>) -> String>) {
+        login.replaced.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.deps.agent.login_kill(&login.seat);
+        if let Some(say) = say {
+            let lang = crate::bridge::thread_lang::current(channel, &login.thread_ts);
+            let text = crate::i18n::with(lang, || say(login.account.as_ref().map(|(n, _)| n.as_str())));
+            self.post(channel, &login.thread_ts, text, &ThreadKey::new(channel, &login.thread_ts));
+        }
     }
 
     /// Feed the pasted code to the waiting CLI and wait for the screen's verdict.
@@ -1554,8 +1571,24 @@ impl Bridge {
             CmdFx::LoginFinished { channel, seat, bound } => {
                 self.deps.agent.login_kill(&seat);
                 // Not the one started in this channel since
+                let mut done = None;
                 if self.sign_in.pending.get(&channel).is_some_and(|l| l.seat == seat) {
-                    self.sign_in.pending.remove(&channel);
+                    done = self.sign_in.pending.remove(&channel);
+                }
+                // Another channel's open sign-in to the same account would, once its code is pasted,
+                // sign this one over without a word
+                if let Some(done) = done.filter(|_| bound.is_some()) {
+                    let same: Vec<String> = self
+                        .sign_in
+                        .pending
+                        .iter()
+                        .filter(|(_, l)| l.account == done.account)
+                        .map(|(c, _)| c.clone())
+                        .collect();
+                    for c in same {
+                        let Some(other) = self.sign_in.pending.remove(&c) else { continue };
+                        self.end_login(&c, &other, Some(signed_in_elsewhere_text));
+                    }
                 }
                 let Some(user) = bound else { return };
                 // Only the gateway decides the Owner (the setup code got this far); a machine takes the

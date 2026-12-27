@@ -11850,6 +11850,28 @@ mod tests {
         assert_eq!(took.len(), 2);
     }
 
+    /// Two channels signing in to one account: when the first is in, the other is stopped and told,
+    /// so its code cannot sign the account over. A sign-in to another account goes on.
+    #[tokio::test]
+    async fn a_finished_sign_in_stops_the_other_ones_to_the_same_account() {
+        let (d, slack, agent, _clock) = flow_deps("login-same-account");
+        *agent.signed_in.lock().unwrap() = Some(Some(false));
+        let (mut b, _fx) = Bridge::for_test(d);
+        for (channel, ts, name) in [("C1", "1782000001.000100", "eu"), ("C2", "1782000002.000100", "eu"), ("C3", "1782000003.000100", "jp")] {
+            let mut m = channel_msg(ts, "U_OWNER", &format!("<@U_BOT> login {name}"));
+            m.channel = channel.into();
+            b.on_inbound(&m).await;
+            settle().await;
+        }
+        b.on_cmd_fx(CmdFx::LoginFinished { channel: "C1".into(), seat: "000001".into(), bound: Some("U_OWNER".into()) }).await;
+        settle().await;
+        assert!(!b.sign_in.awaiting_code("C2") && b.sign_in.awaiting_code("C3"));
+        assert_eq!(agent.logins.lock().unwrap().keys().collect::<Vec<_>>(), ["000003"]);
+        let told: Vec<_> = slack.calls().into_iter().filter(|c| c.contains("from another channel")).collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].starts_with("post C2 1782000002.000100 `eu`"), "{told:?}");
+    }
+
     /// A new `login` in the same channel takes the place of the one open there. That one's thread is
     /// told, its window closes, and its end does not end the new one.
     #[tokio::test]
