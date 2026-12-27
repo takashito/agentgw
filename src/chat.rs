@@ -522,6 +522,15 @@ pub trait Chat: Send + Sync + 'static {
         req_id: &str,
         questions: &[crate::agent::Question],
     ) -> Result<String, String>;
+    /// An MCP server's confirmation as a form: its fields, and buttons to send, decline or cancel.
+    /// Returns the post's ts.
+    async fn post_confirmation(
+        &self,
+        channel: &str,
+        thread_ts: &str,
+        req_id: &str,
+        c: &crate::agent::confirmation::Confirmation,
+    ) -> Result<String, String>;
     /// Block Kit prompt offering a modal's rows as buttons, so the dialog holding the agent can
     /// be answered from the thread. Returns the post's ts.
     async fn post_dialog_prompt(
@@ -842,6 +851,18 @@ pub mod fake {
         ) -> Result<String, String> {
             let titles: Vec<&str> = qs.iter().map(|q| q.title.as_str()).collect();
             self.record(format!("questions {c} {th} {id} [{}]", titles.join(" | ")))?;
+            Ok(self.ts())
+        }
+        async fn post_confirmation(
+            &self,
+            c: &str,
+            th: &str,
+            id: &str,
+            f: &crate::agent::confirmation::Confirmation,
+        ) -> Result<String, String> {
+            let keys: Vec<&str> = f.fields.iter().map(|f| f.key.as_str()).collect();
+            let call = f.call.as_ref().map(|(t, g)| format!(" {t} {g}")).unwrap_or_default();
+            self.record(format!("confirm {c} {th} {id} {} [{}]{call}", f.server, keys.join(" | ")))?;
             Ok(self.ts())
         }
         async fn post_dialog_prompt(

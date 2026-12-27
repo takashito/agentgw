@@ -49,6 +49,20 @@ pub fn is_choice(options: &[String]) -> bool {
     !options.is_empty() && !options.iter().any(|o| row_outcome(o) == "allow")
 }
 
+/// The MCP server's form a screen with this first line is, if it is one.
+pub fn screen_form(title: &str, context: &[String], options: &[String]) -> Option<crate::agent::confirmation::Confirmation> {
+    crate::agent::Dialog {
+        title: title.trim().to_string(),
+        footer: String::new(),
+        options: options.to_vec(),
+        details: Vec::new(),
+        selected: 0,
+        asked: false,
+        context: context.to_vec(),
+    }
+    .form()
+}
+
 /// What pressing a row on a screen comes to, for the thread that asked: `allow` (a yes row of any
 /// kind), `deny` (a no row), or `picked` (any other row: a choice, neither).
 pub fn row_outcome(row: &str) -> &'static str {
@@ -98,6 +112,27 @@ pub fn choice_words(title: &str, context: &[String], options: &[String]) -> Choi
         )
     };
     let title = title.trim();
+    if let Some(form) = screen_form(title, context, options) {
+        let server = form.server.replace('`', "'");
+        let mut situation = if form.is_permission() {
+            crate::t!("It waits for permission to use \u{201c}{server}\u{201d}.", "「{server}」を使う許可を待っています。")
+        } else {
+            crate::t!("\u{201c}{server}\u{201d}, which it is using, asks it to confirm.", "使っている「{server}」から確認が来ています。")
+        };
+        // The call, when it is known: its tool, then what it was given
+        if let Some(tool) = context.get(2) {
+            let call = context[2..].iter().map(|l| format!("`{}` ", l.replace('`', "'"))).collect::<Vec<_>>();
+            let given = call[1..].join("");
+            let tool = tool.replace('`', "'");
+            situation.push_str(&crate::t!("\n   \u{25e6} What it wants to do: `{tool}` {given}", "\n   \u{25e6} しようとしている操作: `{tool}` {given}"));
+        }
+        let message = form.message.replace('<', "<\u{200b}");
+        if !message.is_empty() {
+            situation.push_str(&crate::t!("\n   \u{25e6} What \u{201c}{server}\u{201d} says: {message}", "\n   \u{25e6} 「{server}」からの説明(原文): {message}"));
+        }
+        let rows = form.sole_choice().unwrap_or_default().iter().map(|c| (cut(&c.label()), c.note())).collect();
+        return ChoiceWords { situation, rows };
+    }
     if title.starts_with("This session belongs to another account") {
         let account = signed_in_as(context);
         let situation = match &account {

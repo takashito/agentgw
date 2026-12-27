@@ -204,6 +204,11 @@ pub struct ThreadEntry {
     /// lets the next start say so instead of leaving it there.
     #[serde(rename = "permPrompts", default, skip_serializing_if = "Vec::is_empty")]
     pub perm_prompts: Vec<String>,
+    /// ts of the MCP servers' confirmations waiting for a person ([`crate::bridge`]'s `confirm`). As with
+    /// a permission prompt, the way back to the agent dies with the process: after a restart Claude Code
+    /// draws the confirmation itself, and this post is rewritten to say so.
+    #[serde(rename = "confirmPrompts", default, skip_serializing_if = "Vec::is_empty")]
+    pub confirm_prompts: Vec<String>,
     /// The question or dialog this thread is waiting on an answer to, if any.
     ///
     /// **Kept whole, unlike a permission prompt.** A permission prompt's way back to the agent

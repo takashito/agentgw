@@ -97,6 +97,9 @@ impl HumanNotice {
 
     /// A dialog found holding the agent's screen (Claude Code's own permission screen among them).
     pub fn screen(d: &Dialog) -> Self {
+        if let Some(c) = d.form() {
+            return Self::confirmation(&c);
+        }
         // **The sign-in wait in words**: its title alone ("Sign in to claude.ai Plaud") does not
         // say that Claude is stuck until someone signs in, nor where
         if let Some((name, _)) = d.sign_in() {
@@ -238,7 +241,7 @@ fn tool_in_words(tool: &str) -> Option<String> {
 
 /// A command or a screen line as it goes into a notice in another channel: secrets masked, on one
 /// line, cut short, and without backticks (they would close the code span around it).
-fn notice_snippet(s: &str) -> String {
+pub(super) fn notice_snippet(s: &str) -> String {
     let one_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
     crate::bridge::activity::detail(&one_line).replace('`', "'")
 }
@@ -815,6 +818,7 @@ impl Bridge {
                 self.flush_queued(&ev.session_id, owning, key.as_ref(), &ctx);
             }
             "perm" => self.on_perm(&mut ev, key.as_ref(), &ctx).await,
+            "confirm" => self.on_confirm(&mut ev, key.as_ref(), &ctx).await,
             "error" => {
                 self.on_turn_failure(&ev, key.as_ref(), &ctx);
                 // A scheduled run with no Slack thread is not sent again: it has failed, and its agent goes
@@ -828,6 +832,7 @@ impl Bridge {
                 let out = self.stop_decision(key.as_ref(), &ev, &ctx);
                 // If blocked, the turn **continues** (re-prompt), so it's not over yet
                 if let Some(key) = key.as_ref().filter(|_| out.get("decision").is_none()) {
+                    self.mcp_calls.remove(key);
                     if let slack::StickyAction::Delete(ts) = self.sticky.on_turn_end(key) {
                         self.delete_sticky(key, ts);
                     }
@@ -2062,7 +2067,9 @@ impl Bridge {
             {
                 continue;
             }
-            if self.perm_pending.values().any(|p| p.thread_ts == thread_ts) {
+            if self.perm_pending.values().any(|p| p.thread_ts == thread_ts)
+                || self.confirm_pending.values().any(|p| p.thread_ts == thread_ts)
+            {
                 continue;
             }
             let ctx = LogCtx {
@@ -2553,7 +2560,7 @@ impl Bridge {
 
     /// A scheduled run with no Slack thread is over: say why it failed (`why`) to the gateway, if it
     /// did, and close its agent.
-    async fn end_quiet_run(&mut self, key: &ThreadKey, why: Option<&str>, ctx: &LogCtx) {
+    pub(super) async fn end_quiet_run(&mut self, key: &ThreadKey, why: Option<&str>, ctx: &LogCtx) {
         let (channel, Some(thread)) = key.split() else { return };
         if let Some(why) = why {
             ctx.info("bridge", &format!("quiet scheduled run failed: {why}"));
@@ -2731,7 +2738,7 @@ impl Bridge {
     /// **The session stays busy.** The turn is not over — it is held at a prompt — and busy is
     /// what keeps Slack's stop button there, which is exactly what someone wants when a prompt is
     /// in the way. Only the silence watch stands down; the prompt itself says what it waits for.
-    fn suspend_stall_for_perm(&mut self, key: &ThreadKey) {
+    pub(super) fn suspend_stall_for_perm(&mut self, key: &ThreadKey) {
         let Some(e) = self.stall.get_mut(key) else {
             return; // no watch for this round yet (first turn) — nothing to stop
         };
@@ -2752,7 +2759,7 @@ impl Bridge {
     /// come down only on an answer: a permission prompt that expired while a screen dialog sat on
     /// top of it left the mark up, and the dialog's answer then found nothing to take down, so the
     /// thread read "waiting for a person" for the seven minutes the agent went on working.
-    fn resume_stall_after_perm(&mut self, key: &ThreadKey, rearm: bool) {
+    pub(super) fn resume_stall_after_perm(&mut self, key: &ThreadKey, rearm: bool) {
         if self.waits_on_person(key) {
             return; // still held at another prompt: the watch stays down, the mark stays up
         }
@@ -2773,6 +2780,7 @@ impl Bridge {
     fn waits_on_person(&self, key: &ThreadKey) -> bool {
         self.perm_pending.values().any(|p| ThreadKey::new(&p.channel, &p.thread_ts) == *key)
             || self.dialog_pending.values().any(|p| ThreadKey::new(&p.channel, &p.thread_ts) == *key)
+            || self.confirm_pending.values().any(|p| ThreadKey::new(&p.channel, &p.thread_ts) == *key)
     }
 
     /// Puts a question dialog's own question in the thread, rows and all, and remembers it so
@@ -2841,12 +2849,19 @@ impl Bridge {
     async fn put_dialog(
         &mut self,
         window: &str,
-        d: Dialog,
+        mut d: Dialog,
         questions: Vec<crate::agent::Question>,
         channel: &str,
         thread_ts: &str,
         ctx: &LogCtx,
     ) -> bool {
+        // An MCP server's form with its list still closed shows nothing to pick: open it first
+        if d.options.is_empty()
+            && d.form().is_some()
+            && let Some(opened) = self.deps.agent.dialog_opened(&Window::of(window)).await
+        {
+            d = opened;
+        }
         // One live prompt per window. An older one would answer a modal that has moved on
         // One live prompt per **thread**. Keyed by the window string it used to miss the same
         // window under its other name: before a restart the prompt says `@1`, after it the
@@ -3049,6 +3064,7 @@ impl Bridge {
             .get(&click.req_id)
             .map(|p| ThreadKey::new(&p.channel, &p.thread_ts))
             .or_else(|| self.perm_pending.get(&click.req_id).map(|p| ThreadKey::new(&p.channel, &p.thread_ts)))
+            .or_else(|| self.confirm_pending.get(&click.req_id).map(|p| ThreadKey::new(&p.channel, &p.thread_ts)))
     }
 
     pub(super) async fn on_perm_click(&mut self, click: slack::PermClick) {
@@ -3065,6 +3081,9 @@ impl Bridge {
                 "bridge",
                 &format!("perm reqId={}: ignored a press by {} (not the Owner)", click.req_id, click.by),
             );
+            return;
+        }
+        if self.on_confirm_click(&click).await {
             return;
         }
         // Which prompt the gateway knows this press settles, to tell it who answered
@@ -3170,7 +3189,7 @@ impl Bridge {
 
     // ── Permission prompts in asked threads: the gateway's side of them ─────────────────────
 
-    fn is_asked(&self, thread_ts: &str) -> bool {
+    pub(super) fn is_asked(&self, thread_ts: &str) -> bool {
         self.ask_gateway.is_some() && self.threads.get(thread_ts).is_some_and(|e| e.asked_from.is_some())
     }
 
@@ -3207,6 +3226,11 @@ impl Bridge {
             self.needs_human(channel, thread_ts, prompt_ts, true, HumanNotice::screen(d));
             return;
         }
+        // A form with nothing to pick is answered by neither yes nor no: whoever asked gets the link
+        if d.options.is_empty() && d.form().is_some() {
+            self.needs_human(channel, thread_ts, prompt_ts, false, HumanNotice::screen(d));
+            return;
+        }
         let same_command = self.lead_confs.get(thread_ts).is_some_and(|c| c.on_screen(&d.title));
         let restates = crate::bridge::perm_screen::dialog_defers_to_tool(&d.title) || same_command;
         if restates && self.lead_confs.get(thread_ts).is_some_and(|c| !c.tool.is_empty()) {
@@ -3227,7 +3251,7 @@ impl Bridge {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn send_perm_ask(
+    pub(super) fn send_perm_ask(
         &mut self,
         conf_id: &str,
         channel: &str,
@@ -3294,7 +3318,7 @@ impl Bridge {
     }
 
     /// Forget the prompt the gateway holds for this thread without telling it (it settled it).
-    fn drop_lead_conf(&mut self, thread_ts: &str) {
+    pub(super) fn drop_lead_conf(&mut self, thread_ts: &str) {
         if let Some(c) = self.lead_confs.remove(thread_ts) {
             let key = ThreadKey::new(&c.channel, thread_ts);
             self.note_activity(|b, now| b.permission(&key, None, now));
@@ -3439,6 +3463,9 @@ impl Bridge {
     ) -> Result<String, String> {
         if !self.lead_confs.get(thread_ts).is_some_and(|c| c.id == conf_id) {
             return Err("that confirmation is no longer open on its machine".into());
+        }
+        if let Some(done) = self.pick_confirm(conf_id, pick, by).await {
+            return done;
         }
         if !self.dialog_pending.values().any(|p| p.thread_ts == thread_ts) {
             let window = self
@@ -3610,10 +3637,11 @@ impl Bridge {
         self.fold_perm_prompts(stale).await;
     }
 
-    /// The permission prompts the previous process left waiting, as (channel, prompt ts, thread ts).
+    /// The permission prompts and MCP servers' confirmations the previous process left waiting, as
+    /// (channel, prompt ts, thread ts, whether it is a confirmation).
     /// **Taken before the first post is handled**: folding goes on after posts are taken in, and by
     /// then a new prompt of this process may sit in the same list — it must not be folded.
-    pub(super) fn stale_perm_prompts(&self) -> Vec<(String, String, String)> {
+    pub(super) fn stale_perm_prompts(&self) -> Vec<(String, String, String, bool)> {
         self.threads
             .entries
             .iter()
@@ -3621,7 +3649,9 @@ impl Bridge {
                 let channel = e.channel_id.clone().unwrap_or_default();
                 e.perm_prompts
                     .iter()
-                    .map(move |ts| (channel.clone(), ts.clone(), thread_ts.clone()))
+                    .map(|ts| (ts, false))
+                    .chain(e.confirm_prompts.iter().map(|ts| (ts, true)))
+                    .map(move |(ts, confirm)| (channel.clone(), ts.clone(), thread_ts.clone(), confirm))
             })
             .filter(|(channel, ..)| !channel.is_empty())
             .collect()
@@ -3632,21 +3662,28 @@ impl Bridge {
     /// of `self`, so start-up runs it off the loop and a post never waits for Slack here.
     pub(super) fn fold_perm_prompts(
         &mut self,
-        stale: Vec<(String, String, String)>,
+        stale: Vec<(String, String, String, bool)>,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
-        for (_, prompt_ts, thread_ts) in &stale {
+        for (_, prompt_ts, thread_ts, _) in &stale {
             self.forget_perm_prompt(thread_ts, prompt_ts);
+            self.forget_confirm(thread_ts, prompt_ts);
         }
         let slack = self.deps.slack.clone();
         async move {
             let ctx = LogCtx::default();
-            for (channel, prompt_ts, thread_ts) in stale {
+            for (channel, prompt_ts, thread_ts, confirm) in stale {
                 ctx.info(
                     "bridge",
                     &format!("folding a permission prompt left waiting in {channel} ts={prompt_ts}"),
                 );
                 let lang = crate::bridge::thread_lang::of(&channel, &thread_ts, None).await;
                 let text = crate::i18n::with(lang, || {
+                    if confirm {
+                        return crate::t!(
+                            "⚠️ agentgw restarted while this waited for your answer, so it can no longer be answered here. Nothing was allowed. If Claude is still waiting, it is asked again below.",
+                            "⚠️ 答えを待っている間に agentgw が再起動したので、ここではもう答えられません。何も許可していません。Claude がまだ待っていれば、この下にもう一度出ます。"
+                        );
+                    }
                     crate::t!(
                         "⚠️ The Bridge restarted while this was waiting, so nothing was approved. Ask again.",
                         "⚠️ 待っている間に Bridge が再起動したので、何も許可されていません。もう一度依頼してください。"
@@ -3761,6 +3798,7 @@ impl Bridge {
             "" => format!("{name}:{summary}"),
             id => id.to_string(),
         };
+        self.note_mcp_call(key, &id, name, &p["tool_input"], matches!(status, slack::ToolStatus::Pending));
         self.note_tool_activity(key, &id, name, &summary, status, p, &result_text);
         if !matches!(status, slack::ToolStatus::Pending) {
             let (_, thread) = key.split();

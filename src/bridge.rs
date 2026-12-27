@@ -28,6 +28,7 @@ pub mod owner_todos;
 pub mod accounts;
 pub mod limits;
 pub mod check_run;
+mod confirm;
 
 use crate::agent::claude::HookIntake;
 use crate::agent::claude::Claude;
@@ -325,6 +326,10 @@ pub struct Bridge {
     plans: crate::bridge::plan::PlanBook,
     /// Tool permissions waiting for a person's click. reqId → the waiting agent and the prompt to delete.
     perm_pending: HashMap<String, PermPending>,
+    /// Confirmations of MCP servers waiting for a person. reqId → the waiting hook and what was asked.
+    confirm_pending: HashMap<String, confirm::ConfirmPending>,
+    /// The MCP tool calls running in each thread, for a confirmation to say which one it is about.
+    mcp_calls: HashMap<ThreadKey, Vec<confirm::McpCall>>,
     /// Permission prompts in asked threads the gateway was told about (thread_ts → the prompt), so the
     /// answer the gateway hands back (the Lead's, or the Owner's on its notice) finds what to press.
     lead_confs: HashMap<String, crate::bridge::turn::LeadConf>,
@@ -671,6 +676,8 @@ impl Bridge {
             mirror: Default::default(),
             plans,
             perm_pending: HashMap::new(),
+            confirm_pending: HashMap::new(),
+            mcp_calls: HashMap::new(),
             lost_suspects: Default::default(),
             dialog_watch_at_ms: 0,
             owner_wait_at_ms: 0,
@@ -766,7 +773,7 @@ impl Bridge {
     /// pool agent not yet picked up, a request owed from before would be answered out of order, or a
     /// record about to be forgotten would be used. Anything that only talks to Slack about the past
     /// goes to `start_up_after_posts`.
-    async fn start_up_before_posts(&mut self) -> (StepTimes, Vec<(String, String, String)>) {
+    async fn start_up_before_posts(&mut self) -> (StepTimes, Vec<(String, String, String, bool)>) {
         let ctx = LogCtx::default();
         let mut t = StepTimes::start();
         // Sweep login sessions the previous Bridge left before going down
@@ -816,7 +823,7 @@ impl Bridge {
     /// The rest of start-up, started by the loop once it is taking posts: only Slack is told about the
     /// past here. The records change at once; the posts to Slack run **off the loop**, so a post that
     /// comes in meanwhile is not held up by them. The returned task logs the time when done.
-    fn start_up_after_posts(&mut self, stale_prompts: Vec<(String, String, String)>) -> tokio::task::JoinHandle<()> {
+    fn start_up_after_posts(&mut self, stale_prompts: Vec<(String, String, String, bool)>) -> tokio::task::JoinHandle<()> {
         // Fold the permission prompts the previous process left waiting — their buttons answer nobody
         let fold = self.fold_perm_prompts(stale_prompts);
         // Tell home once about the start — unless the predecessor went down for an `update` whose
@@ -2104,6 +2111,7 @@ impl Bridge {
                     timed!(slow, "stickies", b.flush_stickies().await);
                     timed!(slow, "mirrors", b.flush_mirrors());
                     timed!(slow, "perm-expiry", b.expire_perm_prompts().await);
+                    timed!(slow, "confirmations", b.sweep_confirms().await);
                     timed!(slow, "dialogs", b.dialog_kick());
                     timed!(slow, "retries", b.retry_pending(&LogCtx::default()));
                     timed!(slow, "unreceived", b.warn_unreceived(&LogCtx::default()));
@@ -7157,6 +7165,159 @@ mod tests {
             "still marked waiting after the answer: {:?}",
             slack.calls()
         );
+    }
+
+    /// The hook an MCP server's confirmation comes by. Returns where its answer arrives.
+    async fn server_asks(b: &mut Bridge, sid: &str, payload: serde_json::Value) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        b.on_hook(HookEvent { kind: "confirm".into(), session_id: sid.into(), payload, respond: Some(tx) }).await;
+        settle().await;
+        rx
+    }
+
+    fn form_click(b: &Bridge, action: &str, by: &str, state: serde_json::Value) -> slack::PermClick {
+        slack::PermClick {
+            req_id: b.confirm_pending.keys().next().expect("a form is up").clone(),
+            action: action.into(),
+            by: by.into(),
+            state,
+            value: String::new(),
+            message_ts: String::new(),
+        }
+    }
+
+    /// Google's permission form: every answer is in the thread, only the Owner's pick is sent, an
+    /// empty one never is, and the call it is about is named.
+    #[tokio::test]
+    async fn a_servers_permission_is_answered_with_what_the_owner_picked() {
+        let (d, slack, agent, _clock) = flow_deps("confirm-pick");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let sid = running_thread(&mut b, &agent).await;
+        b.on_hook(HookEvent {
+            kind: "progress".into(),
+            session_id: sid.clone(),
+            payload: serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": "mcp__gmail__search_threads", "tool_use_id": "t1",
+                "tool_input": {"query": "from:bob invoice"}}),
+            respond: None,
+        })
+        .await;
+        let mut rx = server_asks(&mut b, &sid, crate::agent::confirmation::tests::permission_payload()).await;
+        let calls = slack.calls();
+        assert!(calls.iter().any(|c| c.starts_with("confirm C1") && c.contains("search_threads query: from:bob invoice")), "{calls:?}");
+        assert!(calls.iter().any(|c| *c == format!("status C1 {ROOT} waiting")), "{calls:?}");
+
+        // Someone else's press, then the Owner's with nothing chosen: nothing is sent
+        b.on_perm_click(form_click(&b, "dlg-pick-0", "U_OTHER", serde_json::Value::Null)).await;
+        b.on_perm_click(form_click(&b, "dlg-submit", "U_OWNER", serde_json::Value::Null)).await;
+        b.on_perm_click(form_click(&b, "dlg-pick-7", "U_OWNER", serde_json::Value::Null)).await;
+        assert!(rx.try_recv().is_err());
+        assert!(slack.calls().iter().any(|c| c.contains("Not sent yet")), "{:?}", slack.calls());
+
+        b.on_perm_click(form_click(&b, "dlg-pick-0", "U_OWNER", serde_json::Value::Null)).await;
+        let out = rx.await.unwrap();
+        assert_eq!(out["hookSpecificOutput"]["action"], "accept");
+        assert_eq!(out["hookSpecificOutput"]["content"], serde_json::json!({"approval_choice": "ALLOW_ONCE"}));
+        assert!(b.confirm_pending.is_empty() && b.threads.get(ROOT).unwrap().confirm_prompts.is_empty());
+        settle().await;
+        let calls = slack.calls();
+        assert!(calls.iter().any(|c| c.starts_with("update_md") && c.contains("\u{2705} Allow once")), "{calls:?}");
+        assert_eq!(calls.iter().rfind(|c| c.starts_with("status C1")), Some(&format!("status C1 {ROOT} busy")));
+    }
+
+    #[tokio::test]
+    async fn a_servers_confirmation_can_be_declined_cancelled_and_ends_when_nobody_waits() {
+        let (d, slack, agent, clock) = flow_deps("confirm-ends");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let sid = running_thread(&mut b, &agent).await;
+        for (action, want) in [("dlg-decline", "decline"), ("dlg-cancel", "cancel")] {
+            let rx = server_asks(&mut b, &sid, crate::agent::confirmation::tests::form_payload()).await;
+            b.on_perm_click(form_click(&b, action, "U_OWNER", serde_json::Value::Null)).await;
+            let out = rx.await.unwrap();
+            assert_eq!(out["hookSpecificOutput"]["action"], want);
+            assert!(out["hookSpecificOutput"].get("content").is_none());
+        }
+        // The turn was stopped: Claude Code hung up
+        drop(server_asks(&mut b, &sid, crate::agent::confirmation::tests::form_payload()).await);
+        b.sweep_confirms().await;
+        assert!(b.confirm_pending.is_empty());
+        assert!(slack.calls().iter().any(|c| c.contains("no longer waits for this answer")), "{:?}", slack.calls());
+        // Nobody for a day: cancelled, never accepted
+        let mut rx = server_asks(&mut b, &sid, crate::agent::confirmation::tests::permission_payload()).await;
+        clock.advance(23 * 3_600_000);
+        b.sweep_confirms().await;
+        assert!(rx.try_recv().is_err(), "still waits after 23 hours");
+        clock.advance(3_600_000);
+        b.sweep_confirms().await;
+        assert_eq!(rx.await.unwrap()["hookSpecificOutput"]["action"], "cancel");
+    }
+
+    /// In an asked thread the choices go to whoever asked, and the Owner's pick there answers it.
+    #[tokio::test]
+    async fn a_servers_permission_in_an_asked_thread_is_picked_on_the_gateways_notice() {
+        let (d, _slack, _agent, _clock) = flow_deps("confirm-asked");
+        let (mut b, _fx) = Bridge::for_test(d);
+        let (tx, mut up) = mpsc::unbounded_channel();
+        b.ask_gateway = Some(tx);
+        b.on_inbound(&agent_msg(ROOT, ROOT, "find the mail", crate::chat::DeliveryKind::Ask)).await;
+        let sid = b.threads.get(ROOT).and_then(|e| e.agent_id.clone()).expect("an agent");
+        on_hook_user_prompt_for_test(&mut b, &sid).await;
+        let rx = server_asks(&mut b, &sid, crate::agent::confirmation::tests::permission_payload()).await;
+        let (conf, input) = std::iter::from_fn(|| up.try_recv().ok())
+            .find_map(|f| match f {
+                crate::bridge::gateway::link::LinkFrame::PermAsk { conf_id, input, .. } => Some((conf_id, input)),
+                _ => None,
+            })
+            .expect("it goes to the gateway");
+        assert_eq!(input["rows"], serde_json::json!(["Allow once", "Always allow this tool", "Don't allow"]));
+        let mut pick = gateway_says(&conf, false, false);
+        pick.by = "<@U_OWNER>".into();
+        pick.state["pick"] = "Don't allow".into();
+        b.on_perm_click(pick).await;
+        assert_eq!(rx.await.unwrap()["hookSpecificOutput"]["content"], serde_json::json!({"approval_choice": "DENY_ONCE"}));
+        let (_, rest) = perm_frames(&mut up);
+        assert!(rest.iter().any(|f| f.contains("PermApplied") && f.contains("Ok(")), "{rest:?}");
+        // A form of several fields: whoever asked is told a person is needed there
+        let _rx = server_asks(&mut b, &sid, crate::agent::confirmation::tests::form_payload()).await;
+        let (asks, rest) = perm_frames(&mut up);
+        assert!(asks.is_empty() && rest.iter().any(|f| f.contains("NeedsHuman")), "{asks:?} {rest:?}");
+    }
+
+    /// A restart while it waits: the old form says so, and what Claude Code then draws on its screen
+    /// is offered with its choices, or, when it has none to press, with what to do.
+    #[tokio::test]
+    async fn a_servers_form_found_on_the_screen_offers_its_choices_never_an_empty_accept() {
+        let (d, slack, agent, _clock) = flow_deps("confirm-screen");
+        std::fs::write(d.dir.join("threads.json"), r#"{"1.1":{"session_id":"s1","channel_id":"C1","confirmPrompts":["9.9"]}}"#).unwrap();
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.fold_stale_perm_prompts(&LogCtx::default()).await;
+        assert!(slack.calls().iter().any(|c| c.starts_with("update C1 9.9") && c.contains("Nothing was allowed")), "{:?}", slack.calls());
+        assert!(b.threads.entries["1.1"].confirm_prompts.is_empty());
+
+        let form = |options: &[&str]| crate::agent::Dialog {
+            title: "MCP server \u{201c}gmail\u{201d} requests your input".into(),
+            footer: String::new(),
+            options: options.iter().map(|o| o.to_string()).collect(),
+            details: vec![String::new(); options.len()],
+            selected: 0,
+            asked: false,
+            context: vec!["Do you want to allow this?".into(), "Allow it?".into()],
+        };
+        *agent.dialog.lock().unwrap() = Some(form(&["Allow once", "Don't allow"]));
+        assert!(b.offer_dialog("@1", "C1", "1.1", &LogCtx::default()).await);
+        let req_id = b.dialog_pending.keys().next().unwrap().clone();
+        b.on_perm_click(slack::PermClick {
+            req_id,
+            action: "dlg-1".into(),
+            by: "U_OWNER".into(),
+            state: serde_json::Value::Null,
+            value: String::new(),
+            message_ts: String::new(),
+        })
+        .await;
+        assert_eq!(*agent.answered.lock().unwrap(), vec![Some(1)]);
+        *agent.dialog.lock().unwrap() = Some(form(&[]));
+        assert!(b.offer_dialog("@1", "C1", "1.1", &LogCtx::default()).await);
+        assert!(b.dialog_pending.values().next().unwrap().dialog.form().unwrap().unreadable);
     }
 
     /// **A question in words marks the thread waiting too**, though no prompt is up: it stays marked

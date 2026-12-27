@@ -629,6 +629,8 @@ impl Bridge {
             if !self.perm_pending.values().any(|p| p.thread_ts == root_ts) {
                 self.close_lead_conf(&root_ts, "", "stopped");
             }
+            self.stop_confirms(&root_ts).await;
+            self.mcp_calls.remove(key);
             let up: Vec<String> =
                 self.dialog_pending.iter().filter(|(_, p)| p.thread_ts == root_ts).map(|(id, _)| id.clone()).collect();
             let why = crate::t!(
@@ -1498,6 +1500,7 @@ impl Bridge {
             .perm_pending
             .values()
             .map(|p| ThreadKey::new(&p.channel, &p.thread_ts))
+            .chain(self.confirm_pending.values().map(|p| ThreadKey::new(&p.channel, &p.thread_ts)))
             .collect();
         // **Threads waiting for the answer to their own ask.** The record of an exchange sits on
         // the asked thread's row (`asked_from`), which every Bridge on the gateway holds for all

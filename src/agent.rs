@@ -4,6 +4,7 @@
 //! [`claude::Claude`]. This module keeps the types that cross that edge.
 
 pub mod claude;
+pub mod confirmation;
 pub mod screen;
 pub mod shells;
 pub mod tmux;
@@ -757,6 +758,30 @@ impl Dialog {
         (self.options.len() == 2 && self.options[0].starts_with("Yes") && !name.is_empty()).then_some(name)
     }
 
+    /// An MCP server's form read off the screen, as the confirmation it is: the list's choices when
+    /// it is one list, else a form that can only be turned down here. `None` for any other dialog.
+    pub fn form(&self) -> Option<confirmation::Confirmation> {
+        use confirmation::{Choice, Confirmation, Field, Kind};
+        let server = self.title.strip_prefix(FORM_TITLE)?.strip_suffix(FORM_TITLE_END)?;
+        let title = self.context.get(1).cloned().unwrap_or_default();
+        // The screen shows no values, only names (`Choice::label` knows some by name alone)
+        let choices: Vec<Choice> =
+            self.options.iter().map(|o| Choice { value: serde_json::Value::Null, title: o.clone() }).collect();
+        let unreadable = choices.is_empty();
+        Some(Confirmation {
+            server: server.trim_matches(['\u{201c}', '\u{201d}', '"']).to_string(),
+            message: self.context.first().cloned().unwrap_or_default(),
+            call: None,
+            url: None,
+            fields: if unreadable {
+                Vec::new()
+            } else {
+                vec![Field { key: String::new(), title, description: String::new(), required: true, kind: Kind::One(choices) }]
+            },
+            unreadable,
+        })
+    }
+
     /// The account the conversation would be copied to, as the screen names it.
     pub fn copy_target(&self) -> Option<String> {
         let from_title = self.title.strip_prefix("Copy this session to ").map(|t| t.trim_end_matches('?').trim().to_string());
@@ -765,6 +790,11 @@ impl Dialog {
             .filter(|a| !a.is_empty())
     }
 }
+
+/// How the title of an MCP server's form starts and ends on Claude Code's screen, the server's
+/// name in quotes between them.
+pub const FORM_TITLE: &str = "MCP server ";
+pub const FORM_TITLE_END: &str = " requests your input";
 
 /// How the sign-in wait's title starts on Claude Code's screen.
 pub const SIGN_IN_TITLE: &str = "Sign in to ";
@@ -853,6 +883,11 @@ pub trait Agent: Send + Sync + 'static {
     fn interrupt(&self, w: &Window) -> Result<(), String>;
     /// The modal the window is holding, if any. Reads the screen and presses nothing.
     fn dialog(&self, w: &Window) -> Option<Dialog>;
+    /// The modal on the window's screen, an MCP server's one-list form opened first so that its
+    /// choices show. Opening chooses nothing; anything else is only read, as [`Agent::dialog`] does.
+    async fn dialog_opened(&self, w: &Window) -> Option<Dialog> {
+        self.dialog(w)
+    }
     /// Whether text sits in the input box, unsent. Reads the screen and presses nothing.
     fn input_left(&self, w: &Window) -> bool;
     /// Empties the input box, **only** when text sits in it unsent, nothing covers it and no turn is

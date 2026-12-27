@@ -160,7 +160,11 @@ impl GwPerm {
     /// tool's prompt.
     fn choice_rows(&self) -> Option<Vec<String>> {
         let rows = screen_rows(&self.input);
-        (self.tool.is_empty() && crate::bridge::perm_screen::is_choice(&rows)).then_some(rows)
+        let choice = crate::bridge::perm_screen::is_choice(&rows)
+            // A server's form is always picked from, whatever its rows are called: "Yes" there is
+            // an answer to the server's question, not leave to run something
+            || (!rows.is_empty() && crate::bridge::perm_screen::screen_form(&self.shown, &[], &rows).is_some());
+        (self.tool.is_empty() && choice).then_some(rows)
     }
 
     /// The choice screen in words, in the language in scope.
@@ -856,18 +860,28 @@ impl Fleet {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
+                let press = match p.input["waits_hours"].as_u64() {
+                    Some(h) => crate::t!(
+                        "What you press is the answer it goes on with. Until you choose, this Claude waits (after {h} hours it is cancelled)",
+                        "押した物が、そのまま答えになります。押すまで、この Claude は待っています({h}時間たつと、取り消します)"
+                    ),
+                    None => crate::t!(
+                        "Your choice is made on this Claude's screen. Until you choose, this Claude waits (after 30 minutes it gives up on this work)",
+                        "押した物が、その Claude の画面で選ばれます。押すまで、この Claude は待っています(30分たつと、この作業を止めます)"
+                    ),
+                };
                 let text = crate::t!(
                     "{mention}:raising_hand: **The Claude in {name} is waiting for you to choose**\n\
                      \u{2022} Where it stopped: {situation}\n\
                      \u{2022} What you can choose:\n{rows}\n\
                      \u{2022} How it reached you: {came}\n\
-                     \u{2022} What to do: choose with a button below. Your choice is made on this Claude's screen. Until you choose, this Claude waits (after 30 minutes it gives up on this work).\n\
+                     \u{2022} What to do: choose with a button below. {press}.\n\
                      [Open this Claude's thread]({link})",
                     "{mention}:raising_hand: **{name} の Claude が、Owner の選択を待っています**\n\
                      \u{2022} 止まっている所: {situation}\n\
                      \u{2022} 選べること:\n{rows}\n\
                      \u{2022} ここに届いた経緯: {came}\n\
-                     \u{2022} お願い: 下のボタンから選んでください。押した物が、その Claude の画面で選ばれます。押すまで、この Claude は待っています(30分たつと、この作業を止めます)。\n\
+                     \u{2022} お願い: 下のボタンから選んでください。{press}。\n\
                      [この Claude のスレッドを開く]({link})"
                 );
                 let fallback = crate::t!("The Claude in {name} is waiting for you to choose", "{name} の Claude が、Owner の選択を待っています");

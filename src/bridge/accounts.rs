@@ -803,7 +803,12 @@ impl Bridge {
         if self.accounts.switching.is_empty() {
             return;
         }
-        let waiting: HashSet<ThreadKey> = self.perm_pending.values().map(|p| ThreadKey::new(&p.channel, &p.thread_ts)).collect();
+        let waiting: HashSet<ThreadKey> = self
+            .perm_pending
+            .values()
+            .map(|p| ThreadKey::new(&p.channel, &p.thread_ts))
+            .chain(self.confirm_pending.values().map(|p| ThreadKey::new(&p.channel, &p.thread_ts)))
+            .collect();
         let keys = std::mem::take(&mut self.accounts.switching);
         for key in keys {
             let (_, root) = key.split();

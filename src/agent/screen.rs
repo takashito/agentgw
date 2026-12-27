@@ -153,6 +153,44 @@ type Prompts = &'static [(&'static [&'static str], &'static [&'static str])];
 /// **These methods are the only place that absorbs that drift**; the `mod tests` below guards it.
 pub struct Pane<'a>(&'a str);
 
+/// An MCP server's form as Claude Code's screen shows it ([`Pane::form_screen`]).
+#[derive(Debug, Default, PartialEq)]
+pub struct FormScreen {
+    pub title: String,
+    pub message: String,
+    footer: String,
+    /// Each field's label and what it shows as its value.
+    pub fields: Vec<(String, String)>,
+    /// The choices of the field that is opened.
+    pub choices: Vec<String>,
+    /// The choice the cursor is on.
+    pub at: Option<usize>,
+    /// The cursor is on Accept.
+    pub on_accept: bool,
+}
+
+impl FormScreen {
+    /// One field, and it is a list still closed (`▸`): → opens it and shows what there is to pick.
+    pub fn opens(&self) -> bool {
+        matches!(self.fields.as_slice(), [(_, v)] if v.starts_with('\u{25b8}')) && !self.on_accept
+    }
+
+    /// The form as a dialog: its rows are the choices of its one list, once that is opened. No rows
+    /// = it cannot be answered by picking one.
+    fn as_dialog(&self) -> crate::agent::Dialog {
+        let options = if self.fields.len() == 1 { self.choices.clone() } else { Vec::new() };
+        crate::agent::Dialog {
+            title: self.title.clone(),
+            footer: self.footer.clone(),
+            details: vec![String::new(); options.len()],
+            options,
+            selected: self.at.unwrap_or(0),
+            asked: false,
+            context: std::iter::once(self.message.clone()).chain(self.fields.iter().map(|(l, _)| l.clone())).collect(),
+        }
+    }
+}
+
 impl<'a> Pane<'a> {
     pub fn new(text: &'a str) -> Self {
         Pane(text)
@@ -350,6 +388,11 @@ impl<'a> Pane<'a> {
         if let Some(d) = self.sign_in_wait() {
             return Some(d);
         }
+        // **An MCP server's form has fields, not rows**: read as a list, its one row was the name of
+        // an unfilled field, and pressing it only led to an Accept that sent the field empty
+        if let Some(f) = self.form_screen() {
+            return Some(f.as_dialog());
+        }
         let footer = self.modal_footer()?;
         let lines: Vec<&str> = self.0.split('\n').collect();
         let at = lines.iter().position(|l| *l == footer)?;
@@ -413,6 +456,69 @@ impl<'a> Pane<'a> {
             options: rows.iter().map(|(_, label, _)| label.clone()).collect(),
             details: rows.into_iter().map(|(_, _, detail)| detail).collect(),
         })
+    }
+
+    /// The form an MCP server asks a person to fill, on Claude Code's own screen. It is drawn when
+    /// nobody took the hook that carries the form (agentgw restarted while it waited, or the agent
+    /// was started before agentgw had that hook). Real screen, its one list opened (2.1.358):
+    ///
+    /// ```text
+    /// ────────────────────────────────────────────
+    ///   MCP server “gmail” requests your input
+    ///   This agent needs your permission to read …
+    ///
+    ///   ❯ Allow claude-code to use search_threads for thi…*: ▾
+    ///                              ❯ ◯ Allow once
+    ///                                ◯ Don't allow
+    ///
+    ///     Accept    Decline
+    ///
+    ///   ↑/↓ to navigate · backspace to unset · space to select · esc to cancel
+    /// ```
+    pub fn form_screen(&self) -> Option<FormScreen> {
+        let footer = self.modal_footer()?;
+        let lines: Vec<&str> = self.0.split('\n').collect();
+        let foot = lines.iter().rposition(|l| *l == footer)?;
+        let head = lines[..foot].iter().rposition(|l| {
+            let t = l.trim();
+            t.starts_with(crate::agent::FORM_TITLE) && t.ends_with(crate::agent::FORM_TITLE_END)
+        })?;
+        // Drawn by Claude Code, not quoted in the conversation: right under the modal's rule
+        if head == 0 || !is_rule(lines[head - 1]) {
+            return None;
+        }
+        let plain = |l: &str| l.replacen('\u{276f}', " ", 1);
+        let buttons = head + lines[head..foot].iter().rposition(|l| {
+            let mut w = l.trim().trim_start_matches('\u{276f}').split_whitespace();
+            (w.next(), w.next(), w.next()) == (Some("Accept"), Some("Decline"), None)
+        })?;
+        let body: Vec<&str> = lines[head + 1..buttons].to_vec();
+        // The fields are the last paragraph over the buttons; what comes before is the message
+        let end = body.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
+        let start = body[..end].iter().rposition(|l| l.trim().is_empty()).map_or(0, |i| i + 1);
+        let block = &body[start..end];
+        let indent = |l: &str| l.chars().take_while(|c| c.is_whitespace()).count();
+        let left = block.iter().map(|l| indent(&plain(l))).min().unwrap_or(0);
+        let mark = |l: &str| l.trim().trim_start_matches('\u{276f}').trim_start().strip_prefix(['\u{25ef}', '\u{25c9}', '\u{25cf}', '\u{25cb}']).map(|r| r.trim().to_string());
+        let mut f = FormScreen {
+            title: lines[head].trim().to_string(),
+            message: body[..start].iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "),
+            footer: footer.trim().to_string(),
+            on_accept: lines[buttons].trim_start().starts_with('\u{276f}'),
+            ..Default::default()
+        };
+        for l in block {
+            if indent(&plain(l)) == left {
+                let (label, value) = plain(l).trim().rsplit_once(':').map(|(a, b)| (a.trim_end().trim_end_matches('*').to_string(), b.trim().to_string()))?;
+                f.fields.push((label, value));
+            } else if let Some(c) = mark(l) {
+                if l.trim_start().starts_with('\u{276f}') {
+                    f.at = Some(f.choices.len());
+                }
+                f.choices.push(c);
+            }
+        }
+        Some(f)
     }
 
     /// Claude Code waiting for a sign-in in the browser, which takes the whole screen and has no
@@ -1917,6 +2023,67 @@ the full history gets re-read on your next message.
             d.title,
             "Grant the missing permissions in System Settings, then select \"Try again\"."
         );
+    }
+
+    /// Captured from 2.1.358 asked by a test server the way Google's asks (2026-12-27): its list
+    /// closed, opened, and picked.
+    const FORM_CLOSED: &str = "\u{276f} find the mail\n\n\u{25cf} Calling gmail\n\n\
+────────────────────────────────────────────────────────────────────────────────\n  \
+MCP server \u{201c}gmail\u{201d} requests your input\n  \
+This agent needs your permission to read content from outside its approved list based on your organization's\n  \
+policy. Do you want to allow this?\n\n  \
+\u{276f} Allow claude-code to use search_threads for thi\u{2026}*: \u{25b8} not set\n\n    \
+Accept    Decline\n\n  \
+\u{2191}/\u{2193} to navigate \u{b7} backspace to unset \u{b7} \u{2192} to expand \u{b7} esc to cancel\n\n\n";
+    const FORM_OPEN: &str = "\
+────────────────────────────────────────────────────────────────────────────────\n  \
+MCP server \u{201c}gmail\u{201d} requests your input\n  \
+Do you want to allow this?\n\n  \
+\u{276f} Allow claude-code to use search_threads for thi\u{2026}*: \u{25be}\n                               \
+\u{25ef} Allow once\n                             \
+\u{276f} \u{25ef} Always allow this tool\n                               \
+\u{25ef} Don't allow\n\n    \
+Accept    Decline\n\n  \
+\u{2191}/\u{2193} to navigate \u{b7} backspace to unset \u{b7} space to select \u{b7} esc to cancel\n";
+    const FORM_PICKED: &str = "\
+────────────────────────────────────────────────────────────────────────────────\n  \
+MCP server \u{201c}gmail\u{201d} requests your input\n  \
+Do you want to allow this?\n\n    \
+Allow claude-code to use search_threads for thi\u{2026}*: Always allow this tool\n\n  \
+\u{276f} Accept    Decline\n\n  \
+\u{2191}/\u{2193} to navigate \u{b7} esc to cancel\n";
+    const FORM_FIELDS: &str = "\
+────────────────────────────────────────────────────────────────────────────────\n  \
+MCP server \u{201c}cal\u{201d} requests your input\n  \
+Where should the event go?\n\n  \
+\u{276f} Calendar*:       \u{25b8} not set\n    \
+Notify guests*:  not set\n                     \
+Sends an email to each guest\n\n    \
+Accept    Decline\n\n  \
+\u{2191}/\u{2193} to navigate \u{b7} backspace to unset \u{b7} \u{2192} to expand \u{b7} esc to cancel\n";
+
+    #[test]
+    fn a_servers_form_offers_what_its_list_holds_and_never_its_empty_field() {
+        let closed = Pane::new(FORM_CLOSED);
+        assert!(closed.form_screen().unwrap().opens());
+        let d = closed.dialog().unwrap();
+        assert!(d.options.is_empty(), "nothing to press yet: {:?}", d.options);
+        assert_eq!(d.title, "MCP server \u{201c}gmail\u{201d} requests your input");
+        assert!(d.context[0].ends_with("based on your organization's policy. Do you want to allow this?"), "{:?}", d.context);
+
+        let d = Pane::new(FORM_OPEN).dialog().unwrap();
+        assert_eq!(d.options, ["Allow once", "Always allow this tool", "Don't allow"]);
+        assert_eq!(d.selected, 1);
+
+        let f = Pane::new(FORM_PICKED).form_screen().unwrap();
+        assert!(f.on_accept && !f.opens());
+        assert_eq!(f.fields[0].1, "Always allow this tool");
+
+        let f = Pane::new(FORM_FIELDS).form_screen().unwrap();
+        assert!(!f.opens(), "two fields are not one pick");
+        assert_eq!(f.fields.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), ["Calendar", "Notify guests"]);
+        assert!(Pane::new(FORM_FIELDS).dialog().unwrap().options.is_empty());
+        assert!(Pane::new(&FORM_OPEN.replace('─', "x")).form_screen().is_none(), "words in the conversation are not the screen");
     }
 
     /// The question dialog (`AskUserQuestion`), read back from a screenshot of a real pane

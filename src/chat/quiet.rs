@@ -101,6 +101,12 @@ impl Chat for Quiet {
         }
         self.inner.post_questions(channel, thread_ts, req_id, questions).await
     }
+    async fn post_confirmation(&self, channel: &str, thread_ts: &str, req_id: &str, c: &crate::agent::confirmation::Confirmation) -> Result<String, String> {
+        if is_quiet(channel) {
+            return Ok(self.ts());
+        }
+        self.inner.post_confirmation(channel, thread_ts, req_id, c).await
+    }
     async fn post_dialog_prompt(&self, channel: &str, thread_ts: &str, req_id: &str, dialog: &crate::agent::Dialog) -> Result<String, String> {
         if is_quiet(channel) {
             return Ok(self.ts());

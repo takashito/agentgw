@@ -1,5 +1,6 @@
 //! Traffic in and out of Slack. slack-morphism types never leave this file.
 
+pub mod confirm;
 pub mod rich_text;
 pub mod sticky;
 pub use sticky::{StickyAction, StickyBoard, ToolStatus};
@@ -329,6 +330,28 @@ impl Api {
         Ok(res.ts.to_string())
     }
 
+    /// An MCP server's confirmation as a form in the thread. See [`confirm::confirmation_blocks`].
+    pub async fn post_confirmation(
+        &self,
+        channel: &str,
+        thread_ts: &str,
+        req_id: &str,
+        c: &crate::agent::confirmation::Confirmation,
+    ) -> Result<String, String> {
+        let blocks = confirm::confirmation_blocks(req_id, c)?;
+        let server = &c.server;
+        let req = SlackApiChatPostMessageRequest::new(
+            channel.into(),
+            SlackMessageContent::new()
+                .with_text(crate::t!("\u{201c}{server}\u{201d} asks you to confirm", "「{server}」から確認が来ています"))
+                .with_blocks(blocks),
+        )
+        .with_thread_ts(thread_ts.into())
+        .with_unfurl_links(false);
+        let res = self.client.open_session(&self.token).chat_post_message(&req).await.map_err(|e| e.to_string())?;
+        Ok(res.ts.to_string())
+    }
+
     /// Block Kit prompt offering a modal's rows as buttons. The rows are the agent's own, so
     /// the wording is its, not ours.
     pub async fn post_dialog_prompt(
@@ -356,7 +379,8 @@ impl Api {
                 // Where the cursor already is, on a dialog nobody chose to open. **Not on a
                 // question** -- there the cursor is only ever on the first row, and colouring
                 // it reads as a recommendation the agent never made
-                if i == dialog.selected && !dialog.asked {
+                // Nor on an MCP server's form: a highlighted "Allow once" would be a choice made for them
+                if i == dialog.selected && !dialog.asked && dialog.form().is_none() {
                     b = b.with_style(SlackBlockButtonStyle::Primary);
                 }
                 b.into()
@@ -369,6 +393,8 @@ impl Api {
                 button(
                     &if dialog.sign_in().is_some() {
                         crate::t!("Don't sign in", "サインインしない")
+                    } else if dialog.form().is_some() {
+                        crate::t!("Cancel", "取り消す")
                     } else {
                         crate::t!("Cancel (Esc)", "取り消す (Esc)")
                     },
@@ -1429,6 +1455,15 @@ impl crate::chat::Chat for Api {
         questions: &[crate::agent::Question],
     ) -> Result<String, String> {
         Api::post_questions(self, channel, thread_ts, req_id, questions).await
+    }
+    async fn post_confirmation(
+        &self,
+        channel: &str,
+        thread_ts: &str,
+        req_id: &str,
+        c: &crate::agent::confirmation::Confirmation,
+    ) -> Result<String, String> {
+        Api::post_confirmation(self, channel, thread_ts, req_id, c).await
     }
     async fn open_dm(&self, user_id: &str) -> Result<String, String> {
         Api::open_dm(self, user_id).await
@@ -2755,6 +2790,9 @@ fn dialog_body(d: &crate::agent::Dialog, open: bool) -> String {
     if let Some(name) = d.sign_in_ask() {
         return sign_in_ask_body(name, open);
     }
+    if let Some(form) = d.form() {
+        return confirm::screen_form_body(&form, open);
+    }
     let account_note = account_screen_note(d);
     let rows: Vec<String> = d
         .options
@@ -2974,6 +3012,7 @@ pub fn answered_dialog(d: &crate::agent::Dialog, chosen: Option<usize>, by: &str
         (None, true) => format!("\u{1f6ab} {}", crate::t!("Not signed in", "サインインしない")),
         (Some(_), false) if ask && chosen == Some(0) => format!("\u{2705} {}", crate::t!("Sign in", "サインインする")),
         (_, false) if ask => format!("\u{1f6ab} {}", crate::t!("Not now", "今はしない")),
+        (Some(_), false) if d.form().is_some() => format!("\u{2705} {}", row_button_label(d, chosen.unwrap_or(0), "")),
         (Some(label), false) => format!("\u{2705} {label}"),
         (None, false) => format!("\u{1f6ab} {}", crate::t!("Cancelled", "取り消し")),
     };
@@ -3001,6 +3040,8 @@ fn row_button_label(dialog: &crate::agent::Dialog, i: usize, row: &str) -> Strin
         crate::t!("I've signed in", "サインインした")
     } else if dialog.sign_in_ask().is_some() {
         if i == 0 { crate::t!("Sign in", "サインインする") } else { crate::t!("Not now", "今はしない") }
+    } else if let Some(c) = dialog.form().as_ref().and_then(|f| f.sole_choice()).and_then(|c| c.get(i)) {
+        button_label(&c.label())
     } else {
         button_label(row)
     }
