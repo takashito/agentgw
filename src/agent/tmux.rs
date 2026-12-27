@@ -41,8 +41,8 @@ pub(crate) fn target(window: &str) -> String {
 }
 
 /// The tmux to run: `AGENTGW_TMUX_BIN` if set, else `tmux`. On Windows that is psmux's `tmux.exe`,
-/// which winget puts in `%LOCALAPPDATA%\Microsoft\WinGet\Links` — looked for there directly too,
-/// since a service's PATH need not carry that folder.
+/// looked for directly where winget puts it ([`psmux_in`]), since a service's PATH need not carry
+/// that folder.
 fn tmux_bin() -> String {
     if let Ok(bin) = std::env::var("AGENTGW_TMUX_BIN")
         && !bin.is_empty()
@@ -50,13 +50,32 @@ fn tmux_bin() -> String {
         return bin;
     }
     #[cfg(windows)]
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let links = std::path::Path::new(&local).join("Microsoft").join("WinGet").join("Links").join("tmux.exe");
-        if links.is_file() {
-            return links.to_string_lossy().into_owned();
+    {
+        let user = std::env::var_os("LOCALAPPDATA").map(|d| std::path::Path::new(&d).join("Microsoft").join("WinGet"));
+        let machine = std::env::var_os("ProgramFiles").map(|d| std::path::Path::new(&d).join("WinGet"));
+        if let Some(bin) = [user, machine].into_iter().flatten().find_map(|root| psmux_in(&root)) {
+            return bin.to_string_lossy().into_owned();
         }
     }
     "tmux".to_string()
+}
+
+/// psmux's `tmux.exe` under one of winget's folders: this user's (`%LOCALAPPDATA%\Microsoft\WinGet`)
+/// or everyone's (`%ProgramFiles%\WinGet`, where `install.ps1` installs it). `Links` holds a link to
+/// it; without the right to make links (no administrator, no Developer Mode) winget leaves it only in
+/// the package's own folder.
+#[cfg(any(windows, test))]
+fn psmux_in(winget: &std::path::Path) -> Option<std::path::PathBuf> {
+    let link = winget.join("Links").join("tmux.exe");
+    if link.is_file() {
+        return Some(link);
+    }
+    std::fs::read_dir(winget.join("Packages"))
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("marlocarlo.psmux_"))
+        .map(|e| e.path().join("tmux.exe"))
+        .find(|p| p.is_file())
 }
 
 /// The name of agentgw's psmux server on Windows (`-L`), so its windows never mix with a psmux
@@ -429,6 +448,25 @@ impl Tmux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn psmux_is_found_with_winget_links_and_without() {
+        let root = std::env::temp_dir().join(format!("agentgw-psmux-{}", std::process::id()));
+        let put = |at: &str| {
+            let file = root.join(at);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "").unwrap();
+            file
+        };
+        assert_eq!(psmux_in(&root), None, "no winget folder at all");
+        put("Packages/someone.else_x/tmux.exe");
+        assert_eq!(psmux_in(&root), None, "another package's tmux.exe is not psmux");
+        let own = put("Packages/marlocarlo.psmux_Microsoft.Winget.Source_8wekyb3d8bbwe/tmux.exe");
+        assert_eq!(psmux_in(&root), Some(own), "winget could not make the link");
+        let link = put("Links/tmux.exe");
+        assert_eq!(psmux_in(&root), Some(link), "the link comes first");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[cfg(unix)]
     #[test]

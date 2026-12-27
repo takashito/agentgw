@@ -8,6 +8,9 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+### Fixed
+- **Adding a Windows PC no longer stops at psmux**, the program agentgw keeps its Claude sessions in on Windows. Recent versions of winget, the Windows package installer, refused to install it from an administrator window. If psmux still cannot be installed, the installer now shows the reason and what to do next.
+
 ## [0.87.0] - 2026-12-26
 
 agentgw lets you work from Slack with Claude Code running on your own computers. You talk to Claude in Slack threads, and the **Home** tab of the agentgw app in Slack lists all of them: where Claude is working, where it is waiting for you, and what is done.

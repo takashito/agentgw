@@ -312,7 +312,7 @@ Windows then asks for your account password, to start agentgw with the PC. At **
 <details>
 <summary>Details: requirements, service, shells</summary>
 
-- **Requirements:** Windows 11 (ARM64 or x86_64); the standalone Claude Code CLI, signed in; [psmux](https://github.com/marlocarlo/psmux) (installed with `winget` if missing); the gateway reachable over Tailscale or at `AGENTGW_LINK_PUBLIC_URL`. No inbound ports are opened.
+- **Requirements:** Windows 11 (ARM64 or x86_64); the standalone Claude Code CLI, signed in; [psmux](https://github.com/marlocarlo/psmux) (if missing, the installer adds it for all users of the PC with `winget`, which comes with Windows as *App Installer*; Developer Mode is not needed); the gateway reachable over Tailscale or at `AGENTGW_LINK_PUBLIC_URL`. No inbound ports are opened.
 - **Installer:** works in Windows PowerShell 5.1 and PowerShell 7. It checks psmux and Claude Code, downloads the binary for the CPU, verifies its checksum, asks for the machine name and the connection string, and registers the service.
 - **Read the script before running it:** `irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 -OutFile install.ps1`, look at `install.ps1`, then `powershell -ExecutionPolicy Bypass -File install.ps1`.
 - **Service:** a scheduled task, `com.agentgw.bridge`, that starts at boot whether or not anyone is signed in. Registering it needs administrator rights and the account password, which goes to Task Scheduler and is not stored by agentgw. `restart`, `shutdown`, `start`, `status`, `uninstall` and `update` work as on macOS and Linux; later updates come through `update`.
