@@ -791,6 +791,9 @@ impl Bridge {
         // Temp files a crashed predecessor left next to the state files
         crate::state_dir::sweep_write_leftovers(self.deps.dir.path());
         t.lap("sweep_write_leftovers");
+        for name in crate::accounts::mark_never_signed_in(self.deps.dir.path(), &self.access.owner) {
+            ctx.info("bridge", &format!("accounts: {name} was never signed in here (a login that failed left its folder)"));
+        }
         // Threads whose agent's history is gone: nothing left to resume, so nothing to remember
         self.forget_unresumable_threads(&ctx);
         t.lap("forget_unresumable_threads");

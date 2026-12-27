@@ -182,6 +182,21 @@ pub fn unmark_signed_in(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(SIGNED_IN_MARK));
 }
 
+/// Marks the folders an older agentgw left behind when a first `login` failed before Claude Code ever
+/// ran in them. Claude Code writes `.claude.json` when it starts, so a sign-in leaves it, and signing
+/// out does not take it away: without it, no sign-in can have been there. A folder that has it may
+/// have been signed in once, so it goes on counting as signed out. Returns the accounts marked.
+pub fn mark_never_signed_in(state: &Path, owner: &str) -> Vec<String> {
+    let untouched = |n: &String| {
+        let dir = folder(state, owner, n);
+        !holds_sign_in(&dir)
+            && !dir.join(".claude.json").exists()
+            && !dir.join(NEVER_SIGNED_IN_MARK).exists()
+            && std::fs::write(dir.join(NEVER_SIGNED_IN_MARK), "").is_ok()
+    };
+    names(state, owner).into_iter().filter(untouched).collect()
+}
+
 /// What a new conversation of a channel set to `name` starts with on this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {
@@ -479,6 +494,25 @@ mod tests {
         std::fs::write(jp.join(".credentials.json"), "{}").unwrap();
         assert_eq!(config_dir(&s, "U1", "acc-jp", &none), Ok(Some(jp.clone())));
         assert_eq!(config_dir(&s, "U1", "acc-jp", &|n| n == "acc-jp"), Err("acc-jp".to_string()), "the watch saw it expire");
+    }
+
+    #[test]
+    fn a_folder_claude_code_never_ran_in_was_never_signed_in() {
+        let s = temp("never");
+        let none = |_: &str| false;
+        for (name, file) in [("failed", None), ("expired", Some(".claude.json")), ("in", Some(".credentials.json"))] {
+            let d = folder(&s, "U1", name);
+            std::fs::create_dir_all(&d).unwrap();
+            if let Some(f) = file {
+                std::fs::write(d.join(f), "{}").unwrap();
+            }
+        }
+        assert_eq!(choose(&s, "U1", "failed", &none), Choice::SignedOut);
+        assert_eq!(mark_never_signed_in(&s, "U1"), ["failed"]);
+        assert_eq!(choose(&s, "U1", "failed", &none), Choice::Missing);
+        assert_eq!(choose(&s, "U1", "expired", &none), Choice::SignedOut);
+        assert_eq!(choose(&s, "U1", "in", &none), Choice::Folder(folder(&s, "U1", "in")));
+        assert!(mark_never_signed_in(&s, "U1").is_empty());
     }
 
     #[cfg(unix)]
