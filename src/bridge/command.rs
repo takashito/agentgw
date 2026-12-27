@@ -651,11 +651,11 @@ impl ToolPermission {
 /// Sign-in / sign-out progress. Only `command/agent.rs` touches it.
 #[derive(Default)]
 pub(super) struct SignIn {
-    /// Sign-in waiting for a code: channel → the person who started it. **Only one at a time**
-    /// (there is one login session — letting a second through would make the first person Owner via the later code)
-    pending: HashMap<String, String>,
-    /// The thread that sign-in was started in: where its link is, and its code is asked for.
-    thread_ts: String,
+    /// The sign-ins waiting for a code: one per channel, each in a window of its own, so one left
+    /// open keeps nobody else from signing in.
+    pending: HashMap<String, Login>,
+    /// Sign-ins started so far; names the next window.
+    started: u32,
     /// Whether a sign-out is running. Prevents a double `logout` from running `claude auth logout` twice,
     /// with the second teardown tripping over the first one's cleanup
     signing_out: bool,
@@ -663,9 +663,23 @@ pub(super) struct SignIn {
     /// (`None` = not known yet. Notify once, at the moment it is found expired)
     checked_at_ms: u64,
     last_known: Option<bool>,
-    /// The account the sign-in in progress is for: (name, its folder). `None` = the config folder
-    /// agentgw itself runs with (the very first sign-in, before there is an Owner to name folders by).
-    pub(in crate::bridge) account: Option<(String, String)>,
+}
+
+/// One sign-in under way.
+#[derive(Clone)]
+struct Login {
+    /// Who started it: only their message is its code.
+    user: String,
+    /// The thread it was started in: where its link is, and its code is asked for.
+    thread_ts: String,
+    /// The account it is for: (name, its folder). `None` = the config folder agentgw itself runs
+    /// with (the very first sign-in, before there is an Owner to name folders by).
+    account: Option<(String, String)>,
+    /// Its window (`Agent::login_begin`).
+    seat: String,
+    /// Set when a new `login` in its channel took its place: the tasks watching its window then end
+    /// without a word.
+    replaced: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SignIn {
@@ -688,6 +702,8 @@ pub(super) enum CmdFx {
     /// `bound` = the person to make Owner
     LoginFinished {
         channel: String,
+        /// The window it ran in.
+        seat: String,
         bound: Option<String>,
     },
     /// An account's sign-in or sign-out finished: what the sign-in watch knows changes with it.

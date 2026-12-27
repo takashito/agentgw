@@ -55,17 +55,17 @@ async fn a_sign_in_shows_its_link() {
     let dir = dir.to_string_lossy().into_owned();
     let c = Claude::real();
     let status = Agent::auth_status(&c, Some(dir.clone())).await;
-    Agent::login_begin_as(&c, &std::env::var("USERPROFILE").unwrap(), Some(&dir)).expect("the sign-in window");
+    Agent::login_begin(&c, "test", &std::env::var("USERPROFILE").unwrap(), Some(&dir)).expect("the sign-in window");
     let mut url = None;
     for _ in 0..20 {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        url = Agent::login_url(&c);
+        url = Agent::login_url(&c, "test");
         if url.is_some() {
             break;
         }
     }
-    let screen = Agent::login_screen(&c);
-    Agent::login_kill(&c);
+    let screen = Agent::login_screen(&c, "test");
+    Agent::login_kill(&c, "test");
     let _ = std::fs::remove_dir_all(&dir);
     println!("claude.exe on the PATH: {on_path}\ncommand: {}\nstatus: {status:?}", Agent::sign_in_command(&c, Some(&dir)));
     // The link itself is a sign-in in progress: only its start is shown

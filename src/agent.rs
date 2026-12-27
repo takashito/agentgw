@@ -931,7 +931,10 @@ pub trait Agent: Send + Sync + 'static {
         choice: Option<usize>,
         ctx: &LogCtx,
     ) -> Result<(), String>;
-    fn login_kill(&self);
+    /// Closes the sign-in window `seat` ([`Agent::login_begin`]).
+    fn login_kill(&self, seat: &str);
+    /// Closes every sign-in window an earlier run left.
+    fn login_kill_all(&self) {}
 
     /// Compacts the conversation. Progress goes to `progress` one reading at a time;
     /// the sender is dropped when this returns.
@@ -1049,17 +1052,16 @@ pub trait Agent: Send + Sync + 'static {
     fn sign_in_command(&self, config_dir: Option<&str>) -> String;
     /// The one that signs that account out.
     fn sign_out_command(&self, config_dir: Option<&str>) -> String;
-    fn login_begin(&self, cwd: &str) -> Result<(), String>;
-    /// [`Agent::login_begin`] into the account whose config folder is `config_dir`.
-    fn login_begin_as(&self, cwd: &str, config_dir: Option<&str>) -> Result<(), String> {
-        let _ = config_dir;
-        self.login_begin(cwd)
-    }
-    fn login_url(&self) -> Option<String>;
-    fn login_submit_code(&self, code: &str) -> Result<(), String>;
-    fn login_outcome(&self) -> LoginOutcome;
+    /// Starts a sign-in to the account in `config_dir` (`None` = agentgw's own), in a window of its
+    /// own named by `seat`: the methods below read and type into that one only, so sign-ins under way
+    /// at the same time never see each other's link, code or outcome.
+    fn login_begin(&self, seat: &str, cwd: &str, config_dir: Option<&str>) -> Result<(), String>;
+    fn login_url(&self, seat: &str) -> Option<String>;
+    fn login_submit_code(&self, seat: &str, code: &str) -> Result<(), String>;
+    fn login_outcome(&self, seat: &str) -> LoginOutcome;
     /// The last lines the sign-in screen shows, to say why a sign-in did not finish.
-    fn login_screen(&self) -> String {
+    fn login_screen(&self, seat: &str) -> String {
+        let _ = seat;
         String::new()
     }
     async fn logout(&self) -> Result<(), ProbeErr>;
@@ -1125,6 +1127,10 @@ pub mod fake {
         pub logged_out: Mutex<Vec<Option<String>>>,
         /// Sign-in codes handed to `login_submit_code`.
         pub submitted_codes: Mutex<Vec<String>>,
+        /// The sign-in windows open now: seat → config folder.
+        pub logins: Mutex<std::collections::BTreeMap<String, Option<String>>>,
+        /// (config folder, code) of each code a sign-in window took.
+        pub codes_by_folder: Mutex<Vec<(Option<String>, String)>>,
         /// Why `claude auth logout` fails (`None` = it works).
         pub logout_fails: Mutex<Option<String>>,
         /// What `login_required` answers for every window (the sign-in screen is up).
@@ -1315,7 +1321,9 @@ pub mod fake {
             self.answered.lock().unwrap().push(choice);
             Ok(())
         }
-        fn login_kill(&self) {}
+        fn login_kill(&self, seat: &str) {
+            self.logins.lock().unwrap().remove(seat);
+        }
         async fn compact(
             &self,
             _w: &Window,
@@ -1453,17 +1461,20 @@ pub mod fake {
         fn sign_out_command(&self, config_dir: Option<&str>) -> String {
             super::claude::Claude::real().sign_out_command(config_dir)
         }
-        fn login_begin(&self, _c: &str) -> Result<(), String> {
+        fn login_begin(&self, seat: &str, _c: &str, config_dir: Option<&str>) -> Result<(), String> {
+            self.logins.lock().unwrap().insert(seat.into(), config_dir.map(str::to_string));
             Ok(())
         }
-        fn login_url(&self) -> Option<String> {
-            Some("https://claude.ai/oauth".into())
+        fn login_url(&self, seat: &str) -> Option<String> {
+            self.logins.lock().unwrap().contains_key(seat).then(|| "https://claude.ai/oauth".into())
         }
-        fn login_submit_code(&self, c: &str) -> Result<(), String> {
+        fn login_submit_code(&self, seat: &str, c: &str) -> Result<(), String> {
+            let folder = self.logins.lock().unwrap().get(seat).cloned().ok_or("no such window")?;
+            self.codes_by_folder.lock().unwrap().push((folder, c.to_string()));
             self.submitted_codes.lock().unwrap().push(c.to_string());
             Ok(())
         }
-        fn login_outcome(&self) -> LoginOutcome {
+        fn login_outcome(&self, _seat: &str) -> LoginOutcome {
             LoginOutcome::Success
         }
         async fn logout(&self) -> Result<(), ProbeErr> {

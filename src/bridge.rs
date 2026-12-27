@@ -777,7 +777,7 @@ impl Bridge {
         let ctx = LogCtx::default();
         let mut t = StepTimes::start();
         // Sweep login sessions the previous Bridge left before going down
-        self.deps.agent.login_kill();
+        self.deps.agent.login_kill_all();
         t.lap("login_kill");
         // The Owner stays in access.json across restarts. restart goes down without tearing down the pool,
         // so first pick up survivors (restore_pools) and start only the missing slots. Slots with a nominated
@@ -10900,7 +10900,7 @@ mod tests {
         assert!(b.sign_in.awaiting_code("C1"), "the right code starts the sign-in: {:?}", slack.calls());
         assert!(b.access.owner.is_empty(), "no Owner before the sign-in succeeds");
 
-        b.on_cmd_fx(CmdFx::LoginFinished { channel: "C1".into(), bound: Some("U_ALICE".into()) }).await;
+        b.on_cmd_fx(CmdFx::LoginFinished { channel: "C1".into(), seat: "000001".into(), bound: Some("U_ALICE".into()) }).await;
         assert_eq!(b.access.owner, "U_ALICE");
         assert_eq!(crate::owner_code::load(&dir), None, "the code is used up");
     }
@@ -10948,7 +10948,7 @@ mod tests {
         settle().await;
         assert!(slack.calls().iter().any(|c| c.contains("hasn't got its owner from the gateway")), "{:?}", slack.calls());
         assert_eq!(crate::owner_code::load(&dir), None, "a machine has no setup code");
-        b.on_cmd_fx(CmdFx::LoginFinished { channel: "C1".into(), bound: Some("U_ALICE".into()) }).await;
+        b.on_cmd_fx(CmdFx::LoginFinished { channel: "C1".into(), seat: "000001".into(), bound: Some("U_ALICE".into()) }).await;
         assert!(b.access.owner.is_empty());
     }
 
@@ -11711,7 +11711,7 @@ mod tests {
     async fn signing_in_again_keeps_the_owner() {
         let (d, _slack, _agent, _clock) = flow_deps("login-keeps-owner");
         let (mut b, _fx) = Bridge::for_test(d);
-        b.on_cmd_fx(CmdFx::LoginFinished { channel: "C1".into(), bound: Some("U_SOMEONE".into()) })
+        b.on_cmd_fx(CmdFx::LoginFinished { channel: "C1".into(), seat: "000001".into(), bound: Some("U_SOMEONE".into()) })
             .await;
         assert_eq!(b.access.owner, "U_OWNER");
     }
@@ -11725,9 +11725,9 @@ mod tests {
         let (d, _slack, _agent, clock) = flow_deps("login-lifts-limit");
         let (mut b, _fx) = Bridge::for_test(d);
         b.limited_until_ms = crate::clock::Clock::now_ms(clock.as_ref()) + 3_600_000;
-        b.on_cmd_fx(CmdFx::LoginFinished { channel: "C1".into(), bound: None }).await;
+        b.on_cmd_fx(CmdFx::LoginFinished { channel: "C1".into(), seat: "000001".into(), bound: None }).await;
         assert_ne!(b.limited_until_ms, 0, "a failed sign-in changes nothing");
-        b.on_cmd_fx(CmdFx::LoginFinished { channel: "C1".into(), bound: Some("U_OWNER".into()) })
+        b.on_cmd_fx(CmdFx::LoginFinished { channel: "C1".into(), seat: "000001".into(), bound: Some("U_OWNER".into()) })
             .await;
         assert_eq!(b.limited_until_ms, 0);
     }
@@ -11815,6 +11815,60 @@ mod tests {
         b.on_inbound(&channel_msg("1782000003.000100", "U_OWNER", "abc-123_4567890defghij#xyz-890")).await;
         settle().await;
         assert_eq!(*agent.submitted_codes.lock().unwrap(), ["abc-123_4567890defghij#xyz-890"]);
+    }
+
+    /// Sign-ins in two channels run side by side: one left open does not refuse the other, and each
+    /// code goes to the account its own channel is signing in to. (Seen 2026-12-28: a `login` left
+    /// open refused every other channel until agentgw restarted, with "wait a moment".)
+    #[tokio::test]
+    async fn sign_ins_in_two_channels_do_not_meet() {
+        let (d, slack, agent, _clock) = flow_deps("login-two-channels");
+        *agent.signed_in.lock().unwrap() = Some(Some(false));
+        let (mut b, mut fx) = Bridge::for_test(d);
+        let at = |channel: &str, ts: &str, text: &str| {
+            let mut m = channel_msg(ts, "U_OWNER", text);
+            m.channel = channel.into();
+            m
+        };
+        b.on_inbound(&at("C1", "1782000001.000100", "<@U_BOT> login eu")).await;
+        b.on_inbound(&at("C2", "1782000002.000100", "<@U_BOT> login jp")).await;
+        settle().await;
+        assert_eq!(agent.logins.lock().unwrap().len(), 2, "{:?}", slack.calls());
+        let code = |n: &str| format!("abc-123_4567890defghij#{n}");
+        b.on_inbound(&at("C1", "1782000003.000100", &code("eu"))).await;
+        while b.sign_in.awaiting_code("C1") {
+            let f = tokio::time::timeout(std::time::Duration::from_secs(5), fx.recv()).await.expect("the sign-in ends");
+            b.on_cmd_fx(f.unwrap()).await;
+        }
+        assert!(!b.sign_in.awaiting_code("C1") && b.sign_in.awaiting_code("C2"), "the other goes on");
+        b.on_inbound(&at("C2", "1782000004.000100", &code("jp"))).await;
+        settle().await;
+        let took = agent.codes_by_folder.lock().unwrap().clone();
+        for ((folder, c), name) in took.iter().zip(["eu", "jp"]) {
+            assert!(folder.as_deref().unwrap().ends_with(&format!("-{name}")) && *c == code(name), "{took:?}");
+        }
+        assert_eq!(took.len(), 2);
+    }
+
+    /// A new `login` in the same channel takes the place of the one open there. That one's thread is
+    /// told, its window closes, and its end does not end the new one.
+    #[tokio::test]
+    async fn a_new_login_in_the_channel_replaces_the_open_one_and_says_so() {
+        let (d, slack, agent, _clock) = flow_deps("login-replaced");
+        *agent.signed_in.lock().unwrap() = Some(Some(false));
+        let (mut b, _fx) = Bridge::for_test(d);
+        b.on_inbound(&channel_msg("1782000001.000100", "U_OWNER", "<@U_BOT> login eu")).await;
+        settle().await;
+        b.on_inbound(&channel_msg("1782000002.000100", "U_OWNER", "<@U_BOT> login jp")).await;
+        settle().await;
+        let told = super::command::agent::login_replaced_text(Some("eu"));
+        assert!(slack.calls().contains(&format!("post C1 1782000001.000100 {told}")), "{:?}", slack.calls());
+        assert_eq!(agent.logins.lock().unwrap().len(), 1);
+        b.on_cmd_fx(CmdFx::LoginFinished { channel: "C1".into(), seat: "000001".into(), bound: None }).await;
+        assert!(b.sign_in.awaiting_code("C1"), "the new one is still waiting for its code");
+        b.on_inbound(&channel_msg("1782000003.000100", "U_OWNER", "abc-123_4567890defghij#xyz-890")).await;
+        settle().await;
+        assert!(agent.codes_by_folder.lock().unwrap()[0].0.as_deref().unwrap().ends_with("-jp"));
     }
 
     fn choose_account(b: &mut Bridge, name: &str) {

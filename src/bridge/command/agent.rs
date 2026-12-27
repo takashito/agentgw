@@ -165,6 +165,16 @@ pub(in crate::bridge) fn not_signed_out_text(machine: &str, account: Option<&str
     )
 }
 
+/// Said in the thread of a sign-in that a new `login` elsewhere in the channel took the place of.
+pub(in crate::bridge) fn login_replaced_text(account: Option<&str>) -> String {
+    let who = account.unwrap_or(crate::accounts::DEFAULT);
+    let login = login_words(account);
+    crate::t!(
+        "This sign-in to `{who}` was stopped, because a new `login` was started in another thread of this channel. The link above no longer works. To sign in to `{who}` here after all, send `{login}` again.",
+        "この `{who}` のサインインは、同じチャンネルの別のスレッドで新しい `login` を始めたので、終わりにしました。上のリンクはもう使えません。ここで `{who}` にサインインするには、もう一度 `{login}` と送ってください。"
+    )
+}
+
 /// What to send to sign in to `account`. The name is there because a bare `login` means the
 /// channel's account, which may be another one.
 fn login_words(account: Option<&str>) -> String {
@@ -1100,8 +1110,8 @@ impl Bridge {
         let venue = if dm { "dm" } else { "channel" };
         let ch = msg.channel.clone();
         let ctx = LogCtx::default();
-        if let Some(user) = pending {
-            if user != sender {
+        if let Some(login) = pending {
+            if login.user != sender {
                 return false; // a bystander never gets to touch the code prompt
             }
             // Once there is an Owner the channel is in use: a `login` left open must not take what
@@ -1111,13 +1121,13 @@ impl Bridge {
                 msg.text.trim().to_string()
             } else {
                 let body = crate::bridge::command::Message::new(&msg.text, self.bot_user_id.as_deref());
-                match pasted_code(&body.cleaned(), reply_ts == self.sign_in.thread_ts) {
+                match pasted_code(&body.cleaned(), reply_ts == login.thread_ts) {
                     Some(c) => c.to_string(),
                     None => return false,
                 }
             };
             ctx.info("bridge", &format!("slack-events: login code from {sender} ({venue} {ch})"));
-            self.submit_code(ch, code, reply_ts, user);
+            self.submit_code(ch, code, reply_ts, login);
             return true;
         }
         if !self.access.owner.is_empty() {
@@ -1173,38 +1183,10 @@ impl Bridge {
     pub(in crate::bridge) fn start_login(&mut self, channel: String, user: String, reply_ts: String, account: Option<String>) {
         let key = ThreadKey::new(&channel, &reply_ts);
         let ctx = LogCtx::default();
-        // SECURITY: sign-in uses **one shared** tmux session for everyone.
-        // If a second attempt from another channel recreated the session, the first person's polling would read
-        // the second person's pane, and the second one's success would make **the first person** Owner (piggybacking
-        // on someone else's auth). Retrying in the same channel only restarts your own flow, so it is allowed
-        if let Some(other) = self.sign_in.pending.keys().find(|k| **k != channel) {
-            ctx.info(
-                "bridge",
-                &format!(
-                    "login: refusing concurrent sign-in for {user} (channel {channel}) — \
-                     a sign-in is already in progress (dm {other})"
-                ),
-            );
-            self.post(
-                &channel,
-                &reply_ts,
-                crate::t!(
-                    "Another sign-in is in progress. Wait a moment, then send `login` again.",
-                    "別のサインインが進行中です。少し待ってから、もう一度 `login` と送ってください。"
-                ),
-                &key,
-            );
-            return;
-        }
         ctx.info(
             "bridge",
             &format!("login: starting sign-in for {user} (channel {channel})"),
         );
-        // Take the seat **right after** the check. Taking it inside the spawn (after the URL appears) would let a
-        // second attempt from another channel slip past the same check during the up-to-20 seconds of waiting for the URL,
-        // recreate the session and steal the first one's pane. LoginFinished frees the seat on success or failure.
-        // Cost: a message arriving in this channel before the URL shows up is treated as the code and gets a failure reply
-        // (the Owner can just send `login` again)
         // The account's folder, made (and linked to the shared parts) before the sign-in writes to it
         let folder = match &account {
             None => None,
@@ -1220,9 +1202,25 @@ impl Bridge {
                 }
             },
         };
-        self.sign_in.account = folder.clone();
-        self.sign_in.pending.insert(channel.clone(), user.clone());
-        self.sign_in.thread_ts.clone_from(&reply_ts);
+        // Registered before the task starts, not once the link is there: a second `login` in this
+        // channel meanwhile has to find this one. Fixed width, so that no seat starts another's name
+        self.sign_in.started += 1;
+        let login = crate::bridge::command::Login {
+            user: user.clone(),
+            thread_ts: reply_ts.clone(),
+            account: folder.clone(),
+            seat: format!("{:06}", self.sign_in.started),
+            replaced: Default::default(),
+        };
+        let (seat, replaced) = (login.seat.clone(), login.replaced.clone());
+        if let Some(old) = self.sign_in.pending.insert(channel.clone(), login) {
+            old.replaced.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.deps.agent.login_kill(&old.seat);
+            if old.thread_ts != reply_ts {
+                let text = login_replaced_text(old.account.as_ref().map(|(n, _)| n.as_str()));
+                self.post(&channel, &old.thread_ts, text, &ThreadKey::new(&channel, &old.thread_ts));
+            }
+        }
         let (api, cmd_tx, home) = (self.deps.slack.clone(), self.cmd_tx.clone(), Host::home());
         // Sign-in takes tens of seconds (show the URL, then wait for the code) — keep the shimmer up the whole time
         let thinking = self.presence_hold(&ThreadKey::new(&channel, &reply_ts), Reason::Command("login"));
@@ -1232,7 +1230,7 @@ impl Bridge {
         crate::i18n::spawn(async move {
             let _thinking = thinking; // Drop = clear, whichever path exits
             let ctx = LogCtx::default();
-            let started = agent.login_begin_as(&home, folder.as_ref().map(|(_, d)| d.as_str()));
+            let started = agent.login_begin(&seat, &home, folder.as_ref().map(|(_, d)| d.as_str()));
             let mut url = None;
             if let Err(e) = &started {
                 ctx.error(
@@ -1248,16 +1246,19 @@ impl Bridge {
                 // as "timed out without a URL"
                 for _ in 0..URL_POLL_MAX {
                     tokio::time::sleep(LOGIN_POLL).await;
-                    url = agent.login_url();
+                    url = agent.login_url(&seat);
                     if url.is_some() {
                         break;
                     }
                 }
             }
+            if replaced.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             let Some(url) = url else {
                 // Read the screen before the session is killed: without it, a CLI that changed how it
                 // prints the URL leaves nothing to tell "slow" from "different shape" from "stuck"
-                let screen = login_screen_report(&agent.login_screen(), "");
+                let screen = login_screen_report(&agent.login_screen(&seat), "");
                 ctx.error(
                     "bridge",
                     &format!(
@@ -1271,6 +1272,7 @@ impl Bridge {
                 let _ = cmd_tx
                     .send(CmdFx::LoginFinished {
                         channel: channel.clone(),
+                        seat,
                         bound: None,
                     })
                     .await;
@@ -1301,7 +1303,8 @@ impl Bridge {
     ///
     /// ponytail: no detection of the CLI returning to the shell — a 30-second
     /// timeout stands in (at worst the failure reply is up to 30 seconds late)
-    pub(super) fn submit_code(&self, channel: String, code: String, reply_ts: String, user: String) {
+    pub(super) fn submit_code(&self, channel: String, code: String, reply_ts: String, login: crate::bridge::command::Login) {
+        let crate::bridge::command::Login { user, account, seat, replaced, .. } = login;
         let key = ThreadKey::new(&channel, &reply_ts);
         LogCtx::default().info(
             "bridge",
@@ -1311,7 +1314,6 @@ impl Bridge {
         // If an Owner already exists, this is re-signing-in Claude Code on this machine. The Owner doesn't change
         let had_owner = !self.access.owner.is_empty();
         let bot = self.bot_user_id.as_deref().map(|id| format!("<@{id}>")).unwrap_or_else(|| "@bot".into());
-        let account = self.sign_in.account.clone();
         let machine = self.machine_name.clone();
         // The second half of sign-in (checking the pasted code, up to CODE_POLL_MAX seconds) is also waiting —
         // login_start's guard dropped once the URL was shown, so set it again here
@@ -1321,7 +1323,7 @@ impl Bridge {
             let _thinking = thinking; // Drop = clear
             let ctx = LogCtx::default();
             let mut outcome = "timeout";
-            if let Err(e) = agent.login_submit_code(&code) {
+            if let Err(e) = agent.login_submit_code(&seat, &code) {
                 ctx.error(
                     "bridge",
                     &format!(
@@ -1335,7 +1337,7 @@ impl Bridge {
                     tokio::time::sleep(LOGIN_POLL).await;
                     // Read including scrollback: right after printing "Login successful." the CLI returns to the shell,
                     // and the marker scrolls off screen before the next poll
-                    match agent.login_outcome() {
+                    match agent.login_outcome(&seat) {
                         LoginOutcome::Success => {
                             outcome = "success";
                             break;
@@ -1347,6 +1349,9 @@ impl Bridge {
                         LoginOutcome::Pending => {}
                     }
                 }
+            }
+            if outcome != "success" && replaced.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
             }
             // Cleaning up the session, removing the pending entry and writing the Owner are main's job
             // Signed in to a named account: mark its folder and say as whom
@@ -1372,7 +1377,7 @@ impl Bridge {
                     Some(user),
                 )
             } else {
-                let screen = login_screen_report(&agent.login_screen(), &code);
+                let screen = login_screen_report(&agent.login_screen(&seat), &code);
                 ctx.error(
                     "bridge",
                     &format!(
@@ -1407,6 +1412,7 @@ impl Bridge {
             let _ = cmd_tx
                 .send(CmdFx::LoginFinished {
                     channel: channel.clone(),
+                    seat,
                     bound,
                 })
                 .await;
@@ -1545,10 +1551,12 @@ impl Bridge {
                     self.retire_moved_pools().await;
                 }
             }
-            CmdFx::LoginFinished { channel, bound } => {
-                self.deps.agent.login_kill();
-                self.sign_in.pending.remove(&channel);
-                self.sign_in.account = None;
+            CmdFx::LoginFinished { channel, seat, bound } => {
+                self.deps.agent.login_kill(&seat);
+                // Not the one started in this channel since
+                if self.sign_in.pending.get(&channel).is_some_and(|l| l.seat == seat) {
+                    self.sign_in.pending.remove(&channel);
+                }
                 let Some(user) = bound else { return };
                 // Only the gateway decides the Owner (the setup code got this far); a machine takes the
                 // gateway's and never binds whoever signed it in
@@ -1625,7 +1633,6 @@ impl Bridge {
                 // The Owner stays: `logout` signs this machine's Claude Code out, nothing more. Clearing
                 // the Owner left every machine dropping all messages as `no-owner`, and `login` in the
                 // channel along with them (seen 2026-11-28)
-                self.sign_in.pending.clear();
                 self.sign_in.signing_out = false;
                 ctx.info("bridge", "logout: signed out; Owner kept");
                 let machine = &self.machine_name;

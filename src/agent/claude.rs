@@ -108,7 +108,8 @@ impl SessionMode {
     }
 }
 
-/// Session name that does not collide with the old `slack-login`.
+/// What the name of every sign-in session starts with; `-<seat>` follows. Does not collide with the
+/// old `slack-login`.
 const LOGIN_SESSION: &str = "slack-login-rs";
 
 /// Every conversation file by session id, one list per `projects` folder (see [`Transcript::find`]).
@@ -1033,19 +1034,25 @@ impl Claude {
         })
     }
 
+    /// The session of sign-in `seat`. **tmux takes the start of a name for the whole of it**, so no
+    /// seat may be the start of another: a code would be typed into the wrong sign-in.
+    fn login_session(seat: &str) -> String {
+        format!("{LOGIN_SESSION}-{seat}")
+    }
+
     /// Target of the sign-in session. It is not an agent-session window, so it is not qualified.
-    fn login_window(&self) -> Window {
-        Window::raw(LOGIN_SESSION)
+    fn login_window(&self, seat: &str) -> Window {
+        Window::raw(&Self::login_session(seat))
     }
 
     /// The sign-in session. The wide `-x 400` pane makes the auth URL print on one line
     /// (wrapped, the URL cannot be picked up).
-    fn login_start(&self, cwd: &str) -> Result<(), String> {
+    fn login_start(&self, seat: &str, cwd: &str) -> Result<(), String> {
         (self.tmux.run)(&[
             "new-session",
             "-d",
             "-s",
-            LOGIN_SESSION,
+            &Self::login_session(seat),
             "-x",
             "400",
             "-y",
@@ -1057,8 +1064,17 @@ impl Claude {
     }
 
     /// Cleanup. If absent tmux just exits non-zero — that means "nothing to clean", so stay quiet.
-    pub fn login_kill(&self) {
-        let _ = (self.tmux.run)(&["kill-session", "-t", LOGIN_SESSION]);
+    pub fn login_kill(&self, seat: &str) {
+        let _ = (self.tmux.run)(&["kill-session", "-t", &Self::login_session(seat)]);
+    }
+
+    /// Closes every sign-in session, those of an older agentgw (one for all, with no seat) included.
+    /// The listing's lines start with the name and a colon.
+    pub fn login_kill_all(&self) {
+        let out = (self.tmux.run)(&["list-sessions"]).unwrap_or_default();
+        for name in out.lines().filter_map(|l| l.split(':').next()).filter(|n| n.starts_with(LOGIN_SESSION)) {
+            let _ = (self.tmux.run)(&["kill-session", "-t", name]);
+        }
     }
 
     /// Types one line into the TUI and confirms on screen that it took effect.
@@ -1730,44 +1746,44 @@ impl Claude {
     /// Starts sign-in. The caller waits with [`Claude::login_url`] **until the URL appears**.
     ///
     /// `config_dir` is the account's config folder (`None` = agentgw's own).
-    pub fn login_begin(&self, cwd: &str, config_dir: Option<&str>) -> Result<(), String> {
+    pub fn login_begin(&self, seat: &str, cwd: &str, config_dir: Option<&str>) -> Result<(), String> {
         // Start clean every time — drop leftovers, then start in a wide pane (so the URL prints on one line)
-        self.login_kill();
+        self.login_kill(seat);
         let line = Self::sign_in_line(cfg!(windows), &Self::cli(), config_dir);
-        self.login_start(cwd).and_then(|()| {
+        self.login_start(seat, cwd).and_then(|()| {
             self.tmux
-                .send_command(&self.login_window(), &line)
+                .send_command(&self.login_window(seat), &line)
         })
     }
 
     /// Returns the auth URL if it is on screen.
-    pub fn login_url(&self) -> Option<String> {
+    pub fn login_url(&self, seat: &str) -> Option<String> {
         self.tmux
-            .capture(&self.login_window())
+            .capture(&self.login_window(seat))
             .ok()
             .and_then(|pane| Pane::new(&pane).auth_login_url())
     }
 
     /// Sends in the pasted code.
-    pub fn login_submit_code(&self, code: &str) -> Result<(), String> {
-        self.tmux.send_command(&self.login_window(), code)
+    pub fn login_submit_code(&self, seat: &str, code: &str) -> Result<(), String> {
+        self.tmux.send_command(&self.login_window(seat), code)
     }
 
     /// The outcome of sign-in. Reads the whole scrollback: right after printing "Login successful." the CLI
     /// returns to the shell, and the marker scrolls off screen before the next poll.
-    pub fn login_outcome(&self) -> LoginOutcome {
+    pub fn login_outcome(&self, seat: &str) -> LoginOutcome {
         let pane = self
             .tmux
-            .capture_history(&self.login_window(), 200)
+            .capture_history(&self.login_window(seat), 200)
             .unwrap_or_default();
         Pane::new(&pane).login_outcome()
     }
 
     /// The last non-blank lines of the sign-in screen (scrollback included), for the failure report.
-    pub fn login_screen(&self) -> String {
+    pub fn login_screen(&self, seat: &str) -> String {
         let pane = self
             .tmux
-            .capture_history(&self.login_window(), 200)
+            .capture_history(&self.login_window(seat), 200)
             .unwrap_or_default();
         last_lines(&pane, 6)
     }
@@ -2027,8 +2043,12 @@ impl crate::agent::Agent for Claude {
         Claude::answer_questions(self, w, questions, answers, ctx).await
     }
 
-    fn login_kill(&self) {
-        Claude::login_kill(self)
+    fn login_kill(&self, seat: &str) {
+        Claude::login_kill(self, seat)
+    }
+
+    fn login_kill_all(&self) {
+        Claude::login_kill_all(self)
     }
 
     async fn compact(
@@ -2261,28 +2281,24 @@ impl crate::agent::Agent for Claude {
         Self::auth_line(cfg!(windows), &Self::cli(), config_dir, "logout")
     }
 
-    fn login_begin(&self, cwd: &str) -> Result<(), String> {
-        Claude::login_begin(self, cwd, None)
+    fn login_begin(&self, seat: &str, cwd: &str, config_dir: Option<&str>) -> Result<(), String> {
+        Claude::login_begin(self, seat, cwd, config_dir)
     }
 
-    fn login_begin_as(&self, cwd: &str, config_dir: Option<&str>) -> Result<(), String> {
-        Claude::login_begin(self, cwd, config_dir)
+    fn login_url(&self, seat: &str) -> Option<String> {
+        Claude::login_url(self, seat)
     }
 
-    fn login_url(&self) -> Option<String> {
-        Claude::login_url(self)
+    fn login_submit_code(&self, seat: &str, code: &str) -> Result<(), String> {
+        Claude::login_submit_code(self, seat, code)
     }
 
-    fn login_submit_code(&self, code: &str) -> Result<(), String> {
-        Claude::login_submit_code(self, code)
+    fn login_outcome(&self, seat: &str) -> LoginOutcome {
+        Claude::login_outcome(self, seat)
     }
 
-    fn login_outcome(&self) -> LoginOutcome {
-        Claude::login_outcome(self)
-    }
-
-    fn login_screen(&self) -> String {
-        Claude::login_screen(self)
+    fn login_screen(&self, seat: &str) -> String {
+        Claude::login_screen(self, seat)
     }
 
     async fn logout(&self) -> Result<(), ProbeErr> {
@@ -3216,10 +3232,10 @@ mod tests {
         tmux.send_escape(&w).unwrap();
         tmux.send_command(&w, "/compact").unwrap();
         tmux.kill_window(&w).unwrap();
-        claude.login_start("/home").unwrap();
-        tmux.capture_history(&claude.login_window(), 200).unwrap();
-        tmux.send_enter(&claude.login_window()).unwrap();
-        claude.login_kill();
+        claude.login_start("000001", "/home").unwrap();
+        tmux.capture_history(&claude.login_window("000001"), 200).unwrap();
+        tmux.send_enter(&claude.login_window("000001")).unwrap();
+        claude.login_kill("000001");
         let got = calls.lock().unwrap().clone();
         assert_eq!(got[0], "capture-pane -p -t @5");
         assert_eq!(got[1], "send-keys -t @5 Escape");
@@ -3228,12 +3244,27 @@ mod tests {
         assert_eq!(got[4], "kill-window -t @5");
         assert_eq!(
             got[5],
-            "new-session -d -s slack-login-rs -x 400 -y 50 -c /home"
+            "new-session -d -s slack-login-rs-000001 -x 400 -y 50 -c /home"
         );
         // The success marker scrolls away when it drops back to the shell — read the whole scrollback
-        assert_eq!(got[6], "capture-pane -p -S -200 -t slack-login-rs");
-        assert_eq!(got[7], "send-keys -t slack-login-rs Enter");
-        assert_eq!(got[8], "kill-session -t slack-login-rs");
+        assert_eq!(got[6], "capture-pane -p -S -200 -t slack-login-rs-000001");
+        assert_eq!(got[7], "send-keys -t slack-login-rs-000001 Enter");
+        assert_eq!(got[8], "kill-session -t slack-login-rs-000001");
+    }
+
+    /// Start-up closes the sign-in sessions the last run left, whatever their number, and nothing else.
+    #[test]
+    fn only_sign_in_sessions_are_swept_at_start_up() {
+        let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let k2 = killed.clone();
+        let claude = claude_with(move |args| {
+            if args[0] == "kill-session" {
+                k2.lock().unwrap().push(args[2].to_string());
+            }
+            Ok("agentgw-workers: 9 windows (created Mon)\nslack-login-rs: 1 windows\nslack-login-rs-000002: 1 windows (created Mon)\n".into())
+        });
+        claude.login_kill_all();
+        assert_eq!(*killed.lock().unwrap(), ["slack-login-rs", "slack-login-rs-000002"]);
     }
 
     #[test]
