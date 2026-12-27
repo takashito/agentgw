@@ -194,6 +194,9 @@ pub enum SpawnOutcome {
     LoginRequired,
     /// Usage-limit modal. Same as above (confirming it is the caller's job)
     UsageLimited,
+    /// A start-up screen is up and the watch could not answer it. The agent will not get past it, and
+    /// its screen has nothing the thread could be asked with buttons
+    Stuck,
     /// Nothing showed up before the deadline. **Not a failure**: a window that started normally looks like this
     NoScreen,
     /// The window went away while being watched. Whether that matters (did the agent ever take its
@@ -1147,6 +1150,8 @@ pub mod fake {
         /// When set, the terminal multiplexer is not answering: the window list comes back empty
         /// and nothing is found by pid, though the windows are all still there.
         pub silent_tmux: std::sync::atomic::AtomicBool,
+        /// The start-up watch ends on a screen it could not answer
+        pub stuck_at_start: std::sync::atomic::AtomicBool,
         windows: Mutex<Vec<WindowRow>>,
         next: AtomicU64,
     }
@@ -1212,7 +1217,7 @@ pub mod fake {
             _p: u64,
             _c: &LogCtx,
         ) -> SpawnOutcome {
-            SpawnOutcome::NoScreen
+            if self.stuck_at_start.load(Ordering::SeqCst) { SpawnOutcome::Stuck } else { SpawnOutcome::NoScreen }
         }
         fn login_required(&self, _w: &Window) -> bool {
             self.login_screen.load(Ordering::SeqCst)

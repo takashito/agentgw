@@ -1764,7 +1764,10 @@ impl Bridge {
             // Windows that start normally come here every time — only a rejection or an exit is worth waking main for
             if matches!(
                 out,
-                SpawnOutcome::LoginRequired | SpawnOutcome::UsageLimited | SpawnOutcome::Exited
+                SpawnOutcome::LoginRequired
+                    | SpawnOutcome::UsageLimited
+                    | SpawnOutcome::Exited
+                    | SpawnOutcome::Stuck
             ) {
                 let _ = tx
                     .send(CmdFx::SpawnScreen { outcome: out, what, key, session_id })
@@ -1790,7 +1793,8 @@ impl Bridge {
             }
             Err(e) => {
                 ctx.error("bridge", &format!("spawn failed: {e}"));
-                self.agent_never_started(key, sid, ctx);
+                let text = self.stopped_before_reading();
+                self.agent_never_started(key, sid, text, ctx);
             }
         }
     }
@@ -1799,7 +1803,7 @@ impl Bridge {
     /// thread and settle it — otherwise the message sits under 👀 with nobody to answer it. A session
     /// that never began is dropped from the thread, so the next message starts a fresh agent instead
     /// of resuming a conversation that doesn't exist (which would exit at once, just as silently).
-    pub(super) fn agent_never_started(&mut self, key: &ThreadKey, sid: &str, ctx: &LogCtx) {
+    pub(super) fn agent_never_started(&mut self, key: &ThreadKey, sid: &str, text: String, ctx: &LogCtx) {
         self.workers.clear_starting(sid);
         let (channel, root) = key.split();
         let Some(root_ts) = root else { return };
@@ -1820,14 +1824,29 @@ impl Bridge {
             "bridge",
             &format!("agent session={sid} stopped before its first message — told {key}"),
         );
+        self.post_error_frame(channel, root_ts, text);
+    }
+
+    /// What the thread is told when the agent exited, or never started, for a reason we do not know.
+    pub(super) fn stopped_before_reading(&self) -> String {
         let machine = &self.machine_name;
-        self.post_error_frame(
-            channel,
-            root_ts,
-            crate::t!(
-                "Claude Code on *{machine}* stopped before it could read this message, so no reply was written. Send it again.",
-                "*{machine}* の Claude Code が、このメッセージを読む前に止まったため、返信を書けませんでした。もう一度送ってください。"
-            ),
+        crate::t!(
+            "Claude Code on *{machine}* stopped before it could read this message, so no reply was written. Send it again.",
+            "*{machine}* の Claude Code が、このメッセージを読む前に止まったため、返信を書けませんでした。もう一度送ってください。"
+        )
+    }
+
+    /// Takes a warm agent that cannot work out of the pool and closes its window. The slot is given up
+    /// rather than refilled every sweep into the same screen; a successful `login` refills it.
+    pub(super) fn give_up_pool_agent(&mut self, session_id: &str, why: &str, ctx: &LogCtx) {
+        let Some(pool_key) = self.workers.drop_pool_of_session(session_id) else { return };
+        let windows = self.windows_named(&SessionId::from(session_id.to_string()).window_name());
+        self.close_windows(&windows, ctx);
+        self.workers.forget(session_id);
+        self.workers.mark_gave_up(pool_key.clone());
+        ctx.info(
+            "bridge",
+            &format!("pool: gave up on {pool_key} until the next sign-in — its agent session={session_id} is {why}"),
         );
     }
 }

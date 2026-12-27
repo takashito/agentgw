@@ -17,7 +17,8 @@
 # at boot, and Windows lets only an administrator register a boot trigger (measured 2026-11-14: the
 # same task with no trigger registered from a normal shell; with the boot trigger, "Access is denied").
 # The task then runs as you whether or not you are logged in, so Windows asks for your password once
-# (Get-Credential hands it to Task Scheduler; agentgw never sees it).
+# (Get-Credential hands it to Task Scheduler; agentgw never sees it). Left empty, for an account
+# that has none, the task is registered without one.
 #
 # Environment:
 #   AGENTGW_STATE_DIR  state directory (default: %LOCALAPPDATA%\agentgw)
@@ -69,11 +70,34 @@ if (-not ((Test-Path $stateEnv) -and (Select-String -Path $stateEnv -Pattern '^A
 }
 
 # 1. psmux (tmux for Windows) - agentgw keeps its agents in it
-$tmux = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\tmux.exe'
-if (-not (Test-Path $tmux)) {
+#
+# **Installed for all users (--scope machine).** This shell is an administrator's, and from 1.30 winget
+# refuses to install a package like psmux for one user from there. It also needs no Developer Mode: only
+# an administrator may make the links winget puts in its Links folder; without them winget leaves
+# tmux.exe in the package's own folder. A psmux already installed for this user is used as it is.
+# agentgw looks in the same places (tmux_bin in src/agent/tmux.rs)
+function Find-Psmux {
+    foreach ($root in (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet'), (Join-Path $env:ProgramFiles 'WinGet')) {
+        foreach ($at in 'Links\tmux.exe', 'Packages\marlocarlo.psmux_*\tmux.exe') {
+            $found = Get-Item (Join-Path $root $at) -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { return $found.FullName }
+        }
+    }
+}
+$byHand = 'winget install --id marlocarlo.psmux --exact --source winget --scope machine'
+$tmux = Find-Psmux
+if (-not $tmux) {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+        Fail "agentgw needs psmux, and installs it with winget, which this PC does not have.`n`n    1. Install 'App Installer' from the Microsoft Store (winget comes with it)`n    2. Open a new administrator PowerShell and run this installer again"
+    }
     Say '  - installing psmux with winget'
-    winget install --id marlocarlo.psmux --exact --accept-source-agreements --accept-package-agreements | Out-Null
-    if (-not (Test-Path $tmux)) { Fail "psmux did not install ($tmux is missing)" }
+    # Not piped: what winget says, its reason for failing included, goes straight to the screen
+    winget install --id marlocarlo.psmux --exact --source winget --scope machine --accept-source-agreements --accept-package-agreements
+    $code = $LASTEXITCODE
+    $tmux = Find-Psmux
+    if (-not $tmux) {
+        Fail ("psmux was not installed. winget's reason is above (exit code 0x{0:X8}).`n`n    1. Fix what it says, or try it by hand in this window:`n         {1}`n    2. Run this installer again" -f $code, $byHand)
+    }
 }
 Ok "psmux: $((& $tmux -V | Select-Object -First 1))"
 

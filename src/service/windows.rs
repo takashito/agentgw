@@ -275,22 +275,53 @@ fn end_serve(child: &mut std::process::Child) -> Result<std::process::ExitStatus
 }
 
 /// The PowerShell that registers the task. `Get-Credential` asks for the password in the console
-/// and hands it straight to Task Scheduler.
+/// and hands it straight to Task Scheduler. A password Windows does not take is asked for again.
+///
+/// **An empty password registers the task without one (S4U)**: an account may have none, and
+/// `-Password` refuses an empty string. Such a task also runs at boot with nobody logged in. The
+/// password is still asked for first, because Windows gives a task without one no access to the
+/// credentials it keeps for the user.
 pub fn register_script(task: &str, exe: &Path, state_dir: &Path, home: &Path) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
     let args = format!("supervise --state-dir \"{}\"", state_dir.display());
     format!(
         "$ErrorActionPreference = 'Stop'\n\
-         $cred = Get-Credential -UserName \"$env:USERDOMAIN\\$env:USERNAME\" -Message {msg}\n\
-         if (-not $cred) {{ exit 1 }}\n\
          $a = New-ScheduledTaskAction -Execute {exe} -Argument {args} -WorkingDirectory {home}\n\
          $t = New-ScheduledTaskTrigger -AtStartup\n\
          $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 \
          -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries \
          -StartWhenAvailable -MultipleInstances IgnoreNew\n\
+         $me = \"$env:USERDOMAIN\\$env:USERNAME\"\n\
+         foreach ($try in 1..3) {{\n\
+         $cred = Get-Credential -UserName $me -Message {ask}\n\
+         if (-not $cred) {{ Write-Host {cancelled}; exit 1 }}\n\
+         $password = $cred.GetNetworkCredential().Password\n\
+         try {{\n\
+         if ($password) {{\n\
          Register-ScheduledTask -TaskName {task} -Action $a -Trigger $t -Settings $s -User $cred.UserName \
-         -Password $cred.GetNetworkCredential().Password -RunLevel Limited -Force | Out-Null\n",
-        msg = q("Your Windows password, so agentgw can run while you are not logged in"),
+         -Password $password -RunLevel Limited -Force | Out-Null\n\
+         }} else {{\n\
+         $p = New-ScheduledTaskPrincipal -UserId $cred.UserName -LogonType S4U -RunLevel Limited\n\
+         Register-ScheduledTask -TaskName {task} -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null\n\
+         Write-Host {without}\n\
+         }}\n\
+         exit 0\n\
+         }} catch {{ Write-Host \"  x $($_.Exception.Message.Trim())\"; Write-Host {refused} }}\n\
+         }}\n\
+         exit 1\n",
+        ask = q(&crate::t!(
+            "Your Windows password (not the PIN), so agentgw can run while you are not logged in. Leave it empty if your account has no password.",
+            "Windows のパスワード(PIN ではありません)。ログインしていない間も agentgw を動かすために使います。パスワードの無いアカウントなら、空のまま OK を押してください。"
+        )),
+        cancelled = q(&crate::t!(
+            "  The password window was closed, so nothing was registered. Run this again to continue.",
+            "  パスワードの画面が閉じられたので、登録していません。続けるには、もう一度実行してください。"
+        )),
+        without = q(&crate::t!("  Registered without a password.", "  パスワード無しで登録しました。")),
+        refused = q(&crate::t!(
+            "  Type the password of this Windows account, not its PIN. If the account has no password, leave it empty.",
+            "  この Windows アカウントのパスワードを入れてください(PIN ではありません)。パスワードが無ければ、空のままにします。"
+        )),
         exe = q(&exe.to_string_lossy()),
         args = q(&args),
         home = q(&home.to_string_lossy()),
@@ -499,5 +530,6 @@ mod tests {
         assert!(s.contains("-ExecutionTimeLimit ([TimeSpan]::Zero)"), "no time limit: it runs for good");
         assert!(s.contains("Get-Credential"));
         assert!(s.contains("-TaskName 'com.agentgw.bridge'"));
+        assert!(s.contains("-LogonType S4U"), "an account with no password: {s}");
     }
 }

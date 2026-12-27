@@ -41,8 +41,8 @@ pub(crate) fn target(window: &str) -> String {
 }
 
 /// The tmux to run: `AGENTGW_TMUX_BIN` if set, else `tmux`. On Windows that is psmux's `tmux.exe`,
-/// which winget puts in `%LOCALAPPDATA%\Microsoft\WinGet\Links` — looked for there directly too,
-/// since a service's PATH need not carry that folder.
+/// looked for directly where winget puts it ([`psmux_in`]), since a service's PATH need not carry
+/// that folder.
 fn tmux_bin() -> String {
     if let Ok(bin) = std::env::var("AGENTGW_TMUX_BIN")
         && !bin.is_empty()
@@ -50,13 +50,94 @@ fn tmux_bin() -> String {
         return bin;
     }
     #[cfg(windows)]
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let links = std::path::Path::new(&local).join("Microsoft").join("WinGet").join("Links").join("tmux.exe");
-        if links.is_file() {
-            return links.to_string_lossy().into_owned();
+    {
+        let user = std::env::var_os("LOCALAPPDATA").map(|d| std::path::Path::new(&d).join("Microsoft").join("WinGet"));
+        let machine = std::env::var_os("ProgramFiles").map(|d| std::path::Path::new(&d).join("WinGet"));
+        if let Some(bin) = [user, machine].into_iter().flatten().find_map(|root| psmux_in(&root)) {
+            return bin.to_string_lossy().into_owned();
         }
     }
     "tmux".to_string()
+}
+
+/// psmux's `tmux.exe` under one of winget's folders: this user's (`%LOCALAPPDATA%\Microsoft\WinGet`)
+/// or everyone's (`%ProgramFiles%\WinGet`, where `install.ps1` installs it). `Links` holds a link to
+/// it; without the right to make links (no administrator, no Developer Mode) winget leaves it only in
+/// the package's own folder.
+#[cfg(any(windows, test))]
+fn psmux_in(winget: &std::path::Path) -> Option<std::path::PathBuf> {
+    let link = winget.join("Links").join("tmux.exe");
+    if link.is_file() {
+        return Some(link);
+    }
+    std::fs::read_dir(winget.join("Packages"))
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("marlocarlo.psmux_"))
+        .map(|e| e.path().join("tmux.exe"))
+        .find(|p| p.is_file())
+}
+
+/// A captured pane, with Claude Code's plain marker read as its usual one (Windows only).
+fn as_drawn(pane: String) -> String {
+    if cfg!(windows) { with_usual_marker(pane) } else { pane }
+}
+
+/// Claude Code marks the input box and the selected row of a question with `❯`, and everything that
+/// reads its screen looks for that. In a terminal it takes for one with few characters it draws `>`
+/// instead (2.1.358 on a Windows 10 PC, 2026-12-27). **Only when the pane has no `❯` at all**: next to
+/// one, a line starting with `>` is just text.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn with_usual_marker(pane: String) -> String {
+    if pane.contains('\u{276f}') {
+        return pane;
+    }
+    let marked = |line: &str| {
+        let text = line.trim_start();
+        let after = text.strip_prefix('>')?;
+        (after.is_empty() || after.starts_with([' ', '\u{a0}', '\r', '\n']))
+            .then(|| format!("{}\u{276f}{after}", &line[..line.len() - text.len()]))
+    };
+    pane.split_inclusive('\n').map(|l| marked(l).unwrap_or_else(|| l.to_string())).collect()
+}
+
+/// What to type for a named key on Windows 10, where the key by its name never arrives.
+///
+/// psmux 3.4.0 sends arrows, shift+tab and Ctrl keys to a program like Claude Code as records that the
+/// console of Windows 10 drops, and an Escape after one of those is lost too. Typed as text these do
+/// arrive, each as the one key (19045, 2026-12-27). **The `1` matters**: psmux turns `ESC [ B` back into
+/// a record, and leaves `ESC [ 1 B`, the same key, alone.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn typed_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "Up" => "\u{1b}[1A",
+        "Down" => "\u{1b}[1B",
+        "Right" => "\u{1b}[1C",
+        "Left" => "\u{1b}[1D",
+        "BTab" => "\u{1b}[1Z",
+        "C-c" => "\u{3}",
+        _ => return None,
+    })
+}
+
+/// Windows 11 starts at build 22000, and its console takes the keys as psmux sends them.
+#[cfg(windows)]
+pub(crate) fn on_windows_10() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| {
+        std::process::Command::new("cmd")
+            .args(["/c", "ver"])
+            .output()
+            .ok()
+            .and_then(|o| windows_build(&String::from_utf8_lossy(&o.stdout)))
+            .is_some_and(|build| build < 20000)
+    })
+}
+
+/// The build in what `ver` prints: `Microsoft Windows [Version 10.0.19045.2006]`, its words translated.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_build(ver: &str) -> Option<u32> {
+    ver.split("10.0.").nth(1)?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 /// The name of agentgw's psmux server on Windows (`-L`), so its windows never mix with a psmux
@@ -252,7 +333,7 @@ impl Tmux {
 
     /// The visible text of the window. TUI state (/compact progress, model name) is read from here.
     pub fn capture(&self, w: &Window) -> Result<String, String> {
-        (self.run)(&["capture-pane", "-p", "-t", w.as_str()])
+        (self.run)(&["capture-pane", "-p", "-t", w.as_str()]).map(as_drawn)
     }
 
     /// Reads including scrollback. `claude auth login` returns to the shell right after printing
@@ -266,10 +347,15 @@ impl Tmux {
             "-t",
             w.as_str(),
         ])
+        .map(as_drawn)
     }
 
     /// One tmux key name (`Escape` / `Enter` / `BTab` = shift+tab).
     pub fn send_key(&self, w: &Window, key: &str) -> Result<(), String> {
+        #[cfg(windows)]
+        if let Some(typed) = on_windows_10().then(|| typed_key(key)).flatten() {
+            return self.send_literal(w, typed);
+        }
         (self.run)(&["send-keys", "-t", w.as_str(), key]).map(|_| ())
     }
 
@@ -429,6 +515,56 @@ impl Tmux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The home folder's trust question as 2.1.358 draws it with few characters (2026-12-27).
+    #[test]
+    fn the_plain_marker_is_read_as_the_usual_one() {
+        let plain = " Trust this folder?\n > No, exit\n   Yes, I trust this folder\n";
+        let read = with_usual_marker(plain.into());
+        assert_eq!(read, " Trust this folder?\n \u{276f} No, exit\n   Yes, I trust this folder\n");
+        assert_eq!(crate::agent::screen::Pane::new(&read).trust_selected_is_yes(), Some(false));
+        assert_eq!(with_usual_marker("---\n> \u{a0}\n---".into()), "---\n\u{276f} \u{a0}\n---", "the input box");
+        for same in ["> quoted\n\u{276f} \n", ">> x\n>x\n"] {
+            assert_eq!(with_usual_marker(same.into()), same);
+        }
+    }
+
+    #[test]
+    fn the_windows_build_is_read_in_any_language() {
+        assert_eq!(windows_build("\r\nMicrosoft Windows [Version 10.0.19045.2006]\r\n"), Some(19045));
+        assert_eq!(windows_build("Microsoft Windows [\u{fffd}\u{fffd} 10.0.26200.1]"), Some(26200));
+        assert_eq!(windows_build(""), None);
+    }
+
+    /// Every key agentgw presses by name, apart from the ones that do arrive on Windows 10.
+    #[test]
+    fn the_keys_windows_10_drops_are_typed() {
+        for key in ["Up", "Down", "Right", "BTab", "C-c"] {
+            assert!(typed_key(key).is_some(), "{key}");
+        }
+        for key in ["Enter", "Escape"] {
+            assert_eq!(typed_key(key), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn psmux_is_found_with_winget_links_and_without() {
+        let root = std::env::temp_dir().join(format!("agentgw-psmux-{}", std::process::id()));
+        let put = |at: &str| {
+            let file = root.join(at);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "").unwrap();
+            file
+        };
+        assert_eq!(psmux_in(&root), None, "no winget folder at all");
+        put("Packages/someone.else_x/tmux.exe");
+        assert_eq!(psmux_in(&root), None, "another package's tmux.exe is not psmux");
+        let own = put("Packages/marlocarlo.psmux_Microsoft.Winget.Source_8wekyb3d8bbwe/tmux.exe");
+        assert_eq!(psmux_in(&root), Some(own), "winget could not make the link");
+        let link = put("Links/tmux.exe");
+        assert_eq!(psmux_in(&root), Some(link), "the link comes first");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[cfg(unix)]
     #[test]

@@ -307,15 +307,15 @@ PC で PowerShell を**管理者として実行**で開き、次の1行を貼り
 irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 | iex
 ```
 
-続けて、PC の起動時に agentgw を動かすために、Windows のアカウントのパスワードを尋ねられます。**Done** と出たら、ゲートウェイの `~/.local/bin/agentgw status` に PC が並びます。使う時は、ボットのいる Slack のチャンネルで `@agentgw route win-box:C:\path\to\project` と書きます。
+続けて、PC の起動時に agentgw を動かすために、Windows のアカウントのパスワード(PIN ではありません)を尋ねられます。パスワードの無いアカウントなら、空のまま OK を押します。**Done** と出たら、ゲートウェイの `~/.local/bin/agentgw status` に PC が並びます。使う時は、ボットのいる Slack のチャンネルで `@agentgw route win-box:C:\path\to\project` と書きます。
 
 <details>
 <summary>詳しく: 動作要件、サービス、シェル</summary>
 
-- **動作要件:** Windows 11(ARM64 / x86_64)。スタンドアロン版の Claude Code CLI(サインイン済み)。[psmux](https://github.com/marlocarlo/psmux)(無ければ `winget` で入ります)。Tailscale 経由か `AGENTGW_LINK_PUBLIC_URL` でゲートウェイに届くこと。受信ポートは開けません。
+- **動作要件:** Windows 10 22H2(x86_64)か Windows 11(ARM64 / x86_64)。スタンドアロン版の Claude Code CLI(サインイン済み)。[psmux](https://github.com/marlocarlo/psmux)(無ければ、インストーラが `winget` で PC の全ユーザー向けに入れます。`winget` は Windows 付属の「アプリ インストーラー」に入っています。開発者モードは要りません)。Tailscale 経由か `AGENTGW_LINK_PUBLIC_URL` でゲートウェイに届くこと。受信ポートは開けません。
 - **インストーラ:** Windows PowerShell 5.1 と PowerShell 7 のどちらでも動きます。psmux と Claude Code を確かめ、CPU に合うバイナリを落としてチェックサムを照合し、マシン名と接続文字列を尋ねて、サービスを登録します。
 - **中身を見てから実行する時:** `irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 -OutFile install.ps1` でダウンロードし、`install.ps1` を読んでから、`powershell -ExecutionPolicy Bypass -File install.ps1` で実行します。
-- **サービス:** タスクスケジューラのタスク `com.agentgw.bridge` として、誰もサインインしていなくても起動時から動きます。登録には管理者権限とアカウントのパスワードが要ります。パスワードはタスクスケジューラに渡すだけで、agentgw は保存しません。`restart`・`shutdown`・`start`・`status`・`uninstall`・`update` は macOS・Linux と同じです。以後の更新は `update` で届きます。
+- **サービス:** タスクスケジューラのタスク `com.agentgw.bridge` として、誰もサインインしていなくても起動時から動きます。登録には管理者権限とアカウントのパスワード(ある場合)が要ります。パスワードはタスクスケジューラに渡すだけで、agentgw は保存しません。`restart`・`shutdown`・`start`・`status`・`uninstall`・`update` は macOS・Linux と同じです。以後の更新は `update` で届きます。
 - **シェル:** Claude Code の Bash ツールは、Git Bash があればそれを使います。PowerShell ツールは PowerShell 7 があれば 7、無ければ Windows PowerShell 5.1 です。Microsoft Store 版の PowerShell 7 は、対話のサインインが無いと起動できないので使いません。見つかったシェルは `agentgw status` に出ます。
 
 </details>

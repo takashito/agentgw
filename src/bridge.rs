@@ -10142,6 +10142,26 @@ mod tests {
         assert!(spawned[1].resume_from.is_none(), "nothing to resume");
     }
 
+    /// An agent that sits at a start-up screen nobody can answer is alive, so nothing else notices it:
+    /// the thread is told, its window is closed, and the next message starts a fresh one.
+    #[tokio::test]
+    async fn an_agent_stuck_at_a_start_up_screen_is_reported() {
+        let (d, slack, agent, _clock) = flow_deps("stuck-at-start");
+        agent.stuck_at_start.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (mut b, mut fx) = Bridge::for_test(d);
+        b.on_inbound(&channel_msg(ROOT, "U_OWNER", "<@U_BOT> fix the tests")).await;
+        // The watch itself reports it
+        let told = tokio::time::timeout(std::time::Duration::from_secs(5), fx.recv()).await.unwrap().unwrap();
+        assert!(matches!(told, CmdFx::SpawnScreen { outcome: crate::agent::SpawnOutcome::Stuck, .. }));
+        b.on_cmd_fx(told).await;
+        settle().await;
+        assert!(slack.calls().iter().any(|c| c.contains("It stopped at its first screen")), "{:?}", slack.calls());
+        assert!(crate::agent::Agent::windows(&*agent).is_empty(), "its window is closed");
+        assert!(b.ledger.pending(&ThreadKey::new("C1", ROOT)).is_empty());
+        b.on_inbound(&in_thread("1782000000.000200", "again")).await;
+        assert_eq!(agent.spawned.lock().unwrap().len(), 2, "a new agent for the next message");
+    }
+
     /// A window that is still there when the watch loses sight of it (a tmux hiccup) is not an exit.
     #[tokio::test]
     async fn a_live_agent_is_not_reported_as_exited() {
