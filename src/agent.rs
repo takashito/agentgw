@@ -765,7 +765,8 @@ impl Dialog {
     /// it is one list, else a form that can only be turned down here. `None` for any other dialog.
     pub fn form(&self) -> Option<confirmation::Confirmation> {
         use confirmation::{Choice, Confirmation, Field, Kind};
-        let server = self.title.strip_prefix(FORM_TITLE)?.strip_suffix(FORM_TITLE_END)?;
+        let server = self.title.strip_prefix(FORM_TITLE)?;
+        let server = server.strip_suffix(FORM_TITLE_END).or_else(|| server.strip_suffix(LINK_TITLE_END))?;
         let title = self.context.get(1).cloned().unwrap_or_default();
         // The screen shows no values, only names (`Choice::label` knows some by name alone)
         let choices: Vec<Choice> =
@@ -798,6 +799,8 @@ impl Dialog {
 /// name in quotes between them.
 pub const FORM_TITLE: &str = "MCP server ";
 pub const FORM_TITLE_END: &str = " requests your input";
+/// The same for a server that asks for a page to be opened.
+pub const LINK_TITLE_END: &str = " wants to open a URL";
 
 /// How the sign-in wait's title starts on Claude Code's screen.
 pub const SIGN_IN_TITLE: &str = "Sign in to ";

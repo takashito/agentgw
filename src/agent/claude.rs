@@ -815,11 +815,12 @@ impl Claude {
         ctx: &LogCtx,
     ) -> Result<(), String> {
         let Some(want) = choice else {
-            let form = self.dialog(w).is_some_and(|d| d.form().is_some());
+            let open = self.tmux.capture(w).ok().and_then(|p| Pane::new(&p).form_screen()).is_some_and(|f| f.list_open());
             ctx.info("worker", &format!("{w}: dialog cancelled (Escape)"));
             self.tmux.send_escape(w)?;
-            // On a server's form with its list open, the first Escape only closes the list
-            if form && self.until_form(w, |f| f.is_none_or(|f| f.choices.is_empty())).await.is_some() {
+            // On a server's form with its list open, the first Escape only closes the list. One more
+            // with no form left would stop the agent's work
+            if open && self.until_form(w, |f| f.is_none_or(|f| !f.list_open())).await.is_some() {
                 self.tmux.send_escape(w)?;
             }
             return Ok(());

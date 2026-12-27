@@ -175,6 +175,11 @@ impl FormScreen {
         matches!(self.fields.as_slice(), [(_, v)] if v.starts_with('\u{25b8}')) && !self.on_accept
     }
 
+    /// A list is open (`▾`): Esc closes it, and the form stays.
+    pub fn list_open(&self) -> bool {
+        self.fields.iter().any(|(_, v)| v.starts_with('\u{25be}'))
+    }
+
     /// The form as a dialog: its rows are the choices of its one list, once that is opened. No rows
     /// = it cannot be answered by picking one.
     fn as_dialog(&self) -> crate::agent::Dialog {
@@ -481,35 +486,51 @@ impl<'a> Pane<'a> {
         let foot = lines.iter().rposition(|l| *l == footer)?;
         let head = lines[..foot].iter().rposition(|l| {
             let t = l.trim();
-            t.starts_with(crate::agent::FORM_TITLE) && t.ends_with(crate::agent::FORM_TITLE_END)
+            t.starts_with(crate::agent::FORM_TITLE) && [crate::agent::FORM_TITLE_END, crate::agent::LINK_TITLE_END].iter().any(|e| t.ends_with(e))
         })?;
+        let link = lines[head].trim().ends_with(crate::agent::LINK_TITLE_END);
         // Drawn by Claude Code, not quoted in the conversation: right under the modal's rule
         if head == 0 || !is_rule(lines[head - 1]) {
             return None;
         }
         let plain = |l: &str| l.replacen('\u{276f}', " ", 1);
         let buttons = head + lines[head..foot].iter().rposition(|l| {
-            let mut w = l.trim().trim_start_matches('\u{276f}').split_whitespace();
+            let l = plain(l);
+            let mut w = l.split_whitespace();
             (w.next(), w.next(), w.next()) == (Some("Accept"), Some("Decline"), None)
         })?;
         let body: Vec<&str> = lines[head + 1..buttons].to_vec();
         // The fields are the last paragraph over the buttons; what comes before is the message
         let end = body.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
         let start = body[..end].iter().rposition(|l| l.trim().is_empty()).map_or(0, |i| i + 1);
-        let block = &body[start..end];
-        let indent = |l: &str| l.chars().take_while(|c| c.is_whitespace()).count();
-        let left = block.iter().map(|l| indent(&plain(l))).min().unwrap_or(0);
-        let mark = |l: &str| l.trim().trim_start_matches('\u{276f}').trim_start().strip_prefix(['\u{25ef}', '\u{25c9}', '\u{25cf}', '\u{25cb}']).map(|r| r.trim().to_string());
+        let said = |ls: &[&str]| ls.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
         let mut f = FormScreen {
             title: lines[head].trim().to_string(),
-            message: body[..start].iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "),
             footer: footer.trim().to_string(),
             on_accept: lines[buttons].trim_start().starts_with('\u{276f}'),
             ..Default::default()
         };
+        // **No fields**: a page to open (its link is the last paragraph), or a plain yes or no. Taken
+        // for some other dialog, the lines of the conversation above it became the buttons
+        if link || start == 0 {
+            let message = if link { body.iter().position(|l| l.trim().starts_with("http")).unwrap_or(end) } else { end };
+            f.message = said(&body[..message]);
+            return Some(f);
+        }
+        let block = &body[start..end];
+        let indent = |l: &str| l.chars().take_while(|c| c.is_whitespace()).count();
+        let left = block.iter().map(|l| indent(&plain(l))).min().unwrap_or(0);
+        let mark = |l: &str| l.trim().trim_start_matches('\u{276f}').trim_start().strip_prefix(['\u{25ef}', '\u{25c9}', '\u{25cf}', '\u{25cb}']).map(|r| r.trim().to_string());
+        f.message = said(&body[..start]);
         for l in block {
             if indent(&plain(l)) == left {
-                let (label, value) = plain(l).trim().rsplit_once(':').map(|(a, b)| (a.trim_end().trim_end_matches('*').to_string(), b.trim().to_string()))?;
+                let Some((label, value)) = plain(l).trim().rsplit_once(':').map(|(a, b)| (a.trim_end().trim_end_matches('*').to_string(), b.trim().to_string())) else {
+                    // The last paragraph of a message of several, not a field
+                    f.message = said(&body[..end]);
+                    f.fields.clear();
+                    f.choices.clear();
+                    return Some(f);
+                };
                 f.fields.push((label, value));
             } else if let Some(c) = mark(l) {
                 if l.trim_start().starts_with('\u{276f}') {
@@ -2083,7 +2104,33 @@ Accept    Decline\n\n  \
         assert!(!f.opens(), "two fields are not one pick");
         assert_eq!(f.fields.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), ["Calendar", "Notify guests"]);
         assert!(Pane::new(FORM_FIELDS).dialog().unwrap().options.is_empty());
+        // Several can be taken from this list: it is not one pick either
+        let many = FORM_OPEN.replace('\u{25ef}', "\u{2610}").replace("select", "toggle");
+        assert!(Pane::new(&many).form_screen().unwrap().list_open());
+        assert!(Pane::new(&many).dialog().unwrap().form().unwrap().unreadable);
         assert!(Pane::new(&FORM_OPEN.replace('─', "x")).form_screen().is_none(), "words in the conversation are not the screen");
+    }
+
+    /// Captured from 2.1.358 after agentgw restarted (2026-12-28): a plain yes or no, and a page to
+    /// open. The first offered the lines of the conversation as buttons, the second a bare "Accept".
+    #[test]
+    fn a_servers_form_with_no_field_offers_nothing_but_to_cancel_it() {
+        let rule = "\u{2500}".repeat(80);
+        let above = "\u{276f} <channel source=\"x\">\n  delete it\n  </channel>\n\n\u{25cf} Calling gmail\n\n";
+        let ask = format!(
+            "{above}{rule}\n  MCP server \u{201c}gmail\u{201d} requests your input\n  Delete the draft?\n\n    Accept  \u{276f} Decline\n\n  \u{2191}/\u{2193} to navigate \u{b7} esc to cancel\n"
+        );
+        let link = format!(
+            "{above}{rule}\n  MCP server \u{201c}gmail\u{201d} wants to open a URL\n\n  Open the page to connect\n\n  https://example.com/connect\n\n  \u{276f} Accept    Decline\n\n  \u{2190}/\u{2192} to switch \u{b7} esc to cancel\n"
+        );
+        let paragraphs = ask.replace("Delete the draft?", "Delete the draft?\n\n  It cannot be undone.");
+        for (pane, message) in [(&ask, "Delete the draft?"), (&link, "Open the page to connect"), (&paragraphs, "Delete the draft? It cannot be undone.")] {
+            let d = Pane::new(pane).dialog().unwrap();
+            assert!(d.options.is_empty(), "{:?}", d.options);
+            let c = d.form().unwrap();
+            assert!(c.unreadable && c.server == "gmail", "{c:?}");
+            assert_eq!(c.message, message);
+        }
     }
 
     /// The question dialog (`AskUserQuestion`), read back from a screenshot of a real pane
