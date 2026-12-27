@@ -101,6 +101,45 @@ fn with_usual_marker(pane: String) -> String {
     pane.split_inclusive('\n').map(|l| marked(l).unwrap_or_else(|| l.to_string())).collect()
 }
 
+/// What to type for a named key on Windows 10, where the key by its name never arrives.
+///
+/// psmux 3.4.0 sends arrows, shift+tab and Ctrl keys to a program like Claude Code as records that the
+/// console of Windows 10 drops, and an Escape after one of those is lost too. Typed as text these do
+/// arrive, each as the one key (19045, 2026-12-27). **The `1` matters**: psmux turns `ESC [ B` back into
+/// a record, and leaves `ESC [ 1 B`, the same key, alone.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn typed_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "Up" => "\u{1b}[1A",
+        "Down" => "\u{1b}[1B",
+        "Right" => "\u{1b}[1C",
+        "Left" => "\u{1b}[1D",
+        "BTab" => "\u{1b}[1Z",
+        "C-c" => "\u{3}",
+        _ => return None,
+    })
+}
+
+/// Windows 11 starts at build 22000, and its console takes the keys as psmux sends them.
+#[cfg(windows)]
+fn on_windows_10() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| {
+        std::process::Command::new("cmd")
+            .args(["/c", "ver"])
+            .output()
+            .ok()
+            .and_then(|o| windows_build(&String::from_utf8_lossy(&o.stdout)))
+            .is_some_and(|build| build < 20000)
+    })
+}
+
+/// The build in what `ver` prints: `Microsoft Windows [Version 10.0.19045.2006]`, its words translated.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_build(ver: &str) -> Option<u32> {
+    ver.split("10.0.").nth(1)?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
 /// The name of agentgw's psmux server on Windows (`-L`), so its windows never mix with a psmux
 /// the user has open.
 #[cfg(windows)]
@@ -313,6 +352,10 @@ impl Tmux {
 
     /// One tmux key name (`Escape` / `Enter` / `BTab` = shift+tab).
     pub fn send_key(&self, w: &Window, key: &str) -> Result<(), String> {
+        #[cfg(windows)]
+        if let Some(typed) = on_windows_10().then(|| typed_key(key)).flatten() {
+            return self.send_literal(w, typed);
+        }
         (self.run)(&["send-keys", "-t", w.as_str(), key]).map(|_| ())
     }
 
@@ -483,6 +526,24 @@ mod tests {
         assert_eq!(with_usual_marker("---\n> \u{a0}\n---".into()), "---\n\u{276f} \u{a0}\n---", "the input box");
         for same in ["> quoted\n\u{276f} \n", ">> x\n>x\n"] {
             assert_eq!(with_usual_marker(same.into()), same);
+        }
+    }
+
+    #[test]
+    fn the_windows_build_is_read_in_any_language() {
+        assert_eq!(windows_build("\r\nMicrosoft Windows [Version 10.0.19045.2006]\r\n"), Some(19045));
+        assert_eq!(windows_build("Microsoft Windows [\u{fffd}\u{fffd} 10.0.26200.1]"), Some(26200));
+        assert_eq!(windows_build(""), None);
+    }
+
+    /// Every key agentgw presses by name, apart from the ones that do arrive on Windows 10.
+    #[test]
+    fn the_keys_windows_10_drops_are_typed() {
+        for key in ["Up", "Down", "Right", "BTab", "C-c"] {
+            assert!(typed_key(key).is_some(), "{key}");
+        }
+        for key in ["Enter", "Escape"] {
+            assert_eq!(typed_key(key), None, "{key}");
         }
     }
 
