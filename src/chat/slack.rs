@@ -3012,7 +3012,10 @@ pub fn answered_dialog(d: &crate::agent::Dialog, chosen: Option<usize>, by: &str
         (None, true) => format!("\u{1f6ab} {}", crate::t!("Not signed in", "サインインしない")),
         (Some(_), false) if ask && chosen == Some(0) => format!("\u{2705} {}", crate::t!("Sign in", "サインインする")),
         (_, false) if ask => format!("\u{1f6ab} {}", crate::t!("Not now", "今はしない")),
-        (Some(_), false) if d.form().is_some() => format!("\u{2705} {}", row_button_label(d, chosen.unwrap_or(0), "")),
+        (Some(label), false) if d.form().is_some() => {
+            let refused = crate::agent::confirmation::Choice { value: serde_json::Value::Null, title: label.to_string() }.denies();
+            format!("{} {}", if refused { "\u{1f6ab}" } else { "\u{2705}" }, row_button_label(d, chosen.unwrap_or(0), ""))
+        }
         (Some(label), false) => format!("\u{2705} {label}"),
         (None, false) => format!("\u{1f6ab} {}", crate::t!("Cancelled", "取り消し")),
     };

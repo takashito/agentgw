@@ -7315,6 +7315,8 @@ mod tests {
         })
         .await;
         assert_eq!(*agent.answered.lock().unwrap(), vec![Some(1)]);
+        // Refused reads as refused, as it does under the form itself
+        assert!(slack.calls().iter().any(|c| c.contains("\u{1f6ab} Don't allow")), "{:?}", slack.calls());
         *agent.dialog.lock().unwrap() = Some(form(&[]));
         assert!(b.offer_dialog("@1", "C1", "1.1", &LogCtx::default()).await);
         assert!(b.dialog_pending.values().next().unwrap().dialog.form().unwrap().unreadable);
