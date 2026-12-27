@@ -307,7 +307,7 @@ Then, on the PC, open PowerShell with **Run as administrator** and paste this li
 irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 | iex
 ```
 
-Windows then asks for your account password, to start agentgw with the PC. At **Done**, `~/.local/bin/agentgw status` on the gateway lists the PC. To use it, write `@agentgw route win-box:C:\path\to\project` in a Slack channel the bot is in.
+Windows then asks for your account password (not the PIN), to start agentgw with the PC. If your account has no password, leave it empty and press OK. At **Done**, `~/.local/bin/agentgw status` on the gateway lists the PC. To use it, write `@agentgw route win-box:C:\path\to\project` in a Slack channel the bot is in.
 
 <details>
 <summary>Details: requirements, service, shells</summary>

@@ -307,7 +307,7 @@ PC で PowerShell を**管理者として実行**で開き、次の1行を貼り
 irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 | iex
 ```
 
-続けて、PC の起動時に agentgw を動かすために、Windows のアカウントのパスワードを尋ねられます。**Done** と出たら、ゲートウェイの `~/.local/bin/agentgw status` に PC が並びます。使う時は、ボットのいる Slack のチャンネルで `@agentgw route win-box:C:\path\to\project` と書きます。
+続けて、PC の起動時に agentgw を動かすために、Windows のアカウントのパスワード(PIN ではありません)を尋ねられます。パスワードの無いアカウントなら、空のまま OK を押します。**Done** と出たら、ゲートウェイの `~/.local/bin/agentgw status` に PC が並びます。使う時は、ボットのいる Slack のチャンネルで `@agentgw route win-box:C:\path\to\project` と書きます。
 
 <details>
 <summary>詳しく: 動作要件、サービス、シェル</summary>

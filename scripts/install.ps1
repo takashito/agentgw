@@ -17,7 +17,8 @@
 # at boot, and Windows lets only an administrator register a boot trigger (measured 2026-11-14: the
 # same task with no trigger registered from a normal shell; with the boot trigger, "Access is denied").
 # The task then runs as you whether or not you are logged in, so Windows asks for your password once
-# (Get-Credential hands it to Task Scheduler; agentgw never sees it).
+# (Get-Credential hands it to Task Scheduler; agentgw never sees it). Left empty, for an account
+# that has none, the task is registered without one.
 #
 # Environment:
 #   AGENTGW_STATE_DIR  state directory (default: %LOCALAPPDATA%\agentgw)
