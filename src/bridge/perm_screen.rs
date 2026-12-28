@@ -206,6 +206,7 @@ const STATE_SECRETS: &[&str] = &[".env", "access.json", "owner-web-login.json", 
 
 /// The `permissions` for the agents' settings: agentgw's state folder is one of their working
 /// directories, so Claude Code reads there without asking — except the sign-in files, which ask.
+/// `Edit(…)` covers every tool that changes a file, Write included.
 pub fn state_dir_permissions(state: &std::path::Path) -> Value {
     let dir = state.to_string_lossy().replace('\\', "/");
     let dir = dir.trim_end_matches('/');
@@ -213,7 +214,7 @@ pub fn state_dir_permissions(state: &std::path::Path) -> Value {
     let rule_dir = if dir.starts_with('/') { format!("/{dir}") } else { format!("//{dir}") };
     let ask: Vec<String> = STATE_SECRETS
         .iter()
-        .flat_map(|f| ["Read", "Edit", "Write"].map(|t| format!("{t}({rule_dir}/{f})")))
+        .flat_map(|f| ["Read", "Edit"].map(|t| format!("{t}({rule_dir}/{f})")))
         .collect();
     serde_json::json!({ "additionalDirectories": [state.to_string_lossy()], "ask": ask })
 }
@@ -231,6 +232,15 @@ mod tests {
         assert!(ask.contains(&"Read(//home/u/.local/state/agentgw/.env)"), "{ask:?}");
         assert!(ask.contains(&"Read(//home/u/.local/state/agentgw/**/.credentials.json)"), "{ask:?}");
         assert!(ask.contains(&"Edit(//home/u/.local/state/agentgw/access.json)"), "{ask:?}");
+        // Every file asks before it is read and before it is changed. No `Write(…)` rule: Claude Code
+        // never matches one and warns about it on its start screen; `Edit(…)` covers the Write tool
+        assert_eq!(ask.len(), STATE_SECRETS.len() * 2, "{ask:?}");
+        for f in STATE_SECRETS {
+            for tool in ["Read", "Edit"] {
+                let rule = format!("{tool}(//home/u/.local/state/agentgw/{f})");
+                assert!(ask.contains(&rule.as_str()), "{rule} is missing: {ask:?}");
+            }
+        }
         let w = state_dir_permissions(std::path::Path::new("C:\\Users\\u\\AppData\\Local\\agentgw"));
         assert!(w["ask"][0].as_str().unwrap().starts_with("Read(//C:/Users/u/AppData/Local/agentgw/"), "{w}");
     }
