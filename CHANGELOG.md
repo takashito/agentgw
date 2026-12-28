@@ -8,6 +8,16 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+## [0.88.2] - 2026-12-29
+
+This version fixes a security gap on Windows: Claude could open the files where agentgw keeps sign-ins and tokens without asking you. It also removes warnings from Claude Code's start screen.
+
+### Security
+- **On Windows, Claude now asks for your permission before it reads, edits or overwrites the sign-in and token files in agentgw's data folder** (`%LOCALAPPDATA%\agentgw`). Before this version, it could do so without asking.
+
+### Fixed
+- **Claude Code's start screen no longer shows five "Ask rule … never matches" warnings** when agentgw starts it.
+
 ## [0.88.1] - 2026-12-28
 
 agentgw lets you work from Slack with Claude Code running on your own computers. You talk to Claude in Slack threads.
