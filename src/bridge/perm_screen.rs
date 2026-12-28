@@ -211,7 +211,12 @@ pub fn state_dir_permissions(state: &std::path::Path) -> Value {
     let dir = state.to_string_lossy().replace('\\', "/");
     let dir = dir.trim_end_matches('/');
     // A rule's absolute path starts with `//` (one `/` would be from the settings file's folder)
-    let rule_dir = if dir.starts_with('/') { format!("/{dir}") } else { format!("//{dir}") };
+    // and names a Windows drive `c`, not `C:` — `//C:/…` never matches, and nothing warns about it
+    let rule_dir = match dir.split_once(':') {
+        Some((drive, rest)) if drive.len() == 1 => format!("//{}{rest}", drive.to_ascii_lowercase()),
+        _ if dir.starts_with('/') => format!("/{dir}"),
+        _ => format!("//{dir}"),
+    };
     let ask: Vec<String> = STATE_SECRETS
         .iter()
         .flat_map(|f| ["Read", "Edit"].map(|t| format!("{t}({rule_dir}/{f})")))
@@ -242,7 +247,15 @@ mod tests {
             }
         }
         let w = state_dir_permissions(std::path::Path::new("C:\\Users\\u\\AppData\\Local\\agentgw"));
-        assert!(w["ask"][0].as_str().unwrap().starts_with("Read(//C:/Users/u/AppData/Local/agentgw/"), "{w}");
+        // On Windows Claude Code matches `//c/…`; a rule that names the drive `C:` matches nothing
+        let rules: Vec<&str> = w["ask"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
+        assert_eq!(rules.len(), STATE_SECRETS.len() * 2, "{rules:?}");
+        for f in STATE_SECRETS {
+            for tool in ["Read", "Edit"] {
+                let rule = format!("{tool}(//c/Users/u/AppData/Local/agentgw/{f})");
+                assert!(rules.contains(&rule.as_str()), "{rule} is missing: {rules:?}");
+            }
+        }
     }
 
     #[test]
