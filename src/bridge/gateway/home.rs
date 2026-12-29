@@ -1024,16 +1024,12 @@ impl Scene<'_> {
         // One row beside a thread opened wide too, so what the list is filtered by goes on the button
         let mut top = vec![button(crate::t!("List", "一覧"), "list", "", list), button(crate::t!("Calendar", "カレンダー"), "done", "", s.done)];
         if self.files.is_some() {
-            top.push(button(crate::t!("Reports", "Reports"), "files", "", on_files));
+            top.push(button(crate::t!("Reports", "レポート"), "files", "", on_files));
         }
-        // The files have one order. With their button in the row, there is no room for this one beside the field
-        if !on_files && !(s.asking && self.files.is_some()) {
-            let mut order = order(s);
-            // Nor for its words beside the filter's
-            if self.files.is_some() && s.find.is_some() {
-                order["text"]["text"] = "⇅".into();
-            }
-            top.push(order);
+        // Only the last of the row is ever another thing: were this one gone or shorter while the field is there,
+        // the field would seem to cover it. The files have one order, so there it is not in the row at all
+        if !on_files {
+            top.push(order(s));
         }
         top.push(if s.asking { find_field(s) } else { self.filter(s) });
         let mut out = vec![actions(top)];

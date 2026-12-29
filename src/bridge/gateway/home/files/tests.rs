@@ -47,6 +47,8 @@ fn without_the_setting_there_is_no_button_and_an_old_page_shows_the_list() {
     assert!(!text(&drawn(None, &Shown::default(), Lang::En)).contains("Reports"));
     assert_eq!(drawn(None, &on_files(), Lang::En), drawn(None, &Shown::default(), Lang::En));
     assert!(text(&drawn(Some(&some_files()), &Shown::default(), Lang::En)).contains("Reports"));
+    let ja = text(&drawn(Some(&some_files()), &on_files().press("folder", "reports"), Lang::Ja));
+    assert!(ja.contains("レポート") && !ja.contains("Reports"), "{ja}");
 }
 
 /// Every file can be reached, however many there are, and no page has more than Slack takes.
@@ -61,7 +63,7 @@ fn a_long_folder_goes_on_over_its_own_pages() {
     let mut s = on_files().press("folder", "reports");
     loop {
         let t = text(&drawn(Some(&files), &s, Lang::Ja));
-        assert!(t.contains("← Reports に戻る") && t.contains("📁 reports 130件"));
+        assert!(t.contains("← レポートに戻る") && t.contains("📁 reports 130件"));
         seen.extend(files.folders[0].files.iter().filter(|f| t.contains(&f.url)).map(|f| f.name.clone()));
         if !t.contains("残り") {
             break;
@@ -85,15 +87,31 @@ fn the_filter_looks_at_the_names_of_the_files() {
     assert_eq!((s.files, s.find.as_deref()), (false, Some("deck")));
 }
 
-/// With the button of the files, the first row stays one only when the order's says less.
+/// The filter's button turns into its field and into the words it filters by, all in one place: whatever is
+/// before it in the row stays as it was, on every screen and in both orders.
 #[test]
-fn the_order_makes_room_for_the_filter() {
+fn only_the_filters_place_changes_in_the_first_row() {
     let files = some_files();
-    let first = |f: Option<&Files>, s: Shown| text(&drawn(f, &s, Lang::Ja)[..1]);
-    let (asking, found) = (Shown::default().press(ASK, ""), Shown::default().press("find", "ops"));
-    assert!(!first(Some(&files), asking.clone()).contains("⇅") && first(None, asking).contains("⇅ 新しい順"));
-    assert!(first(Some(&files), found.clone()).contains(r#""⇅""#) && first(None, found).contains("⇅ 新しい順"));
-    assert!(first(Some(&files), Shown::default()).contains("⇅ 新しい順"));
+    let calendar = Shown::calendar_at(NOW);
+    for lang in [Lang::Ja, Lang::En] {
+        for files in [None, Some(&files)] {
+            for s in [Shown::default(), calendar.clone(), on_files()] {
+                for s in [s.clone(), s.press("order", BY_CHANNEL)] {
+                    let row = |s: &Shown| drawn(files, s, lang)[0]["elements"].as_array().unwrap().clone();
+                    let (before, asking) = (row(&s), row(&s.clone().press(ASK, "")));
+                    let found = row(&s.clone().press("find", "ops"));
+                    let typing = row(&Shown { asking: true, ..s.clone().press("find", "ops") });
+                    let last = before.len() - 1;
+                    assert_eq!(before.iter().any(|b| b["text"]["text"].as_str().unwrap().starts_with("⇅ ")), !(s.files && files.is_some()));
+                    for other in [&asking, &found, &typing] {
+                        assert_eq!(other.len(), before.len());
+                        assert_eq!(other[..last], before[..last]);
+                    }
+                    assert_eq!(asking[last]["type"], "external_select");
+                }
+            }
+        }
+    }
 }
 
 #[test]

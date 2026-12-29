@@ -142,7 +142,7 @@ impl Scene<'_> {
         let none = || context(crate::t!("None", "ありません"));
         // One folder's own page
         if let Some(name) = &s.group {
-            out.push(actions(vec![button(crate::t!("← Back to Reports", "← Reports に戻る"), "files", "", false)]));
+            out.push(actions(vec![button(crate::t!("← Back to Reports", "← レポートに戻る"), "files", "", false)]));
             let here = folders.iter().find(|(n, _)| n == name).map(|(_, f)| f.as_slice()).unwrap_or_default();
             out.push(title(name, here.len()));
             if here.is_empty() {
