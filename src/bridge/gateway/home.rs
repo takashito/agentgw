@@ -163,7 +163,15 @@ pub struct HomeBook {
     /// When the program that lists them was last started (ms), and whether it still runs.
     files_tried: u64,
     files_busy: bool,
+    /// When a button of the trial was last pressed (ms), which one, and how many were.
+    trial: Option<(u64, String, usize)>,
 }
+
+/// While this file is there, the Home has four more buttons ([`Fleet::try_press`]). For finding out what
+/// makes Slack on a phone say that a press failed.
+const TRIAL: &str = "home-trial";
+/// The page is not drawn by itself for this long after a press of the trial, so that only the press shows.
+const TRIAL_QUIET_MS: u64 = 60_000;
 
 /// A page Slack has, to be kept current while it is open. Slack does not say when it is closed.
 /// In a file ([`PAGE`]), so that a page left open goes on after a restart.
@@ -1446,6 +1454,12 @@ impl Fleet {
             let answered = body["answered_us"].as_u64().unwrap_or_default();
             format!("came {on_the_way} ms after its action_ts, answered {answered} us later, taken up {} ms later", now_ms().saturating_sub(came))
         });
+        if name == "trial" {
+            rlog("info", &format!("home: trial {}: {}", chosen(action), timing.as_deref().unwrap_or("no times on it")));
+            let (fleet, which) = (self.clone(), chosen(action));
+            tokio::spawn(async move { fleet.try_press(&user, which).await });
+            return true;
+        }
         let open = self.home.lock().unwrap_or_else(|e| e.into_inner()).page.as_ref().map(|p| p.name.clone());
         rlog("info", &format!("home: press {name}: {}{}", timing.as_deref().unwrap_or("no times on it"), pressed_on(page_of(action), open.as_deref())));
         let (shown, typed) = {
@@ -1471,6 +1485,50 @@ impl Fleet {
             }
         });
         true
+    }
+
+    /// A press of the trial, answered in one of four ways: 1 draws nothing, 2 draws the page under the names
+    /// it has, 3 draws it under new names three seconds later, and 4 right away, as every other press does.
+    async fn try_press(&self, user: &str, which: String) {
+        if self.owner().as_deref() != Some(user) {
+            return;
+        }
+        {
+            let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
+            let n = b.trial.as_ref().map_or(0, |t| t.2) + 1;
+            b.trial = Some((now_ms(), which.clone(), n));
+        }
+        match which.as_str() {
+            "1" => return,
+            "3" => tokio::time::sleep(std::time::Duration::from_secs(3)).await,
+            _ => {}
+        }
+        let turn = self.next_turn(user);
+        let gate = self.home.lock().unwrap_or_else(|e| e.into_inner()).gate.clone();
+        let _one = gate.lock().await;
+        let Some(page) = self.home.lock().unwrap_or_else(|e| e.into_inner()).page.clone() else { return };
+        let view = self.home_view(&page.shown, crate::bridge::thread_lang::person(user)).await;
+        let name = if which == "2" { page.name.clone() } else { new_name() };
+        self.publish_page(user, view, &page.shown, name, turn, &format!("trial {which}, ")).await;
+    }
+
+    /// The four buttons of the trial, under the page's top row.
+    fn add_trial(&self, view: &mut Value) {
+        if !self.dir.join(TRIAL).exists() {
+            return;
+        }
+        let last = self.home.lock().unwrap_or_else(|e| e.into_inner()).trial.clone();
+        let said = last.map_or_else(|| crate::t!("Test", "試験"), |(_, which, n)| crate::t!("Test: {which} was drawn ({n})", "試験: {which} を描きました({n}回目)"));
+        let one = |n: &str| {
+            let mut b = button(crate::t!("Test {n}", "試験 {n}"), "trial", n, false);
+            b["action_id"] = format!("{ACTION}trial:{n}").into();
+            b
+        };
+        if let Some(blocks) = view["blocks"].as_array_mut() {
+            let at = blocks.len().min(1);
+            blocks.insert(at, section(said));
+            blocks.insert(at + 1, actions(["1", "2", "3", "4"].map(one).to_vec()));
+        }
     }
 
     /// The lines for the page's field while somebody types in it: one that filters by the words typed, or
@@ -1686,6 +1744,9 @@ impl Fleet {
             if page.shown.asking {
                 return true;
             }
+            if b.trial.as_ref().is_some_and(|t| now_ms().saturating_sub(t.0) < TRIAL_QUIET_MS) {
+                return true;
+            }
             (page, b.since.clone())
         };
         if self.owner().as_deref() != Some(page.user.as_str()) {
@@ -1768,7 +1829,8 @@ impl Fleet {
         // gone, then without the threads that have neither
         loop {
             let scene = Scene { forest: &forest, site: &site, now, silent: &silent, posts: &posts, files: files.as_ref(), unsure: Default::default(), bare: Default::default() };
-            let v = view(crate::i18n::with(lang, || scene.draw(shown)), shown);
+            let mut v = view(crate::i18n::with(lang, || scene.draw(shown)), shown);
+            crate::i18n::with(lang, || self.add_trial(&mut v));
             let (unsure, bare) = (scene.unsure.into_inner(), scene.bare.into_inner());
             if !unsure.is_empty() {
                 posts.extend(self.look_for(unsure, &forest, ASKS).await);
