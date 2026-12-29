@@ -8,6 +8,16 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+## [0.89.0] - 2026-12-29
+
+This version changes the **Home** tab of the agentgw app in Slack, the page that lists all your threads. The calendar is easier to use on a phone, and the tab can also show links to your own files.
+
+### Added
+- **Open your own files from the Home tab.** A new **Reports** button can list links to files you keep elsewhere, such as in a cloud folder, newest first. It appears once you give agentgw a small program that prints the list, in the setting `AGENTGW_HOME_FILES`. [How to set it up](https://github.com/takashito/agentgw#the-bots-home-every-thread-at-a-glance) (under **Details**)
+
+### Changed
+- **The calendar of finished threads now opens without its date buttons**, which filled several screens on a phone. This week's finished threads are listed right away. Press 📅 to show the dates, and again to hide them.
+
 ## [0.88.2] - 2026-12-29
 
 This version fixes a security gap on Windows: Claude could open the files where agentgw keeps sign-ins and tokens without asking you. It also removes warnings from Claude Code's start screen.
