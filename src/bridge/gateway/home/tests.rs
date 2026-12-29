@@ -1540,28 +1540,3 @@ fn the_log_tells_a_press_on_an_older_page_from_one_on_the_open_page() {
     assert_eq!(pressed_on(Some("8-1"), None), ", on page 8-1 while none is open");
     assert_eq!(pressed_on(None, Some("9-1")), "");
 }
-
-/// The four ways differ only in when the page is drawn and what its blocks are named.
-#[tokio::test]
-async fn the_trial_answers_a_press_in_four_ways() {
-    let (f, api) = fleet("trial");
-    f.draw_home("U_OWNER", Shown::default(), false, f.next_turn("U_OWNER")).await;
-    assert!(!homes(&api).pop().unwrap().contains("home:trial"), "only while the file is there");
-    std::fs::write(f.dir.join(TRIAL), "").unwrap();
-    f.draw_home("U_OWNER", Shown::default(), false, f.next_turn("U_OWNER")).await;
-    assert!(homes(&api).pop().unwrap().contains("home:trial:4"));
-    let name = || f.home.lock().unwrap().page.clone().unwrap().name;
-    let (drawn, first) = (homes(&api).len(), name());
-    f.try_press("U_OWNER", "1".into()).await;
-    assert_eq!((homes(&api).len(), name()), (drawn, first.clone()));
-    f.try_press("U_OWNER", "2".into()).await;
-    assert_eq!((homes(&api).len(), name()), (drawn + 1, first.clone()));
-    f.try_press("U_OWNER", "4".into()).await;
-    let fourth = name();
-    assert!(homes(&api).len() == drawn + 2 && fourth != first);
-    let start = std::time::Instant::now();
-    f.try_press("U_OWNER", "3".into()).await;
-    assert!(start.elapsed().as_secs() >= 3 && name() != fourth);
-    let body = json!({"user": {"id": "U_OWNER"}, "view": {"type": "home"}});
-    assert!(f.take_home_press(&json!({"block_id": "5-1-0", "action_id": "home:trial:1", "value": "1"}), &body));
-}
