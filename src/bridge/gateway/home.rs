@@ -1402,6 +1402,16 @@ fn page_of(action: &Value) -> Option<&str> {
     Some(action["block_id"].as_str()?.rsplit_once('-')?.0)
 }
 
+/// Which drawing a press was on, for the log: a press sent again after the page was drawn anew is on an
+/// older one than the page that is open.
+fn pressed_on(page: Option<&str>, open: Option<&str>) -> String {
+    match (page, open) {
+        (Some(p), Some(o)) if p == o => format!(", on the open page {p}"),
+        (Some(p), o) => format!(", on page {p} while {} is open", o.unwrap_or("none")),
+        (None, _) => String::new(),
+    }
+}
+
 fn view(mut blocks: Vec<Value>, shown: &Shown) -> Value {
     blocks.iter_mut().for_each(tell_apart);
     json!({
@@ -1436,7 +1446,8 @@ impl Fleet {
             let answered = body["answered_us"].as_u64().unwrap_or_default();
             format!("came {on_the_way} ms after its action_ts, answered {answered} us later, taken up {} ms later", now_ms().saturating_sub(came))
         });
-        rlog("info", &format!("home: press {name}: {}", timing.as_deref().unwrap_or("no times on it")));
+        let open = self.home.lock().unwrap_or_else(|e| e.into_inner()).page.as_ref().map(|p| p.name.clone());
+        rlog("info", &format!("home: press {name}: {}{}", timing.as_deref().unwrap_or("no times on it"), pressed_on(page_of(action), open.as_deref())));
         let (shown, typed) = {
             let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
             // Pressed again before the page was drawn anew: it goes on from the press before

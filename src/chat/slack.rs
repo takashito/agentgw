@@ -1892,6 +1892,7 @@ async fn on_interaction_event(
     if let SlackInteractionEvent::BlockSuggestion(ev) = &event {
         return Ok(suggested(ev, &state).await);
     }
+    let (start, came) = (std::time::Instant::now(), crate::clock::now_ms());
     let SlackInteractionEvent::BlockActions(ev) = event else {
         LogCtx::default().debug("slack", "interaction (not block_actions) — ignored");
         return Ok(SlackInteractionResponse::Empty);
@@ -1908,11 +1909,14 @@ async fn on_interaction_event(
     {
         let guard = state.read().await;
         if let Some(fleet) = guard.get_user_state::<tokio::sync::mpsc::Sender<FleetEvent>>() {
-            let body = serde_json::to_value(SlackInteractionBlockActionsEvent {
+            let mut body = serde_json::to_value(SlackInteractionBlockActionsEvent {
                 actions: Some(actions.clone()),
                 ..ev.clone()
             })
             .unwrap_or(serde_json::Value::Null);
+            if body.is_object() {
+                timed(&mut body, came, start);
+            }
             for a in &actions {
                 let action = serde_json::to_value(a).unwrap_or(serde_json::Value::Null);
                 if let Err(e) = fleet
@@ -1954,6 +1958,12 @@ async fn on_interaction_event(
     Ok(SlackInteractionResponse::Empty)
 }
 
+/// Note on a press when it came and how long it took until Slack could be answered.
+fn timed(body: &mut serde_json::Value, came_ms: u64, start: std::time::Instant) {
+    body["came_ms"] = came_ms.into();
+    body["answered_us"] = (start.elapsed().as_micros() as u64).into();
+}
+
 /// Catch-all for when slack-morphism **could not read an event and dropped it**. The default handler
 /// writes only to `tracing`, so nothing reaches our log — "Slack did not send it" and
 /// "we could not read it" become indistinguishable (this dragged out the deletion investigation on 2026-07-31).
@@ -1974,8 +1984,7 @@ fn on_listener_error(
         // Slack is answered as soon as this returns
         for item in &mut ours {
             if let FleetEvent::Action { body, .. } = item {
-                body["came_ms"] = came.into();
-                body["answered_us"] = (start.elapsed().as_micros() as u64).into();
+                timed(body, came, start);
             }
         }
         tokio::spawn(async move {

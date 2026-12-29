@@ -1532,3 +1532,11 @@ async fn a_thread_that_ends_is_shown_so_before_the_threads_below_are_closed() {
     let page = homes(&api).pop().unwrap();
     assert!(page.contains("7 days: 1") && page.contains("your check: 1"), "{page}");
 }
+
+#[test]
+fn the_log_tells_a_press_on_an_older_page_from_one_on_the_open_page() {
+    assert_eq!(pressed_on(Some("9-1"), Some("9-1")), ", on the open page 9-1");
+    assert_eq!(pressed_on(Some("8-1"), Some("9-1")), ", on page 8-1 while 9-1 is open");
+    assert_eq!(pressed_on(Some("8-1"), None), ", on page 8-1 while none is open");
+    assert_eq!(pressed_on(None, Some("9-1")), "");
+}
