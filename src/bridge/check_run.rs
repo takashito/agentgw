@@ -48,6 +48,11 @@ pub const FOLDER_MISSING: &str = "the folder is missing";
 
 /// Run `command` in `folder` (empty = the home folder) for at most `timeout_seconds`.
 pub async fn run(folder: &str, command: &[String], timeout_seconds: u64) -> RawRun {
+    run_up_to(folder, command, timeout_seconds, OUTPUT_MAX).await
+}
+
+/// [`run`] for a program that may write up to `output_max` bytes to standard output.
+pub async fn run_up_to(folder: &str, command: &[String], timeout_seconds: u64, output_max: usize) -> RawRun {
     let cwd = if folder.is_empty() { crate::bridge::Host::home() } else { folder.to_string() };
     if !std::path::Path::new(&cwd).is_dir() {
         return RawRun { start_error: Some(FOLDER_MISSING.into()), ..Default::default() };
@@ -97,13 +102,13 @@ pub async fn run(folder: &str, command: &[String], timeout_seconds: u64) -> RawR
                     break;
                 }
                 total += n;
-                if kept.len() < OUTPUT_MAX + 1 {
-                    let room = OUTPUT_MAX + 1 - kept.len();
+                if kept.len() < output_max + 1 {
+                    let room = output_max + 1 - kept.len();
                     kept.extend_from_slice(&buf[..n.min(room)]);
                 }
             }
         }
-        (kept, total > OUTPUT_MAX)
+        (kept, total > output_max)
     };
     let read_err = async {
         let mut tail: Vec<u8> = Vec::new();

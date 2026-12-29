@@ -31,6 +31,10 @@ use crate::clock::WallClock;
 use chrono::{Datelike, Days, Months, NaiveDate};
 use serde_json::{Value, json};
 
+mod files;
+use files::Files;
+pub use files::SETTING as FILES_SETTING;
+
 /// What each machine last answered, for when it is away.
 const FILE: &str = "home-threads.json";
 /// The threads (channel, ts) that Slack said it has no message of. That is for good, so it is asked once.
@@ -154,6 +158,11 @@ pub struct HomeBook {
     typed: u64,
     /// When the first change that the page does not show yet came (ms), and from which machine.
     since: Option<(u64, String)>,
+    /// The files as last read. `None` until the file is.
+    files: Option<Files>,
+    /// When the program that lists them was last started (ms), and whether it still runs.
+    files_tried: u64,
+    files_busy: bool,
 }
 
 /// A page Slack has, to be kept current while it is open. Slack does not say when it is closed.
@@ -470,10 +479,13 @@ struct Shown {
     /// The finished threads by day, not the threads by state.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     done: bool,
+    /// The files kept elsewhere, not threads ([`files`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    files: bool,
     /// The calendar's days are on the page. Slack does not say whether it is a phone that shows it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     days: bool,
-    /// One group's own page ([`Group::code`]).
+    /// One group's own page ([`Group::code`]), or one folder's, by its name.
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<String>,
     /// The first thread shown, counted from 0.
@@ -543,6 +555,8 @@ impl Shown {
             // `board` is on pages drawn before that screen was taken away
             "list" | "board" => Shown { by_channel: self.by_channel, find: self.find, ..Default::default() },
             "group" => Shown { by_channel: self.by_channel, find: self.find, group: Some(value.to_string()), ..Default::default() },
+            "files" => Shown { by_channel: self.by_channel, find: self.find, files: true, ..Default::default() },
+            "folder" => Shown { by_channel: self.by_channel, find: self.find, files: true, group: Some(value.to_string()), ..Default::default() },
             "order" => Shown { by_channel: value == BY_CHANNEL, from: 0, ..self },
             // From the field, or by the button that says what was found (it is off then)
             "find" => Shown { find: words_to_find(value), from: 0, ..self },
@@ -623,6 +637,8 @@ struct Scene<'a> {
     /// Machines that did not answer, and when they last did (0 = never).
     silent: &'a [(String, u64)],
     posts: &'a Posts,
+    /// `None` = this gateway lists none.
+    files: Option<&'a Files>,
     /// The messages this drawing linked to without knowing whether Slack has them.
     unsure: std::cell::RefCell<Threads>,
     /// The threads shown with nothing to link to.
@@ -668,6 +684,8 @@ fn menu(says: String, action: &str, lines: (&str, Vec<Value>)) -> Value {
 /// How much of the filter its button says, in halves of a Japanese letter: so much that the row stays one
 /// beside a thread, with a number of three digits after it.
 const FILTER_WIDE: usize = 12;
+/// The same with the button of the files in that row.
+const FILTER_WIDE_BY_FILES: usize = 9;
 
 fn cut_to(words: &str, wide: usize) -> String {
     let mut left = wide;
@@ -697,11 +715,12 @@ fn order(s: &Shown) -> Value {
 
 /// The field a part of a name is typed in: a menu that asks for its lines ([`Fleet::suggest`]), because
 /// that is the only thing to type in that Slack draws in a row of buttons, and Enter chooses its line.
-fn find_field() -> Value {
+fn find_field(s: &Shown) -> Value {
+    let says = if s.files { crate::t!("Part of a name", "ファイル名の一部") } else { crate::t!("Part of a name", "スレッド名の一部") };
     json!({
         "type": "external_select",
         "action_id": format!("{ACTION}{FIND}"),
-        "placeholder": {"type": "plain_text", "text": crate::t!("Part of a name", "スレッド名の一部")},
+        "placeholder": {"type": "plain_text", "text": says},
         "min_query_length": 1,
         "focus_on_load": true,
     })
@@ -723,6 +742,20 @@ fn option(text: String, value: String) -> Value {
 
 fn actions(elements: Vec<Value>) -> Value {
     json!({"type": "actions", "elements": elements})
+}
+
+/// The buttons to the other pages of `all` lines, under the `held` of them from `from` on.
+fn rest(all: usize, from: usize, held: usize) -> Option<Value> {
+    let next = from + held;
+    let mut nav = Vec::new();
+    if from > 0 {
+        nav.push(icon("←", crate::t!("Previous", "前へ"), "from", from.saturating_sub(MANY).to_string()));
+    }
+    if next < all {
+        let left = all - next;
+        nav.push(button(crate::t!("{left} more →", "残り {left} 件 →"), "from", next.to_string(), false));
+    }
+    (!nav.is_empty()).then(|| actions(nav))
 }
 
 fn header(text: String) -> Value {
@@ -980,27 +1013,34 @@ impl Scene<'_> {
     fn page(&self, threads: &[usize], room: usize, s: &Shown) -> Vec<Value> {
         let from = if s.from < threads.len() { s.from } else { 0 };
         let (mut out, held) = self.list(threads, from, MANY, room - 1, &mut BYTES_MAX.clone(), s);
-        let next = from + held;
-        let mut nav = Vec::new();
-        if from > 0 {
-            nav.push(icon("←", crate::t!("Previous", "前へ"), "from", from.saturating_sub(MANY).to_string()));
-        }
-        if next < threads.len() {
-            let left = threads.len() - next;
-            nav.push(button(crate::t!("{left} more →", "残り {left} 件 →"), "from", next.to_string(), false));
-        }
-        if !nav.is_empty() {
-            out.push(actions(nav));
-        }
+        out.extend(rest(threads.len(), from, held));
         out
     }
 
     fn draw(&self, s: &Shown) -> Vec<Value> {
-        let list = !s.done && s.group.is_none();
+        // The setting may be gone since the page was drawn
+        let on_files = s.files && self.files.is_some();
+        let list = !s.done && !on_files && s.group.is_none();
         // One row beside a thread opened wide too, so what the list is filtered by goes on the button
         let mut top = vec![button(crate::t!("List", "一覧"), "list", "", list), button(crate::t!("Calendar", "カレンダー"), "done", "", s.done)];
-        top.extend([order(s), if s.asking { find_field() } else { self.filter(s) }]);
+        if self.files.is_some() {
+            top.push(button(crate::t!("Reports", "Reports"), "files", "", on_files));
+        }
+        // The files have one order. With their button in the row, there is no room for this one beside the field
+        if !on_files && !(s.asking && self.files.is_some()) {
+            let mut order = order(s);
+            // Nor for its words beside the filter's
+            if self.files.is_some() && s.find.is_some() {
+                order["text"]["text"] = "⇅".into();
+            }
+            top.push(order);
+        }
+        top.push(if s.asking { find_field(s) } else { self.filter(s) });
         let mut out = vec![actions(top)];
+        if on_files {
+            self.draw_files(s, &mut out);
+            return out;
+        }
         match s.done {
             true => self.draw_done(s, &mut out),
             false => self.draw_state(s, &mut out),
@@ -1021,7 +1061,7 @@ impl Scene<'_> {
             let n = self.found(s);
             crate::t!(" {n}", "{n}件")
         };
-        let short = cut_to(find, FILTER_WIDE);
+        let short = cut_to(find, if self.files.is_some() { FILTER_WIDE_BY_FILES } else { FILTER_WIDE });
         let mut b = icon(
             &crate::t!("\u{201c}{short}\u{201d}{n} ✕", "「{short}」{n} ✕"),
             crate::t!("Clear the filter \u{201c}{find}\u{201d}", "「{find}」での絞り込みを解除"),
@@ -1051,6 +1091,9 @@ impl Scene<'_> {
 
     /// How many threads the screen has with the filter's words in their names.
     fn found(&self, s: &Shown) -> usize {
+        if s.files && self.files.is_some() {
+            return self.files_found(s);
+        }
         if s.done {
             return self.finished(s).len();
         }
@@ -1407,8 +1450,11 @@ impl Fleet {
         };
         let (fleet, turn) = (self.clone(), self.next_turn(&user));
         tokio::spawn(async move {
-            let asking = shown.asking;
+            let (asking, on_files) = (shown.asking, shown.files);
             fleet.draw_home(&user, shown, false, turn).await;
+            if on_files {
+                fleet.look_at_files(&user).await;
+            }
             if asking {
                 fleet.leave_field(typed).await;
             }
@@ -1436,12 +1482,13 @@ impl Fleet {
         };
         let asks = self.asks.lock().await.clone();
         let now = now_ms();
+        let files = self.files();
         let forest = Forest::without(&gone, rows, &asks, now);
-        let scene = Scene { forest: &forest, site: "", now, silent: &silent, posts: &posts, unsure: Default::default(), bare: Default::default() };
+        let scene = Scene { forest: &forest, site: "", now, silent: &silent, posts: &posts, files: files.as_ref(), unsure: Default::default(), bare: Default::default() };
         let shown = Shown { find: Some(words.clone()), asking: true, from: 0, ..shown };
         let n = scene.found(&shown);
         // What this screen does not have may be on the other one, and the page says so
-        let any = n > 0 || scene.found(&Shown { done: !shown.done, ..shown.clone() }) > 0;
+        let any = n > 0 || !shown.files && scene.found(&Shown { done: !shown.done, ..shown.clone() }) > 0;
         let typed = {
             let mut b = self.home.lock().unwrap_or_else(|e| e.into_inner());
             b.typed += 1;
@@ -1502,7 +1549,13 @@ impl Fleet {
         let shown = Shown { from: 0, group: None, ..Shown::of(event["view"]["private_metadata"].as_str().unwrap_or_default()).let_go() };
         let user = event["user"].as_str().unwrap_or_default().to_string();
         let (fleet, turn) = (self.clone(), self.next_turn(&user));
-        tokio::spawn(async move { fleet.draw_home(&user, shown, true, turn).await });
+        tokio::spawn(async move {
+            let on_files = shown.files;
+            fleet.draw_home(&user, shown, true, turn).await;
+            if on_files {
+                fleet.look_at_files(&user).await;
+            }
+        });
     }
 
     fn next_turn(&self, user: &str) -> u64 {
@@ -1698,11 +1751,12 @@ impl Fleet {
             (b.posts.clone(), b.gone.clone())
         };
         let mut forest = Forest::without(&gone, rows.clone(), &asks, now);
+        let files = self.files();
         let mut asked = Threads::new();
         // Drawn until every link is known to open: once, then with the first message where the newest is
         // gone, then without the threads that have neither
         loop {
-            let scene = Scene { forest: &forest, site: &site, now, silent: &silent, posts: &posts, unsure: Default::default(), bare: Default::default() };
+            let scene = Scene { forest: &forest, site: &site, now, silent: &silent, posts: &posts, files: files.as_ref(), unsure: Default::default(), bare: Default::default() };
             let v = view(crate::i18n::with(lang, || scene.draw(shown)), shown);
             let (unsure, bare) = (scene.unsure.into_inner(), scene.bare.into_inner());
             if !unsure.is_empty() {

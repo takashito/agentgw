@@ -1765,6 +1765,7 @@ impl Bridge {
             tokio::spawn(fleet.clone().drive_topics());
             tokio::spawn(fleet.clone().drive_home());
             tokio::spawn(fleet.clone().keep_home_current());
+            tokio::spawn(fleet.clone().drive_files());
             // Stops owed to the gateway's own threads from before a restart (a machine's go out when
             // it reports in)
             tokio::spawn({

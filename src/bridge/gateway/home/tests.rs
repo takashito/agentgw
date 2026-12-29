@@ -35,7 +35,7 @@ fn whole_month() -> Shown {
 }
 
 fn draw(f: &Forest, s: &Shown) -> Vec<Value> {
-    let scene = Scene { forest: f, site: "https://w.slack.com", now: NOW, silent: &[], posts: none(), unsure: Default::default(), bare: Default::default() };
+    let scene = Scene { forest: f, site: "https://w.slack.com", now: NOW, silent: &[], posts: none(), files: None, unsure: Default::default(), bare: Default::default() };
     let blocks = crate::i18n::with(Lang::Ja, || scene.draw(s));
     assert!(blocks.len() <= MAX_BLOCKS, "{} blocks", blocks.len());
     assert!(serde_json::to_string(s).unwrap().len() <= 3_000, "Slack's limit on metadata");
@@ -412,7 +412,7 @@ fn many_threads_are_all_reachable_within_slacks_limits() {
     assert_eq!(f.roots.len(), 300);
     {
         draw(&f, &Shown::default());
-        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, silent: &[], posts: none(), unsure: Default::default(), bare: Default::default() };
+        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, silent: &[], posts: none(), files: None, unsure: Default::default(), bare: Default::default() };
         crate::i18n::with(Lang::Ja, || {
             for g in Group::ALL {
                 let s = Shown::default().press("group", g.code());
@@ -772,7 +772,7 @@ fn a_day_and_a_week_list_what_the_calendar_counts() {
     let mut asked = row("100.1", State::Done, NOW);
     asked.title = "asked".into();
     let f = forest([done, vec![asked]].concat(), &[("100.1", ask("0.1", false, false, None))]);
-    let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, silent: &[], posts: none(), unsure: Default::default(), bare: Default::default() };
+    let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, silent: &[], posts: none(), files: None, unsure: Default::default(), bare: Default::default() };
     let shown = whole_month();
     let blocks = draw(&f, &shown);
     let menu = pressable(&blocks).into_iter().find(|e| e["type"] == "static_select" && e["action_id"] == "home:pick").unwrap();
@@ -814,7 +814,7 @@ fn the_calendar_opens_on_this_week() {
         for rows in [vec![], vec![row("1.1", State::Done, now)]] {
             let n = rows.len();
             let f = Forest::of(rows.into_iter().map(|r| (r, None)).collect(), &HashMap::new(), now);
-            let scene = Scene { forest: &f, site: "https://w.slack.com", now, silent: &[], posts: none(), unsure: Default::default(), bare: Default::default() };
+            let scene = Scene { forest: &f, site: "https://w.slack.com", now, silent: &[], posts: none(), files: None, unsure: Default::default(), bare: Default::default() };
             let v = view(crate::i18n::with(Lang::Ja, || scene.draw(&s)), &s);
             slack_takes(&v);
             let blocks = v["blocks"].as_array().unwrap();
@@ -964,7 +964,7 @@ fn a_link_opens_the_thread_at_its_newest_message_that_slack_has() {
     let mut r = row("1.5", State::Idle, NOW);
     let link = |r: &Row, gone: &[&str]| {
         let posts: Posts = gone.iter().map(|ts| (("C1".to_string(), ts.to_string()), false)).collect();
-        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, silent: &[], posts: &posts, unsure: Default::default(), bare: Default::default() };
+        let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, silent: &[], posts: &posts, files: None, unsure: Default::default(), bare: Default::default() };
         let link = scene.link(r);
         (link, scene.unsure.into_inner().into_iter().map(|(_, ts)| ts).collect::<Vec<_>>())
     };
@@ -978,7 +978,7 @@ fn a_link_opens_the_thread_at_its_newest_message_that_slack_has() {
 
 // ── through the gateway ─────────────────────────────────────────────────────
 
-fn fleet(name: &str) -> (Arc<Fleet>, Arc<crate::chat::fake::FakeChat>) {
+pub(super) fn fleet(name: &str) -> (Arc<Fleet>, Arc<crate::chat::fake::FakeChat>) {
     let dir = StateDir::at(std::env::temp_dir().join(format!("agentgw-home-{name}")));
     std::fs::create_dir_all(dir.path()).unwrap();
     let mut access = Access::default();
@@ -992,7 +992,7 @@ fn fleet(name: &str) -> (Arc<Fleet>, Arc<crate::chat::fake::FakeChat>) {
     (f, api)
 }
 
-fn homes(api: &crate::chat::fake::FakeChat) -> Vec<String> {
+pub(super) fn homes(api: &crate::chat::fake::FakeChat) -> Vec<String> {
     api.calls().into_iter().filter(|c| c.starts_with("home ")).map(|h| h.replace('\u{2060}', "")).collect()
 }
 
@@ -1158,7 +1158,7 @@ fn a_press_survives_the_librarys_types() {
         &[("2.1", ask("1.1", false, false, None)), ("4.1", ask("3.1", false, false, None))],
     );
     let through = |s: &Shown, action: Value| -> Shown {
-        let mut v = view(crate::i18n::with(Lang::Ja, || Scene { forest: &f, site: "https://w.slack.com", now: NOW, silent: &[], posts: none(), unsure: Default::default(), bare: Default::default() }.draw(s)), s);
+        let mut v = view(crate::i18n::with(Lang::Ja, || Scene { forest: &f, site: "https://w.slack.com", now: NOW, silent: &[], posts: none(), files: None, unsure: Default::default(), bare: Default::default() }.draw(s)), s);
         name_blocks(&mut v, &new_name());
         // Slack sends the page back with a name for every block
         for (i, b) in v["blocks"].as_array_mut().unwrap().iter_mut().enumerate() {
@@ -1246,9 +1246,11 @@ fn draw_a_real_home() {
     let titles: Vec<_> = f.nodes.iter().map(|n| plain_title(&n.row.title)).map(|t| (link_words(&t), t)).collect();
     std::fs::write(out.join("titles.json"), serde_json::to_string(&titles).unwrap()).unwrap();
     let site = std::env::var("HOME_SITE").unwrap_or_else(|_| "https://w.slack.com".into());
-    let scene = Scene { forest: &f, site: &site, now, silent: &[], posts: none(), unsure: Default::default(), bare: Default::default() };
+    let files: Option<Files> = std::fs::read_to_string(dir.join("home-files.json")).ok().map(|s| Files { folders: files::folders_of(&s).unwrap(), at: now, trouble: None });
+    let scene = Scene { forest: &f, site: &site, now, silent: &[], posts: none(), files: files.as_ref(), unsure: Default::default(), bare: Default::default() };
     let lang = if std::env::var("HOME_LANG").is_ok_and(|l| l == "en") { Lang::En } else { Lang::Ja };
     let list = Shown::default();
+    let on_files = Shown::default().press("files", "");
     let done = whole_month();
     for (name, s) in [
         ("list", by_channel()),
@@ -1275,6 +1277,10 @@ fn draw_a_real_home() {
         ("month-found", Shown { week: None, days: true, ..Shown::calendar_at(now) }.press("find", "vpn")),
         ("day-found", Shown { week: None, day: Some(day_of(now) - Days::new(2)), days: true, ..Shown::calendar_at(now) }.press("find", "vpn")),
         ("week-found", Shown::calendar_at(now).press(DAYS, SHOW).press("find", "vpn")),
+        ("files", on_files.clone()),
+        ("files-folder", on_files.clone().press("folder", "reports")),
+        ("files-found", on_files.clone().press("find", "2026-12-2")),
+        ("files-asking", on_files.clone().press(ASK, "")),
         ("before", done.press("month", "2026-11-01")),
     ] {
         let blocks = crate::i18n::with(lang, || scene.draw(&s));
@@ -1296,6 +1302,7 @@ fn draw_a_real_home() {
     screens.extend(months.iter().map(|s| s.clone().press("order", BY_CHANNEL)));
     screens.extend(months.iter().flat_map(|s| ["ops", "zzz"].map(|w| s.clone().press("find", w))));
     screens.extend(months);
+    screens.extend([on_files.clone(), on_files.clone().press("folder", "reports"), on_files.clone().press("find", "2026"), on_files.press("find", "zzz")]);
     let mut n = 0;
     for s in screens {
         for (s, blocks) in crate::i18n::with(lang, || pages(&scene, &s)) {
@@ -1333,7 +1340,7 @@ fn the_english_pages_have_no_japanese_in_them() {
     rows.push(Row { channel: "D1".into(), ..row("901.1", State::Idle, NOW - 400 * DAY) });
     let f = forest(rows, &[]);
     let silent = [("pve".to_string(), 0), ("nucbox".to_string(), NOW - DAY)];
-    let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, silent: &silent, posts: none(), unsure: Default::default(), bare: Default::default() };
+    let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, silent: &silent, posts: none(), files: None, unsure: Default::default(), bare: Default::default() };
     let mut pages = vec![Shown::default(), whole_month(), Shown::calendar_at(NOW), Shown::calendar_at(NOW).press(DAYS, SHOW)];
     pages.extend(["o", "c", "w", "d"].map(|g| Shown::default().press("group", g)));
     pages.extend(pages.clone().iter().filter(|s| !s.done).flat_map(|s| [s.clone().press("order", BY_CHANNEL), s.clone().press("find", "thread"), s.clone().press("find", "nowhere")]));
