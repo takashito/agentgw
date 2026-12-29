@@ -370,7 +370,7 @@ See which threads need you, across every channel and machine.
 
 <p align="center">
   <img src="assets/home-list.svg" width="410" alt="The list on the bot's Home: threads in four groups (working, waiting for you, ready for your check, done in the last 7 days), each with the latest message first. Over them are a button that switches the order and the Filter button.">
-  <img src="assets/home-calendar.svg" width="410" alt="The calendar on the bot's Home: a month of dates with the number of threads finished on each, this week chosen, and the threads finished in it listed below, newest first.">
+  <img src="assets/home-calendar.svg" width="410" alt="The calendar on the bot's Home, after 📅 beside the month was pressed: a month of dates with the number of threads finished on each, this week chosen, and the threads finished in it listed below, newest first.">
 </p>
 
 - **Open it:** click the bot under **Apps** in Slack, then the **Home** tab. No such tab? Turn on **App Home → Home Tab** in the Slack app's settings.
@@ -399,7 +399,7 @@ See which threads need you, across every channel and machine.
 <details>
 <summary>Details: the calendar, who sees the page, older apps</summary>
 
-- **The calendar** shows, in brackets, how many threads were finished each day. It opens on this week; pick another week or month from the menu over the days. The threads below go by when they were finished, newest first, or by channel. Press a day to see that day only; press it again, or pick **Whole month**, for the month. Saturday and Sunday share one button. While you filter, the days with a matching thread are green, and the days you picked are in square brackets.
+- **The calendar** shows, in brackets, how many threads were finished each day. It opens on this week's threads, without the days; pick another week or month from the menu. Press 📅 beside the menu to bring the days, and again to hide them. The threads below go by when they were finished, newest first, or by channel. Press a day to see that day only; press it again, or pick **Whole month**, for the month. Saturday and Sunday share one button. While you filter, the days with a matching thread are green, and the days you picked are in square brackets.
 - **The day a thread counts for** is the day of `done` (for a scheduled task, the day its work ended). If you write in it again, it leaves the calendar, and the ✅ on its first message comes off, until the next `done`.
 - **Who sees the threads:** only the Owner — you, who sent the setup code. Others get one line that says so.
 - **Offline machines:** their threads are shown as they were last known, with that time.

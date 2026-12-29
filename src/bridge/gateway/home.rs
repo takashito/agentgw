@@ -4,8 +4,10 @@
 //! top, in words; what acts on a screen is an icon. The first lists the threads in four groups — being
 //! worked on, waiting for the Owner, to be checked by the Owner, finished — and the one written in last
 //! first within each, or by channel ([`Shown::by_channel`]). Words typed over the list leave only the threads with
-//! them in the name ([`Shown::find`]). The second has a month's calendar, a button for each day with the number finished on it; a day pressed, or a
-//! week picked from the menu over it, narrows the list under it. A thread another thread asked for is not listed:
+//! them in the name ([`Shown::find`]). The second lists what was finished in the week or month picked from its
+//! menu. The sign beside the menu brings the month's calendar, a button for each day with the number finished
+//! on it, and takes it away ([`Shown::days`]): a phone puts every button on a row of its own, so the calendar
+//! is not there until it is asked for. A day pressed narrows the list under it. A thread another thread asked for is not listed:
 //! the one that asked stands for it, and moves to the group its work puts it in.
 //!
 //! **A title links only to a message Slack still has** ([`Posts`]): the newest one on record may have been
@@ -468,6 +470,9 @@ struct Shown {
     /// The finished threads by day, not the threads by state.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     done: bool,
+    /// The calendar's days are on the page. Slack does not say whether it is a phone that shows it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    days: bool,
     /// One group's own page ([`Group::code`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<String>,
@@ -511,7 +516,7 @@ impl Shown {
         serde_json::from_str(metadata).unwrap_or_default()
     }
 
-    /// The calendar as it opens at `now`: this month, with this week chosen.
+    /// The calendar as it opens at `now`: this week's threads, without the days.
     fn calendar_at(now: u64) -> Shown {
         Shown { done: true, week: Some(monday_of(day_of(now))), ..Default::default() }
     }
@@ -542,6 +547,7 @@ impl Shown {
             // From the field, or by the button that says what was found (it is off then)
             "find" => Shown { find: words_to_find(value), from: 0, ..self },
             "from" => Shown { from: value.parse().unwrap_or(0), ..self },
+            DAYS => Shown { days: value == SHOW, ..self },
             // A button on pages drawn before the menu held the months
             "month" => Shown { month: date.map(first_of), day: None, week: None, from: 0, ..self },
             // `d2026-12-21`, the week `w2026-12-20`, another month `m2026-11-01`, or the whole month
@@ -602,6 +608,10 @@ enum Line {
 
 /// The value of [`Shown::by_channel`] on the button that chooses it.
 const BY_CHANNEL: &str = "channel";
+
+/// The button that brings the calendar's days ([`Shown::days`]) and takes them away, and its value when it brings them.
+const DAYS: &str = "days";
+const SHOW: &str = "show";
 
 // ── drawing ─────────────────────────────────────────────────────────────────
 
@@ -1109,7 +1119,7 @@ impl Scene<'_> {
         }
     }
 
-    /// The menu over the calendar, which says the month shown (the buttons under it say the week): the months next to the one shown, the way back to this one, and its weeks.
+    /// The menu over the calendar, which says the month shown (the heading of the list says the week): the months next to the one shown, the way back to this one, and its weeks.
     fn period(&self, s: &Shown) -> Value {
         let finished = self.finished(s);
         let (this, month, last) = self.month(s);
@@ -1141,6 +1151,19 @@ impl Scene<'_> {
         menu(month_name(month), "pick", ("option_groups", groups))
     }
 
+    /// The sign beside the menu, green while the days are there as the chosen screen's button is.
+    fn days(&self, s: &Shown) -> Value {
+        let (says, value) = match s.days {
+            false => (crate::t!("Show the days of the calendar", "カレンダーの日付を表示"), SHOW),
+            true => (crate::t!("Hide the days of the calendar", "カレンダーの日付を隠す"), "hide"),
+        };
+        let mut b = icon("📅", says, DAYS, value.into());
+        if s.days {
+            b["style"] = "primary".into();
+        }
+        b
+    }
+
     /// The first days of this month and of the one shown, and the last day of the one shown.
     fn month(&self, s: &Shown) -> (NaiveDate, NaiveDate, NaiveDate) {
         let this = first_of(day_of(self.now));
@@ -1162,9 +1185,11 @@ impl Scene<'_> {
             (None, Some(w)) => (crate::t!(" {}", "{} ", week_words(w)), w, w + Days::new(6)),
             (None, None) => (crate::t!(" in {}", "{} ", month_name(month)), month, last),
         };
-        out.push(actions(vec![self.period(s)]));
-        out.push(weekdays());
-        out.extend(calendar(month, last, s, count));
+        out.push(actions(vec![self.period(s), self.days(s)]));
+        if s.days {
+            out.push(weekdays());
+            out.extend(calendar(month, last, s, count));
+        }
         let threads: Vec<usize> = finished.iter().filter(|(d, _)| (from..=to).contains(d)).map(|(_, i)| *i).collect();
         let n = threads.len();
         out.push(header(crate::t!("✅ Done{what}: {n}", "✅ {what}完了 {n}件")));

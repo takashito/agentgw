@@ -29,9 +29,9 @@ fn by_channel() -> Shown {
     Shown { by_channel: true, ..Default::default() }
 }
 
-/// The calendar with nothing chosen on it.
+/// The calendar with its days out and nothing chosen on it.
 fn whole_month() -> Shown {
-    Shown { done: true, ..Default::default() }
+    Shown { done: true, days: true, ..Default::default() }
 }
 
 fn draw(f: &Forest, s: &Shown) -> Vec<Value> {
@@ -692,7 +692,7 @@ async fn a_second_press_on_the_same_page_goes_on_from_the_first() {
     press("5-1", "pick", "d2026-11-03");
     assert_eq!((left().month.unwrap().to_string(), left().day.unwrap().to_string()), ("2026-11-01".into(), "2026-11-03".into()));
     press("5-2", "order", "newest");
-    assert_eq!(left(), whole_month(), "a page drawn since says itself what it shows");
+    assert_eq!(left(), Shown { days: false, ..whole_month() }, "a page drawn since says itself what it shows");
     // Only what was asked for last is drawn at the end
     press("5-2", "list", "");
     for _ in 0..200 {
@@ -819,15 +819,42 @@ fn the_calendar_opens_on_this_week() {
             slack_takes(&v);
             let blocks = v["blocks"].as_array().unwrap();
             assert_eq!((&blocks[1]["elements"][0]["placeholder"]["text"], listed(blocks).len()), (&json!(month), n), "{today}");
-            let green: Vec<Vec<Value>> = weeks(blocks).into_iter().filter(|w| w.iter().all(|b| b["style"] == "primary")).collect();
+            assert!(weeks(blocks).is_empty() && !v.to_string().contains("home:weekday"), "{today}: no days until they are asked for");
+            let s = s.clone().press(DAYS, SHOW);
+            let v = view(crate::i18n::with(Lang::Ja, || scene.draw(&s)), &s);
+            let green: Vec<Vec<Value>> = weeks(v["blocks"].as_array().unwrap()).into_iter().filter(|w| w.iter().all(|b| b["style"] == "primary")).collect();
             assert_eq!(green.len(), 1, "{today}: the week and no other");
         }
     }
     let opened = Shown::default().press("done", "");
-    assert!(opened.done && opened.week.is_some() && opened.month.is_none());
-    let whole = opened.clone().press("pick", "all");
+    assert!(opened.done && opened.week.is_some() && opened.month.is_none() && !opened.days);
+    let whole = opened.clone().press(DAYS, SHOW).press("pick", "all");
     assert_eq!((whole.clone().press("order", "newest"), whole.week), (whole_month(), None), "does not go back to the week by itself");
     assert_eq!(opened.press("pick", "m2026-11-01").week, None, "another month is shown whole");
+}
+
+/// The sign beside the menu brings the days and takes them away, and nothing else does: what is chosen, the
+/// list and the menu are the same with and without them.
+#[test]
+fn the_sign_beside_the_menu_brings_the_days_and_takes_them_away() {
+    crate::clock::set_owner_zone("Asia/Tokyo");
+    let f = forest((0..40).map(|i| row(&format!("{i}.1"), State::Done, NOW - i * DAY / 2)).collect(), &[]);
+    let sign = |s: &Shown| draw(&f, s)[1]["elements"][1].clone();
+    let press = |s: &Shown| s.clone().press(pressed(sign(s)["action_id"].as_str().unwrap()).unwrap(), &chosen(&sign(s)));
+    let without = Shown { week: Some(monday_of(day_of(NOW))), days: false, ..whole_month() };
+    let with = press(&without);
+    assert_eq!((with.days, press(&with)), (true, without.clone()));
+    assert_eq!((&sign(&without)["text"]["text"], &sign(&without)["style"], &sign(&with)["style"]), (&json!("📅"), &Value::Null, &json!("primary")));
+    assert_eq!((weeks(&draw(&f, &without)).len(), weeks(&draw(&f, &with)).len()), (0, 5));
+    let steps = [("pick", "w2026-12-07"), ("pick", "all"), ("pick", "m2026-11-01"), ("pick", "d2026-12-21"), ("month", "2026-11-01"), ("order", BY_CHANNEL), ("order", "newest"), (ASK, ""), (FIND, "thread"), (FIND, ""), ("from", "10")];
+    for (action, value) in steps {
+        let (a, b) = (without.clone().press(action, value), with.clone().press(action, value));
+        assert_eq!((a.days, b.days), (false, true), "{action} {value}");
+        // Drawn anew by itself, it goes by what the page carries
+        assert_eq!(Shown::of(&serde_json::to_string(&b).unwrap()), b);
+        assert_eq!(listed(&draw(&f, &a)), listed(&draw(&f, &b)), "{action} {value}");
+        assert_eq!(draw(&f, &a)[1]["elements"][0], draw(&f, &b)[1]["elements"][0]);
+    }
 }
 
 /// The menu goes to the months next to the one shown and back to this one.
@@ -869,7 +896,7 @@ fn the_buttons_at_the_top_stay_in_place() {
     let ids = |b: &Value| b["elements"].as_array().unwrap().iter().map(|e| e["action_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!((&a[0]["type"], &b[0]["type"]), (&json!("actions"), &json!("actions")));
     assert_eq!(ids(&a[0]), ["home:list", "home:done", "home:order", "home:ask"]);
-    assert_eq!((ids(&b[0]), ids(&b[1])), (ids(&a[0]), vec!["home:pick".to_string()]), "the month is right under them");
+    assert_eq!((ids(&b[0]), ids(&b[1])), (ids(&a[0]), vec!["home:pick".to_string(), "home:days".to_string()]), "the month is right under them");
     assert_eq!(a[1]["type"], "header");
     // A filter takes no row of its own
     let found = |s: &Shown| draw(&f, &s.clone().press("find", "ホテルの予約の確認と変更"));
@@ -1240,13 +1267,14 @@ fn draw_a_real_home() {
         ("check", list.press("group", "c")),
         ("done", done.clone()),
         ("opened", Shown::calendar_at(now)),
+        ("opened-days", Shown::calendar_at(now).press(DAYS, SHOW)),
         ("day", done.clone().press("pick", "d2026-12-21")),
         ("week", done.clone().press("pick", "w2026-12-21")),
-        ("opened-found", Shown::calendar_at(now).press("find", "ops-2")),
-        ("opened-channel", Shown::calendar_at(now).press("order", BY_CHANNEL)),
-        ("month-found", Shown { week: None, ..Shown::calendar_at(now) }.press("find", "vpn")),
-        ("day-found", Shown { week: None, day: Some(day_of(now) - Days::new(2)), ..Shown::calendar_at(now) }.press("find", "vpn")),
-        ("week-found", Shown::calendar_at(now).press("find", "vpn")),
+        ("opened-found", Shown::calendar_at(now).press(DAYS, SHOW).press("find", "ops-2")),
+        ("opened-channel", Shown::calendar_at(now).press(DAYS, SHOW).press("order", BY_CHANNEL)),
+        ("month-found", Shown { week: None, days: true, ..Shown::calendar_at(now) }.press("find", "vpn")),
+        ("day-found", Shown { week: None, day: Some(day_of(now) - Days::new(2)), days: true, ..Shown::calendar_at(now) }.press("find", "vpn")),
+        ("week-found", Shown::calendar_at(now).press(DAYS, SHOW).press("find", "vpn")),
         ("before", done.press("month", "2026-11-01")),
     ] {
         let blocks = crate::i18n::with(lang, || scene.draw(&s));
@@ -1306,7 +1334,7 @@ fn the_english_pages_have_no_japanese_in_them() {
     let f = forest(rows, &[]);
     let silent = [("pve".to_string(), 0), ("nucbox".to_string(), NOW - DAY)];
     let scene = Scene { forest: &f, site: "https://w.slack.com", now: NOW, silent: &silent, posts: none(), unsure: Default::default(), bare: Default::default() };
-    let mut pages = vec![Shown::default(), whole_month(), Shown::calendar_at(NOW)];
+    let mut pages = vec![Shown::default(), whole_month(), Shown::calendar_at(NOW), Shown::calendar_at(NOW).press(DAYS, SHOW)];
     pages.extend(["o", "c", "w", "d"].map(|g| Shown::default().press("group", g)));
     pages.extend(pages.clone().iter().filter(|s| !s.done).flat_map(|s| [s.clone().press("order", BY_CHANNEL), s.clone().press("find", "thread"), s.clone().press("find", "nowhere")]));
     pages.extend(["d2026-12-21", "d2026-12-19", "w2026-11-30", "m2026-11-01", "m2026-02-01"].map(|p| whole_month().press("pick", p)));
