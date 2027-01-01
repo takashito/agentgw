@@ -1,5 +1,5 @@
-# Install agentgw on Windows as a machine: check psmux and Claude Code -> fetch the binary
-# -> connect to the gateway -> register the scheduled task and start it.
+# Install agentgw on Windows as a machine: install psmux and Claude Code if they are missing ->
+# fetch the binary -> connect to the gateway -> register the scheduled task and start it.
 #
 #   irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 | iex
 #
@@ -69,13 +69,26 @@ if (-not ((Test-Path $stateEnv) -and (Select-String -Path $stateEnv -Pattern '^A
     Say ''
 }
 
+# A program on the PATH new processes get, which is also the one the scheduled task gets. This
+# window's own PATH may be older. Without the Store's alias folder: agentgw leaves it out as well
+function Find-OnPath([string]$name) {
+    foreach ($scope in 'Machine', 'User') {
+        foreach ($dir in ([Environment]::GetEnvironmentVariable('Path', $scope) -split ';')) {
+            $dir = $dir.Trim().Trim('"')
+            if (-not $dir -or $dir -like '*\WindowsApps*') { continue }
+            $at = $dir.TrimEnd('\') + '\' + $name
+            if (Test-Path -LiteralPath $at -PathType Leaf) { return $at }
+        }
+    }
+}
+
 # 1. psmux (tmux for Windows) - agentgw keeps its agents in it
 #
-# **Installed for all users (--scope machine).** This shell is an administrator's, and from 1.30 winget
-# refuses to install a package like psmux for one user from there. It also needs no Developer Mode: only
-# an administrator may make the links winget puts in its Links folder; without them winget leaves
-# tmux.exe in the package's own folder. A psmux already installed for this user is used as it is.
-# agentgw looks in the same places (tmux_bin in src/agent/tmux.rs)
+# **Installed with psmux's own setup program, not winget**: winget is missing on some PCs, and is not
+# ready yet on others that have it. The version is the one agentgw is tested with, so its checksum can
+# stand here. The setup adds its folder to the user's PATH, which is how agentgw finds it. A psmux that is
+# already there is used as it is: where winget puts it (tmux_bin in src/agent/tmux.rs looks in the
+# same places), or anywhere on the PATH
 function Find-Psmux {
     foreach ($root in (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet'), (Join-Path $env:ProgramFiles 'WinGet')) {
         foreach ($at in 'Links\tmux.exe', 'Packages\marlocarlo.psmux_*\tmux.exe') {
@@ -83,33 +96,56 @@ function Find-Psmux {
             if ($found) { return $found.FullName }
         }
     }
+    # psmux.exe beside it tells psmux from another tmux.exe
+    $psmux = Find-OnPath 'psmux.exe'
+    if ($psmux) {
+        $found = Join-Path (Split-Path $psmux) 'tmux.exe'
+        if (Test-Path -LiteralPath $found) { return $found }
+    }
 }
-$byHand = 'winget install --id marlocarlo.psmux --exact --source winget --scope machine'
+$psmuxVersion = '3.4.0'
+$psmuxCpu, $psmuxSum = if ($arch -eq 'aarch64') { 'arm64', '7674d78e26e6e24e3f8ab9a924582f0782bcfe257764451df85092cd31f06a4b' } else { 'x64', '2336dab42099e5ecfe62f0cbdeb0f295d4bee47583ba1e8b96728febd3e4b1bb' }
 $tmux = Find-Psmux
 if (-not $tmux) {
-    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-        Fail "agentgw needs psmux, and installs it with winget, which this PC does not have.`n`n    1. Install 'App Installer' from the Microsoft Store (winget comes with it)`n    2. Open a new administrator PowerShell and run this installer again"
+    Say "  - installing psmux $psmuxVersion, which keeps Claude running in the background"
+    $setup = Join-Path ([IO.Path]::GetTempPath()) "psmux-v$psmuxVersion-$psmuxCpu-setup.exe"
+    $why = ''
+    try {
+        Invoke-WebRequest "https://github.com/psmux/psmux/releases/download/v$psmuxVersion/psmux-v$psmuxVersion-$psmuxCpu-setup.exe" -OutFile $setup -UseBasicParsing
+        $got = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+        if ($got -ne $psmuxSum) { throw "the downloaded file is not the expected one (checksum $got)" }
+        $code = (Start-Process $setup -ArgumentList '/S' -Wait -PassThru).ExitCode
+        $tmux = Find-Psmux
+        if (-not $tmux) { $why = "its setup program ended without installing it (exit code $code)" }
+    } catch {
+        $why = $_.Exception.Message
     }
-    Say '  - installing psmux with winget'
-    # Not piped: what winget says, its reason for failing included, goes straight to the screen
-    winget install --id marlocarlo.psmux --exact --source winget --scope machine --accept-source-agreements --accept-package-agreements
-    $code = $LASTEXITCODE
-    $tmux = Find-Psmux
+    Remove-Item $setup -Force -ErrorAction SilentlyContinue
     if (-not $tmux) {
-        Fail ("psmux was not installed. winget's reason is above (exit code 0x{0:X8}).`n`n    1. Fix what it says, or try it by hand in this window:`n         {1}`n    2. Run this installer again" -f $code, $byHand)
+        Fail "psmux was not installed: $why`n`n    1. Check that this PC can open https://github.com, and that antivirus software did not block psmux`n    2. Run this installer again`n`n    Or install psmux yourself from https://github.com/psmux/psmux/releases, then run this installer again."
     }
 }
 Ok "psmux: $((& $tmux -V | Select-Object -First 1))"
 
 # 2. Claude Code, the standalone CLI (not the one inside the desktop app)
-$claude = Join-Path $bin 'claude.exe'
-if (-not (Test-Path $claude)) {
-    Fail "Claude Code is not installed at $claude. `n`n    1. Install it:  irm https://claude.ai/install.ps1 | iex`n    2. Sign in:     claude`n    3. Run this installer again"
+#
+# Anthropic's own installer, in a PowerShell of its own: it stops with `exit`, which would close this window
+function Find-Claude {
+    $own = Join-Path $bin 'claude.exe'
+    if (Test-Path $own) { return $own }
+    Find-OnPath 'claude.exe'
+}
+$claude = Find-Claude
+if (-not $claude) {
+    Say '  - installing Claude Code with its official installer, https://claude.ai/install.ps1 (this can take a few minutes)'
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "`$ErrorActionPreference = 'Stop'; [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; Invoke-RestMethod https://claude.ai/install.ps1 | Invoke-Expression"
+    $code = $LASTEXITCODE
+    $claude = Find-Claude
+    if (-not $claude) {
+        Fail "Claude Code was not installed. The reason is above (exit code $code).`n`n    1. Fix what it says. If it could not download, check that this PC can open https://claude.ai`n    2. Run this installer again"
+    }
 }
 Ok "Claude Code: $((& $claude --version 2>&1 | Out-String).Trim())"
-if (-not (Test-Path (Join-Path $HOME '.claude\.credentials.json'))) {
-    Say '  ! Claude Code has no sign-in yet. Run `claude` once and sign in before the first agent starts.'
-}
 
 # 3. The agentgw binary
 New-Item -ItemType Directory -Force $bin | Out-Null
@@ -173,8 +209,22 @@ if ($LASTEXITCODE -ne 0) {
 }
 Start-Sleep 5
 & $exe status
-Say "`nDone. On the gateway, ``~/.local/bin/agentgw status`` lists this machine once it has connected."
-Say "To use it, write this in a Slack channel the bot is in:  @<bot> route ${Name}:C:\path\to\project"
+# Claude Code answers with exit code 0 when it is signed in (or has an API key)
+& $claude auth status | Out-Null
+$signedIn = $LASTEXITCODE -eq 0
+if (-not $Name) {
+    $Name = (Select-String -Path $stateEnv -Pattern '^AGENTGW_BRIDGE_ID=(.+)$' | Select-Object -Last 1).Matches[0].Groups[1].Value.Trim()
+}
+Say "`nDone. agentgw runs on this PC. On the gateway, ``~/.local/bin/agentgw status`` lists it once it has connected."
+Say "`nNext, in a Slack channel the bot is in:"
+Say "  1. Choose the folder Claude works in on this PC:  @<bot> route ${Name}:C:\path\to\project"
+if ($signedIn) {
+    Say '  2. Ask for something:  @<bot> what is in this folder?'
+} else {
+    Say '  2. Sign in to Claude on this PC (not done yet):   @<bot> login'
+    Say '     The bot answers with a link. Open it, sign in, and paste the code you get into the same thread.'
+    Say '  3. Ask for something:  @<bot> what is in this folder?'
+}
 } } catch {
     # Fail has already said why
     if ($_.Exception.Message -ne $stop) { Write-Host "  x $($_.Exception.Message)" -ForegroundColor Red }

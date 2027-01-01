@@ -150,7 +150,7 @@ flowchart TB
 ## Requirements
 
 - 💻 **OS** — Gateway: macOS or Linux. Machines: macOS, Linux or [Windows](#windows-machines). Prebuilt for Apple Silicon Mac, x86_64 Linux, Windows ARM64 and x86_64
-- 🤖 **Claude Code** — On the gateway the installer offers to install it, and you sign in from Slack. On every other machine: [install it](https://docs.claude.com/en/docs/claude-code) and sign in first
+- 🤖 **Claude Code** — On the gateway the installer offers to install it, and you sign in from Slack. On a Windows machine the installer adds it if it is missing, and you can sign in from Slack. On every other machine: [install it](https://docs.claude.com/en/docs/claude-code) and sign in first
 - 🪟 **tmux** — Installed by the installer if missing ([psmux](https://github.com/marlocarlo/psmux) on Windows)
 - 💬 **Slack** — A workspace where you can create an app
 
@@ -299,7 +299,7 @@ flowchart LR
     A["🪟 PC: admin PowerShell<br/>the one-line installer"] --> B["🏠 Gateway<br/>add-machine --print win-box"] -->|"🔑 connection string<br/>(keep it secret)"| C["🪟 PC<br/>paste it"] --> D["💬 Slack<br/>route win-box:C:\path"]
 ```
 
-You need first: a running gateway, [Tailscale](https://tailscale.com/download) on the gateway and the PC (or a public address for the gateway), and the [Claude Code CLI](https://claude.com/claude-code) on the PC, signed in.
+You need first: a running gateway, and [Tailscale](https://tailscale.com/download) on the gateway and the PC (or a public address for the gateway). The installer adds the rest to the PC if it is missing: Claude Code and [psmux](https://github.com/psmux/psmux), which keeps Claude running in the background.
 
 Then, on the PC, open PowerShell with **Run as administrator** and paste this line. The installer asks for a name, shows the command to run on the gateway, and asks for the connection string that command prints:
 
@@ -307,13 +307,13 @@ Then, on the PC, open PowerShell with **Run as administrator** and paste this li
 irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 | iex
 ```
 
-Windows then asks for your account password (not the PIN), to start agentgw with the PC. If your account has no password, leave it empty and press OK. At **Done**, `~/.local/bin/agentgw status` on the gateway lists the PC. To use it, write `@agentgw route win-box:C:\path\to\project` in a Slack channel the bot is in.
+Windows then asks for your account password (not the PIN), to start agentgw with the PC. If your account has no password, leave it empty and press OK. At **Done**, `~/.local/bin/agentgw status` on the gateway lists the PC. To use it, write `@agentgw route win-box:C:\path\to\project` in a Slack channel the bot is in. If Claude Code on the PC is not signed in yet, write `@agentgw login` in that channel next: the bot answers with a sign-in link, and you paste the code you get into the same thread.
 
 <details>
 <summary>Details: requirements, service, shells</summary>
 
-- **Requirements:** Windows 10 22H2 (x86_64) or Windows 11 (ARM64 or x86_64); the standalone Claude Code CLI, signed in; [psmux](https://github.com/marlocarlo/psmux) (if missing, the installer adds it for all users of the PC with `winget`, which comes with Windows as *App Installer*; Developer Mode is not needed); the gateway reachable over Tailscale or at `AGENTGW_LINK_PUBLIC_URL`. No inbound ports are opened.
-- **Installer:** works in Windows PowerShell 5.1 and PowerShell 7. It checks psmux and Claude Code, downloads the binary for the CPU, verifies its checksum, asks for the machine name and the connection string, and registers the service.
+- **Requirements:** Windows 10 22H2 (x86_64) or Windows 11 (ARM64 or x86_64); an internet connection; the gateway reachable over Tailscale or at `AGENTGW_LINK_PUBLIC_URL`. No inbound ports are opened.
+- **Installer:** works in Windows PowerShell 5.1 and PowerShell 7. It installs psmux 3.4.0 (psmux's own setup program, checksum verified) and Claude Code (Anthropic's installer, `https://claude.ai/install.ps1`) for your Windows account if they are missing, and keeps the ones you already have. `winget` and Developer Mode are not needed. Then it downloads the binary for the CPU, verifies its checksum, asks for the machine name and the connection string, and registers the service.
 - **Read the script before running it:** `irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 -OutFile install.ps1`, look at `install.ps1`, then `powershell -ExecutionPolicy Bypass -File install.ps1`.
 - **Service:** a scheduled task, `com.agentgw.bridge`, that starts at boot whether or not anyone is signed in. Registering it needs administrator rights and the account password (if the account has one), which goes to Task Scheduler and is not stored by agentgw. `restart`, `shutdown`, `start`, `status`, `uninstall` and `update` work as on macOS and Linux; later updates come through `update`.
 - **Shells:** Claude Code's Bash tool uses Git Bash when installed; its PowerShell tool uses PowerShell 7 when available, otherwise Windows PowerShell 5.1. The Microsoft Store edition of PowerShell 7 can't start without an interactive sign-in and is not used. `agentgw status` shows the shells found.

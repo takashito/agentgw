@@ -150,7 +150,7 @@ flowchart TB
 ## 動作要件
 
 - 💻 **OS** — ゲートウェイ: macOS か Linux。マシン: macOS、Linux、[Windows](#windows-マシン)。ビルド済みは Apple Silicon Mac、x86_64 Linux、Windows(ARM64 / x86_64)
-- 🤖 **Claude Code** — ゲートウェイでは、無ければインストーラが入れるかどうかを尋ね、サインインは Slack からします。ほかのマシンには、先に[インストール](https://docs.claude.com/ja/docs/claude-code)してサインインしておきます
+- 🤖 **Claude Code** — ゲートウェイでは、無ければインストーラが入れるかどうかを尋ね、サインインは Slack からします。Windows のマシンでは、無ければインストーラが入れ、サインインは Slack からできます。ほかのマシンには、先に[インストール](https://docs.claude.com/ja/docs/claude-code)してサインインしておきます
 - 🪟 **tmux** — 無ければインストーラが入れます(Windows では [psmux](https://github.com/marlocarlo/psmux))
 - 💬 **Slack** — アプリを作れるワークスペース
 
@@ -299,7 +299,7 @@ flowchart LR
     A["🪟 PC: 管理者の PowerShell<br/>1行のインストーラ"] --> B["🏠 ゲートウェイ<br/>add-machine --print win-box"] -->|"🔑 接続文字列<br/>(人に見せない)"| C["🪟 PC<br/>貼る"] --> D["💬 Slack<br/>route win-box:C:\path"]
 ```
 
-先に要る物: 動いているゲートウェイ、ゲートウェイと PC の両方に入れた [Tailscale](https://tailscale.com/download)(またはゲートウェイの公開のアドレス)、PC に入れてサインインした [Claude Code の CLI](https://claude.com/claude-code)。
+先に要る物: 動いているゲートウェイと、ゲートウェイと PC の両方に入れた [Tailscale](https://tailscale.com/download)(またはゲートウェイの公開のアドレス)。ほかに PC に要る Claude Code と [psmux](https://github.com/psmux/psmux)(Claude を裏で動かし続けるためのプログラム)は、無ければインストーラが入れます。
 
 PC で PowerShell を**管理者として実行**で開き、次の1行を貼ります。インストーラが名前を尋ね、ゲートウェイで実行するコマンドを出します。そのコマンドで出た接続文字列を貼ります。
 
@@ -307,13 +307,13 @@ PC で PowerShell を**管理者として実行**で開き、次の1行を貼り
 irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 | iex
 ```
 
-続けて、PC の起動時に agentgw を動かすために、Windows のアカウントのパスワード(PIN ではありません)を尋ねられます。パスワードの無いアカウントなら、空のまま OK を押します。**Done** と出たら、ゲートウェイの `~/.local/bin/agentgw status` に PC が並びます。使う時は、ボットのいる Slack のチャンネルで `@agentgw route win-box:C:\path\to\project` と書きます。
+続けて、PC の起動時に agentgw を動かすために、Windows のアカウントのパスワード(PIN ではありません)を尋ねられます。パスワードの無いアカウントなら、空のまま OK を押します。**Done** と出たら、ゲートウェイの `~/.local/bin/agentgw status` に PC が並びます。使う時は、ボットのいる Slack のチャンネルで `@agentgw route win-box:C:\path\to\project` と書きます。PC の Claude Code がまだサインインしていなければ、続けて同じチャンネルで `@agentgw login` と書きます。ボットがサインインのリンクを返すので、開いて出てきたコードを同じスレッドに貼ります。
 
 <details>
 <summary>詳しく: 動作要件、サービス、シェル</summary>
 
-- **動作要件:** Windows 10 22H2(x86_64)か Windows 11(ARM64 / x86_64)。スタンドアロン版の Claude Code CLI(サインイン済み)。[psmux](https://github.com/marlocarlo/psmux)(無ければ、インストーラが `winget` で PC の全ユーザー向けに入れます。`winget` は Windows 付属の「アプリ インストーラー」に入っています。開発者モードは要りません)。Tailscale 経由か `AGENTGW_LINK_PUBLIC_URL` でゲートウェイに届くこと。受信ポートは開けません。
-- **インストーラ:** Windows PowerShell 5.1 と PowerShell 7 のどちらでも動きます。psmux と Claude Code を確かめ、CPU に合うバイナリを落としてチェックサムを照合し、マシン名と接続文字列を尋ねて、サービスを登録します。
+- **動作要件:** Windows 10 22H2(x86_64)か Windows 11(ARM64 / x86_64)。インターネットにつながること。Tailscale 経由か `AGENTGW_LINK_PUBLIC_URL` でゲートウェイに届くこと。受信ポートは開けません。
+- **インストーラ:** Windows PowerShell 5.1 と PowerShell 7 のどちらでも動きます。psmux 3.4.0(psmux の公式のセットアップ。チェックサムを照合)と Claude Code(Anthropic の公式のインストーラ `https://claude.ai/install.ps1`)が無ければ、使っている Windows のアカウントに入れます。すでにある物はそのまま使います。`winget` と開発者モードは要りません。続けて、CPU に合うバイナリを落としてチェックサムを照合し、マシン名と接続文字列を尋ねて、サービスを登録します。
 - **中身を見てから実行する時:** `irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 -OutFile install.ps1` でダウンロードし、`install.ps1` を読んでから、`powershell -ExecutionPolicy Bypass -File install.ps1` で実行します。
 - **サービス:** タスクスケジューラのタスク `com.agentgw.bridge` として、誰もサインインしていなくても起動時から動きます。登録には管理者権限とアカウントのパスワード(ある場合)が要ります。パスワードはタスクスケジューラに渡すだけで、agentgw は保存しません。`restart`・`shutdown`・`start`・`status`・`uninstall`・`update` は macOS・Linux と同じです。以後の更新は `update` で届きます。
 - **シェル:** Claude Code の Bash ツールは、Git Bash があればそれを使います。PowerShell ツールは PowerShell 7 があれば 7、無ければ Windows PowerShell 5.1 です。Microsoft Store 版の PowerShell 7 は、対話のサインインが無いと起動できないので使いません。見つかったシェルは `agentgw status` に出ます。
