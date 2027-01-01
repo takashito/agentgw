@@ -14,6 +14,7 @@ in [README.md](README.md#release-notes).
 ### Fixed
 - **The Windows installer can be run again as often as needed.** It used to stop when an earlier agentgw was still in use.
 - **The Windows installer finishes in PowerShell 7.** It used to stop when asking for the Windows password.
+- **The Windows installer no longer stops with "No mapping between account names and security IDs was done".** It happened on PCs where Windows reports a different name for your account than the real one.
 
 ## [0.89.0] - 2026-12-29
 
