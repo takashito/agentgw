@@ -11,6 +11,10 @@ in [README.md](README.md#release-notes).
 ### Changed
 - **Adding a Windows PC no longer needs anything installed first.** The installer now adds Claude Code as well as psmux, the program that keeps Claude running in the background, and no longer needs winget. At the end it tells you how to sign in to Claude from Slack.
 
+### Fixed
+- **The Windows installer can be run again as often as needed.** It used to stop when an earlier agentgw was still in use.
+- **The Windows installer finishes in PowerShell 7.** It used to stop when asking for the Windows password.
+
 ## [0.89.0] - 2026-12-29
 
 This version changes the **Home** tab of the agentgw app in Slack, the page that lists all your threads. The calendar is easier to use on a phone, and the tab can also show links to your own files.
