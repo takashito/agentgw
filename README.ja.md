@@ -313,7 +313,7 @@ irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1
 <summary>詳しく: 動作要件、サービス、シェル</summary>
 
 - **動作要件:** Windows 10 22H2(x86_64)か Windows 11(ARM64 / x86_64)。インターネットにつながること。Tailscale 経由か `AGENTGW_LINK_PUBLIC_URL` でゲートウェイに届くこと。受信ポートは開けません。
-- **インストーラ:** Windows PowerShell 5.1 と PowerShell 7 のどちらでも動きます。psmux 3.4.0(psmux の公式のセットアップ。チェックサムを照合)と Claude Code(Anthropic の公式のインストーラ `https://claude.ai/install.ps1`)が無ければ、使っている Windows のアカウントに入れます。すでにある物はそのまま使います。`winget` と開発者モードは要りません。続けて、CPU に合うバイナリを落としてチェックサムを照合し、マシン名と接続文字列を尋ねて、サービスを登録します。
+- **インストーラ:** Windows PowerShell 5.1 と PowerShell 7 のどちらでも動きます。psmux 3.4.0(psmux の GitHub のリリースから `%LOCALAPPDATA%\psmux` へ。チェックサムを照合)と Claude Code(Anthropic の公式のインストーラ `https://claude.ai/install.ps1`)が無ければ、使っている Windows のアカウントに入れます。すでにある物はそのまま使います。`winget` と開発者モードは要りません。続けて、CPU に合うバイナリを落としてチェックサムを照合し、マシン名と接続文字列を尋ねて、サービスを登録します。
 - **中身を見てから実行する時:** `irm https://raw.githubusercontent.com/takashito/agentgw/main/scripts/install.ps1 -OutFile install.ps1` でダウンロードし、`install.ps1` を読んでから、`powershell -ExecutionPolicy Bypass -File install.ps1` で実行します。
 - **サービス:** タスクスケジューラのタスク `com.agentgw.bridge` として、誰もサインインしていなくても起動時から動きます。登録には管理者権限とアカウントのパスワード(ある場合)が要ります。パスワードはタスクスケジューラに渡すだけで、agentgw は保存しません。`restart`・`shutdown`・`start`・`status`・`uninstall`・`update` は macOS・Linux と同じです。以後の更新は `update` で届きます。
 - **シェル:** Claude Code の Bash ツールは、Git Bash があればそれを使います。PowerShell ツールは PowerShell 7 があれば 7、無ければ Windows PowerShell 5.1 です。Microsoft Store 版の PowerShell 7 は、対話のサインインが無いと起動できないので使いません。見つかったシェルは `agentgw status` に出ます。

@@ -42,8 +42,8 @@ pub(crate) fn target(window: &str) -> String {
 
 /// The tmux to run: `AGENTGW_TMUX_BIN` if set, else `tmux`. On Windows that is psmux's `tmux.exe`,
 /// looked for directly where winget puts it ([`psmux_in`]), since a service's PATH need not carry
-/// that folder. psmux's own setup, which `install.ps1` runs, adds its folder to the user's PATH: there
-/// the bare `tmux` finds it.
+/// that folder. `install.ps1` puts psmux in `%LOCALAPPDATA%\psmux` and adds that to the user's PATH:
+/// there the bare `tmux` finds it.
 fn tmux_bin() -> String {
     if let Ok(bin) = std::env::var("AGENTGW_TMUX_BIN")
         && !bin.is_empty()

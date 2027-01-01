@@ -84,11 +84,12 @@ function Find-OnPath([string]$name) {
 
 # 1. psmux (tmux for Windows) - agentgw keeps its agents in it
 #
-# **Installed with psmux's own setup program, not winget**: winget is missing on some PCs, and is not
-# ready yet on others that have it. The version is the one agentgw is tested with, so its checksum can
-# stand here. The setup adds its folder to the user's PATH, which is how agentgw finds it. A psmux that is
-# already there is used as it is: where winget puts it (tmux_bin in src/agent/tmux.rs looks in the
-# same places), or anywhere on the PATH
+# **Installed from psmux's own release, not with winget**: winget is missing on some PCs, and is not ready
+# yet on others that have it. The version is the one agentgw is tested with, so its checksum can stand
+# here. It goes where psmux's setup program would put it, and onto the user's PATH, which is how agentgw
+# finds it. Not with that setup program: run from here, it leaves a psmux with administrator rights
+# running. A psmux that is already there is used as it is: where winget puts it (tmux_bin in
+# src/agent/tmux.rs looks in the same places), or anywhere on the PATH
 function Find-Psmux {
     foreach ($root in (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet'), (Join-Path $env:ProgramFiles 'WinGet')) {
         foreach ($at in 'Links\tmux.exe', 'Packages\marlocarlo.psmux_*\tmux.exe') {
@@ -104,23 +105,30 @@ function Find-Psmux {
     }
 }
 $psmuxVersion = '3.4.0'
-$psmuxCpu, $psmuxSum = if ($arch -eq 'aarch64') { 'arm64', '7674d78e26e6e24e3f8ab9a924582f0782bcfe257764451df85092cd31f06a4b' } else { 'x64', '2336dab42099e5ecfe62f0cbdeb0f295d4bee47583ba1e8b96728febd3e4b1bb' }
+$psmuxCpu, $psmuxSum = if ($arch -eq 'aarch64') { 'arm64', 'b123398e3b37408032bc268b4da6e7a6eab5b56461e0c3414914513a57a7a5cf' } else { 'x64', 'a66b6be7c13c6fa0dc3660a267b9e34eaa91a4eb7f07fbd55a0468018bd0f721' }
 $tmux = Find-Psmux
 if (-not $tmux) {
     Say "  - installing psmux $psmuxVersion, which keeps Claude running in the background"
-    $setup = Join-Path ([IO.Path]::GetTempPath()) "psmux-v$psmuxVersion-$psmuxCpu-setup.exe"
-    $why = ''
+    $zip = Join-Path ([IO.Path]::GetTempPath()) "psmux-v$psmuxVersion-windows-$psmuxCpu.zip"
+    $why = 'its files were there and then gone'
     try {
-        Invoke-WebRequest "https://github.com/psmux/psmux/releases/download/v$psmuxVersion/psmux-v$psmuxVersion-$psmuxCpu-setup.exe" -OutFile $setup -UseBasicParsing
-        $got = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+        Invoke-WebRequest "https://github.com/psmux/psmux/releases/download/v$psmuxVersion/psmux-v$psmuxVersion-windows-$psmuxCpu.zip" -OutFile $zip -UseBasicParsing
+        $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
         if ($got -ne $psmuxSum) { throw "the downloaded file is not the expected one (checksum $got)" }
-        $code = (Start-Process $setup -ArgumentList '/S' -Wait -PassThru).ExitCode
+        $dir = Join-Path $env:LOCALAPPDATA 'psmux'
+        Expand-Archive $zip $dir -Force
+        # Written as it stands: SetEnvironmentVariable would fix the %NAMES% in it to today's values
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        $path = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+        if (($path -split ';') -notcontains $dir) {
+            $key.SetValue('Path', (@($path.TrimEnd(';'), $dir) -ne '' -join ';'), 'ExpandString')
+        }
+        $key.Close()
         $tmux = Find-Psmux
-        if (-not $tmux) { $why = "its setup program ended without installing it (exit code $code)" }
     } catch {
         $why = $_.Exception.Message
     }
-    Remove-Item $setup -Force -ErrorAction SilentlyContinue
+    Remove-Item $zip -Force -ErrorAction SilentlyContinue
     if (-not $tmux) {
         Fail "psmux was not installed: $why`n`n    1. Check that this PC can open https://github.com, and that antivirus software did not block psmux`n    2. Run this installer again`n`n    Or install psmux yourself from https://github.com/psmux/psmux/releases, then run this installer again."
     }
@@ -135,17 +143,31 @@ function Find-Claude {
     if (Test-Path $own) { return $own }
     Find-OnPath 'claude.exe'
 }
+# Claude Code changes the window's text encoding and title, and later lines then turn into boxes
+$encoding = [Console]::OutputEncoding
+$title = $Host.UI.RawUI.WindowTitle
+function Restore-Window {
+    [Console]::OutputEncoding = $encoding
+    $Host.UI.RawUI.WindowTitle = $title
+}
 $claude = Find-Claude
 if (-not $claude) {
     Say '  - installing Claude Code with its official installer, https://claude.ai/install.ps1 (this can take a few minutes)'
+    # When this script's output goes to a file, 5.1 takes an error line of this program for one of its own
+    $ErrorActionPreference = 'Continue'
     powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "`$ErrorActionPreference = 'Stop'; [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; Invoke-RestMethod https://claude.ai/install.ps1 | Invoke-Expression"
     $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    Restore-Window
     $claude = Find-Claude
     if (-not $claude) {
         Fail "Claude Code was not installed. The reason is above (exit code $code).`n`n    1. Fix what it says. If it could not download, check that this PC can open https://claude.ai`n    2. Run this installer again"
     }
+    Say '  (Ignore any note above about PATH or running `claude`: agentgw needs neither.)'
 }
-Ok "Claude Code: $((& $claude --version 2>&1 | Out-String).Trim())"
+$version = (& $claude --version 2>&1 | Out-String).Trim()
+Restore-Window
+Ok "Claude Code: $version"
 
 # 3. The agentgw binary
 New-Item -ItemType Directory -Force $bin | Out-Null
@@ -164,10 +186,13 @@ if ($From) {
     if ($want -ne $got) { Remove-Item $new; Fail "checksum mismatch (expected $want, got $got)" }
     Ok "agentgw $tag (checksum matches)"
 }
-# A running agentgw.exe cannot be overwritten, but it can be renamed
+# A running agentgw.exe cannot be overwritten or deleted, but it can be renamed. The one renamed last time
+# may be running still
 if (Test-Path $exe) {
-    Remove-Item (Join-Path $bin 'agentgw.prev.exe') -Force -ErrorAction SilentlyContinue
-    Move-Item $exe (Join-Path $bin 'agentgw.prev.exe') -Force
+    $prev = Join-Path $bin 'agentgw.prev.exe'
+    Remove-Item $prev, (Join-Path $bin 'agentgw.prev-*.exe') -Force -ErrorAction SilentlyContinue
+    if (Test-Path $prev) { Move-Item $prev (Join-Path $bin "agentgw.prev-$(Get-Date -Format yyyyMMddHHmmss).exe") }
+    Move-Item $exe $prev -Force
 }
 Move-Item $new $exe -Force
 Ok "installed $exe - $((& $exe --build | Out-String).Trim())"
@@ -212,6 +237,7 @@ Start-Sleep 5
 # Claude Code answers with exit code 0 when it is signed in (or has an API key)
 & $claude auth status | Out-Null
 $signedIn = $LASTEXITCODE -eq 0
+Restore-Window
 if (-not $Name) {
     $Name = (Select-String -Path $stateEnv -Pattern '^AGENTGW_BRIDGE_ID=(.+)$' | Select-Object -Last 1).Matches[0].Groups[1].Value.Trim()
 }
