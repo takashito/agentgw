@@ -8,13 +8,17 @@ in [README.md](README.md#release-notes).
 
 ## [Unreleased]
 
+## [0.89.1] - 2027-01-01
+
+This version makes it easier to add a Windows PC to your agentgw setup, so that Claude can work there too: the installer now adds Claude Code for you.
+
 ### Changed
-- **Adding a Windows PC no longer needs anything installed first.** The installer now adds Claude Code as well as psmux, the program that keeps Claude running in the background, and no longer needs winget. At the end it tells you how to sign in to Claude from Slack.
+- **The Windows installer now installs Claude Code if the PC does not have it.** It does the same for psmux, the program that keeps Claude running in the background, and no longer needs winget, the Windows package manager, for that. The PC still needs a way to reach your gateway, the computer that connects agentgw to Slack: for example, Tailscale on both. At the end it shows how to sign in to Claude from Slack.
 
 ### Fixed
-- **The Windows installer can be run again as often as needed.** It used to stop when an earlier agentgw was still in use.
-- **The Windows installer finishes in PowerShell 7.** It used to stop when asking for the Windows password.
-- **The Windows installer no longer stops with "No mapping between account names and security IDs was done".** It happened on PCs where Windows reports a different name for your account than the real one.
+- **The installer no longer stops with "No mapping between account names and security IDs was done".** It now always uses the Windows account you run it from, even if the password prompt shows a different name.
+- **The installer now finishes in PowerShell 7.** It used to stop when asking for the Windows password.
+- **You can run the installer again at any time.** It used to stop if an earlier copy of agentgw was still in use.
 
 ## [0.89.0] - 2026-12-29
 
