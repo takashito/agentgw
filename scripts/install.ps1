@@ -228,8 +228,13 @@ if ($linked) {
 }
 
 # 5. The scheduled task (asks for your Windows password) - then started
+# It runs Windows PowerShell, which cannot load PowerShell 7's modules: started from there, leave their folders out
+$modules = $env:PSModulePath
+$env:PSModulePath = $null
 & $exe install
-if ($LASTEXITCODE -ne 0) {
+$code = $LASTEXITCODE
+$env:PSModulePath = $modules
+if ($code -ne 0) {
     Fail 'agentgw install failed (see above)'
 }
 Start-Sleep 5
