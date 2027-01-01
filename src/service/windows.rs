@@ -281,6 +281,11 @@ fn end_serve(child: &mut std::process::Child) -> Result<std::process::ExitStatus
 /// `-Password` refuses an empty string. Such a task also runs at boot with nobody logged in. The
 /// password is still asked for first, because Windows gives a task without one no access to the
 /// credentials it keeps for the user.
+///
+/// **The account is the one this runs as, never the name in the password window.** That name can be
+/// edited there (to an email address, say), and `USERDOMAIN`/`USERNAME` need not name an account
+/// Windows knows. Where Windows cannot look up the account's own name either (error 1332), its
+/// security ID is used. Only a refused password (1326) is asked for again.
 pub fn register_script(task: &str, exe: &Path, state_dir: &Path, home: &Path) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
     let args = format!("supervise --state-dir \"{}\"", state_dir.display());
@@ -291,22 +296,33 @@ pub fn register_script(task: &str, exe: &Path, state_dir: &Path, home: &Path) ->
          $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 \
          -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries \
          -StartWhenAvailable -MultipleInstances IgnoreNew\n\
-         $me = \"$env:USERDOMAIN\\$env:USERNAME\"\n\
+         $account = [Security.Principal.WindowsIdentity]::GetCurrent()\n\
+         $me = $account.Name\n\
+         function Register($who, $password) {{\n\
+         if ($password) {{\n\
+         Register-ScheduledTask -TaskName {task} -Action $a -Trigger $t -Settings $s -User $who \
+         -Password $password -RunLevel Limited -Force | Out-Null\n\
+         }} else {{\n\
+         $p = New-ScheduledTaskPrincipal -UserId $who -LogonType S4U -RunLevel Limited\n\
+         Register-ScheduledTask -TaskName {task} -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null\n\
+         }}\n\
+         }}\n\
          foreach ($try in 1..3) {{\n\
          $cred = Get-Credential -UserName $me -Message {ask}\n\
          if (-not $cred) {{ Write-Host {cancelled}; exit 1 }}\n\
          $password = $cred.GetNetworkCredential().Password\n\
          try {{\n\
-         if ($password) {{\n\
-         Register-ScheduledTask -TaskName {task} -Action $a -Trigger $t -Settings $s -User $cred.UserName \
-         -Password $password -RunLevel Limited -Force | Out-Null\n\
-         }} else {{\n\
-         $p = New-ScheduledTaskPrincipal -UserId $cred.UserName -LogonType S4U -RunLevel Limited\n\
-         Register-ScheduledTask -TaskName {task} -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null\n\
-         Write-Host {without}\n\
+         try {{ Register $me $password }} catch {{\n\
+         if ($_.FullyQualifiedErrorId -notmatch '80070534') {{ throw }}\n\
+         Register $account.User.Value $password\n\
          }}\n\
+         if (-not $password) {{ Write-Host {without} }}\n\
          exit 0\n\
-         }} catch {{ Write-Host \"  x $($_.Exception.Message.Trim())\"; Write-Host {refused} }}\n\
+         }} catch {{\n\
+         Write-Host \"  x $($_.Exception.Message.Trim())\"\n\
+         if ($_.FullyQualifiedErrorId -notmatch '8007052E') {{ Write-Host ({other} -f $me); exit 1 }}\n\
+         Write-Host {refused}\n\
+         }}\n\
          }}\n\
          exit 1\n",
         ask = q(&crate::t!(
@@ -321,6 +337,10 @@ pub fn register_script(task: &str, exe: &Path, state_dir: &Path, home: &Path) ->
         refused = q(&crate::t!(
             "  Type the password of this Windows account, not its PIN. If the account has no password, leave it empty.",
             "  この Windows アカウントのパスワードを入れてください(PIN ではありません)。パスワードが無ければ、空のままにします。"
+        )),
+        other = q(&crate::t!(
+            "  Windows did not register the task for the account {{0}}. The reason is above; it is not the password.",
+            "  Windows が、アカウント {{0}} のタスクを登録しませんでした。理由は上の行です(パスワードの間違いではありません)。"
         )),
         exe = q(&exe.to_string_lossy()),
         args = q(&args),
@@ -531,5 +551,8 @@ mod tests {
         assert!(s.contains("Get-Credential"));
         assert!(s.contains("-TaskName 'com.agentgw.bridge'"));
         assert!(s.contains("-LogonType S4U"), "an account with no password: {s}");
+        assert!(s.contains("WindowsIdentity]::GetCurrent()"), "the account it runs as: {s}");
+        assert!(!s.contains("$cred.UserName") && !s.contains("$env:USER"), "not a typed or guessed name: {s}");
+        assert!(s.contains("account {0}."), "left for PowerShell to fill in: {s}");
     }
 }
